@@ -24852,7 +24852,7 @@
     },
     {
       "path": "tests/test_vita_boot_guard.py",
-      "sha256": "4bc3643688e30ff67df14cf3b651a0c5e26d2549f044b56ebf48d05bdab5045f"
+      "sha256": "99845b8f88d7b8d62de9ece62f28167a4e0d3fa71f8340e025253b634bc1e93b"
     },
     {
       "path": "tests/test_vita_boot_watch.py",

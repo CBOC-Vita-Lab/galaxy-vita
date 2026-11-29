@@ -37,6 +37,7 @@ def warm_adapter(source):
 HARNESS = r'''
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -55,7 +56,7 @@ enum { kOff, kGl };
 std::atomic<int> g_phase{kGl};
 std::atomic<bool> g_titleSeen{false};
 std::atomic<bool> g_failed{false};
-std::atomic<unsigned long long> g_titleSeenUs{0};
+std::atomic<uint64_t> g_titleSeenUs{0};
 int taskTotal = 0;
 void TaskProgress(const char*, int, int total, bool = true) { taskTotal = total; }
 }
@@ -74,7 +75,7 @@ bool WarmCapacityYielded() { return false; }
 }
 void port_log(const char*, ...) {}
 unsigned NowMs() { return 100; }
-unsigned long long NowUs() { return 100000; }
+uint64_t NowUs() { return 100000; }
 @WARM@
 
 template<class T, class = void> struct HasReady : std::false_type {};
