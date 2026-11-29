@@ -13,6 +13,53 @@
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include <JSystem/JUtility/JUTVideo.hpp>
+#ifdef TARGET_PC
+#include "Game/LiveActor/HitSensor.hpp"
+#include "Game/Map/CollisionCode.hpp"
+#include "Game/Map/CollisionParts.hpp"
+#include "Game/Scene/SceneObjHolder.hpp"
+#include "Game/Util/CollisionPartsFilter.hpp"
+#include "Game/Util/MapUtil.hpp"
+#include "Game/Util/TriangleFilter.hpp"
+#include "port/bright_occlude.h"
+#include <cmath>
+#include <cstdlib>
+
+extern "C" int __PortGXPeekConst(void) __attribute__((weak));
+
+bool portBrightOccludeEnabled() {
+    static const bool sEnvOn = [] {
+        const char* e = std::getenv("GXV_BRIGHT_OCCLUDE");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    return sEnvOn && __PortGXPeekConst && __PortGXPeekConst() != 0;
+}
+
+namespace {
+class BrightOpaquePartsFilter : public CollisionPartsFilterBase {
+public:
+    virtual bool isInvalidParts(const CollisionParts* pParts) const {
+        if (!pParts || !pParts->mHitSensor || !pParts->mHitSensor->mHost) {
+            return false;
+        }
+        const LiveActor* pHost = pParts->mHitSensor->mHost;
+        // Skip hidden models and invisible collision-only barriers (InvisiblePolygonObj / TransparentWall).
+        return MR::isHiddenModel(pHost) || pHost->mModelManager == nullptr;
+    }
+};
+
+class BrightOpaqueTriangleFilter : public TriangleFilterBase {
+public:
+    virtual bool isInvalidTriangle(const Triangle* pTri) const {
+        if (!pTri) {
+            return false;
+        }
+        const s32 code = MR::getFloorCodeIndex(pTri);
+        return code == CollisionFloorCode_Glass || code == CollisionFloorCode_GlassIce;
+    }
+};
+}  // namespace
+#endif
 
 void BrightObj_FORCE_MATCH_SDATA2() {
     (void)1.0f;
@@ -52,6 +99,12 @@ namespace {
             TVec4f clipPos;
             TVec3f vec;
             rViewMtx.mult(rTrans, vec);
+#ifdef TARGET_PC
+            if (vec.z >= -1e-3f) {
+                pDst->zero();
+                return false;
+            }
+#endif
             f32 z = vec.z * rProjMtx[2][2] + rProjMtx[2][3];
             f32 w = -vec.z;
             f32 y = vec.y * rProjMtx[1][1] + vec.z * rProjMtx[1][2];
@@ -65,11 +118,20 @@ namespace {
 
         bool ret;
 
+#ifdef TARGET_PC
+        if (!std::isfinite(newPos.x) || !std::isfinite(newPos.y) || !std::isfinite(newPos.z) ||
+            1.0f < MR::abs(newPos.x) || 1.0f < MR::abs(newPos.y)) {
+            ret = false;
+        } else {
+            ret = !(0.0f < newPos.z);
+        }
+#else
         if (1.0f < MR::abs(newPos.x) || 1.0f < MR::abs(newPos.y)) {
             ret = false;
         } else {
             ret = 0.0f < newPos.z == false;
         }
+#endif
 
         f32 width = MR::getScreenWidth();
         f32 height = static_cast< s32 >(JUTGetVideoManager()->getEfbHeight());
@@ -178,6 +240,14 @@ BrightObjBase::BrightObjBase() : mInfo(), mBrightCenter(0.0f, 0.0f), mNowCenter(
 }
 
 void BrightObjBase::checkVisibilityOfSphere(u16 index, const BrightCamInfo& rCamInfo) {
+#ifdef TARGET_PC
+    // Under vgx, GXPeekARGB returns a constant 0xFFFFFFFF without reading the EFB, so drawSyncCallback would mark every sun/light
+    // 100% visible through walls/ceilings/sand (issues #16/#17). LensFlareDirector::movement() evaluates visibility on the main thread
+    // via calcBrightInfoByMapCollision() instead.
+    if (portBrightOccludeEnabled()) {
+        return;
+    }
+#endif
     GXPokeAlphaRead(GX_READ_NONE);
 
     TVec3f drawPos(mDrawInfo.mPosition[index]);
@@ -229,6 +299,144 @@ void BrightObjBase::checkVisibilityOfSphere(u16 index, const BrightCamInfo& rCam
 
     setResult(args);
 }
+
+#ifdef TARGET_PC
+void BrightObjBase::calcBrightInfoByMapCollision(const BrightCamInfo& rCamInfo) {
+    auto writeEmpty = [&]() {
+        CheckArg empty = CheckArg();
+        empty.mMaxBrightness = 1;
+        setResult(empty);
+    };
+
+    TVec3f drawPos;
+    f32 radius = 0.0f;
+    f32 endMargin = port::bright::kDefaultEndMargin;
+    if (!getPortBrightSphere(&drawPos, &radius, &endMargin) || radius <= 0.0f) {
+        writeEmpty();
+        return;
+    }
+
+    const TVec3f& camPos = rCamInfo.mCameraPos[0];
+    TVec3f camDir(rCamInfo.mCameraDir[0]);
+    TVec3f drawDir(camPos - drawPos);
+    if (MR::isNearZero(drawDir)) {
+        writeEmpty();
+        return;
+    }
+
+    MR::normalize(&drawDir);
+    TVec3f side;
+    side.cross(camDir, drawDir);
+    if (MR::isNearZero(side)) {
+        const TVec3f fallbackAxis = (MR::abs(drawDir.x) < 0.9f) ? TVec3f(1.0f, 0.0f, 0.0f) : TVec3f(0.0f, 0.0f, 1.0f);
+        side.cross(fallbackAxis, drawDir);
+        if (MR::isNearZero(side)) {
+            writeEmpty();
+            return;
+        }
+    }
+    MR::normalize(&side);
+    camDir.cross(drawDir, side);
+    MR::normalize(&camDir);
+
+    TPos3f mtx;
+    mtx.setTR(side, camDir, drawDir, drawPos);
+
+    const TPos3f& rView = rCamInfo.mViewMtx[0];
+    const TProj3f& rProj = rCamInfo.mProjectionMtx[0];
+    const bool hasCollision = MR::isExistSceneObj(SceneObj_CollisionDirector);
+    BrightOpaquePartsFilter partsFilter;
+    BrightOpaqueTriangleFilter triFilter;
+    CheckArg args = CheckArg();
+
+    auto isPointOccluded = [&](const TVec3f& pt) -> bool {
+        if (!hasCollision) return false;
+        const port::bright::RaySegment fwd =
+            port::bright::MakeOcclusionRay(camPos.x, camPos.y, camPos.z, pt.x, pt.y, pt.z,
+                                           port::bright::kDefaultStartOffset, endMargin);
+        if (!fwd.valid) return false;
+        if (Collision::checkStrikeLineToMap(TVec3f(fwd.sx, fwd.sy, fwd.sz), TVec3f(fwd.dx, fwd.dy, fwd.dz), 1, &partsFilter, &triFilter) != 0) {
+            return true;
+        }
+        // Two-sided fallback: KCHitArrow backface-culls one-sided ceilings/overhangs/sand surfaces when viewed from underneath.
+        const port::bright::RaySegment rev = port::bright::MakeReverseOcclusionRay(fwd);
+        return Collision::checkStrikeLineToMap(TVec3f(rev.sx, rev.sy, rev.sz), TVec3f(rev.dx, rev.dy, rev.dz), 1, &partsFilter, &triFilter) != 0;
+    };
+
+    auto testPoint = [&](const TVec3f& pt, u32* onScreenCounter) {
+        TVec2f screenPos;
+        if (::calcScreenPosition(&screenPos, pt, rView, rProj) && std::isfinite(screenPos.x) && std::isfinite(screenPos.y)) {
+            if (onScreenCounter) ++(*onScreenCounter);
+            if (!isPointOccluded(pt)) {
+                args.mCurrBrightness++;
+                args.mObjCenter += screenPos;
+            }
+        }
+        args.mMaxBrightness++;
+    };
+
+    auto makeRingPoint = [&](f32 angle, f32 scale) -> TVec3f {
+        TVec3f pt(MR::cos(angle), MR::sin(angle), 0.0f);
+        pt.scale(scale);
+        mtx.mult(pt, pt);
+        return pt;
+    };
+
+    ::calcScreenPosition(&args.mCenter, drawPos, rView, rProj);
+
+    // Coarse-to-fine: test center + 4 cardinal outer ring points first; skip remaining 12 rays when all 5 agree on screen.
+    u32 coarseOnScreen = 0;
+    testPoint(drawPos, &coarseOnScreen);
+    for (u32 idx = 0; idx < 8; idx += 2) {
+        f32 angle = (idx + 0.5f) * MR::pi() / 4.0f;
+        testPoint(makeRingPoint(angle, radius * 0.7f), &coarseOnScreen);
+    }
+    const port::bright::CoarseVerdict verdict = port::bright::DecideCoarseSamples(coarseOnScreen, args.mCurrBrightness, 5u);
+    if (verdict == port::bright::CoarseVerdict::Refine) {
+        for (u32 idx = 1; idx < 8; idx += 2) {
+            f32 angle = (idx + 0.5f) * MR::pi() / 4.0f;
+            testPoint(makeRingPoint(angle, radius * 0.7f), nullptr);
+        }
+        for (u32 idx = 0; idx < 8; idx++) {
+            f32 angle = idx * MR::pi() / 4.0f;
+            testPoint(makeRingPoint(angle, radius * 0.4f), nullptr);
+        }
+    }
+
+    setResult(args);
+}
+
+bool BrightObj::getPortBrightSphere(TVec3f* pPos, f32* pRadius, f32* pEndMargin) const {
+    if (MR::isDead(this) || MR::isHiddenModel(this) || MR::isClipped(this)) {
+        return false;
+    }
+    *pPos = mPosition;
+    *pRadius = mRadius;
+    *pEndMargin = mRadius;
+    return true;
+}
+
+void BrightSun::calcPortSunPos(TVec3f* pPos) const {
+    TVec3f camPos = MR::getCamPos();
+    TPos3f mtx;
+    mtx.identity33();
+    mtx.setTrans(0.0f, 0.0f, 100000.0f);
+    TPos3f mtxTR;
+    MR::makeMtxTR(mtxTR, camPos.x, camPos.y, camPos.z, mRotation.x, mRotation.y, mRotation.z);
+    mtxTR.concat(mtx);
+    mtxTR.getTrans(*pPos);
+}
+
+bool BrightSun::getPortBrightSphere(TVec3f* pPos, f32* pRadius, f32* pEndMargin) const {
+    if (MR::isDead(this) || MR::isHiddenModel(this) || MR::isClipped(this)) {
+        return false;
+    }
+    calcPortSunPos(pPos);
+    *pRadius = ::sSunRadius;
+    *pEndMargin = port::bright::kDefaultEndMargin;
+    return true;
+}
+#endif
 
 void BrightObjBase::checkVisible(BrightObjBase::CheckArg* pArg, const TVec3f& rTrans, const TPos3f& rViewMtx, const TProj3f& rProjMtx) {
     TVec2f screenPos;
@@ -312,6 +520,13 @@ void BrightObj::control() {
 }
 
 void BrightObj::draw() const {
+#ifdef TARGET_PC
+    // drawSphere() paints EFB alpha solely for GXPeekARGB; skip when map-collision occlusion replaces it
+    // (saves two immediate-mode sphere draws and preserves GXV_MASKFULL's clean-alpha prefix).
+    if (portBrightOccludeEnabled()) {
+        return;
+    }
+#endif
     if (MR::isDead(this) || MR::isHiddenModel(this) || MR::isClipped(this)) {
         return;
     }
@@ -349,6 +564,11 @@ void BrightSun::control() {
 }
 
 void BrightSun::draw() const {
+#ifdef TARGET_PC
+    if (portBrightOccludeEnabled()) {
+        return;
+    }
+#endif
     if (MR::isDead(this) || MR::isHiddenModel(this) || MR::isClipped(this)) {
         return;
     }
@@ -365,6 +585,14 @@ void BrightSun::calcBrightInfo(u16 index, const BrightCamInfo& rCamInfo) {
 }
 
 void BrightSun::getNowCenter(TVec2f* pDst) const {
+#ifdef TARGET_PC
+    if (portBrightOccludeEnabled()) {
+        TVec3f sunPos;
+        calcPortSunPos(&sunPos);
+        ::calcScreenPosition(pDst, sunPos, MR::getCameraViewMtx(), MR::getCameraProjectionMtx());
+        return;
+    }
+#endif
     ::calcScreenPosition(pDst, mPosition, MR::getCameraViewMtx(), MR::getCameraProjectionMtx());
 }
 

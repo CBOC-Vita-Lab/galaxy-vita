@@ -1,16 +1,16 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.0.1",
-  "version": "3.0.1",
-  "date": "2026-11-27",
+  "releaseId": "galaxy-v3.0.2",
+  "version": "3.0.2",
+  "date": "2026-11-29",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "13945b58e1bcb8d1e21c5d2da6275dfc50cb280819d32a0f124d8840346c3408",
-    "runtimeSha256": "a0db8f756c471f6a11e78b58f53c8756f33a94ba4b04286385fc29c65b4068b6"
+    "sha256": "a854b8bcdcf7d1e760d6bd76e4dc6bbec0eeabad18e805b3e0a5091129ac5117",
+    "runtimeSha256": "ae57de0d0ff3adf396f68b5fd93d49845e1da998640a9d7f8febaa840bc3cfb0"
   },
   "source": {
-    "revision": "c04cc968",
+    "revision": "3.0.2",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
@@ -33,12 +33,12 @@
     "destination": "ux0:data/smg/game"
   },
   "verification": {
-    "hostTests": "tests/free_camera, tests/zoom_clip, tests/popin, tests/dome_zoom, tests/control_prompts, tests/vita_controls (12 modes incl. freecam + 9 plugin cases), tests/settings_native, tests/mp/ui_menu (1,085,591 checks, 920 five-language box-fit checks, 180k monkey presses), tests/hrw_feel, tests/hrw_steady, tests/vgx_pace, tests/latency24, tests/pace32_test, tests/view_cone, stagetags.py checkvpk",
+    "hostTests": "Linux ARM64 Docker ASan+UBSan & macOS host suites: tests/dvd_resume (on/off, transient resume ENOENT, short-read retry & read-ahead rejection), tests/jai_stream_prepare (GXV_STREAM_RECOVER=0 & 1), tests/vgx_stage_warm (default, seedwalk, cached-only-on, cached-only-off), tests/free_camera, tests/bee_late_init, tests/test_bright_occlude, tests/test_stagetags_seed, tests/test_check_weak_links (host + VitaSDK), tests/test_player_audit (with linked galaxy_native ELF, 80/80 must-define symbols strong), tests/test_vgx_build, tests/test_release_metadata, stagetags.py checkvpk --closure --tree --build-dir (5,401 Wave 6 shaders, 0 open, 0 missing)",
     "emulator": "Armhf PGO profile recording across 8 gameplay routes (tools/pgo/smg.profdata.gz)",
-    "earlierConsoleRuns": "2.x and 3.0 bring-up builds on PS Vita (498 MHz, CapUnlocker) from 4 to 27 Nov 2026",
+    "earlierConsoleRuns": "2.x, 3.0, and 3.0.1 PGO builds verified live on PS Vita (498 MHz, CapUnlocker) from 4 to 27 Nov 2026 across AstroGalaxy, EggStarGalaxy, and HoneyBeeKingdomGalaxy with 0 crashes",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "27 Nov 2026 on a PS Vita (498 MHz, CapUnlocker): 3.0.1 PGO build verified live across AstroGalaxy (Observatory), EggStarGalaxy (Good Egg), and HoneyBeeKingdomGalaxy (Honeyhive) with 0 crashes (0 new .psp2dmp); full analog right-stick Free Camera (360° yaw + pitch, spherical planet anchoring, smooth LOS wall pull-in, floor lift, Triangle recenter, 18-67 us raycast overhead); Phase 3 camera-turn smoothness A/B cut Observatory turning hitches by 67% (6 -> 2) and total visible holds >=3 refreshes by 71% (7 -> 2, 335 ms -> 123 ms) with 0 hitches during post-spin pitch, 360° run-orbit (60 fps), and recenter; controller-plugin resilience, Settings fixes, resume clock/input refresh, and patched-ISO cache invalidation verified."
+    "consoleRuns": "Verified live on retail PS Vita (498 MHz, CapUnlocker 4 cores) on 29 Nov 2026 across 6 hardware runs with 0 new crash dumps and 4/4 saves/settings unchanged: (1) fresh empty ux0:data/smg/shadercache cold boot reached visible Title screen in 17.7 s (down from ~78 s in 3.0.1; Wave 6 RAM pack 5,401 records / 3.57 MiB preloaded in 404–407 ms, 0 cold shader compiles, 0 found-in-neither misses, Title steady 59.9–60.0 fps); (2) fresh-cache EggStarGalaxy:1 stage load completed in 5.25 s with 0 ms hold (795 RAM-pack hits, 0 misses, 0 cold compiles); (3) Performance 60 tour across EggStarGalaxy:1 (55.9–60.0 fps), EggStarGalaxy:2 (50.5–54.4 fps), PhantomGalaxy:1 (58.1–58.9 fps), and SandClockGalaxy:1 (59.7–60.0 fps) at 960x544 with 0 visible-frame shader links or compiles and clean horizon sun / moon / sky lighting (#16/#17); (4) Quality 30 (960x544 2x MSAA) locked 30.0 fps on EggStarGalaxy:2 and AstroDome:1 with clean dome floor rendering (#8); (5) EggStarGalaxy:1 streaming .ast BGM survived PS-button LiveArea suspend/resume (SCE_POWER_CB_APP_RESUME 0x00201000) and screen-off power suspend callback (0x00401000) with 0 late blocks, 0 DSP late, and 0 device underruns (#7)."
   },
   "publicReleaseAccepted": true
 }

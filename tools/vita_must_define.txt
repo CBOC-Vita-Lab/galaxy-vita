@@ -74,6 +74,7 @@ __PortGXDedupOn                  # gx_dedup.inc (data): the switch byte; every o
 __PortGXDedupOnBP                # gx_dedup.inc (data): the BP writes go through the gate (GXV_GX_DEDUP_CLASSES)
 __PortGXDedupOnCX                # gx_dedup.inc (data): the CP / XF writes go through the gate
 __PortGXDedupKeep                # gx_dedup.inc (data): what a caller vouches for at a list call
+__PortGXPeekConst                # platform/src/gx/gx_fifo.cpp: VGX constant-peek probe (BrightObj.cpp occlusion gate, weak)
 
 # --- keepawake33: OLED-safe VitaOS ~15 s auto-suspend guard during boot & shader compiles ---
 port_vgx_shader_compiling        # platform/vgx/src/vgx_backend_gl.cpp: 1 while sync Compile/Link or async worker compile is active

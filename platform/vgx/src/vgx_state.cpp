@@ -4101,6 +4101,7 @@ inline bool FpCensusOnK() { return VGX_KNOB(EnvInt("GXV_FEPLAN_CENSUS", 0) != 0)
 } // namespace
 bool FePlanCensusOn() { return FpCensusOnK(); }
 void FePlanCensusParse(const uint8_t* list, uint32_t nbytes, uint8_t path) {
+    if (!FpCensusOnK()) { ProcessStream(list, nbytes, true); return; }
     const FpShape s = FpClassify(list, nbytes);
     const int64_t t0 = port_host_time_ns ? port_host_time_ns() : 0;
     ProcessStream(list, nbytes, true);

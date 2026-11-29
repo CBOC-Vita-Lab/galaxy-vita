@@ -65,6 +65,15 @@ public:
     virtual const TVec2f* getCenter() const;
     virtual void endRead();
     virtual void getNowCenter(TVec2f*) const;
+#ifdef TARGET_PC
+    virtual bool getPortBrightSphere(TVec3f* pPos, f32* pRadius, f32* pEndMargin) const {
+        (void)pPos;
+        (void)pRadius;
+        (void)pEndMargin;
+        return false;
+    }
+    void calcBrightInfoByMapCollision(const BrightCamInfo&);
+#endif
 
     void checkVisibilityOfSphere(u16, const BrightCamInfo&);
     void checkVisible(CheckArg*, const TVec3f&, const TPos3f&, const TProj3f&);
@@ -90,6 +99,9 @@ public:
 
     virtual void calcBrightInfo(u16, const BrightCamInfo&);
     virtual void getNowCenter(TVec2f*) const;
+#ifdef TARGET_PC
+    virtual bool getPortBrightSphere(TVec3f* pPos, f32* pRadius, f32* pEndMargin) const;
+#endif
 
     void checkVisibilityOfSphere(u16, const BrightCamInfo&);
 
@@ -107,8 +119,14 @@ public:
 
     virtual void calcBrightInfo(u16, const BrightCamInfo&);
     virtual void getNowCenter(TVec2f*) const;
+#ifdef TARGET_PC
+    virtual bool getPortBrightSphere(TVec3f* pPos, f32* pRadius, f32* pEndMargin) const;
+#endif
 
     void controlSunModel();
+#ifdef TARGET_PC
+    void calcPortSunPos(TVec3f* pPos) const;
+#endif
 
     /* 0x10C */ Sun* mSun;
 };

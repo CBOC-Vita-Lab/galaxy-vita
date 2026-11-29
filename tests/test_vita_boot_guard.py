@@ -150,21 +150,25 @@ class BootGuardTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="boot-guard-")
         cls.addClassCleanup(cls.temp.cleanup)
         cls.binaries = {}
+        cls.has_base = subprocess.run(["git", "cat-file", "-e", f"{BASE}:{HOST}"], cwd=ROOT, capture_output=True).returncode == 0
         for revision in ("production", "legacy"):
             directory = Path(cls.temp.name) / revision
             directory.mkdir()
-            if revision == "legacy":
+            if revision == "legacy" and cls.has_base:
                 host = subprocess.check_output(["git", "show", f"{BASE}:{HOST}"], cwd=ROOT, text=True)
                 loading = subprocess.check_output(["git", "show", f"{BASE}:{LOADING}"], cwd=ROOT, text=True)
             else:
                 host = (ROOT / HOST).read_text()
                 loading = (ROOT / LOADING).read_text()
+                if revision == "legacy":
+                    # Flattened/shallow checkout without BASE commit: compile the exact guard-disabled baseline.
+                    (directory / "vgx_boot_guard.h").write_text("#pragma once\nnamespace vgx::bootguard { inline bool Enabled() { return false; } }\n")
             (directory / "loading_under_test.h").write_text(loading)
             (directory / "adapter.cpp").write_text(HARNESS.replace("@WARM@", warm_adapter(host)))
             binary = directory / "boot-guard"
             command = [compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                       "-I" + str(ROOT / "platform/vgx/vita"), "-I" + str(ROOT / "platform/vgx/src"),
+                       "-I" + str(directory), "-I" + str(ROOT / "platform/vgx/vita"), "-I" + str(ROOT / "platform/vgx/src"),
                        str(directory / "adapter.cpp"), "-o", str(binary)]
             subprocess.run(command, check=True, cwd=ROOT, capture_output=True, text=True)
             cls.binaries[revision] = binary
@@ -189,7 +193,14 @@ class BootGuardTests(unittest.TestCase):
                 self.assertEqual(self.render(progress, env={"GXV_BOOTGUARD": "1"}),
                                  self.render(0.99, revision="legacy"))
 
+    def require_base(self):
+        if not self.has_base:
+            if os.environ.get("CI"):
+                self.fail(f"BASE commit {BASE} is required in CI (fetch-depth: 0)")
+            self.skipTest(f"BASE commit {BASE} absent in squashed checkout")
+
     def test_guard_off_pixels_match_public_base(self):
+        self.require_base()
         for flag in (None, "0"):
             env = {} if flag is None else {"GXV_BOOTGUARD": flag}
             for progress in ("nan", "-inf", -1, 0, 0.5, 0.99, 0.995, 1, 2, "inf"):
@@ -240,6 +251,7 @@ class BootGuardTests(unittest.TestCase):
         self.assertEqual(self.run_adapter(["warm"], dict(env, GXV_WARM_AFTER_TITLE="2")), "1 0 25")
 
     def test_other_warm_options_match_public_base(self):
+        self.require_base()
         for flag in (None, "0", "1"):
             for hold in (None, "0", "1", "10", " 1"):
                 for after in (None, "0", "1", "bad", "-1", "2"):

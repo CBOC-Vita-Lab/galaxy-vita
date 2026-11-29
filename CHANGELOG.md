@@ -1,3 +1,21 @@
+# Version 3.0.2 — November 2026
+
+A focused stability, boot-time, audio, and lens-flare fix release on top of 3.0.1 — **fully cross-compatible with 3.0 and 3.0.1 multiplayer sessions and online play (`galaxy.psvita.dev`)**. Upgrading keeps all saves, settings, and your 5,401-shader cache intact. **Hardware-verified on a real PS Vita (498 MHz, 4 cores) on 29 November 2026** (fresh-cache boot to Title in **17.7 s**, Good Egg fresh load in **5.25 s** with **0 ms** hold, **0** cold shader compiles across all tested stages, Performance 60 & Quality 30 2× MSAA tours, LiveArea/power-callback BGM resume with **0** underruns, and **0** crashes).
+
+### Cold Boot, Shader Seed & Warm-Up Fixes (#44)
+- **Restored the full 5,401-shader Wave 6 seed pack (`0` open stage records, `0` missing shaders):** Fixed the 3.0.1 packaging pipeline regression that bundled a pre-Wave-6 shader seed (which caused fresh installs to spend ~78 s reaching the title and ~30 s stalling before the opening cutscene).
+- **Cached-only speculative warm-up (`GXV_STAGEWARM_CACHED_ONLY=1` default on Vita):** Deferred boot warm-up (`RunWarm`), stage warm-up (`RunStageWarm`), idle warm-up (`StageWarmIdleSlice`), and non-deferred replay skip uncached shaders instead of triggering cold `SceShaccCg` compile storms, while clearing hold counts so `StageWarmHold` never hangs and leaving on-demand draw compilation intact. Added bounded negative-miss caching and O(log N) compact-seed index probes on Vita.
+- **Automated release VPK closure gate (`stagetags.py checkvpk --closure`):** Packaging and verification now enforce pack/seed index framing, per-entry payload CRC32s, `listnames --closure` and `listnames --used` binary closure, and `GXV_VGL_ID` cache folder-key alignment so stale seeds fail the build automatically.
+
+### Streaming BGM & Sleep/Resume Hardening (#7)
+- **DVD short-read & SD2Vita resume recovery:** Added full-read loop (`preadFull`), transient `ENOENT`/`ENOTDIR`/`EACCES`/`EINVAL` retries during the post-resume remount window (`recentResume`), backoff retries across persistent short reads before known EOF (instead of silently zero-filling BGM buffers), short-read rejection in sequential read-ahead (`sRaBuf`), and unconditional descriptor refresh after urgent nested stream reads.
+- **Per-stream audio error recovery (`GXV_STREAM_RECOVER=1` default):** A transient DVD failure on one `.ast` stream no longer permanently latches `UNK_BOOL_B` to silence every subsequent stream until reboot; new `headerLoad()` calls clear stale latches cleanly and active streams retry and unmute on recovery.
+
+### Sun Glare & Lens Flare Occlusion (#16, #17)
+- **CPU map-collision occlusion for `BrightObj` / `BrightSun` (`GXV_BRIGHT_OCCLUDE=1` default on Vita):** Replaces stubbed EFB alpha readback with two-sided forward/reverse map-collision raycasts using a 5-point coarse-to-fine fast path, filtering out hidden/invisible collider walls and glass/ice-glass floor codes (`CollisionFloorCode_Glass` / `CollisionFloorCode_GlassIce`) so sunlight shines cleanly through Good Egg glass domes while properly occluding behind planets and solid terrain. Also fixes behind-camera/`w==0` projection `NaN`s, overhead-sun axis degeneracy, cutscene lens-flare center alignment, and skips redundant `drawSphere()` passes.
+
+---
+
 # Version 3.0.1 — November 2026
 
 A focused quality-of-life and stability update on top of 3.0 — **fully cross-compatible with 3.0 multiplayer sessions and online play (`galaxy.psvita.dev`)**. Upgrading from 3.0 keeps all saves, settings, and your 5,401-shader cache intact.

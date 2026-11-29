@@ -29,11 +29,13 @@ HARNESS = r'''
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include "vgx_boot_screen.h"
 #include "vgx_boot_watch.h"
 #define GXV_BASIC_LOG(...) port_log(__VA_ARGS__)
 bool enabled;
 unsigned finishes, pictures;
 uint32_t pixel;
+extern "C" int port_boot_data_enabled() __attribute__((weak));
 extern "C" int port_boot_data_enabled() { return enabled; }
 uint64_t NowUs() { return 1000000; }
 unsigned NowMs() { return 1000; }
@@ -45,6 +47,7 @@ namespace vgx::backend {
 unsigned WarmPending() { return 0; }
 unsigned WarmTotal() { return 0; }
 bool WarmCapacityYielded() { return false; }  // (no warm-up pending here: NoteTitleVisible never asks)
+bool PlayStarted() { return false; }
 void SetWarmBudget(double) {}
 }
 namespace splash {
@@ -64,7 +67,8 @@ void TaskProgress(const char*, int, int, bool = true) {}
 @TITLE@
 bool Active() { return g_phase.load() == kGl; }
 bool PresentFrame(bool) { ++pictures; return true; }
-void Finish() { ++finishes; g_phase.store(kDone); }
+void Finish(const char* = "") { ++finishes; g_phase.store(kDone); }
+@ENDIFDUE@
 @SERVICE@
 }
 @BRIDGE@
@@ -103,6 +107,7 @@ class BootDataSplashTests(unittest.TestCase):
         for tag, signature in (
             ("FAIL", "void Fail(const char* what)"),
             ("TITLE", "void NoteTitleVisible(const char* how, bool genuineTitle = false)"),
+            ("ENDIFDUE", "bool EndIfDue(const char* where)"),
             ("SERVICE", "void Service(uint64_t minGapUs = 0)"),
             ("BRIDGE", 'extern "C" int port_boot_data_error(const char* message)'),
         ):
@@ -114,7 +119,8 @@ class BootDataSplashTests(unittest.TestCase):
         source.write_text(code)
         cls.binary = source.with_suffix("")
         result = subprocess.run([cxx, "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                                 "-I" + str(ROOT / "platform/vgx/vita"), str(source), "-o", str(cls.binary)], capture_output=True, text=True)
+                                 "-I" + str(ROOT / "platform/vgx/vita"), "-I" + str(ROOT / "platform/vgx/src"),
+                                 str(source), "-o", str(cls.binary)], capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stderr)
 
@@ -140,7 +146,7 @@ class BootDataSplashTests(unittest.TestCase):
                 self.assertEqual(self.adapter(phase), f"1 1 0 0 {phase} Restore converted title audio and relaunch; saves unchanged.")
 
     def test_ticker_ready_text_is_gated_by_failed_state(self):
-        self.assertIn("if (g_titleSeen.load() && !g_failed.load()) {", HOST.read_text())
+        self.assertRegex(HOST.read_text(), r"if \(g_titleSeen\.load\([^)]*\) && !g_failed\.load\([^)]*\)\) \{")
 
 
 if __name__ == "__main__":

@@ -209,7 +209,16 @@ int main() {
     streamPath = std::string(directory) + "/missing-title.ast";
     scenario("missing-host-file", true, false);
     streamPath = valid;
-    scenario("new-sound-after-file-restored", true, false, true);
+    const char* recEnv = std::getenv("GXV_STREAM_RECOVER");
+    const bool recoverOn = !(recEnv && *recEnv && std::atoi(recEnv) == 0);
+    if (recoverOn) {
+        // With GXV_STREAM_RECOVER=1 (default): after missing-host-file latched UNK_BOOL_B,
+        // preparing a new stream with the restored file clears the latch and prepares cleanly.
+        scenario("new-sound-after-file-restored-recover", false, false, true);
+    } else {
+        // With GXV_STREAM_RECOVER=0: legacy Wii sticky UNK_BOOL_B blocks the new stream.
+        scenario("new-sound-after-file-restored", true, false, true);
+    }
     scenario("invalid-entry-control", false, true);
     streamPath = valid;
     scenario("fresh-boot-recovery", false, false);

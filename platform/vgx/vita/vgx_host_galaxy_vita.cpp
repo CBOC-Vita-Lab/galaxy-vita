@@ -4678,6 +4678,7 @@ std::vector<uint8_t> g_shaderKind; // Probe-only shader identities, owned by the
 #endif
 unsigned g_bucketsMade = 0;
 uint64_t g_bucketUs = 0;
+std::atomic<uint32_t> g_asyncCacheWriteGen{0};      // bumped on any shader cache write/async compile; invalidates g_asyncMissHashes on next render-thread probe
 } // namespace
 extern "C" void vgxvita_prepareShaderCacheWrite_v1(const char* path, int flags, SceMode mode) {
     if (flags != (SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC) || mode != 0777 || !path) return;
@@ -4689,6 +4690,7 @@ extern "C" void vgxvita_prepareShaderCacheWrite_v1(const char* path, int flags, 
 
     // vitaGL changes the root only while its GL owner is quiescent. Serialize our own
     // memoized state in case another SDK caller writes a matching private cache file.
+    g_asyncCacheWriteGen.fetch_add(1, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_bucketMutex);
     if (std::strcmp(g_bucketRoot, vgl_shader_cache_path) != 0) {
         std::memcpy(g_bucketRoot, vgl_shader_cache_path, rootSize + 1);
@@ -4713,6 +4715,11 @@ extern "C" void vgxvita_prepareShaderCacheWrite_v1(const char* path, int flags, 
 // or `failed` unchanged.
 extern "C" SceUID vgxvita_openShaderCacheFallback_v1(const char* path, SceUID failed) {
     if (!g_seedFallbackOn.load(std::memory_order_acquire)) return failed;
+#if defined(GXV_SHADER_CACHE_PACK) && GXV_SHADER_CACHE_PACK
+    // A compact release seed (v3/seed.c182) has zero loose .gxp files under app0:shadercache/<key>/v3/[vf]/:
+    // avoid issuing a futile second synchronous sceIoOpen on app0: PFS for every cache miss.
+    if (g_compactOpened.load(std::memory_order_acquire) && !g_compactRejected.load(std::memory_order_acquire) && g_compact.Entries() > 0) return failed;
+#endif
     if (&vgl_shader_cache_path[0] == nullptr || vgl_shader_cache_path[0] == 0) return failed;
     const size_t rootSize = CacheFileUnder(vgl_shader_cache_path, path, nullptr, nullptr);
     if (!rootSize) return failed;
@@ -4734,6 +4741,8 @@ extern "C" int port_vita_thread_class(int cls) __attribute__((weak));
 extern "C" int port_vita_thread_core3(int part, int planned) __attribute__((weak));
 namespace {
 std::unordered_set<uint64_t> g_asyncKnownHashes[2]; // (vertex / fragment texts known to be in the cache; only the render thread asks)
+std::unordered_set<uint64_t> g_asyncMissHashes[2];  // (issue44: bounded negative cache so stale-seed misses hit sceIoOpen at most once until a cache write)
+uint32_t g_asyncMissGen = 0;                        // render thread only
 struct AsyncStart { void (*fn)(void*); void* arg; };
 std::atomic<int> g_asyncMask{-1};                   // the affinity mask the worker ended up with (-1: not placed yet)
 std::atomic<SceUID> g_asyncTid{-1};
@@ -4820,9 +4829,18 @@ extern "C" unsigned vgxvita_asyncShaderSettle_v1(const char* vsJoined, const cha
 extern "C" int vgxvita_asyncShaderInCache_v1(const char* joined, int fragment) {
     if (!joined || &vgl_shader_cache_path[0] == nullptr || vgl_shader_cache_path[0] == 0) return 0;
     const uint64_t hash = XXH3_64bits(joined, std::strlen(joined));
-    if (g_asyncInflight[fragment ? 1 : 0].load(std::memory_order_acquire) == AsyncFold(hash)) return 0; // (hitch33: its file is being written now)
-    auto& known = g_asyncKnownHashes[fragment ? 1 : 0];
+    const int idx = fragment ? 1 : 0;
+    if (g_asyncInflight[idx].load(std::memory_order_acquire) == AsyncFold(hash)) return 0; // (hitch33: its file is being written now)
+    const uint32_t wgen = g_asyncCacheWriteGen.load(std::memory_order_acquire);
+    if (wgen != g_asyncMissGen) {
+        g_asyncMissHashes[0].clear();
+        g_asyncMissHashes[1].clear();
+        g_asyncMissGen = wgen;
+    }
+    auto& known = g_asyncKnownHashes[idx];
     if (!g_compactRejected.load(std::memory_order_acquire) && known.count(hash)) return 1;
+    auto& miss = g_asyncMissHashes[idx];
+    if (miss.count(hash)) return 0;
     char path[320];
     if (!vgx::bootwatch::ShaderCachePath(path, sizeof(path), vgl_shader_cache_path, fragment != 0, hash)) return 0;
 #if defined(GXV_SHADER_CACHE_PACK) && GXV_SHADER_CACHE_PACK
@@ -4835,7 +4853,8 @@ extern "C" int vgxvita_asyncShaderInCache_v1(const char* joined, int fragment) {
         if (g_userPack.Entries() && UserPackUsable() && g_userPack.Find(path, &bytes, &size)) { known.insert(hash); return 1; }   // (cook24)
         if (!g_compactRejected.load(std::memory_order_acquire)) {
             EnsureCompactSeedOpen();
-            if (g_compact.Read(g_compact.Index(path), &bytes, &size)) {
+            // Presence check via already-validated sorted index (avoids redundant fseek+fread+CRC32 on app0:).
+            if (g_compact.Index(path) >= 0) {
                 known.insert(hash); return 1;
             }
         }
@@ -4843,7 +4862,10 @@ extern "C" int vgxvita_asyncShaderInCache_v1(const char* joined, int fragment) {
 #endif
     // The same open vitaGL does at a link: the card's cache, then (coldtrace_wrap.cpp's __wrap_sceIoOpen) the package's seed behind it.
     const SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0777);
-    if (fd < 0) return 0;
+    if (fd < 0) {
+        if (miss.size() < 16384u) miss.insert(hash);
+        return 0;
+    }
     sceIoClose(fd);
     known.insert(hash);
     return 1;
@@ -4876,6 +4898,7 @@ extern "C" int vgxvita_asyncShaderCompile_v1(const char* vs, const char* fs, int
     g_asyncInflight[0].store(vs ? AsyncFold(XXH3_64bits(vs, std::strlen(vs))) : 0u, std::memory_order_release);
     g_asyncInflight[1].store(fs ? AsyncFold(XXH3_64bits(fs, std::strlen(fs))) : 0u, std::memory_order_release);
     const int rc = vglCompileShaderPairToCache(vs, fs, fsHalf ? GL_TRUE : GL_FALSE, compiled);
+    g_asyncCacheWriteGen.fetch_add(1, std::memory_order_release);
     g_asyncInflight[0].store(0u, std::memory_order_release);
     g_asyncInflight[1].store(0u, std::memory_order_release);
     return rc;

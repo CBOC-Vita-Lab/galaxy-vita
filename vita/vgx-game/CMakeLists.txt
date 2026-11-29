@@ -135,7 +135,8 @@ set_source_files_properties(coldtrace_wrap.cpp PROPERTIES
 target_link_options(galaxy_native PRIVATE "-Wl,--wrap=sceIoOpen"
     "-Wl,--require-defined=port_vgx_shader_bucket_open_guard_v1"
     "-Wl,--require-defined=vgxvita_prepareShaderCacheWrite_v1"
-    "-Wl,--require-defined=vgl_shader_cache_path")
+    "-Wl,--require-defined=vgl_shader_cache_path"
+    "-Wl,--require-defined=__PortGXPeekConst")
 # (stall23, GXV_STUTTER_WAITS) the stutter lines' shader compiler runs and the render thread's GPU waits: wait_wrap.cpp wraps the four calls
 # below. The cold-trace build wraps the same calls in coldtrace_wrap.cpp, so there the counts are left out (the back end then prints none).
 if(NOT VGX_COLDTRACE_WRAPPERS)
@@ -274,7 +275,7 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 # key art and logo, shipped as supplied (owner, 17 Nov; never regenerated). The loading-screen pictures are made from the player's own
 # title screen on the first start (title_art_runtime.cpp, docs/ASSETS.md).
 set(sys "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys")
-vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.01 NAME "Super Mario Galaxy"
+vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.02 NAME "Super Mario Galaxy"
     FILE "${sys}/icon0.png" sce_sys/icon0.png
     FILE "${sys}/pic0.png" sce_sys/pic0.png
     FILE "${sys}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png

@@ -13,7 +13,9 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/stage-warm.XXXXXX"); trap 'rm -rf "$out"' EXIT
 cxx=${CXX:-}
 if [[ -z $cxx ]]; then if command -v clang++ >/dev/null; then cxx=clang++; elif command -v clang++-18 >/dev/null; then cxx=clang++-18; else cxx=c++; fi; fi
 src=$root/platform/vgx/src
+extra=()
+if [[ $(uname -s) == Darwin ]]; then extra+=(-Wl,-undefined,dynamic_lookup); fi
 "$cxx" -std=c++17 -O1 -DNDEBUG -fpermissive -w -D__VGX_VITA__=1 -I"$root/armhf/glstub" -I"$root/tests" -I"$root/tests/autoq_clock_stubs" -I"$root/platform/include" \
-    -I"$src" -I"$root/platform/vgx/third_party" "$root/tests/vgx_stage_warm.cpp" "$src/vgx_shadergen.cpp" "$src/vgx_autoq.cpp" -lpthread -o "$out/stage-warm"
+    -I"$src" -I"$root/platform/vgx/third_party" "$root/tests/vgx_stage_warm.cpp" "$src/vgx_shadergen.cpp" "$src/vgx_autoq.cpp" -lpthread ${extra[@]+"${extra[@]}"} -o "$out/stage-warm"
 echo "vgx_stage_warm: builds"
-if [[ ${1:-} == --run ]]; then (cd "$out" && ./stage-warm && ./stage-warm seedwalk); fi
+if [[ ${1:-} == --run ]]; then (cd "$out" && ./stage-warm && ./stage-warm seedwalk && ./stage-warm cached-only-on && ./stage-warm cached-only-off); fi

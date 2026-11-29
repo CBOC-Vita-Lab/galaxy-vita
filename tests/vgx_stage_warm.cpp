@@ -75,6 +75,8 @@ bool PrepassAny() { return false; }
 bool PrepassPair(uint16_t, uint16_t&, uint16_t&) { return false; }
 void PrepassCounters(uint64_t out[9]) { for (int i = 0; i < 9; ++i) out[i] = 0; }
 bool IsCharaTexture(uint32_t) { return false; }
+int HrwMode() { return 0; }
+int TailFoldMode() { return 0; }
 }
 #ifdef __VGX_VITA__
 #include <psp2/kernel/threadmgr.h>
@@ -113,6 +115,15 @@ int sceKernelStartThread(SceUID, SceSize, void*) { std::abort(); }
 int sceKernelDelayThread(SceUInt) { std::abort(); }
 }
 namespace vgx::host { bool CreateContext() { return true; } }
+// (issue44) controllable fake cache-presence hook for the `cached-only` subtests.
+// Existing subtests keep g_testCacheProbeActive == false (treating every test shader as cached);
+// CachedOnlyMain() enables selective cache hits/misses via g_testCachedShaders.
+static bool g_testCacheProbeActive = false;
+static std::unordered_set<std::string> g_testCachedShaders;
+extern "C" int vgxvita_asyncShaderInCache_v1(const char* joined, int fragment) {
+    if (!g_testCacheProbeActive) return 1; // existing subtests treat every test shader as cached
+    return g_testCachedShaders.count(std::string(fragment ? "f:" : "v:") + (joined ? joined : "")) != 0 ? 1 : 0;
+}
 #endif
 
 using namespace vgx;
@@ -288,8 +299,154 @@ static int SeedWalkMain() {
     return 0;
 }
 
+#ifdef __VGX_VITA__
+// (issue44, GXV_STAGEWARM_CACHED_ONLY) Speculative stage warm-up must skip uncached shaders (avoiding 78 s boot / 30 s
+// pre-cutscene stalls when a seed mismatches or a shader switch is overridden) while still linking every cached shader and
+// clearing g_stageOwnOpen so StageWarmHold never hangs waiting on skipped entries.
+static int CachedOnlyMain(bool allowUncached) {
+    setenv("GXV_STAGEWARM_CACHED_ONLY", allowUncached ? "0" : "1", 1);
+    setenv("GXV_STAGEWARM_IDLE", "1", 1);
+    const char* path = "vgx_stage_warm_cachedonly.bin";
+    for (const char* x : {"", ".jnl", ".jnl.tmp", ".ply", ".ply.tmp"}) std::remove((std::string(path) + x).c_str());
+    setenv("GXV_STAGEWARM_FILE", path, 1);
+    Require(Init(32, 32), "back end initialised against the GL stub");
+    // Give each fragment shader distinct GLSL text so cache-probe lookups distinguish cached vs uncached entries.
+    for (uint16_t i = 0; i < 4; ++i) {
+        g_vsrc[i].id = i; g_vsrc[i].keyHash = 0x1000 + i;
+        g_vsrc[i].text = "attribute vec4 a_pos; uniform mat4 u_proj; void main(){gl_Position=u_proj*a_pos;}";
+        RegisterShader(&g_vsrc[i]);
+    }
+    for (uint16_t i = 0; i < 12; ++i) {
+        g_fsrc[i].id = i; g_fsrc[i].fragment = true; g_fsrc[i].keyHash = 0x2000 + i;
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "precision mediump float; void main(){gl_FragColor=vec4(%.3f);}", (i + 1) / 16.0);
+        g_fsrc[i].text = buf;
+        RegisterShader(&g_fsrc[i]);
+    }
+    g_testCacheProbeActive = true;
+    g_testCachedShaders.clear();
+    // Mark VS 1 and FS 0..3 as cached; FS 4..9 are NOT in any cache (cold).
+    g_testCachedShaders.insert("v:#version 100\n" + g_vsrc[1].text);
+    for (uint16_t i = 0; i < 4; ++i) g_testCachedShaders.insert("f:#version 100\n" + g_fsrc[i].text);
+    // Queue 10 records for stage 0x77: 4 cached (FS 0..3) + 6 uncached (FS 4..9).
+    g_stageLoading = true;
+    for (uint16_t i = 0; i < 10; ++i) Require(StageAdd(0x77, StageRec{g_vsrc[1].keyHash, g_fsrc[i].keyHash, 0}), "record added");
+    g_stageLoading = false;
+    uint64_t frame = 1;
+    quiet = 1; scene = 0; loading = 0x77; loadingActive = 1;
+    g_serial += 10;
+    // First test StageWarmIdleSlice directly after StageBuild: cold items must be removed from g_stageQueue/g_stageOwnOpen immediately.
+    StageBuild(0x77);
+    Require(g_stageQueue.size() == 10 && g_stageOwnOpen.size() == 10, "10 queued, 10 own open before warm");
+    StageWarmIdleSlice();
+    if (!allowUncached) {
+        Require(g_stageQueue.size() == 4 && g_stageIdleCursor == 4 && g_stageLeft.load() == 4, "idle slice popped 6 cold items and kept 4 cached for warm draws");
+        Require(g_stageOwnOpen.empty() && g_stageOwnLeft.load() == 0, "idle slice cleared g_stageOwnOpen for linked + skipped items");
+        Require(g_stageColdSkipped == 6, "idle slice counted 6 cold skips");
+        for (uint16_t i = 0; i < 4; ++i) {
+            const auto p = g_programs.find((1u << 16) | i);
+            Require(p != g_programs.end() && p->second.ok, "idle slice linked cached shader");
+        }
+        for (uint16_t i = 4; i < 10; ++i) {
+            const auto p = g_programs.find((1u << 16) | i);
+            Require(p == g_programs.end() || !p->second.ok, "idle slice did NOT compile uncached shader");
+        }
+    }
+    // Now run RunStageWarm via Execute(quiet frame).
+    Execute(Frame(frame++, 0, 0));
+    Require(g_stageQueue.empty(), "stage queue drained in one quiet frame");
+    Require(g_stageLeft.load() == 0 && g_stageOwnLeft.load() == 0 && g_stageOwnOpen.empty(), "own open cleared so StageWarmHold never hangs");
+    if (!allowUncached) {
+        Require(g_stageColdSkipped == 6, "exactly 6 uncached draw variants skipped total");
+        for (uint16_t i = 0; i < 4; ++i) {
+            const auto p = g_programs.find((1u << 16) | i);
+            Require(p != g_programs.end() && p->second.ok, "cached program linked");
+        }
+        for (uint16_t i = 4; i < 10; ++i) {
+            const auto p = g_programs.find((1u << 16) | i);
+            Require(p == g_programs.end() || !p->second.ok, "uncached program NOT speculatively compiled");
+        }
+        bool logged = false;
+        for (const auto& l : lines) if (l.find("GXV_STAGEWARM_CACHED_ONLY=1") != std::string::npos) logged = true;
+        Require(logged, "skipped cold count logged");
+        // Verify StageWarmHold returns 0 immediately when a stage has ONLY cold entries after StageWarmIdleSlice.
+        g_stageLoading = true;
+        for (uint16_t i = 4; i < 8; ++i) Require(StageAdd(0x78, StageRec{g_vsrc[1].keyHash, g_fsrc[i].keyHash, 0}), "cold-only stage record added");
+        g_stageLoading = false;
+        loading = 0x78; loadingActive = 1;
+        StageBuild(0x78);
+        StageWarmIdleSlice();
+        Require(g_stageQueue.empty() && g_stageLeft.load() == 0 && g_stageOwnLeft.load() == 0, "all-cold stage emptied by idle slice");
+        loading = 0; loadingActive = 0;
+        Require(StageWarmHold() == 0, "StageWarmHold does not hold on an all-cold stage");
+    } else {
+        Require(g_stageColdSkipped == 0, "GXV_STAGEWARM_CACHED_ONLY=0 skips nothing");
+        for (uint16_t i = 0; i < 10; ++i) {
+            const auto p = g_programs.find((1u << 16) | i);
+            Require(p != g_programs.end() && p->second.ok, "GXV_STAGEWARM_CACHED_ONLY=0 compiles all 10 programs");
+        }
+        loading = 0; loadingActive = 0;
+    }
+    // Also exercise deferred boot warm-up queue (RunWarm: CMD_SHADER + CMD_PROGRAM + CMD_VARIANT) AND non-deferred replay (GXV_WARM_DEFER=0 / GXV_VITA_SPLASH=0).
+    {
+        g_warmColdSkipped = 0;
+        g_warmColdLogged = false;
+        g_warmBudgetMs.store(30.0);
+        // Register three extra fragment shaders: FS 10 (cached), FS 11 (uncached deferred), FS 12 (uncached non-deferred).
+        for (uint16_t i = 10; i < 13; ++i) {
+            g_fsrc[i].id = i; g_fsrc[i].fragment = true; g_fsrc[i].keyHash = 0x2000 + i;
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "precision mediump float; void main(){gl_FragColor=vec4(%.3f);}", (i + 1) / 16.0);
+            g_fsrc[i].text = buf;
+            RegisterShader(&g_fsrc[i]);
+        }
+        g_testCachedShaders.insert("f:#version 100\n" + g_fsrc[10].text);
+        CmdBuf wb = Frame(frame++, 0, 0);
+        wb.shaders.push_back(&g_fsrc[10]);
+        wb.shaders.push_back(&g_fsrc[11]);
+        wb.shaders.push_back(&g_fsrc[12]);
+        wb.variants.push_back(VariantCmd{1u, 11u, 0u, 0u});
+        wb.warm.push_back(Cmd{CMD_SHADER, 0});
+        wb.warm.push_back(Cmd{CMD_SHADER, 1});
+        wb.warm.push_back(Cmd{CMD_PROGRAM, (1u << 16) | 10u});
+        wb.warm.push_back(Cmd{CMD_PROGRAM, (1u << 16) | 11u});
+        wb.warm.push_back(Cmd{CMD_VARIANT, 0});
+        // Non-deferred replay path (simulating GXV_VITA_SPLASH=0 / GXV_WARM_DEFER=0):
+        wb.cmds.insert(wb.cmds.begin(), Cmd{CMD_PROGRAM, (1u << 16) | 12u});
+        wb.cmds.insert(wb.cmds.begin(), Cmd{CMD_SHADER, 2});
+        g_serial += 3;
+        Execute(wb);
+        Require(g_warm.empty() && g_warmLeft.load() == 0, "deferred warm-up queue drained cleanly");
+        if (!allowUncached) {
+            Require(g_warmColdSkipped == 3, "deferred warm-up skipped uncached CMD_SHADER, CMD_PROGRAM, and CMD_VARIANT");
+            Require(g_fs[10] != 0 && g_programs.count((1u << 16) | 10u) && g_programs.at((1u << 16) | 10u).ok, "cached deferred shader+program warmed");
+            Require(g_fs[11] == 0 && !g_programs.count((1u << 16) | 11u), "uncached deferred shader+program NOT compiled");
+            Require(g_fs[12] == 0 && !g_programs.count((1u << 16) | 12u), "non-deferred uncached CMD_SHADER+CMD_PROGRAM NOT compiled");
+            // On-demand draw of FS 11 and FS 12 must still compile and link cleanly!
+            g_serial += 3;
+            Execute(Frame(frame++, 11, 2));
+            Require(g_fs[11] != 0 && g_programs.count((1u << 16) | 11u) && g_programs.at((1u << 16) | 11u).ok, "skipped deferred shader compiles on demand");
+            Require(g_fs[12] != 0 && g_programs.count((1u << 16) | 12u) && g_programs.at((1u << 16) | 12u).ok, "skipped non-deferred shader compiles on demand");
+            // Already-compiled GL shader in memory must now be considered cheap by LiveItemCheap even if not in disk cache.
+            Require(midhold26::LiveItemCheap(VariantCmd{1u, 11u, 0u, 0u}), "already-compiled GL shader is cheap");
+        } else {
+            Require(g_warmColdSkipped == 0, "GXV_STAGEWARM_CACHED_ONLY=0 skips no deferred warm-up items");
+            Require(g_fs[11] != 0 && g_programs.count((1u << 16) | 11u) && g_programs.at((1u << 16) | 11u).ok, "GXV_STAGEWARM_CACHED_ONLY=0 compiles all deferred warm-up items");
+            Require(g_fs[12] != 0 && g_programs.count((1u << 16) | 12u) && g_programs.at((1u << 16) | 12u).ok, "GXV_STAGEWARM_CACHED_ONLY=0 compiles non-deferred items");
+        }
+    }
+    for (const char* x : {"", ".jnl", ".jnl.tmp", ".ply", ".ply.tmp"}) std::remove((std::string(path) + x).c_str());
+    std::printf("PASS stage warm-up cached-only (%s)\n", allowUncached ? "off" : "on");
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "seedwalk") == 0) return SeedWalkMain();
+#ifdef __VGX_VITA__
+    if (argc > 1 && std::strcmp(argv[1], "cached-only-on") == 0) return CachedOnlyMain(false);
+    if (argc > 1 && std::strcmp(argv[1], "cached-only-off") == 0) return CachedOnlyMain(true);
+#endif
 #ifndef __VGX_VITA__
     if (argc > 1) return BudgetMain(std::strcmp(argv[1], "budget-on") == 0);
 #else
@@ -544,12 +701,12 @@ int main(int argc, char** argv) {
         g_stageLeft.store(10); g_stageOwnLeft.store(2);
         Require(StageWarmHold() == 1, "B: held");
         g_stageSliceBusy.store(true);
-        for (int i = 0; i < 4; ++i) { usleep(80000); Require(StageWarmHold() == 1, "B: a running slice is not a stall"); }
+        for (int i = 0; i < 3; ++i) { usleep(85000); Require(StageWarmHold() == 1, "B: a running slice is not a stall"); }
         g_stageSliceBusy.store(false);
         g_stageProgressMs.store(NowMs());
         g_stageOwnLeft.store(1);
         Require(StageWarmHold() == 1, "B: the slice's end moved the queue");
-        usleep(260000);
+        usleep(230000);
         Require(StageWarmHold() == 0 && Has("(queue not moving), 10 draw variants left, 1 of the stage's own programs not linked"), "B: a stall ends it");
         // C: the longer cap ends it too.
         Rearm();

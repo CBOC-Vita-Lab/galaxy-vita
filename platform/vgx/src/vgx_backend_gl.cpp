@@ -6082,6 +6082,10 @@ uint64_t g_warmAllocFailSerial = ~uint64_t{0};
 const bool g_warmBackoffOn = [] { const char* e = getenv("GXV_WARM_BACKOFF"); return !e || e[0] != '0'; }();
 const double g_warmBackoffMs = [] { const char* e = getenv("GXV_WARM_BACKOFF_MS"); return e && atof(e) > 0.0 ? atof(e) : 60.0; }();  // (a lower value to try it in the emulator)
 inline bool StageHoldActive();
+bool StageWarmCachedOnly();
+namespace midhold26 { bool LiveItemCheap(const VariantCmd& v); }
+unsigned g_warmColdSkipped = 0;
+bool g_warmColdLogged = false;
 void RunWarm() {
     double budgetMs = g_warmBudgetMs.load(std::memory_order_relaxed);
     // (prewarm24: while the game holds the closed screen and the queue's head is a warm-up scope variant, the slice may take the stage warm-up's
@@ -6103,9 +6107,33 @@ void RunWarm() {
     coldtrace::SpanScope sliceTrace(coldtrace::g_recorder,coldtrace::SpanKind::WarmSlice);
 #endif
     const double t0 = NowMs();
-    unsigned done = 0, compiles0 = g_sw.compiles, links0 = g_sw.links;
+    const bool cachedOnly = StageWarmCachedOnly();
+    unsigned done = 0, skippedCold = 0, compiles0 = g_sw.compiles, links0 = g_sw.links;
     while (!g_warm.empty()) {
         const WarmItem it = g_warm.front();
+        bool skipItem = false;
+        if (cachedOnly && !it.prewarm) {
+            if (it.type == CMD_SHADER) {
+                const auto& pend = it.src && it.src->fragment ? g_fsPending : g_vsPending;
+                if (it.src && !it.src->enumOnly && it.src->id < pend.size() && pend[it.src->id] && !PcsShaderCached(it.src)) skipItem = true;
+            } else if (it.type == CMD_PROGRAM) {
+                const VariantCmd pv{static_cast<uint16_t>(it.arg >> 16), static_cast<uint16_t>(it.arg & 0xFFFFu), 0, 0};
+                if (!midhold26::LiveItemCheap(pv)) skipItem = true;
+            } else {
+                if (!midhold26::LiveItemCheap(it.var)) skipItem = true;
+            }
+        }
+        if (skipItem) {
+            g_warm.pop_front();
+            g_warmCapacityBlockSerial = ~uint64_t{0};
+            g_warmCapacityHead.store(0, std::memory_order_release);
+            g_warmHeadIdentity.store(g_warm.empty() ? 0 : g_warm.front().identity, std::memory_order_release);
+            g_warmLeft.fetch_sub(WarmUnits(it.type));
+            ++skippedCold;
+            ++g_warmColdSkipped;
+            if ((skippedCold & 3u) == 0u && NowMs() - t0 >= budgetMs) break;
+            continue;
+        }
         g_optionalCapacityRefused = false;
         {
 #if VGX_COLDTRACE
@@ -6142,6 +6170,11 @@ void RunWarm() {
         g_warmLeft.fetch_sub(WarmUnits(it.type));
         ++done;
         if (NowMs() - t0 >= budgetMs) break;
+    }
+    if (g_warmColdSkipped > 0 && (g_warm.empty() || (!g_warmColdLogged && g_warmColdSkipped >= 16))) {
+        g_warmColdLogged = true;
+        VGX_LOG("deferred warm-up: skipped %u uncached items%s (GXV_STAGEWARM_CACHED_ONLY=1; compiled on demand only)\n",
+                g_warmColdSkipped, g_warm.empty() ? " total" : " so far");
     }
     const double took = NowMs() - t0;
     if (g_warmBackoffOn) {
@@ -6320,6 +6353,8 @@ std::atomic<double> g_stageHoldStampMs{0.0};
 // first) that were not linked when its queue was made, less those linked since (render thread); their count for the game thread's hold;
 // the end of the last stage slice that took an item, and whether a slice runs now (a single compile can take 0.3-1.4 s: not a stall).
 std::unordered_set<uint32_t> g_stageOwnOpen;
+unsigned g_stageColdSkipped = 0;
+bool g_stageColdLogged = false;
 std::atomic<unsigned> g_stageOwnLeft{0};
 std::atomic<double> g_stageProgressMs{0.0};
 std::atomic<bool> g_stageSliceBusy{false};
@@ -7179,6 +7214,8 @@ void StageBuild(uint32_t target) {
     g_h25q.target = target;
     g_stageOwnOpen.clear();
     g_stageOwnLeft.store(0, std::memory_order_relaxed);
+    g_stageColdSkipped = 0;
+    g_stageColdLogged = false;
     const auto it = g_stageSets.find(target);
     // (the stage's own records; none: the common programs below still make a queue)
     static const std::vector<StageRec> noRecs;
@@ -7624,8 +7661,14 @@ bool midhold26::LiveItemCheap(const VariantCmd& v) {
     const auto it = g_programs.find((static_cast<uint32_t>(v.vsId) << 16) | v.fsId);
     if (it != g_programs.end() && it->second.ok) return true;
 #ifdef __VGX_VITA__
-    if (v.vsId < g_vsSrc.size() && v.fsId < g_fsSrc.size() && g_vsSrc[v.vsId] && g_fsSrc[v.fsId] && vgxvita_asyncShaderInCache_v1)
-        return AsyncInCacheHook(nullptr, AsyncJob(v.vsId, v.fsId));
+    const bool vsReady = v.vsId < g_vsPending.size() && !g_vsPending[v.vsId] && v.vsId < g_vs.size() && g_vs[v.vsId] != 0;
+    const bool fsReady = v.fsId < g_fsPending.size() && !g_fsPending[v.fsId] && v.fsId < g_fs.size() && g_fs[v.fsId] != 0;
+    if (vsReady && fsReady) return true;
+    if (v.vsId < g_vsSrc.size() && v.fsId < g_fsSrc.size() && g_vsSrc[v.vsId] && g_fsSrc[v.fsId] && vgxvita_asyncShaderInCache_v1) {
+        if (!vsReady && !PcsShaderCached(g_vsSrc[v.vsId])) return false;
+        if (!fsReady && !PcsShaderCached(g_fsSrc[v.fsId])) return false;
+        return true;
+    }
     return false;
 #else
     return true;
@@ -8022,6 +8065,18 @@ bool RunCanDraw() {
     if (g_stageCanDraw.empty()) CanDrawSummary("done");
     return true;
 }
+// (issue44, GXV_STAGEWARM_CACHED_ONLY, default 1 on Vita when cache probe exists):
+// Speculative stage warm-up must not run synchronous libshacccg compiles for shaders absent from every cache
+// (e.g. a mismatched shader seed or a user env.txt switch override). Harvest runs (GXV_SEEDWALK=1), async
+// precompile (GXV_STAGE_PRECOMPILE), and explicit GXV_STAGEWARM_CACHED_ONLY=0 still compile as before.
+bool StageWarmCachedOnly() {
+#ifdef __VGX_VITA__
+    static const bool envOn = EnvInt("GXV_STAGEWARM_CACHED_ONLY", 1) != 0;
+    return envOn && !SeedWalkOn() && vgxvita_asyncShaderInCache_v1 != nullptr;
+#else
+    return false;
+#endif
+}
 // A slice of the stage's queue. True when it did work or work is left (the generic warm-up then waits for a later frame).
 bool RunStageWarm(bool idle) {
     if (!StageWarmOn() || g_stageQueue.empty()) return false;
@@ -8044,9 +8099,11 @@ bool RunStageWarm(bool idle) {
     const double t0 = NowMs();
     const unsigned links0 = g_sw.links;
     const unsigned compiles0 = g_sw.compiles;
-    unsigned done = 0;
+    unsigned done = 0, skippedCold = 0;
     bool evicted = false, stuck = false, metReserve = false;
     unsigned staleCalls = 0;
+    // When GXV_STAGE_PRECOMPILE (PreOn) is active, RunStageWarm routes cold entries to the async worker via PreItem().
+    const bool cachedOnly = StageWarmCachedOnly() && !PreOn();
     g_stageSliceBusy.store(true, std::memory_order_relaxed); // (stall23: the hold does not take a long compile for a stall)
     vgx::pcs::RotateGuard rotGuard;
     rotGuard.Begin(static_cast<unsigned>(g_stageQueue.size()));
@@ -8072,6 +8129,16 @@ bool RunStageWarm(bool idle) {
             if (g_screenLive && PcsWorkerBusy()) break; // (a link now would wait on the compiler's lock)
         }
         else if (g_screenLive && mhSliceMs > 0.0 && PcsOn() && PcsWorkerBusy()) break; // (revA: midload26's slice behind play is a link too: it would wait on the compiler's lock, 0.3-1.4 s)
+        if (cachedOnly && !midhold26::LiveItemCheap(v)) {
+            g_stageQueue.pop_front();
+            if (g_stageIdleCursor) --g_stageIdleCursor;
+            const uint32_t pk = (static_cast<uint32_t>(v.vsId) << 16) | v.fsId;
+            if (g_stageOwnOpen.erase(pk)) g_stageOwnLeft.store(static_cast<unsigned>(g_stageOwnOpen.size()), std::memory_order_relaxed);
+            ++skippedCold;
+            ++g_stageColdSkipped;
+            if ((g_screenLive || (skippedCold & 3u) == 0u) && NowMs() - t0 >= budgetMs) break;
+            continue;
+        }
         if (mhSliceMs > 0.0 && !midhold26::LiveItemCheap(v)) { // (midload26) a compile would stop the picture: not in play
             ++midhold26::g_slice.stopped;
             if (!midhold26::g_slice.stopLogged) {
@@ -8117,7 +8184,12 @@ bool RunStageWarm(bool idle) {
     const double took = NowMs() - t0;
     const unsigned links = g_sw.links - links0;
     if (PreOn()) { g_pcs.preLinked += links; g_pcs.preMs += took; } // (noprog26)
-    StageSliceDone(done + links);
+    StageSliceDone(done + links + skippedCold);
+    if (g_stageColdSkipped > 0 && (g_stageQueue.empty() || (!g_stageColdLogged && g_stageColdSkipped >= 16))) {
+        g_stageColdLogged = true;
+        StageLog("stage warm-up: stage %08x: skipped %u uncached draw variants%s (GXV_STAGEWARM_CACHED_ONLY=1; compiled on demand only)",
+                 g_stageTarget, g_stageColdSkipped, g_stageQueue.empty() ? " total" : " so far");
+    }
     if (done > 0 || links > 0 || g_sw.compiles > compiles0) g_stats.shaderWorkMs += took;
     g_stFrame.stageMs += took;
     g_stFrame.stageItems += done;
@@ -31353,6 +31425,10 @@ static void ExecuteFrame(const CmdBuf& buf) {
                 }
                 ++g_pcs.shadersCompiledInPlay;
             }
+            if (StageWarmCachedOnly() && !PcsShaderCached(s)) {
+                // Leave g_vsPending / g_fsPending set so actual draws compile on demand; avoid synchronous boot shaderlist compile storms (e.g. GXV_VITA_SPLASH=0 / GXV_WARM_DEFER=0).
+                break;
+            }
             CompileShader(s->fragment, s->id);
             break;
         }
@@ -31410,10 +31486,14 @@ static void ExecuteFrame(const CmdBuf& buf) {
                 BeginPass(ps);
             }
             break;
-        case CMD_PROGRAM: GetProgram(static_cast<uint16_t>(c.arg >> 16), static_cast<uint16_t>(c.arg & 0xFFFFu)); break;
+        case CMD_PROGRAM: {
+            const uint16_t vs = static_cast<uint16_t>(c.arg >> 16), fs = static_cast<uint16_t>(c.arg & 0xFFFFu);
+            if (!StageWarmCachedOnly() || midhold26::LiveItemCheap(VariantCmd{vs, fs, 0, 0})) GetProgram(vs, fs);
+            break;
+        }
         case CMD_VARIANT: // (prewarm24: the flag bit marks a variant of the front end's warm-up scope; set only in a host without the deferred warm-up)
             if (c.arg & kPrewarmVarBit) PrewarmVariant(buf.variants[c.arg & ~kPrewarmVarBit]);
-            else WarmVariant(buf.variants[c.arg]);
+            else if (!StageWarmCachedOnly() || midhold26::LiveItemCheap(buf.variants[c.arg])) WarmVariant(buf.variants[c.arg]);
             break;
         case CMD_COPY_TEX: {
             const auto& copy = buf.copyTex[c.arg];
@@ -33489,9 +33569,21 @@ void StageWarmIdleSlice() {
     const double t0 = NowMs();
     const unsigned links0 = g_sw.links;
     const size_t cursor0 = g_stageIdleCursor;
+    const bool cachedOnly = StageWarmCachedOnly() && !PreOn();
+    unsigned skippedCold = 0;
     g_stageSliceBusy.store(true, std::memory_order_relaxed);
     while (g_stageIdleCursor < g_stageQueue.size()) {
         const VariantCmd v = g_stageQueue[g_stageIdleCursor];
+        if (cachedOnly && !midhold26::LiveItemCheap(v)) {
+            if (g_stageIdleCursor == 0) g_stageQueue.pop_front();
+            else g_stageQueue.erase(g_stageQueue.begin() + static_cast<ptrdiff_t>(g_stageIdleCursor));
+            const uint32_t pk = (static_cast<uint32_t>(v.vsId) << 16) | v.fsId;
+            if (g_stageOwnOpen.erase(pk)) g_stageOwnLeft.store(static_cast<unsigned>(g_stageOwnOpen.size()), std::memory_order_relaxed);
+            ++skippedCold;
+            ++g_stageColdSkipped;
+            if ((skippedCold & 3u) == 0u && NowMs() - t0 >= budgetMs) break;
+            continue;
+        }
         g_optionalCapacityRefused = false;
         GetProgram(v.vsId, v.fsId, true); // (optional: refused at the reserve; a failed link is the draw's problem, as always)
         if (g_optionalCapacityRefused) { g_stageIdleBlocked = true; break; }
@@ -33508,12 +33600,18 @@ void StageWarmIdleSlice() {
     g_warmCapacityKey = capacityKey;
     const double took = NowMs() - t0;
     const unsigned links = g_sw.links - links0;
-    StageSliceDone(static_cast<unsigned>(g_stageIdleCursor - cursor0) + links);
-    if (g_stageIdleCursor > cursor0 || links > 0) g_stats.shaderWorkMs += took;
+    g_stageLeft.store(static_cast<unsigned>(g_stageQueue.size()), std::memory_order_relaxed);
+    StageSliceDone(static_cast<unsigned>(g_stageIdleCursor - cursor0) + links + skippedCold);
+    if (links > 0) g_stats.shaderWorkMs += took;
     g_stFrame.stageMs += took;
     g_stFrame.stageLinks += links;
     g_stageQueueMs += took;
     g_stageQueueLinks += links;
+    if (g_stageColdSkipped > 0 && (g_stageQueue.empty() || (!g_stageColdLogged && g_stageColdSkipped >= 16))) {
+        g_stageColdLogged = true;
+        StageLog("stage warm-up: stage %08x: skipped %u uncached draw variants%s (GXV_STAGEWARM_CACHED_ONLY=1; compiled on demand only)",
+                 g_stageTarget, g_stageColdSkipped, g_stageQueue.empty() ? " total" : " so far");
+    }
     if (g_stageIdleCursor >= g_stageQueue.size() || g_stageIdleBlocked)
         StageLog("stage warm-up: stage %08x: programs linked between frames (%u links so far, %.0f ms)%s; its %u warm draws follow in quiet frames",
                  g_stageTarget, g_stageQueueLinks, g_stageQueueMs, g_stageIdleBlocked ? ", stopped at the slot reserve" : "",

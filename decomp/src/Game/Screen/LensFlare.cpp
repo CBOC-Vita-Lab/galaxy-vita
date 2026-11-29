@@ -11,6 +11,9 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/TriggerChecker.hpp"
+#ifdef TARGET_PC
+bool portBrightOccludeEnabled();
+#endif
 
 void LensFlare_FORCE_MATCH_SDATA2() {
     (void)1.0f;
@@ -200,6 +203,15 @@ void LensFlareDirector::init(const JMapInfoIter& rIter) {
 
 void LensFlareDirector::movement() {
     s32 area = checkArea();
+#ifdef TARGET_PC
+    if (portBrightOccludeEnabled() && area != 0 && mBrightObjCount != 0) {
+        BrightCamInfo camInfo;
+        camInfo.write(0, MR::getCameraViewMtx(), MR::getCameraProjectionMtx(), MR::getCamYdir(), MR::getCamPos());
+        for (u32 i = 0; i < mBrightObjCount; i++) {
+            mBrightObjArray[i]->calcBrightInfoByMapCollision(camInfo);
+        }
+    }
+#endif
     controlFlare(area, checkBrightObj(area != 0));
 
     mBrightCamInfo->write(mDrawSyncTokenIndex, MR::getCameraViewMtx(), MR::getCameraProjectionMtx(), MR::getCamYdir(), MR::getCamPos());

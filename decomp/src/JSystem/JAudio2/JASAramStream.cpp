@@ -10,6 +10,11 @@
 #include "JSystem/JKernel/JKRSolidHeap.hpp"
 #include "JSystem/JSupport/JSupport.hpp"
 #include <revolution/os/OSCache.h>
+#ifdef TARGET_PC
+#include <atomic>
+#include <cstdlib>
+extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+#endif
 
 JASTaskThread* JASAramStream::sLoadThread;
 
@@ -22,6 +27,48 @@ u32 JASAramStream::sChannelMax;
 bool UNK_BOOL_A;
 bool UNK_BOOL_B;
 
+#ifdef TARGET_PC
+// (issue7, GXV_STREAM_RECOVER, default 1): UNK_BOOL_B is a process-wide sticky latch that silences every future BGM stream
+// after a single transient DVD/queue error. Keeping UNK_BOOL_B as plain `bool` preserves ABI/ODR compatibility with host
+// tests (`extern bool UNK_BOOL_B`) while using __atomic_* builtins for race-free cross-thread access between sLoadThread
+// and the DSP callback thread, plus a per-stream error table so a stopping stream in slot 0 cannot poison a newly starting
+// stream in slot 1 (JAUStreamStaticAramMgr_<2>).
+static bool streamRecoverOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("GXV_STREAM_RECOVER");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    return on;
+}
+static std::atomic<const JASAramStream*> sFailedStreams[4] = {};
+static void setStreamError(const JASAramStream* self) {
+    __atomic_store_n(&UNK_BOOL_B, true, __ATOMIC_RELEASE);
+    if (!streamRecoverOn() || !self) return;
+    for (auto& slot : sFailedStreams) {
+        if (slot.load(std::memory_order_acquire) == self) return;
+    }
+    for (auto& slot : sFailedStreams) {
+        const JASAramStream* cur = nullptr;
+        if (slot.compare_exchange_strong(cur, self, std::memory_order_acq_rel)) return;
+    }
+}
+static void clearStreamError(const JASAramStream* self) {
+    if (!self) return;
+    for (auto& slot : sFailedStreams) {
+        const JASAramStream* cur = slot.load(std::memory_order_acquire);
+        if (cur == self) slot.compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel);
+    }
+}
+static bool hasStreamError(const JASAramStream* self) {
+    if (!streamRecoverOn()) return __atomic_load_n(&UNK_BOOL_B, __ATOMIC_ACQUIRE);
+    if (!self) return false;
+    for (auto& slot : sFailedStreams) {
+        if (slot.load(std::memory_order_acquire) == self) return true;
+    }
+    return false;
+}
+#endif
+
 void JASAramStream::initSystem(u32 block_size, u32 channel_max) {
     if (JASDriver::registerSubFrameCallback(dvdErrorCheck, nullptr)) {
         if (sLoadThread == nullptr) {
@@ -33,6 +80,9 @@ void JASAramStream::initSystem(u32 block_size, u32 channel_max) {
         sChannelMax = channel_max;
         UNK_BOOL_A = false;
         UNK_BOOL_B = false;
+#ifdef TARGET_PC
+        for (auto& slot : sFailedStreams) slot.store(nullptr, std::memory_order_release);
+#endif
     }
 }
 
@@ -80,6 +130,9 @@ JASAramStream::JASAramStream() : _0B8(), _0C4(), _0C8(), _114() {
 }
 
 void JASAramStream::init(u32 param_0, u32 param_1, StreamCallback i_callback, void* i_callbackData) {
+#ifdef TARGET_PC
+    clearStreamError(this);
+#endif
     _148 = param_0;
     _14C = param_1;
     _0C8 = 0.0f;
@@ -179,7 +232,11 @@ void JASAramStream::firstLoadTask(void* i_data) {
         data->_8--;
         if (data->_8 == 0) {
             if (!sLoadThread->sendCmdMsg(prepareFinishTask, _this)) {
+#ifdef TARGET_PC
+                setStreamError(_this);
+#else
                 UNK_BOOL_B = true;
+#endif
             }
         }
     }
@@ -187,7 +244,11 @@ void JASAramStream::firstLoadTask(void* i_data) {
     if (data->_4 != 0) {
         data->_4--;
         if (!sLoadThread->sendCmdMsg(firstLoadTask, data, sizeof(*data))) {
+#ifdef TARGET_PC
+            setStreamError(_this);
+#else
             UNK_BOOL_B = true;
+#endif
         }
 
         JASCriticalSection cs;
@@ -201,6 +262,9 @@ void JASAramStream::loadToAramTask(void* stream) {
 
 void JASAramStream::finishTask(void* i_this) {
     JASAramStream* _this = (JASAramStream*)i_this;
+#ifdef TARGET_PC
+    clearStreamError(_this);
+#endif
     if (!JASDriver::rejectCallback(channelProcCallback, _this)) {
     }
 
@@ -219,16 +283,32 @@ void JASAramStream::prepareFinishTask(void* i_this) {
 }
 
 bool JASAramStream::headerLoad(u32 param_0, int param_1) {
+#ifdef TARGET_PC
+    if (streamRecoverOn()) {
+        clearStreamError(this);
+        if (__atomic_exchange_n(&UNK_BOOL_B, false, __ATOMIC_ACQ_REL) && port_log_summary) {
+            port_log_summary("audio: JASAramStream cleared prior stream error latch on new stream prepare");
+        }
+    }
+    if (hasStreamError(this)) {
+        return false;
+    }
+#else
     if (UNK_BOOL_B) {
         return false;
     }
+#endif
 
     if (_114 != 0) {
         return false;
     }
 
     if (DVDReadPrio(&mDvdFileInfo, sReadBuffer, sizeof(Header), 0, 1) < 0) {
+#ifdef TARGET_PC
+        setStreamError(this);
+#else
         UNK_BOOL_B = true;
+#endif
         return false;
     }
 
@@ -264,10 +344,17 @@ bool JASAramStream::headerLoad(u32 param_0, int param_1) {
     data.stream = this;
     data._4 = _108 - 1;
     data._8 = param_1;
+#ifdef TARGET_PC
+    if (!sLoadThread->sendCmdMsg(firstLoadTask, &data, sizeof(data))) {
+        setStreamError(this);
+        return false;
+    }
+#else
     if (!sLoadThread->sendCmdMsg(firstLoadTask, &data, sizeof(data))) {
         UNK_BOOL_B = true;
         return false;
     }
+#endif
 
     JASCriticalSection cs;
     _118++;
@@ -280,9 +367,19 @@ bool JASAramStream::load() {
         _118--;
     }
 
+#ifdef TARGET_PC
+    // For a live playing stream (_0AC) under GXV_STREAM_RECOVER=1, allow subsequent block loads to retry after a
+    // transient DVD read error so the current stage's BGM can unpause instead of staying permanently muted.
+    if (hasStreamError(this)) {
+        if (!(streamRecoverOn() && _0AC)) {
+            return false;
+        }
+    }
+#else
     if (UNK_BOOL_B) {
         return false;
     }
+#endif
 
     if (_114 != 0) {
         return false;
@@ -301,9 +398,22 @@ bool JASAramStream::load() {
     }
 
     if (DVDReadPrio(&mDvdFileInfo, sReadBuffer, size, offset, 1) < 0) {
+#ifdef TARGET_PC
+        setStreamError(this);
+#else
         UNK_BOOL_B = true;
+#endif
         return false;
     }
+#ifdef TARGET_PC
+    if (streamRecoverOn() && hasStreamError(this)) {
+        clearStreamError(this);
+        __atomic_store_n(&UNK_BOOL_B, false, __ATOMIC_RELEASE);
+        if (port_log_summary) {
+            port_log_summary("audio: JASAramStream live stream recovered after transient DVD read error");
+        }
+    }
+#endif
 
     DCInvalidateRange(sReadBuffer, size);
     BlockHeader* bhead = (BlockHeader*)sReadBuffer;
@@ -315,7 +425,11 @@ bool JASAramStream::load() {
     for (int i = 0; i < mChannelNum; i++) {
         if (!JKRAram::mainRamToAram(sReadBuffer + sizeof(BlockHeader) + bhead->_4 * i, sp08 + sBlockSize * _160 * i, bhead->_4,
                                     EXPAND_SWITCH_UNKNOWN0, 0, nullptr, -1, nullptr)) {
+#ifdef TARGET_PC
+            setStreamError(this);
+#else
             UNK_BOOL_B = 1;
+#endif
             return false;
         }
     }
@@ -431,7 +545,11 @@ void JASAramStream::updateChannel(u32 i_callbackType, JASChannel* i_channel, JAS
                 }
 
                 if (_0B8 > mLoopEnd) {
+#ifdef TARGET_PC
+                    setStreamError(this);
+#else
                     UNK_BOOL_B = true;
+#endif
                 }
 
                 f32 fvar1 = _0C4;
@@ -476,7 +594,11 @@ void JASAramStream::updateChannel(u32 i_callbackType, JASChannel* i_channel, JAS
                     bool cmp = sp18 < _0B0;
                     while (sp18 != _0B0) {
                         if (!sLoadThread->sendCmdMsg(loadToAramTask, this)) {
+#ifdef TARGET_PC
+                            setStreamError(this);
+#else
                             UNK_BOOL_B = true;
+#endif
                             break;
                         }
 
@@ -573,7 +695,11 @@ void JASAramStream::updateChannel(u32 i_callbackType, JASChannel* i_channel, JAS
         if (!open_channel) {
             _114 = 1;
             if (!sLoadThread->sendCmdMsg(finishTask, this)) {
+#ifdef TARGET_PC
+                setStreamError(this);
+#else
                 UNK_BOOL_B = true;
+#endif
                 return;
             }
         }
@@ -618,9 +744,17 @@ s32 JASAramStream::channelProc() {
         }
     }
 
+#ifdef TARGET_PC
+    if (hasStreamError(this)) {
+        _0AE |= 8;
+    } else if (streamRecoverOn()) {
+        _0AE &= ~8;
+    }
+#else
     if (UNK_BOOL_B) {
         _0AE |= 8;
     }
+#endif
 
     if (UNK_BOOL_A) {
         _0AE |= 2;

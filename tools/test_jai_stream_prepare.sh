@@ -24,5 +24,6 @@ docker run --rm --pull=never --platform linux/arm64 --network none --cpus=2 \
       decomp/src/JSystem/JSupport/JSUList.cpp -fuse-ld=lld -Wl,--gc-sections \
       -Wl,--wrap=_ZN13JASAramStream12channelStartEv -Wl,--wrap=_ZN13JASAramStream11channelStopEt \
       -o /tmp/jai_stream_prepare -l:libasan.so.8 -l:libubsan.so.1
-    timeout 20s /tmp/jai_stream_prepare
+    timeout 20s env GXV_STREAM_RECOVER=0 /tmp/jai_stream_prepare
+    timeout 20s env GXV_STREAM_RECOVER=1 /tmp/jai_stream_prepare
   '

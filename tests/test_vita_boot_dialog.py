@@ -38,6 +38,7 @@ def playprogress(host):
     return "\n".join((
         "namespace playprogress {",
         "bool g_failed = false;",
+        "uint64_t g_plainUs = 0;",
         function(body, "bool Enabled()"),
         function(body, "bool Allowed()"),
         'bool Ready() { std::fprintf(stderr, "unmodelled: in-play branded progress screen\\n"); std::abort(); }',
@@ -54,6 +55,7 @@ HARNESS = r'''
 #include <mutex>
 #include <string>
 #include "vgx_common.h"
+#include "vgx_boot_screen.h"
 #include "vgx_boot_watch.h"
 #define GXV_BASIC_LOG(...) port_log(__VA_ARGS__)
 #if !defined(LEGACY) && __has_include("port/boot_dialog.h")
@@ -63,6 +65,7 @@ namespace port::bootdialog {
 bool Enabled() { return false; }
 bool Requested() { return false; }
 void Enable(bool) {}
+void Drawn() {}
 }
 #endif
 bool OtherEnabled();
@@ -96,6 +99,9 @@ void port_log(const char*, ...) {}
 @ENV_LONG@
 @SECONDS@
 constexpr int GL_FALSE = 0;
+inline int MpDialogSwapMode() { return GL_FALSE; }
+inline int port_boot_play_has_begun(void) { return 0; }
+inline int port_boot_title_is_visible(void) { return 0; }
 void vglSwapBuffers(int) { ++swaps; }
 namespace loading {
 constexpr int W = 960, H = 544;
@@ -108,8 +114,17 @@ unsigned pending = 0;
 unsigned WarmPending() { return pending; }
 unsigned WarmTotal() { return 1; }
 bool WarmCapacityYielded() { return false; }
+bool PlayStarted() { return false; }
+bool PlayScreenLive() { return false; }
+unsigned PlayStage() { return 0; }
 void SetWarmBudget(double) {}
 void SetProgressHostDraws(bool) {}
+}
+namespace portpic {
+inline bool Allowed(vgx::bootscreen::Pic kind, int phase, const char*) {
+    return vgx::bootscreen::PortPicture(kind, phase, vgx::backend::PlayStarted(), vgx::backend::PlayScreenLive(), false).ok;
+}
+inline void Shown(const char*, uint64_t, int, const char*) {}
 }
 // GXV_PRESENT_SYNC stamp queue: only fed when SyncDisplay is the display callback, which this fixture never installs.
 inline void NoteSwap(uint32_t) {}
@@ -121,9 +136,11 @@ std::atomic<bool> g_titleSeen{false}, g_failed{false}, g_faded{false};
 std::atomic<uint64_t> g_titleSeenUs{0};
 bool g_heldForShaders = false, g_warmAfterTitle = false;
 uint64_t g_holdSinceUs = 0;
+uint64_t g_yieldedSinceUs = 0;
 std::atomic<uint32_t> g_frameId{1};
 std::mutex g_picLock;
-uint32_t* g_pic[2]{};
+uint32_t g_picBuf[2]{1, 1};
+uint32_t* g_pic[2]{&g_picBuf[0], &g_picBuf[1]};
 int g_front = 0, g_blackPresents = 0;
 uint32_t g_uploadedId = 0;
 uint64_t g_upUs = 0, g_drawUs = 0, g_swapUs = 0, g_presented = 0;
@@ -132,12 +149,13 @@ uint64_t g_lastPresentUs = 0, g_freeBlockAtUs = 0;
 void Enter(int) {}
 void TaskProgress(const char*, int, int, bool = true) {}
 @TITLE@
-void Finish() {
+void Finish(const char* = "") {
     ++finishes;
     falseFinishes += !g_titleSeen.load();
     g_phase.store(kDone);
     port::bootdialog::Enable(false);
 }
+@ENDIFDUE@
 @CONFIGURE@
 @HANDLE@
 @PRESENT@
@@ -275,9 +293,10 @@ class BootDialogTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="boot-dialog-")
         cls.addClassCleanup(cls.temp.cleanup)
         cls.binaries = {}
+        cls.has_base = subprocess.run(["git", "cat-file", "-e", f"{BASE}:{HOST}"], cwd=ROOT, capture_output=True).returncode == 0
         for revision in ("production", "legacy"):
             def read(path):
-                if revision == "legacy":
+                if revision == "legacy" and cls.has_base:
                     return subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT, text=True)
                 return (ROOT / path).read_text()
             host = read(HOST)
@@ -294,7 +313,8 @@ class BootDialogTests(unittest.TestCase):
                 ("SECONDS", "long ReadSeconds(const char* name, long fallback)", ""),
                 ("ACTIVE", "inline bool Active()", ""),
                 ("TITLE", "void NoteTitleVisible(const char* how, bool genuineTitle = false)"
-                 if revision == "production" else "void NoteTitleVisible(const char* how)", ""),
+                 if "void NoteTitleVisible(const char* how, bool genuineTitle = false)" in host else "void NoteTitleVisible(const char* how)", ""),
+                ("ENDIFDUE", "bool EndIfDue(const char* where)", "inline bool EndIfDue(const char*) { return false; }"),
                 ("CONFIGURE", "void ConfigureDialog()", "void ConfigureDialog() {}"),
                 ("HANDLE", "bool HandleDialog()", ""),
                 ("PRESENT", "bool PresentFrame(bool force)", ""),
@@ -358,7 +378,14 @@ class BootDialogTests(unittest.TestCase):
         self.assertEqual(self.run_adapter(["windows"]), "0 0")
         self.assertEqual(self.run_adapter(["windows", "mini"]), "0 2")
 
+    def require_base(self):
+        if not self.has_base:
+            if os.environ.get("CI"):
+                self.fail(f"BASE commit {BASE} is required in CI (fetch-depth: 0)")
+            self.skipTest(f"BASE commit {BASE} absent in squashed checkout")
+
     def test_without_modal_and_with_existing_failure_preserve_splash(self):
+        self.require_base()
         for mode in ("no-modal", "failure-before"):
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_adapter([mode]), self.run_adapter([mode], "0", "legacy"))
@@ -373,19 +400,22 @@ class BootDialogTests(unittest.TestCase):
     def test_yield_keeps_slow_ticker_cadence_and_legacy_phases_match(self):
         for stage, expected in ((0, 150000), (4, 250000)):
             self.assertEqual(self.run_adapter(["cadence", 4, stage, 0]), str(expected))
-            for phase in range(4):
-                for title in (0, 1):
-                    args = ["cadence", phase, stage, title]
-                    with self.subTest(phase=phase, stage=stage, title=title):
-                        self.assertEqual(self.run_adapter(args), self.run_adapter(args, "0", "legacy"))
+            if self.has_base:
+                for phase in range(4):
+                    for title in (0, 1):
+                        args = ["cadence", phase, stage, title]
+                        with self.subTest(phase=phase, stage=stage, title=title):
+                            self.assertEqual(self.run_adapter(args), self.run_adapter(args, "0", "legacy"))
 
     def test_off_paths_match_public_base(self):
+        self.require_base()
         for flag in (None, "0"):
             for mode in ("cycle", "failure", "direct", "already-ready"):
                 with self.subTest(flag=flag, mode=mode):
                     self.assertEqual(self.run_adapter([mode], flag), self.run_adapter([mode], flag, "legacy"))
 
     def test_direct_phase_and_existing_title_are_not_yielded(self):
+        self.require_base()
         for mode in ("direct", "already-ready"):
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_adapter([mode]), self.run_adapter([mode], "0", "legacy"))

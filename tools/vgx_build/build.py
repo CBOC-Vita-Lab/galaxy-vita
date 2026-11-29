@@ -429,8 +429,9 @@ def main():
                 run(["cmake", "--build", game, "--target", "smg-vgx.vpk", "--parallel", args.jobs], env, logs / "vpk.log")
                 vpk = build / "Galaxy-Vita.vpk"
                 vpk.unlink(missing_ok=True)
-                run([sys.executable, "-I", stagetags, "package", game / "smg-vgx.vpk", args.seed.resolve(), vpk], env, logs / "package.log")
-                run([sys.executable, "-I", stagetags, "checkvpk", vpk], env, logs / "package-check.log")
+                run([sys.executable, "-I", stagetags, "package", game / "smg-vgx.vpk", args.seed.resolve(), vpk,
+                     "--closure", "--tree", ROOT, "--build-dir", build], env, logs / "package.log")
+                run([sys.executable, "-I", stagetags, "checkvpk", vpk, "--closure", "--tree", ROOT, "--build-dir", build], env, logs / "package-check.log")
                 print(f"Galaxy-Vita.vpk: {digest(vpk)} (compact seed, stage list tagged and stamped: stagetags.py checkvpk passed)")
             else:
                 print("No VPK created and no device changed. Release VPK: build.py link --seed <seed VPK or shadercache folder> makes and checks it; by hand,"

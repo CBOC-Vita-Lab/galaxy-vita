@@ -1,13 +1,13 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.0.1",
-  "sourceRevision": "3.0.1",
+  "releaseId": "galaxy-v3.0.2",
+  "sourceRevision": "3.0.2",
   "driver": "python3 -I tools/vgx_build/build.py all --pgo-profile tools/pgo/smg.profdata.gz",
   "note": "SHA-256 of the release build's artifacts. tools/update-checksums.py fills `runtime` from the VPK's eboot.bin; the others are recorded from the build directory. A value that is not a SHA-256 is not checked by `build.py verify`.",
   "sha256": {
-    "runtimeArchive": "f8bfbda91364965b31946f5cb95f0ccee968700629dbbdb44a645c67475f56f7",
-    "elf": "ffb74896048590825cc800e172f5af70da11c0b4058418c753272120664b8e2d0",
-    "velf": "dc9460150f31948e5746fba3a75b08268d9438a960667f00c0084cb93a88f68c",
-    "runtime": "a0db8f756c471f6a11e78b58f53c8756f33a94ba4b04286385fc29c65b4068b6"
+    "runtimeArchive": "4bdbdb0ff5942e12e87eac6b6795f5f975c99d1694681afe1950832876aa1349",
+    "elf": "62068f7a3e217840c358db265cb760dc4da35ced39e5564afad49354662d3239",
+    "velf": "f92e251b3379865b1ce9702a60a74dd90d31eaa7fff80ffbd1645d2773aa5d74",
+    "runtime": "ae57de0d0ff3adf396f68b5fd93d49845e1da998640a9d7f8febaa840bc3cfb0"
   }
 }

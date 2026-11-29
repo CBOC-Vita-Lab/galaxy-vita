@@ -47,6 +47,8 @@ class PlayerAuditTests(unittest.TestCase):
     # text must itself be in that body (so the exemption goes when someone removes the gate).
     GATED_BODIES = (
         ("vgx_state.cpp", "auto runClose = [&]() {", "if (runTimed)"),                 # FE split-run timer: runTimed = FeTimedScope()
+        ("vgx_state.cpp", "void FePlanCensusParse(const uint8_t* list, uint32_t nbytes, uint8_t path) {", "if (!FpCensusOnK())"),
+        ("vgx_state.cpp", "if (census) {", "FpCensusNote"),                            # GXV_FEPLAN_CENSUS
         ("vgx_dlcache.cpp", "if (census && port_host_time_ns) {", "g_census"),    # the bypass census
         ("vgx_dlcache.cpp", "if (ewOn) {", "g_dlBuildNs"),                            # GXV_ENDWAIT_LOG
         ("vgx_texcache.cpp", "void RecordId(const TexObj& o, uint32_t fmt, uint32_t levels, uint32_t size, uint64_t hash) {", "InWindow"),
@@ -62,6 +64,7 @@ class PlayerAuditTests(unittest.TestCase):
     PER_PICTURE_BODIES = (("vgx_texcache.cpp", "void Picture() {", "g_pics"),)
     # Startup-only initialisers and a type name (no read in the draw path).
     GATED_LINES = (("vgx_state.cpp", "runT = runTimed ? port_host_time_ns() : 0;"),
+                   ("vgx_state.cpp", "const int64_t t0 = census && port_host_time_ns ? port_host_time_ns() : 0;"),
                    ("vgx_dlcache.cpp", "const int64_t ewT0 = ewOn ? port_host_time_ns() : 0;"),
                    ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_popinLastTime;"),
                    ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_amLogT = std::chrono::steady_clock::now();"),

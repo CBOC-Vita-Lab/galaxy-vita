@@ -261,7 +261,7 @@ class BootWatchTests(unittest.TestCase):
             "vgx::bootwatch::FormatCompilerLoadFailure",                    # a failed load names both result codes
             "shark_init(nullptr)",
             "vgx::bootwatch::HoldExpired(",                                 # GXV_WARM_HOLD has a limit
-            "vgx::bootwatch::ForceFinishDue(",                              # the screen cannot outlive the title for ever
+            "vgx::bootscreen::EndDue(",                                     # the screen cannot outlive the title for ever (bootscr26)
             "vgx::bootwatch::StallWatch watch(",                            # a minute without any sign of life says so
             "vgx::bootwatch::TitleFallbackDue(",                            # the opt-in fallback
             'ReadSeconds("GXV_BOOT_STALL_SEC", 60)',

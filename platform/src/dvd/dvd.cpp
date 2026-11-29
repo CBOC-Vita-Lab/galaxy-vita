@@ -949,13 +949,16 @@ extern "C" const char* port_boot_title_audio_problem(void) {
     return reason ? reason : "";
 }
 
+static bool retriableOpenErrno(int e);
+
 static s64 entrySize(u32 entry) {
     FstEntry& fe = sFst[entry];
     if (fe.size < 0) {
         struct stat st;
         const int64_t statStart = port_host_time_ns();
         const bool found = stat(fe.hostPath.c_str(), &st) == 0;
-        if (!found) reportDvdError(DvdError::Stat, entry, -1, errno);
+        const int statErr = found ? 0 : errno;
+        if (!found) reportDvdError(DvdError::Stat, entry, -1, statErr);
         const int64_t statNs = port_host_time_ns() - statStart;
         loadsplit::g.stats.fetch_add(1, std::memory_order_relaxed);
         loadsplit::g.statNs.fetch_add(static_cast<uint64_t>(statNs), std::memory_order_relaxed);
@@ -963,6 +966,11 @@ static s64 entrySize(u32 entry) {
         if (statNs >= 5000000 && sSlowStats < 100) {  // 5 ms
             ++sSlowStats;
             port_log("dvd: stat took %.0f ms: %s", statNs / 1e6, fe.hostPath.c_str());
+        }
+        if (!found && retriableOpenErrno(statErr)) {
+            // Transient stat failure (e.g. SD2Vita remounting after sleep): do not permanently latch size=0.
+            port_log("dvd: transient stat failure (errno=%d) for %s", statErr, fe.hostPath.c_str());
+            return 0;
         }
         fe.size = found ? (s64)st.st_size : 0;
         if (!found) {
@@ -1133,10 +1141,11 @@ static bool resumeResetOn() {
 static unsigned sReopenDelayMs[] = {0, 40, 120, 300, 700, 1500, 3000};
 constexpr unsigned kReopenShortSteps = 4;
 constexpr int64_t kResumeWindowNs = 20000000000ll;
-static int64_t sResumeNs;  // when noteResume() last saw a resume (worker thread only; fix33 A1: stamped there, not at the first query)
+static std::atomic<int64_t> sResumeNs{0};  // when noteResume() last saw a resume (written on worker thread, read by entrySize() too)
 static bool sLazyDropPending;   // fix33 (A2): a PS-button return was seen; the descriptors are dropped when the first failure comes
 static bool recentResume() {
-    return resumeResetOn() && sResumeNs != 0 && port_host_time_ns() - sResumeNs < kResumeWindowNs;
+    const int64_t t = sResumeNs.load(std::memory_order_relaxed);
+    return resumeResetOn() && t != 0 && port_host_time_ns() - t < kResumeWindowNs;
 }
 static unsigned sReopenRecovered, sReopenGaveUp;
 
@@ -1148,6 +1157,30 @@ static bool retriableErrno(int e) {
     default:
         return true;
     }
+}
+
+// During a resume window (SD2Vita / ux0: remounting after Vita sleep or Home-button return), open() / pread() / stat() on
+// a known FST entry can transiently fail with ENOENT / ENOTDIR / EACCES / EINVAL until the storage device settles.
+// Outside the resume window a vanished file still fails immediately without waiting.
+static bool retriableOpenErrno(int e) {
+    if (retriableErrno(e)) return true;
+    if (recentResume() && (e == ENOENT || e == ENOTDIR || e == EACCES || e == EINVAL)) return true;
+    return false;
+}
+
+// Loop across EINTR and legitimate POSIX partial pread() returns until `want` bytes or true EOF (0) or error (-1).
+static ssize_t preadFull(int fd, u8* dst, size_t want, u64 offset) {
+    size_t done = 0;
+    while (done < want) {
+        const ssize_t r = pread(fd, dst + done, want - done, (off_t)(offset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        done += (size_t)r;
+    }
+    return (ssize_t)done;
 }
 
 static void dropOpenFile(u32 entry) {
@@ -1179,7 +1212,7 @@ static void waitMs(unsigned ms) {
 static void lazyResumeDrop();
 static int openEntryRetry(u32 entry) {
     int fd = openEntry(entry);
-    if (fd >= 0 || !reopenOn() || !retriableErrno(sLastOpenErrno)) return fd;
+    if (fd >= 0 || !reopenOn() || !retriableOpenErrno(sLastOpenErrno)) return fd;
     lazyResumeDrop();
     unsigned attempt = 0;
     for (unsigned ms : sReopenDelayMs) {
@@ -1192,15 +1225,15 @@ static int openEntryRetry(u32 entry) {
             port_log("dvd: entry %u opened again after %u tries", entry, attempt);
             return fd;
         }
-        if (!retriableErrno(sLastOpenErrno)) break;
+        if (!retriableOpenErrno(sLastOpenErrno)) break;
     }
     ++sReopenGaveUp;
     errno = sLastOpenErrno;
     return -1;
 }
 
-// A read failed with errno `error`: close the descriptor, open the file again and repeat the read.  `fd` is the new descriptor.
-static ssize_t rereadAfterFailure(u32 entry, int error, int& fd, void* dst, size_t want, u64 offset) {
+// A read failed with errno `error` (or returned short before known EOF): close the descriptor, open the file again and repeat the read.
+static ssize_t rereadAfterFailure(u32 entry, int error, int& fd, void* dst, size_t want, u64 offset, s64 knownSize = -1) {
     if (!reopenOn()) {
         errno = error;
         return -1;
@@ -1208,8 +1241,11 @@ static ssize_t rereadAfterFailure(u32 entry, int error, int& fd, void* dst, size
     // (3.0) The first reopen is made whatever the error was: a descriptor the system took away can answer with any code (EINVAL,
     // EISDIR, ...), and a fresh descriptor's own failure decides whether to go on.
     lazyResumeDrop();
+    const size_t expected = (knownSize >= 0 && offset < (u64)knownSize)
+                                ? std::min(want, (size_t)((u64)knownSize - offset))
+                                : 0;
     unsigned attempt = 0;
-    int last = retriableErrno(error) ? error : EBADF;
+    int last = retriableOpenErrno(error) ? error : EBADF;
     for (unsigned ms : sReopenDelayMs) {
         if (attempt >= kReopenShortSteps && !recentResume()) break;
         ++attempt;
@@ -1219,18 +1255,23 @@ static ssize_t rereadAfterFailure(u32 entry, int error, int& fd, void* dst, size
         const int fresh = openEntry(entry);
         if (fresh < 0) {
             last = sLastOpenErrno;
-            if (!retriableErrno(last)) break;
+            if (!retriableOpenErrno(last)) break;
             continue;
         }
         fd = fresh;
-        const ssize_t got = pread(fd, dst, want, (off_t)offset);
+        const ssize_t got = preadFull(fd, (u8*)dst, want, offset);
         if (got >= 0) {
+            if ((size_t)got < expected) {
+                // Still returning short before known EOF while storage settles: keep retrying along the backoff ladder.
+                last = EIO;
+                continue;
+            }
             ++sReopenRecovered;
             port_log("dvd: read of entry %u failed (errno=%d), worked after reopening (try %u)", entry, error, attempt);
             return got;
         }
         last = errno;
-        if (!retriableErrno(last)) break;
+        if (!retriableOpenErrno(last)) break;
     }
     ++sReopenGaveUp;
     port_log("dvd: read of entry %u failed (errno=%d) and again after %u reopen tries (errno=%d)", entry, error, attempt, last);
@@ -1420,7 +1461,7 @@ static void noteResume() {
     const unsigned generation = port::ResumeGeneration();
     if (generation != sResumeSeen) {   // the console slept: drop everything before the first read
         sResumeSeen = generation;
-        sResumeNs = port_host_time_ns();
+        sResumeNs.store(port_host_time_ns(), std::memory_order_relaxed);
         sLazyDropPending = false;
         dropAllOpenFiles();
         port_log("dvd: resume %u: cached files closed, read-ahead dropped", generation);
@@ -1428,7 +1469,7 @@ static void noteResume() {
     const unsigned app = port::ResumeAppGeneration();
     if (app != sAppResumeSeen) {   // a plain PS-button return: keep the caches (no loss of the learned prefetch); fix them only if something fails
         sAppResumeSeen = app;
-        sResumeNs = port_host_time_ns();
+        sResumeNs.store(port_host_time_ns(), std::memory_order_relaxed);
         sLazyDropPending = true;
         port_log("dvd: app resume %u: caches kept, dropped only if a read fails in the next 20 s", app);
     }
@@ -1627,7 +1668,7 @@ static void pfDropAll() {
         sPf.Drop(i);
     }
 }
-static void serveUrgent(int runningPrio, DVDCommandBlock* outer);
+static bool serveUrgent(int runningPrio, DVDCommandBlock* outer);
 // Read the list file's lines for the stage (key hex or "*"), queue the files (worker thread; a few lines of text).
 static void pfReadList() {
     const char* path = getenv("GXV_IO_PREFETCH_LIST");
@@ -1710,16 +1751,18 @@ extern "C" int port_dvd_prefetch(const char* path) {
 // Between two pieces of a long read: serve what is more urgent. Worker thread only.
 static void serveRequest(const ReadRequest& req, bool nested);
 static void (*sTestPieceHook)(size_t done) = nullptr;  // host tests only
-static void serveUrgent(int runningPrio, DVDCommandBlock* outer) {
+static bool serveUrgent(int runningPrio, DVDCommandBlock* outer) {
+    bool served = false;
     for (;;) {
         ReadRequest u;
         {
             std::lock_guard<std::mutex> lk(sQueueMutex);
-            if (sPending.empty() || !port::iopol::MayInterleave(sPending.front().priority, runningPrio)) return;
+            if (sPending.empty() || !port::iopol::MayInterleave(sPending.front().priority, runningPrio)) return served;
             u = sPending.front();
             sPending.pop_front();
             sActive = u.block;
         }
+        served = true;
         ioc::yields.fetch_add(1, std::memory_order_relaxed);
         serveRequest(u, true);
         std::lock_guard<std::mutex> lk(sQueueMutex);
@@ -1792,6 +1835,7 @@ static void serveRequest(const ReadRequest& req, bool nested) {
             }
         } else {
             const size_t chunk = (nested || movie) ? 0 : chunkBytes();
+            const s64 knownSize = sFst[req.entry].size;
             if (chunk && want > 2 * chunk) {
                 // (disc26) a long read in pieces: between two of them the more urgent requests (the music streams) go first
                 size_t done = 0;
@@ -1799,8 +1843,12 @@ static void serveRequest(const ReadRequest& req, bool nested) {
                 ioc::cuts.fetch_add(1, std::memory_order_relaxed);
                 while (done < want) {
                     const size_t n = port::iopol::NextPiece(want - done, chunk);
-                    ssize_t g = pread(fd, dst + done, n, (off_t)(offset + done));
-                    if (g < 0) g = rereadAfterFailure(req.entry, errno, fd, dst + done, n, offset + done);
+                    ssize_t g = preadFull(fd, dst + done, n, offset + done);
+                    if (g < 0) g = rereadAfterFailure(req.entry, errno, fd, dst + done, n, offset + done, knownSize);
+                    else if (reopenOn() && (size_t)g < n && knownSize >= 0 && offset + done + (size_t)g < (u64)knownSize) {
+                        // Unexpected short read before known EOF (e.g. stale fd after sleep/resume): reopen and reread instead of zero-filling.
+                        g = rereadAfterFailure(req.entry, EIO, fd, dst + done, n, offset + done, knownSize);
+                    }
                     if (g < 0) { got = -1; break; }
                     done += (size_t)g;
                     got = (ssize_t)done;
@@ -1808,11 +1856,12 @@ static void serveRequest(const ReadRequest& req, bool nested) {
                     if (done < want) {
                         if (sTestPieceHook) sTestPieceHook(done);  // (host tests: a request arrives between two pieces)
                         const int64_t y0 = port_host_time_ns();
-                        serveUrgent(req.priority, b);
+                        const bool didUrgent = serveUrgent(req.priority, b);
                         const int64_t y1 = port_host_time_ns();
-                        if (y1 - y0 > 100000) {  // something was served
+                        if (didUrgent) {
                             nestedNs += y1 - y0;
-                            fd = openEntry(req.entry);  // (cached; the urgent request may have used the descriptor table)
+                            // Always refresh fd after any urgent request (even <100 us): noteResume() or slot eviction may have closed/reused fd.
+                            fd = openEntryRetry(req.entry);
                             if (fd < 0) { got = -1; break; }
                         }
                     }
@@ -1820,8 +1869,12 @@ static void serveRequest(const ReadRequest& req, bool nested) {
                 workStart += nestedNs;
                 readStart += nestedNs;
             } else {
-                got = pread(fd, dst, want, (off_t)offset);
-                if (got < 0) got = rereadAfterFailure(req.entry, errno, fd, dst, want, offset);
+                got = preadFull(fd, dst, want, offset);
+                if (got < 0) got = rereadAfterFailure(req.entry, errno, fd, dst, want, offset, knownSize);
+                else if (reopenOn() && (size_t)got < want && knownSize >= 0 && offset + (size_t)got < (u64)knownSize) {
+                    // Unexpected short read before known EOF: reopen and reread instead of silently zero-filling BGM/archive data.
+                    got = rereadAfterFailure(req.entry, EIO, fd, dst, want, offset, knownSize);
+                }
             }
             if (movie) {
                 ++sMovieMisses;
@@ -1899,14 +1952,22 @@ static void serveRequest(const ReadRequest& req, bool nested) {
             const int pfd = (size > 0 && (s64)(offset + want) < size) ? (fd >= 0 ? fd : openEntry(req.entry)) : -1;
             if (pfd >= 0) {
                 const int slot = raSlotsOn() == 1 ? 0 : sRa.SlotFor(req.entry);
-                ssize_t got = pread(pfd, sRaBuf[slot].data, want, (off_t)(offset + want));
-                if (got > 0) {
+                const ssize_t got = preadFull(pfd, sRaBuf[slot].data, want, offset + want);
+                const size_t expected = (size > 0 && offset + want < (u64)size)
+                                            ? std::min(want, (size_t)((u64)size - (offset + want)))
+                                            : 0;
+                if (got > 0 && (size_t)got >= expected) {
                     if ((size_t)got < want) {
                         memset(sRaBuf[slot].data + got, 0, want - (size_t)got);
                     }
                     sRa.Set(slot, req.entry, offset + want, want);
                 } else {
+                    // Never cache a failed or unexpected-short read-ahead block (e.g. stale fd after PS-button return).
                     sRa.Clear(slot);
+                    if (got <= 0 || (size_t)got < expected) {
+                        dropOpenFile(req.entry);
+                        lazyResumeDrop();
+                    }
                 }
             }
         }

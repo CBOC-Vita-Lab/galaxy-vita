@@ -220,6 +220,104 @@ int main(int argc, char** argv) {
         unlink(sFst[2].hostPath.c_str());
     }
 
+    // (issue7) Transient ENOENT during a resume window (SD2Vita / ux0: remounting after sleep/Home) IS retried and recovers,
+    // whereas a vanished file outside the resume window still fails immediately without waiting (checked above).
+    {
+        for (auto& slot : sOpenFiles) if (slot.fd >= 0) { close(slot.fd); slot.fd = -1; }
+        unlink(sFst[5].hostPath.c_str());
+        sFst[5].size = (s64)kBlock;
+        sReopenDelayMs[0] = 0; sReopenDelayMs[1] = 40; sReopenDelayMs[2] = 40; sReopenDelayMs[3] = 400;
+        resumeGeneration = 9;
+        noteResume();
+        require(recentResume(), "resume window active for transient ENOENT test");
+        std::thread remount([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            writeStream(sFst[5].hostPath, kBlock);
+        });
+        const unsigned recBefore = sReopenRecovered;
+        memset(block, 0xCC, sizeof block);
+        const s32 got = readBlock(5, block, kBlock, 0);
+        remount.join();
+        require(got == (s32)kBlock && blockMatches(block, kBlock, 0), "transient ENOENT during resume window recovers once storage remounts");
+        require(sReopenRecovered == recBefore + 1, "transient ENOENT recovery counted");
+        for (auto& d : sReopenDelayMs) d = 0;
+        unlink(sFst[5].hostPath.c_str());
+        sResumeNs = 0;
+    }
+
+    // (issue7) Unexpected short pread() before known FST EOF (stale fd returning 0 bytes from /dev/null) triggers reopen and reread
+    // instead of silently zero-filling BGM/archive buffers.
+    {
+        dropOpenFile(5);
+        dropReadCaches();
+        writeStream(sFst[5].hostPath, kBlock * 2);
+        sFst[5].size = (s64)(kBlock * 2);
+        require(readBlock(5, block, kBlock, 0) == (s32)kBlock, "entry 5 cached");
+        int nullFd = open("/dev/null", O_RDONLY);
+        require(nullFd >= 0, "/dev/null opened");
+        for (auto& slot : sOpenFiles) if (slot.fd >= 0 && slot.entry == 5) { dup2(nullFd, slot.fd); }
+        close(nullFd);
+        const unsigned recBefore = sReopenRecovered;
+        memset(block, 0xCC, sizeof block);
+        const s32 got = readBlock(5, block, kBlock, kBlock);
+        require(got == (s32)kBlock && blockMatches(block, kBlock, kBlock), "unexpected short pread before known FST EOF reopens and rereads real bytes");
+        require(sReopenRecovered == recBefore + 1, "unexpected short pread recovery counted");
+        dropOpenFile(5);
+        unlink(sFst[5].hostPath.c_str());
+    }
+
+    // (issue7, C2) Persistent short read on retry 1 inside rereadAfterFailure must keep retrying along the backoff ladder
+    // instead of returning 0 bytes and zero-filling the buffer.
+    {
+        dropOpenFile(5);
+        dropReadCaches();
+        writeStream(sFst[5].hostPath, kBlock * 2);
+        sFst[5].size = (s64)(kBlock * 2);
+        require(readBlock(5, block, kBlock, 0) == (s32)kBlock, "entry 5 cached for retry-short test");
+        // Truncate file to 0 bytes so both the initial pread and retry 1 (0 ms) see 0 bytes before known FST size,
+        // then restore real bytes after 40 ms so retry 2 succeeds.
+        require(truncate(sFst[5].hostPath.c_str(), 0) == 0, "truncate entry 5 to 0 bytes");
+        sReopenDelayMs[0] = 0; sReopenDelayMs[1] = 80; sReopenDelayMs[2] = 80; sReopenDelayMs[3] = 200;
+        std::thread restore([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            writeStream(sFst[5].hostPath, kBlock * 2);
+        });
+        const unsigned recBefore = sReopenRecovered;
+        memset(block, 0xCC, sizeof block);
+        const s32 got = readBlock(5, block, kBlock, kBlock);
+        restore.join();
+        require(got == (s32)kBlock && blockMatches(block, kBlock, kBlock), "rereadAfterFailure retries past short-read attempt 1 and returns real bytes");
+        require(sReopenRecovered == recBefore + 1, "retry-short recovery counted");
+        for (auto& d : sReopenDelayMs) d = 0;
+        dropOpenFile(5);
+        unlink(sFst[5].hostPath.c_str());
+    }
+
+    // (issue7, C3) Sequential read-ahead must NOT cache a short/zero-filled block when the underlying fd yields short bytes.
+    {
+        dropOpenFile(5);
+        dropReadCaches();
+        writeStream(sFst[5].hostPath, kBlock * 3);
+        sFst[5].size = (s64)(kBlock * 3);
+        require(readBlock(5, block, kBlock, 0) == (s32)kBlock, "read-ahead block 0");
+        // Replace cached fd with a truncated 2-block file so block 1 succeeds while sequential read-ahead of block 2 returns 0 bytes.
+        const std::string shortPath = std::string(root) + "/short_ra.bin";
+        writeStream(shortPath, kBlock * 2);
+        int shortFd = open(shortPath.c_str(), O_RDONLY);
+        require(shortFd >= 0, "open short_ra.bin");
+        for (auto& slot : sOpenFiles) if (slot.fd >= 0 && slot.entry == 5) { dup2(shortFd, slot.fd); }
+        close(shortFd);
+        require(readBlock(5, block, kBlock, kBlock) == (s32)kBlock && blockMatches(block, kBlock, kBlock), "read block 1 triggers read-ahead of block 2");
+        // Because block 2's read-ahead returned 0 < expected, sRa must NOT have cached a zero-filled block 2,
+        // and the stale fd must have been dropped so reading block 2 reopens the real 3-block file!
+        require(sRa.Find(5, kBlock * 2, kBlock) < 0, "short read-ahead block NOT cached in sRa");
+        memset(block, 0xCC, sizeof block);
+        require(readBlock(5, block, kBlock, kBlock * 2) == (s32)kBlock && blockMatches(block, kBlock, kBlock * 2), "block 2 read from real file without zero-fill");
+        dropOpenFile(5);
+        unlink(shortPath.c_str());
+        unlink(sFst[5].hostPath.c_str());
+    }
+
     for (auto& slot : sOpenFiles) if (slot.fd >= 0) { close(slot.fd); slot.fd = -1; }
     unlink(sFst[4].hostPath.c_str());
     for (unsigned i = 1; i <= 3; ++i) unlink(sFst[i].hostPath.c_str());
