@@ -1243,6 +1243,12 @@ const Entry kEntries[] = {
     {MP_T_SET_D_ALLOW50_OFF, nullptr, {u"Always an even 60 or 30; busy places drop to 30 or 60/30.",
         u"Toujours 60 ou 30 réguliers ; les zones chargées passent à 30 ou 60/30.",
         u"Siempre 60 o 30 estables; las zonas cargadas bajan a 30 o 60/30."}},
+    // 3.0.3: native Multiplayer menu online activity line (<= 44 chars even joined with " · ")
+    {MP_T_ONLINE_ONE, nullptr, {u"1 player online", u"1 joueur en ligne", u"1 jugador online"}},
+    {MP_T_ONLINE_MANY, nullptr, {N1 u" players online", N1 u" joueurs en ligne", N1 u" jugadores online"}},
+    {MP_T_OPEN_GAME_ONE, nullptr, {u"1 open game", u"1 partie ouverte", u"1 partida abierta"}},
+    {MP_T_OPEN_GAME_MANY, nullptr, {N1 u" open games", N1 u" parties ouvertes", N1 u" partidas abiertas"}},
+    {MP_T_ONLINE_NONE, nullptr, {u"No players online right now.", u"Aucun joueur en ligne pour l'instant.", u"No hay jugadores online ahora mismo."}},
 };
 
 const char16_t kYes[LANG_COUNT][6] = {u"Yes", u"Oui", u"Sí", u"Ja", u"Sì"};

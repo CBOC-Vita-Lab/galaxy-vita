@@ -93,6 +93,10 @@ bool mp_service_info_begin(uint32_t timeoutMs);
 int mp_service_info_poll(MpServiceInfo* out);
 void mp_service_info_cancel(void);
 
+// 3.0.3: lightweight cached live counts from GET /v1/info ("live": {"online", "openRooms"}). Never blocks, never surfaces errors,
+// throttled to at most once every 60 s when refresh is true. Outputs -1 when unknown, offline, or the server omits "live".
+void mp_service_live_stats(int* online, int* openRooms, bool refresh);
+
 // beta diagnostics (mp_diag.cpp): one authenticated POST of the player's account (the problem report, the relay check's credentials). begin: false when
 // there is no account / no service / cannot start. poll: 0 pending, 1 done (*transport: 0 an HTTP answer, 1 offline, 2 other failure, 3 the console's clock is wrong;
 // *status the HTTP status; the body, cut to cap - 1, in out), -1 nothing running. cancel drops it. Game thread.

@@ -76,6 +76,8 @@ inline bool mismatchLeft;    // uxfix #2: MpSaveGame::takeLeftForMismatch
 inline bool settingsRO;      // flow: MpSaveGame::settingsReadOnly   // flow: mp_gather_code_available
 inline char kbText[64];
 inline int leaves, kicks, starts, keptSlot, writeBacks;
+inline MpOnlineStats onlineStats = {-1, -1};
+inline int onlineStatsRefreshes = 0;
 inline bool recoverConfirmed;   // savebug: the third argument of recoveryKeep
 inline int leaveChoice, leaveSlot, recoverChoice, recoverSlot, recoveryDiscards, backups, spSession, wishes;
 inline bool recovery, grant, noCoop, onMpRoot;
@@ -216,6 +218,7 @@ inline void reset() {
     memset(coop, 0, sizeof coop);
     for (MpCoopMeta& c : coop) c.galaxy = -1;
     wifi = service = true, rejoinOk = true, coopFull = false, coopZero = false, enterFails = false;
+    onlineStats = {-1, -1}, onlineStatsRefreshes = 0;
     rejoins = flowSaves = 0;
     for (const char*& c : codes) c = nullptr;
     svcCode = "";
@@ -296,6 +299,7 @@ struct TestIo : MpMenu::Io {
     uint64_t rawButtons() override { return held; }
     bool touched() override { return finger; }
     int opened = 0;
+    int closed = 0;
     std::string last;
     std::string lastText;   // m-files: the window's words (UTF-8, pictures as '?')
     std::vector<std::string> texts, ids;   // m-files: every window, in order
@@ -320,6 +324,7 @@ struct TestIo : MpMenu::Io {
         open = false;
         return answer;
     }
+    void dialogClose() override { open = false; ++closed; }
     int galaxyCount() override { return MpMsgText::galaxyCount(); }
     int galaxyName(int, char16_t* out, int cap) override { MpPanel::copy(out, cap, u"Galaxy"); return 6; }
     int scenarioCount(int) override { return 3; }

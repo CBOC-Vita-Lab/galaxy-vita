@@ -29,6 +29,7 @@ extern "C" void port_handheld_pictures_changed(void) __attribute__((weak));  // 
 extern "C" void port_settings_open_request(void);  // the same file: Triangle in the pause menu asks for the native Settings
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));  // the basic log (os_alarm.cpp)
 extern "C" int port_skip_context_kind(void) __attribute__((weak));  // platform/src/port/cutscene_skip.cpp: 4 cutscene, 5 dialogue, 0 none
+extern "C" int port_pointer_drag_mode(void) __attribute__((weak));  // platform/src/port/cutscene_skip.cpp: 1 during Sling Pod / Pull Star / Bubble
 
 namespace {
 struct Vec { float x, y, z; };
@@ -64,7 +65,8 @@ std::atomic<bool> mouseAim{false};   // GXV_MOUSE_AIM (settingsnative: Settings 
 bool mouseAimSeen;       // (the poll thread's last look at it: a flip zeroes mouseHeld there, not on the setter's thread)
 float mouseHeld;         // port::aim::State::held
 // The touch in progress.
-bool touching, touchMoved;
+bool touching, touchMoved, touchHoldingA, touchPrevDragMode;
+unsigned touchPolls;
 float touchTime, touchX0, touchY0;
 float tapA; // seconds of A still to give after a tap
 // GXV_TAP_CLEAN=1 (read once, default off): during a dialogue or a cutscene a touch is only ever a press of A, never a held
@@ -297,7 +299,8 @@ void pcTick(float dt) {
 }
 
 void resetTransient() {
-    calibrated = pointerValid = touching = touchMoved = menuPointer = tiltWasActive = false;
+    calibrated = pointerValid = touching = touchMoved = touchHoldingA = touchPrevDragMode = menuPointer = tiltWasActive = false;
+    touchPolls = 0;
     neutral = right = forward = {};
     pointerX = pointerY = pointerLife = tapA = touchTime = touchX0 = touchY0 = 0;
     mouseHeld = 0;
@@ -341,7 +344,8 @@ void rearAim(bool frontDown, float dt) {
     if (!(rect.x1 > rect.x0) || !(rect.y1 > rect.y0)) rect = {float(rearPanel.minDispX), float(rearPanel.minDispY), float(rearPanel.maxDispX), float(rearPanel.maxDispY)};
     float dx = 0, dy = 0;
     bool show = false, fresh = false;
-    const bool aimed = rearAimState.Step(c, n, dt, rect, &dx, &dy, &show, &fresh);
+    const bool keepAim = port_pointer_drag_mode && port_pointer_drag_mode() != 0;
+    const bool aimed = rearAimState.Step(c, n, dt, rect, &dx, &dy, &show, &fresh, keepAim);
     // One line every 600 samples with a contact (10 s of a hand on the pad): what the rules did.
     if (++rearLogSamples >= 600) {
         const port::rear::Stats& st = rearAimState.stats();
@@ -356,11 +360,14 @@ void rearAim(bool frontDown, float dt) {
     if (!aimed) return;
     const float cx0 = pointerX, cy0 = pointerY;
     if (fresh && pointerLife <= 0) pointerX = pointerY = 0; // (a fresh pointer starts in the middle)
-    const float panelW = float(rearPanel.maxDispX - rearPanel.minDispX), panelH = float(rearPanel.maxDispY - rearPanel.minDispY);
-    const float gainY = kRearGain * (panelW > 0 && panelH > 0 ? (panelW / panelH) * (544.0f / 960.0f) : 1.0f);
-    pointerX = clamp(pointerX + dx * kRearGain, -1, 1);
+    // Scale gain from the active coordinate rect (fixes Vita 2000 Slim narrower Aa bounds and Aa/Disp aspect mismatch
+    // while keeping Vita 1000's 1919-wide kRearGain = 2/1100 exact).
+    const float panelW = rect.x1 - rect.x0, panelH = rect.y1 - rect.y0;
+    const float gainX = (panelW > 0) ? (kRearGain * (1919.0f / panelW)) : kRearGain;
+    const float gainY = gainX * (panelW > 0 && panelH > 0 ? (panelW / panelH) * (544.0f / 960.0f) : 1.0f);
+    pointerX = clamp(pointerX + dx * gainX, -1, 1);
     pointerY = clamp(pointerY + dy * gainY, -1, 1);
-    rearLogMoved += fabsf(dx * kRearGain);
+    rearLogMoved += fabsf(dx * gainX);
     pcMove(kSrcRear, cx0, cy0);
     if (show) pointerLife = kPointerSeconds;
 }
@@ -690,6 +697,9 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         calibrated = false;
         touching = false;
         touchMoved = false;
+        touchHoldingA = false;
+        touchPrevDragMode = false;
+        touchPolls = 0;
         tapA = 0;
         holdPulsed = false;
         autoStick.Reset();
@@ -896,24 +906,44 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         if (!touching) {
             touching = true;
             touchMoved = false;
+            touchHoldingA = false;
+            touchPrevDragMode = false;
+            touchPolls = 0;
             touchTime = 0;
             touchX0 = pointerX;
             touchY0 = pointerY;
             holdPulsed = false;
             if (tapCleanOn()) tapA = 0;  // (a press of the tap before is over: this touch makes its own edge)
         }
+        ++touchPolls;
         touchTime += dt;
         if (fabsf(pointerX - touchX0) > 0.08f || fabsf(pointerY - touchY0) > 0.08f) touchMoved = true;
-        if (tapJump && !touchMoved && touchTime >= 0.20f) {
+        // 3.0.3 (GitHub #47): in pointer-drag mechanics (Sling Pods, Pull Stars, Spider Webs, Bubble Breeze, Dome Globe),
+        // wait 1 poll after touchdown so stale rear-touch hover never false-latches on an empty spot, then latch held A
+        // immediately on target hover (or whenever dragging onto a target flips dragHoldMode 0 -> 1) and keep holding A
+        // across the full drag until finger lift.
+        const bool dragHoldMode = touchA && !talkOrDemoOnScreen() && port_pointer_drag_mode && port_pointer_drag_mode() != 0;
+        if (dragHoldMode && touchPolls >= 2 && (!touchMoved || touchTime <= 0.16f || !touchPrevDragMode)) {
+            touchHoldingA = true;
+        }
+        touchPrevDragMode = dragHoldMode;
+        if (touchHoldingA) {
+            pad->buttons |= 0x0800;
+        } else if (tapJump && !touchMoved && touchTime >= 0.20f) {
             if (tapCleanOn() && talkOrDemoOnScreen()) {
                 if (!holdPulsed) { holdPulsed = true; tapA = 0.10f; }  // one press, not a hold
             } else {
-                pad->buttons |= 0x0800; // a finger held still: A held (pull stars)
+                touchHoldingA = true;
+                pad->buttons |= 0x0800; // a finger held still: A held (pull stars, dome globe)
             }
         }
     } else if (touching) {
+        const bool wasHoldingA = touchHoldingA;
         touching = false;
-        if (tapJump && !touchMoved && touchTime < 0.20f) tapA = 0.10f; // a tap: A where it landed
+        touchHoldingA = false;
+        touchPrevDragMode = false;
+        touchPolls = 0;
+        if (tapJump && !wasHoldingA && !touchMoved && touchTime < 0.20f) tapA = 0.10f; // a tap: A where it landed
     }
     pcFront(contact, contact ? float(touch.report[0].x) : 0.0f, contact ? float(touch.report[0].y) : 0.0f);
     // the rear pad (if chosen): in play only, never with a finger on the front screen

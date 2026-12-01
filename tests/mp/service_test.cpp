@@ -456,6 +456,18 @@ int main() {
         CHECK(false);
     }
 
+    // 11. 3.0.3: lightweight GET /v1/info live stats reader (players online & open public games)
+    {
+        mp_service_shutdown();
+        int liveOn = -9, liveOpen = -9;
+        mp_service_live_stats(&liveOn, &liveOpen, true);
+        for (int i = 0; i < 400 && liveOn < 0; ++i) {
+            usleep(10000);
+            mp_service_live_stats(&liveOn, &liveOpen, false);
+        }
+        CHECK(liveOn >= 0 && liveOpen >= 0);
+    }
+
     mp_service_shutdown();
     if (g_fail) { fprintf(stderr, "service_test: %d check(s) failed\n", g_fail); return 1; }
     fprintf(stderr, "service_test: all checks passed\n");

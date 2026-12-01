@@ -209,6 +209,9 @@ struct State {
 
     float pull = 1.0f;
     float floorLift = 0.0f;
+    bool stickPitchingDown = false;
+    float lastBasePitch = 0.0f;
+    float escapePitchRate = 0.0f;
     Vec3 smoothUp{0.0f, 1.0f, 0.0f};
     bool hasSmoothUp = false;
     Vec3 prevBaseHoriz{0.0f, 0.0f, 1.0f};
@@ -229,6 +232,9 @@ struct State {
         recenterTargetHoriz = {0.0f, 0.0f, 1.0f};
         pull = 1.0f;
         floorLift = 0.0f;
+        stickPitchingDown = false;
+        lastBasePitch = 0.0f;
+        escapePitchRate = 0.0f;
         hasSmoothUp = false;
         hasPrevBaseHoriz = false;
     }
@@ -245,7 +251,8 @@ struct State {
     float TurnSpeedRadPerSec() const {
         const float v = std::hypot(velYaw, velPitch);
         const float rec = recentering ? (120.0f * kDegToRad) : 0.0f;
-        const float speed = v > rec ? v : rec;
+        float speed = v > rec ? v : rec;
+        if (escapePitchRate > speed) speed = escapePitchRate;
         return IsFinite(speed) ? speed : 0.0f;
     }
 
@@ -485,14 +492,19 @@ struct State {
         }
 
         // Eligible & enabled!
+        stickPitchingDown = (sy > 0.05f);
+        lastBasePitch = basePitch;
+        escapePitchRate = 0.0f;
         // Compute Mario's behind-back horizontal direction (used for Triangle recenter).
         Vec3 wantBack = Scale(in.targetFront, -1.0f);
         wantBack = Sub(wantBack, Scale(orbitUp, Dot(wantBack, orbitUp)));
         const bool haveBehind = Normalize(wantBack);
 
         // Engage world-anchored orbit on free-tracking cameras whenever the player steers, recenters,
-        // OR carries an active non-neutral offset/recenter across a zone boundary (e.g. Parallel -> Follow).
-        if (in.worldAnchored && !anchored && (stickActive || in.resetTrigger || !IsNeutral())) {
+        // OR carries an active angular offset/recenter across a zone boundary (e.g. Parallel -> Follow).
+        // Do NOT re-anchor solely because pull < 1 or floorLift > 0 is still easing out after releasing to native.
+        const bool hasAngularOffset = recentering || std::fabs(yaw) >= 1e-4f || std::fabs(pitch) >= 1e-4f;
+        if (in.worldAnchored && !anchored && (stickActive || in.resetTrigger || hasAngularOffset)) {
             anchored = true;
             anchorHoriz = std::fabs(yaw) > 1e-4f ? RotateAroundAxis(baseHoriz, orbitUp, yaw) : baseHoriz;
             anchorPitch = Clamp(basePitch + pitch, -85.0f * kDegToRad, 85.0f * kDegToRad);
@@ -514,6 +526,20 @@ struct State {
         if (stickActive) {
             recentering = false;
             recenterRelease = false;
+        } else if (in.chunkChanged && pull < 0.75f) {
+            // Crossing into a new camera zone while trapped pulled-in: smoothly release back to the new zone's framing.
+            if (anchored) {
+                recentering = true;
+                recenterRelease = true;
+                recenterTargetHoriz = baseHoriz;
+                recenterTargetPitch = Clamp(basePitch, -85.0f * kDegToRad, 85.0f * kDegToRad);
+            } else {
+                recentering = true;
+                recenterTargetYaw = 0.0f;
+                recenterTargetPitch = 0.0f;
+            }
+            velYaw = 0.0f;
+            velPitch = 0.0f;
         } else if (!anchored && largeBaseShift && (std::fabs(yaw) > 0.02f || std::fabs(pitch) > 0.02f)) {
             recentering = true;
             recenterTargetYaw = 0.0f;
@@ -522,12 +548,17 @@ struct State {
 
         if (in.resetTrigger) {
             // Free Camera is sole owner of Triangle / C recenter when enabled & eligible:
-            //   1st tap: smoothly swing directly behind Mario's facing vector.
+            //   1st tap: smoothly swing directly behind Mario's facing vector (and rescue any close pull-in).
             //   2nd tap (already behind Mario): glide back to the stage's native camera view.
+            const bool rescuePull = (pull < 0.80f);
+            if (rescuePull) {
+                pull = 0.80f;
+            }
             if (anchored) {
                 const float errToBehind = haveBehind ? std::fabs(SignedAngleAround(anchorHoriz, wantBack, orbitUp)) : 0.0f;
-                const float idealPitch = Clamp(basePitch, 14.0f * kDegToRad, 35.0f * kDegToRad);
-                const bool alreadyAtBehind = haveBehind && errToBehind < 12.0f * kDegToRad && std::fabs(anchorPitch - idealPitch) < 6.0f * kDegToRad;
+                const float minIdeal = rescuePull ? 24.0f * kDegToRad : 14.0f * kDegToRad;
+                const float idealPitch = Clamp(basePitch, minIdeal, 35.0f * kDegToRad);
+                const bool alreadyAtBehind = !rescuePull && haveBehind && errToBehind < 12.0f * kDegToRad && std::fabs(anchorPitch - idealPitch) < 6.0f * kDegToRad;
                 if (haveBehind && !alreadyAtBehind) {
                     recentering = true;
                     recenterRelease = false;
@@ -702,9 +733,12 @@ struct State {
 
     // Apply smooth line-of-sight wall collision pull-in after raycasting watchPos -> orbitedPos.
     // `hitFraction` is in (0, 1) if geometry was hit, or >= 1.0f if clear.
+    // When a low orbit ray strikes a floor / convex-planet horizon surface (`Dot(hitNormal, orbitUp) > 0.55`),
+    // automatically elevate pitch toward a clear horizon clearance angle (unless the player is actively pushing
+    // pitch down) so spherical boss planets (e.g. Bowser) and curved decks never trap the camera zoomed in.
     // Floor clearance is handled continuously by ApplyFloorLift() (zero binary 1-frame pops).
     Vec3 ApplyCollisionPull(const Vec3& watchPos, const Vec3& orbitedPos, float hitFraction,
-                            const Vec3& /*hitNormal*/, const Vec3& /*orbitUp*/, float dt) {
+                            const Vec3& hitNormal, const Vec3& orbitUp, float dt) {
         const Vec3 off = Sub(orbitedPos, watchPos);
         const float dist = Length(off);
         if (!(dist > 1.0f)) return orbitedPos;
@@ -718,6 +752,34 @@ struct State {
             const float minFrac = Clamp(kMinCamDist / dist, 0.05f, safeLimit);
             const float marginFrac = kWallMargin / dist;
             targetPull = Clamp(hitFraction - marginFrac, minFrac, safeLimit);
+
+            // Convex-sphere / sloped-deck horizon escape: if the LOS ray hits a sloped/floor surface rather than
+            // a vertical wall (upCos > 0.25 strictly excludes vertical walls where upCos ~ 0) and pulls the camera
+            // substantially inward, smoothly lift pitch up to 42 deg so Bowser / Bowser Jr. planet horizons clear.
+            const float nLenSq = IsFinite(hitNormal) ? LengthSq(hitNormal) : 0.0f;
+            const float uLenSq = IsFinite(orbitUp) ? LengthSq(orbitUp) : 0.0f;
+            if (hitFraction < 0.78f && !stickPitchingDown && !recentering && nLenSq > 0.25f && uLenSq > 0.25f) {
+                const float upCos = Dot(hitNormal, orbitUp) / std::sqrt(nLenSq * uLenSq);
+                if (upCos > 0.25f) {
+                    const float escapePitch = 42.0f * kDegToRad;
+                    const float liftRate = 70.0f * kDegToRad;
+                    const float liftStep = liftRate * clampedDt;
+                    if (anchored) {
+                        if (anchorPitch < escapePitch) {
+                            anchorPitch = std::fmin(escapePitch, anchorPitch + liftStep);
+                            pitch = anchorPitch - lastBasePitch;
+                            escapePitchRate = liftRate;
+                        }
+                    } else {
+                        const float curPitch = lastBasePitch + pitch;
+                        if (curPitch < escapePitch) {
+                            const float newPitch = std::fmin(escapePitch, curPitch + liftStep);
+                            pitch = newPitch - lastBasePitch;
+                            escapePitchRate = liftRate;
+                        }
+                    }
+                }
+            }
         }
         const float tau = targetPull < pull ? 0.025f : 0.14f;
         pull += (targetPull - pull) * (1.0f - std::exp(-clampedDt / tau));

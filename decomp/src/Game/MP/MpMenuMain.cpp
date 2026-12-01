@@ -23,6 +23,13 @@ void Sequence::openMain(int file) {
         memset(&p, 0, sizeof p);
         mp_ui_profile(&p);
     }
+    if (mp_ui_online_stats && !mp_active()) {   // 3.0.3: one quiet background refresh (throttled to >= 60 s) for the native online activity line
+        const MpNetInfo net = NetInfo();
+        if (net.service && net.wifiUp) {
+            MpOnlineStats os = {-1, -1};
+            mp_ui_online_stats(&os, true);
+        }
+    }
     if (mIo) mIo->sound(Se::Open);
     // a session that ended unexpectedly left its progress in a recovery file: offer it first (then the tip)
     MpSaveGame::RecoveryInfo info;
@@ -353,10 +360,26 @@ bool Sequence::modelMain(MpPanel::Model* m, const Frame& f, int cursorItem, int 
         m->kind = KIND_BUTTONS;
         Text(m->title, 48, MP_T_TITLE_MULTI);
         GameLook(m);   // flow look
+        const MpNetInfo net = NetInfo();
+        if (mp_ui_online_stats && net.service && net.wifiUp) {
+            MpOnlineStats os = {-1, -1};
+            mp_ui_online_stats(&os, false);
+            if (os.online > 0 || os.openRooms > 0) {
+                char16_t a[48] = {0}, b[48] = {0};
+                if (os.online == 1) Text(a, 48, MP_T_ONLINE_ONE);
+                else if (os.online > 1) Num(a, 48, MP_T_ONLINE_MANY, os.online);
+                if (os.openRooms == 1) Text(b, 48, MP_T_OPEN_GAME_ONE);
+                else if (os.openRooms > 1) Num(b, 48, MP_T_OPEN_GAME_MANY, os.openRooms);
+                if (a[0] && b[0]) Join16(m->line, 96, a, b);
+                else Copy16(m->line, 96, a[0] ? a : b);
+            } else if (os.online == 0) {
+                Text(m->line, 96, MP_T_ONLINE_NONE);
+            }
+        }
         button(txt::PIC_CROSS, MP_T_SELECT);
         if (mFromFileSelect) button(txt::PIC_TRIANGLE, MP_T_HOW_TO_PLAY);
-        if (NetInfo().service) button(txt::PIC_SQUARE, MP_T_FRIENDS);   // (no service: no Friends, never a dead button)
-        if (NetInfo().service) button(txt::PIC_START, MP_T_RP_HELP);    // beta diagnostics: Having Trouble? (Check Connection, Send a Problem Report): no fifth big button, a guide button
+        if (net.service) button(txt::PIC_SQUARE, MP_T_FRIENDS);   // (no service: no Friends, never a dead button)
+        if (net.service) button(txt::PIC_START, MP_T_RP_HELP);    // beta diagnostics: Having Trouble? (Check Connection, Send a Problem Report): no fifth big button, a guide button
         button(txt::PIC_CIRCLE, MP_T_BACK);
         break;
     }

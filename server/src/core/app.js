@@ -445,6 +445,7 @@ export function createApp(deps) {
         roomCodeAlphabet: rooms.CODE_ALPHABET,
         app: { min: cfg.minApp || null, latest: cfg.latestApp || null },
         link: { pingAfterSec: cfg.rooms.quietMs / 1000, lostAfterSec: cfg.rooms.lostMs / 1000, joinAckSec: cfg.rooms.ackMs / 1000, natLifeSec: cfg.rooms.natLifeMs / 1000, onlineSec: cfg.smg.onlineMs / 1000 },
+        live: rooms4.liveStats(c),
         servers: cfg.serverList,
       };
     }
@@ -601,7 +602,11 @@ export function createApp(deps) {
     return hex(mac).slice(0, 24);
   }
 
+  /** F1: every request ends with the budget's settle (the first request after a start or a new day saves the day's counts, its own included). */
   async function handle(request) {
+    try { return await handleRequest(request); } finally { bud.settle(clock()); }
+  }
+  async function handleRequest(request) {
     let now = clock();
     bud.touch(now); // every request that reaches the object is one Durable Object request on the platform's bill: counted before anything is decided
     try {
@@ -803,7 +808,7 @@ export function createApp(deps) {
   const routeMeta = routes.map((r) => [r.method, r.pattern, r.opts.admin ? 'admin' : r.opts.auth ? 'player' : 'none', !!r.opts.open]);
   // routeOpts: [method, pattern, options] of every route, so the audit tests can check that each one is rate limited and switchable
   const routeOpts = routes.map((r) => [r.method, r.pattern, r.opts]);
-  return { handle, sweep, cfg, killNames: KILL_NAMES, routeMeta, routeOpts, limiter, brake, waiting: () => nWaiters, budgetUsed: () => bud.used(), budget: bud, touchAlarm: () => bud.touch(clock()),
+  return { handle, sweep, cfg, killNames: KILL_NAMES, routeMeta, routeOpts, limiter, brake, waiting: () => nWaiters, budgetUsed: () => bud.used(), budget: bud, touchAlarm: () => bud.alarm(clock()),
     /** The alarm's TURN work: a usage read when due, and the revoke sweep while a hard limit is tripped. Never throws. */
     turnTick: async () => {
       try { if (turnGuard) await turnGuard.tick(ctxFor(clock())); } catch { /* best effort */ }

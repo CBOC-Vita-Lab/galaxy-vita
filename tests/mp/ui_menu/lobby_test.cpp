@@ -42,8 +42,9 @@ void testLobbyIsGathering() {
     press(7); ok();
     CHECK(fake::starts == 0);
     io.ids.clear();
+    const int leavesBefore = fake::leaves;
     back(); frames(2);
-    CHECK(sawWindow("MP_LEAVE_GUEST") && fake::leaves == 1 && S().screen() != MpMenu::S_GATHER);
+    CHECK(sawWindow("MP_LEAVE_GUEST") && fake::leaves == leavesBefore + 1 && S().screen() != MpMenu::S_GATHER);
     // a host by migration in such a room starts at once (no Which File?)
     fresh();
     toGather(true); gatherHeads(1, 1); ok();

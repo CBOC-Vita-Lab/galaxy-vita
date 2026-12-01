@@ -1125,7 +1125,11 @@ namespace {
             return;
         }
         const int64_t t = now();
-        if (MpUi::isMenuOpen() || mp_dialog_active() || MpGameInternal::sceneState() != MP_SCENE_ACTION) return;
+        const int sc = MpGameInternal::sceneState();
+        // Wait for MP_SCENE_ACTION normally, but if a disconnect occurred during pause/cutscene/other
+        // and > 5 s pass with no MP menu or system dialog active, do not strand the player forever.
+        const bool sceneReady = (sc == MP_SCENE_ACTION) || (t - sReturnSinceMs > 5000 && sc != MP_SCENE_MOVIE);
+        if (MpUi::isMenuOpen() || mp_dialog_active() || !sceneReady) return;
         if (t - sReturnSinceMs < 600000) {
             if (t - sReturnCheckMs < 1000) return;   // (once a second)
             sReturnCheckMs = t;
@@ -1794,6 +1798,12 @@ namespace MpFlowHooks {
         if (MpGame::heldMode() != MP_MODE_TOGETHER || (mp_active() ? mp_is_host() : sLastIsHost)) return true;
         refuseToast();
         return false;
+    }
+
+    void onStageResultCommitted() {
+        if (!mp_active() || !mp_is_host()) return;
+        MpSaveGame::offerSnapshot();
+        MpSaveGame::writeRecoveryCheckpoint();
     }
 }  // namespace MpFlowHooks
 

@@ -1404,6 +1404,34 @@ bool StartFriends() {
 Req g_infoReq;
 uint64_t g_infoStartMs = 0;
 
+// 3.0.3: dedicated lightweight GET /v1/info reader for the Multiplayer menu's native online count. Separate from g_infoReq so it never
+// collides with Connection Test, rate-limited to >= 60 s per attempt, and expires stale readings after 3 minutes.
+Req g_liveReq;
+int g_liveOnline = -1;
+int g_liveOpenRooms = -1;
+uint64_t g_liveFetchedMs = 0;
+uint64_t g_liveTriedMs = 0;
+
+void OnLive(const Answer& a) {
+    if (a.transport != 0 || a.status != 200) return;
+    NpNet::Json j;
+    if (!j.Parse(a.body.data(), a.body.size()) || j.TypeOf(j.Root()) != NpNet::Json::OBJ) return;
+    const int live = j.Get(j.Root(), "live");
+    if (j.TypeOf(live) != NpNet::Json::OBJ) return;
+    const int onNode = j.Get(live, "online");
+    const int rmNode = j.Get(live, "openRooms");
+    if (j.TypeOf(onNode) != NpNet::Json::NUM) return;
+    double onVal = j.Num(onNode);
+    double rmVal = j.TypeOf(rmNode) == NpNet::Json::NUM ? j.Num(rmNode) : 0.0;
+    if (onVal < 0.0) onVal = 0.0;
+    if (onVal > 9999.0) onVal = 9999.0;
+    if (rmVal < 0.0) rmVal = 0.0;
+    if (rmVal > 999.0) rmVal = 999.0;
+    g_liveOnline = int(onVal);
+    g_liveOpenRooms = int(rmVal);
+    g_liveFetchedMs = NowMs();
+}
+
 bool VersionOlder(const char* mine, const char* minimum) {
     auto parse = [](const char* s, uint32_t out[4]) {
         int n = 0;
@@ -1467,6 +1495,10 @@ void mp_service_pump(void) { MP_HOST_ALLOC;
     PumpOne(&g_friendOp, OnFriendOp);
     PumpOne(&g_acctDelete, OnAcctDelete);
     PumpOne(&g_board, OnBoard);
+    if (g_liveReq.kind) {
+        Answer a{2, 0, std::string()};
+        if (PollRequest(&g_liveReq, &a) == 1) OnLive(a);
+    }
     if (g_submit.req.kind) {
         Answer a{2, 0, std::string()};
         if (PollRequest(&g_submit.req, &a) == 1) OnSubmit(a);
@@ -1510,6 +1542,7 @@ int mp_service_info_poll(MpServiceInfo* out) { MP_HOST_ALLOC;
     if (g_infoReq.kind == 0) return -1;
     Answer a{2, 0, std::string()};
     if (PollRequest(&g_infoReq, &a) != 1) return 0;
+    OnLive(a);
     if (out) {
         *out = MpServiceInfo();
         ReadInfo(a, out);
@@ -1519,6 +1552,24 @@ int mp_service_info_poll(MpServiceInfo* out) { MP_HOST_ALLOC;
     return 1;
 }
 void mp_service_info_cancel(void) { MP_HOST_ALLOC; SvcLock svcLock; g_infoReq.Drop(); }
+
+void mp_service_live_stats(int* online, int* openRooms, bool refresh) { MP_HOST_ALLOC;
+    SvcLock svcLock;
+    mp_service_pump();
+    const uint64_t now = NowMs();
+    if (g_liveFetchedMs > 0 && now - g_liveFetchedMs > 180000u) {
+        g_liveOnline = -1;
+        g_liveOpenRooms = -1;
+        g_liveFetchedMs = 0;
+    }
+    if (refresh && g_liveReq.kind == 0 && BusyLeftMs() == 0 && !ServiceUrl().empty()
+        && (g_liveTriedMs == 0 || now - g_liveTriedMs >= 60000u)) {
+        g_liveTriedMs = now;
+        (void)StartRequest(&g_liveReq, "GET", "/v1/info", std::string(), false, 4000u);
+    }
+    if (online) *online = g_liveOnline;
+    if (openRooms) *openRooms = g_liveOpenRooms;
+}
 
 // beta diagnostics: ONE generic authenticated POST for the problem report and the connection check's relay pass (mp_diag.cpp). The same headers,
 // token and transports as every other call. One at a time; the caller polls.
@@ -1613,6 +1664,11 @@ void mp_service_shutdown(void) { MP_HOST_ALLOC;
     g_board.req.Drop();
     g_submit.req.Drop();
     g_infoReq.Drop();
+    g_liveReq.Drop();
+    g_liveOnline = -1;
+    g_liveOpenRooms = -1;
+    g_liveFetchedMs = 0;
+    g_liveTriedMs = 0;
     g_register.state = g_friends.state = g_friendOp.state = g_acctDelete.state = g_board.state = 0;
     for (Submit& s : g_queue) s = Submit();
     g_inflight = -1;
@@ -2011,6 +2067,7 @@ bool mp_service_credentials(char*, int, char*, int) { MP_HOST_ALLOC; return fals
 bool mp_service_info_begin(uint32_t) { MP_HOST_ALLOC; return false; }
 int mp_service_info_poll(MpServiceInfo*) { MP_HOST_ALLOC; return -1; }
 void mp_service_info_cancel(void) { MP_HOST_ALLOC; }
+void mp_service_live_stats(int* online, int* openRooms, bool) { MP_HOST_ALLOC; if (online) *online = -1; if (openRooms) *openRooms = -1; }
 bool mp_service_post_begin(const char*, const char*, size_t, uint32_t) { MP_HOST_ALLOC; return false; }
 int mp_service_post_poll(int*, int*, char*, int) { MP_HOST_ALLOC; return -1; }
 void mp_service_post_cancel(void) { MP_HOST_ALLOC; }

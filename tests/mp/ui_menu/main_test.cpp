@@ -362,6 +362,59 @@ void testFlow() {
     openMain();
     ok(); frames(3);
     CHECK(S().keyboardActive());
+
+    // 3.0.3: native Multiplayer menu online activity line on S_MAIN (all 5 languages, <= 44 chars, clean fallback when unknown/offline)
+    fresh();
+    openMain();
+    CHECK(fake::onlineStatsRefreshes == 1);
+    {
+        MpPanel::Model m;
+        MpPanel::clear(&m);
+        S().buildModel(&m);
+        CHECK(m.line[0] == 0);   // unknown (-1) stays completely empty
+    }
+    const struct { int on, open; const char16_t* en; } cases[] = {
+        {0, 0, u"No players online right now."},
+        {1, 0, u"1 player online"},
+        {5, 0, u"5 players online"},
+        {1, 1, u"1 player online · 1 open game"},
+        {999, 99, u"999 players online · 99 open games"},
+    };
+    for (const auto& c : cases) {
+        fake::onlineStats = {c.on, c.open};
+        for (int lang = 0; lang < MpMsgText::LANG_COUNT; ++lang) {
+            MpMsgText::setLanguage(lang);
+            MpPanel::Model m;
+            MpPanel::clear(&m);
+            S().buildModel(&m);
+            CHECK(m.look == MpPanel::LOOK_GAME && m.line[0] != 0);
+            int len = 0;
+            while (m.line[len]) ++len;
+            CHECK(len <= 44);
+            if (lang == MpMsgText::LANG_EN) CHECK(std::u16string(m.line) == c.en);
+            MpPanel::FontMetrics fm[MpPanel::FONT_COUNT];
+            for (auto& f : fm) f.height = 33.0f, f.baseline = 26.0f, f.advance = Adv, f.has = HasG;
+            static MpPanel::Plan plan;
+            static MpPanel::Scene scene;
+            for (float aspect : {16.0f / 9.0f, 4.0f / 3.0f}) {
+                MpPanel::Screen scr{456.0f * aspect, 456.0f};
+                MpPanel::beginScene(&scene);
+                MpPanel::begin(&plan);
+                MpPanel::compose(m, scr, fm, 0.0f, &scene, &plan);
+                CHECK(!plan.overflow && !plan.textClipped);
+                uinativeGeometry("S_MAIN_ONLINE", "lang", m, scr, scene, plan);
+            }
+            vitaCheckModel(m, "S_MAIN_ONLINE", "lang");
+        }
+    }
+    MpMsgText::setLanguage(MpMsgText::LANG_EN);
+    fake::wifi = false;
+    {
+        MpPanel::Model m;
+        MpPanel::clear(&m);
+        S().buildModel(&m);
+        CHECK(m.line[0] == 0);   // hidden when offline
+    }
     fprintf(stderr, "flow: ok\n");
 }
 

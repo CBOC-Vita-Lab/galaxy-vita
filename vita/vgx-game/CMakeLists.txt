@@ -71,6 +71,8 @@ target_link_options(galaxy_native PRIVATE "-Wl,--require-defined=vgx2_b_thread_m
 target_link_options(galaxy_native PRIVATE
     "-Wl,--require-defined=mp_port_boot"          # platform/src/mp/mp_boot.cpp (boot.cpp, vgx_backend_gl.cpp, settings_runtime.cpp call it weakly)
     "-Wl,--require-defined=mp_ui_net_info"        # platform/src/mp/mp_ui_flow.cpp (Game/MP/MpMenu*.cpp call it weakly)
+    "-Wl,--require-defined=mp_ui_online_stats"    # platform/src/mp/mp_ui_flow.cpp (3.0.3 Multiplayer menu online count)
+    "-Wl,--require-defined=mp_service_live_stats" # platform/src/mp/mp_service.cpp (3.0.3 cached GET /v1/info live stats)
     "-Wl,--require-defined=mp_conntest_start"     # platform/src/mp/mp_conntest_sys.cpp (MpMenuConnTest.cpp)
     "-Wl,--require-defined=mp_aids_boot"          # platform/src/mp/mp_hwaids.cpp (mp_boot.cpp, mp_log.cpp, mp_core.cpp, MpPuppets.cpp, os_alarm.cpp call it weakly)
     "-Wl,--require-defined=mp_update_take_notice" # platform/src/mp/mp_update.cpp (MpMenuSequence.cpp, mp_service.cpp, np_signal_http.cpp)
@@ -97,7 +99,10 @@ target_link_options(galaxy_native PRIVATE
     "-Wl,--require-defined=port_free_camera_take_parallel_reset"
     "-Wl,--require-defined=port_free_camera_active"
     "-Wl,--require-defined=port_free_camera_turn_blend"
-    "-Wl,--require-defined=port_free_camera_clip_pad")
+    "-Wl,--require-defined=port_free_camera_clip_pad"
+    # 3.0.3: keep weak-referenced Sling Pod / Pull Star / Bubble touch drag-hold bridge alive across --gc-sections
+    "-Wl,--require-defined=port_pointer_set_drag_mode"
+    "-Wl,--require-defined=port_pointer_drag_mode")
 # Every symbol above, and the multiplayer / SceNet ones, are also listed in tools/vita_must_define.txt: tools/vgx_build/build.py's link stage
 # runs tools/check_weak_links.py on the ELF after the link (each must be T, and no weak-only reference may name code a link input has).
 # The Wi-Fi watch of mp_core_vita.cpp references four SceNet / SceNetCtl calls weakly (null-checked); their stubs are on the link line, but a weak
@@ -275,7 +280,7 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 # key art and logo, shipped as supplied (owner, 17 Nov; never regenerated). The loading-screen pictures are made from the player's own
 # title screen on the first start (title_art_runtime.cpp, docs/ASSETS.md).
 set(sys "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys")
-vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.02 NAME "Super Mario Galaxy"
+vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.03 NAME "Super Mario Galaxy"
     FILE "${sys}/icon0.png" sce_sys/icon0.png
     FILE "${sys}/pic0.png" sce_sys/pic0.png
     FILE "${sys}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png

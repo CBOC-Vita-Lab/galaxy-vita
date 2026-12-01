@@ -822,6 +822,12 @@ const Extra kExtra[] = {
     {MP_T_SET_D_ALLOW50_OFF, u"Immer gleichmäßig 60 oder 30; volle Szenen fallen auf 30 oder 60/30.", u"Sempre 60 o 30 regolari; le scene piene scendono a 30 o 60/30."},
     {MP_T_SET_DLG_RESET_ALL, u"Alle Einstellungen und Tasten\nauf Standard zurücksetzen?",
         u"Rimettere tutte le impostazioni\ne i pulsanti allo standard?"},
+    // 3.0.3: native Multiplayer menu online activity line
+    {MP_T_ONLINE_ONE, u"1 Spieler online", u"1 giocatore online"},
+    {MP_T_ONLINE_MANY, N1 u" Spieler online", N1 u" giocatori online"},
+    {MP_T_OPEN_GAME_ONE, u"1 offenes Spiel", u"1 partita aperta"},
+    {MP_T_OPEN_GAME_MANY, N1 u" offene Spiele", N1 u" partite aperte"},
+    {MP_T_ONLINE_NONE, u"Gerade sind keine Spieler online.", u"Nessun giocatore online al momento."},
 };
 
 constexpr int kExtraCount = sizeof kExtra / sizeof kExtra[0];

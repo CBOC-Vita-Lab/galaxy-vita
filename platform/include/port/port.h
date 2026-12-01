@@ -175,9 +175,12 @@ void port_vi_retrace(void);
 // Cutscene skipping (platform/src/port/cutscene_skip.cpp; the game's side is
 // in port/compat.h).
 void port_skip_set_hold_seconds(float seconds);  // 0 turns skipping off
+void port_skip_set_fast_forward(int allow);      // 0 disables unrendered fast-forward for DEMO/TALK (-1 = env/platform default)
 int port_skip_inject_a(void);                    // A as the game should read it, -1: as pressed
 void port_skip_indicator(float* progress, int* forwarding, unsigned* skips);
 int port_skip_context_kind(void);                // PORT_SKIP_* of the dialogue or cutscene on screen, 0 none (cutscene_skip.cpp)
+void port_pointer_set_drag_mode(int active);     // 1 while a Sling Pod, Pull Star, Spider Web, or Bubble wants touch-and-drag A hold
+int port_pointer_drag_mode(void);
 int port_input_real_a(void);  // controller 0's A button as the player presses it (wpad.cpp)
 // The camera's left and right turns swapped (the invert_camera setting; the
 // game's side is port_input_camera_inverted in port/compat.h).

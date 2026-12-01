@@ -787,3 +787,61 @@ void testMessagesTapTwice() {
     fresh();
     CHECK(!S().firstTapPoints(2));
 }
+
+// 3.0.3 (Issue 2): disconnect error in MP_UI_IDLE clears via mp_ui_leave() once captured,
+// forceClose() tears down any open disconnect dialog/state, and sticky "Reconnecting..." auto-clears
+// when the session drops back to MP_UI_IDLE.
+void testDisconnectErrorClears() {
+    // 1. Mid-session disconnect drops to MP_UI_IDLE with MP_ERR_TIMEOUT:
+    //    Sequence shows the error dialog once, clears the latched error in core via mp_ui_leave(),
+    //    and once answered, the dialog & busy state clear completely without ever re-triggering.
+    fresh();
+    io.closed = 0;
+    session(false, 1, MP_UI_PLAYING);
+    frames(3);
+    fake::active = false;
+    fake::status.phase = MP_UI_IDLE;
+    fake::status.error = MP_ERR_TIMEOUT;
+    io.hold = true;
+    frames(4);
+    CHECK(io.open && fake::status.error == MP_ERR_NONE && fake::leaves >= 1);
+    // Answer the error dialog (OK) -> proceeds cleanly (no stuck dialog!)
+    io.hold = false;
+    io.answer = MpMenu::DlgState::No;   // decline "Save your progress?"
+    frames(10);
+    CHECK(!io.open && !S().isBusy());
+    // Re-opening Multiplayer menu after disconnect must NOT re-display the old error!
+    io.ids.clear();
+    S().openMain(1);
+    frames(4);
+    CHECK(S().screen() == MpMenu::S_MAIN && io.ids.empty());
+
+    // 2. forceClose() while a disconnect error dialog is open clears dialog + pending end state and calls dialogClose().
+    fresh();
+    io.closed = 0;
+    session(false, 1, MP_UI_PLAYING);
+    frames(3);
+    fake::active = false;
+    fake::status.phase = MP_UI_IDLE;
+    fake::status.error = MP_ERR_HOST_LEFT;
+    io.hold = true;
+    frames(4);
+    CHECK(io.open && S().isBusy());
+    S().forceClose();
+    CHECK(!io.open && io.closed == 1 && !S().isBusy());
+    io.hold = false;
+
+    // 3. Sticky "Reconnecting..." toast auto-clears when !mp_active() and phase leaves RECONNECTING/JOINING/CONNECTING.
+    fresh();
+    session(false, 1, MP_UI_PLAYING);
+    frames(3);
+    fake::active = false;
+    fake::status.phase = MP_UI_RECONNECTING;
+    fake::status.error = MP_ERR_NO_WIFI;
+    frames(5);
+    CHECK(ReconnectToastUp());
+    // Session ends cleanly to MP_UI_IDLE (e.g., reconnect gave up while Sequence isn't ticking overlay directly):
+    fake::status.phase = MP_UI_IDLE;
+    MpOverlay::update(false);
+    CHECK(!ReconnectToastUp() && MpOverlay::toastCount() == 0);
+}

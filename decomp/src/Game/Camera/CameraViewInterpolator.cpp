@@ -145,9 +145,10 @@ bool CameraViewInterpolator::calcCollision(const TPos3f& rMtx) {
     mLErpOffset.zero();
 
 #ifdef TARGET_PC
-    // freecam31: Free Camera already applies smooth LOS wall pull-in and floor lift; keep mBinder
-    // for sideways near-plane safety, but do not brake orbit motion by 75% on every wall/floor graze.
-    if (!(port_free_camera_active && port_free_camera_active() != 0)) {
+    // freecam31: Free Camera already performs smooth LOS wall pull-in and continuous floor lift;
+    // keep SMG's 0.25f binder damping disabled while Free Camera is active so grazing moving ships
+    // or arena walls never traps mTargetMtx pulled inward on idle FreeCam.
+    if (!(port_free_camera_active && port_free_camera_active())) {
         bindDir *= 0.25f;
     }
 #else

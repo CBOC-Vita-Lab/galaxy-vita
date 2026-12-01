@@ -516,8 +516,10 @@ static void PortMpScenePostCalcAnim() {
 }
 static void PortMpSceneUpdate(GameScene* pScene) __attribute__((noinline));
 static void PortMpSceneUpdate(GameScene* pScene) {
-    // MP3: the multiplayer turn (messages, puppets, world sync, flow); nothing when no session runs
-    if (mp_active() || MpDemo::enabled()) {   // (MP3 demo: the puppet demo needs the scene's nerve too)
+    // MP3: the multiplayer turn (messages, puppets, world sync, flow); keep updating scene state
+    // while a reconnect hold or post-disconnect return-to-title is pending so disconnects outside
+    // MP_SCENE_ACTION never stall on the error screen (3.0.3).
+    if (mp_active() || MpGame::sessionHeld() || MpGameInternal::returnPending() || MpDemo::enabled()) {
         s32 mpState = MP_SCENE_OTHER;
         if (pScene->isNerve(GET_NERVE(GameScene, GameSceneAction))) {
             mpState = MP_SCENE_ACTION;
@@ -555,7 +557,23 @@ static void PortMpSceneUpdate(GameScene* pScene) {
 void GameScene::update() {
 #ifdef TARGET_PC
     {
+        const s32 pMode = MR::getStarPointerModeForPort();
+        const bool pointerDragHold =
+            pMode == StarPointerMode_CommandStream ||
+            pMode == StarPointerMode_BlueStar ||
+            pMode == StarPointerMode_BlueStarReady ||
+            pMode == StarPointerMode_BigBubble ||
+            pMode == StarPointerMode_SphereSelectorOnReaction ||
+            pMode == StarPointerMode_SphereSelectorFinger ||
+            pMode == StarPointerMode_DemoWithStarPointer;
+        port_pointer_set_drag_mode(pointerDragHold ? 1 : 0);
+
         // What holding A would skip now (see port_skip_context).
+        // Interactive pointer demos (e.g. Toad's Sling Pod aim tutorial) must NOT report
+        // PORT_SKIP_DEMO or PORT_SKIP_TALK so front touch holds A continuously instead of sending a single tap.
+        const bool interactivePointerDemo =
+            pMode == StarPointerMode_DemoWithStarPointer ||
+            pMode == StarPointerMode_CommandStream;
         s32 skipKind = PORT_SKIP_NONE;
         if (isPlayMovie()) {
             skipKind = PORT_SKIP_MOVIE;
@@ -563,9 +581,9 @@ void GameScene::update() {
             skipKind = PORT_SKIP_OPENING;
         } else if (isNerve(GET_NERVE(GameScene, GameSceneScenarioStarter))) {
             skipKind = PORT_SKIP_STARTER;
-        } else if (MR::isDemoActive()) {
+        } else if (MR::isDemoActive() && !interactivePointerDemo) {
             skipKind = PORT_SKIP_DEMO;
-        } else if (MR::isSystemTalking()) {
+        } else if (MR::isSystemTalking() && !interactivePointerDemo) {
             skipKind = PORT_SKIP_TALK;  // most people's talk is no cutscene
         }
         port_skip_context(skipKind);

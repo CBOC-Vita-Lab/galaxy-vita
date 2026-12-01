@@ -166,6 +166,9 @@ namespace MR {
     }
 
     void addStockedStarPiece(int num) {
+        if (mp_active()) {
+            MpStarBits::onStockedAdd(num);
+        }
         GameDataFunction::addStockedStarPiece(num);
     }
 

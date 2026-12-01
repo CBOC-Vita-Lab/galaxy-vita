@@ -1,4 +1,6 @@
 #include "Game/Screen/StageResultInformer.hpp"
+#include "Game/MP/MpFlow.hpp"
+#include "Game/MP/MpStarBits.hpp"
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/Screen/GalaxyMapController.hpp"
 #include "Game/Screen/IconAButton.hpp"
@@ -119,6 +121,7 @@ void StageResultInformer::init(const JMapInfoIter& rIter) {
 }
 
 void StageResultInformer::appear() {
+    MpStarBits::setResultBanking(true);
     LayoutActor::appear();
     mIconAButton->kill();
     MR::requestMovementOn(mIconAButton);
@@ -128,6 +131,8 @@ void StageResultInformer::appear() {
 }
 
 void StageResultInformer::kill() {
+    MpStarBits::setResultBanking(false);
+    MpFlowHooks::onStageResultCommitted();
     GameSequenceFunction::resetStageResultSequenceParam();
     LayoutActor::kill();
     mIconAButton->kill();
@@ -245,6 +250,7 @@ void StageResultInformer::exeDisappearUpdateBestScore() {
 
 void StageResultInformer::exeAppearGetStarPiece() {
     if (MR::isFirstStep(this)) {
+        MpStarBits::setResultBanking(true);
         setCounterPaneShowHide(false, false, true);
         MR::startAnim(this, "Appear", 0);
         MR::setTextBoxGameMessageRecursive(this, "Result", ::cMessageIdGetStarPiece);
@@ -326,6 +332,8 @@ void StageResultInformer::exeDisappearGetStarPiece() {
         }
 
         MR::forceSyncStarPieceCounter();
+        MpStarBits::setResultBanking(false);
+        MpFlowHooks::onStageResultCommitted();
     }
 
     if (MR::isAnimStopped(this, 0)) {

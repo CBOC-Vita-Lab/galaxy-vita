@@ -24,8 +24,9 @@ uint32_t Get16(const uint8_t* p) { return uint32_t(p[0]) << 8 | p[1]; }
 uint32_t Get32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
 
 void CopyStr(char* dst, size_t cap, const char* src, size_t n = (size_t)-1) {
+    if (!cap) return;
     size_t i = 0;
-    for (; src && src[i] && i < n && i + 1 < cap; ++i) dst[i] = src[i];
+    for (; src && i < n && i + 1 < cap && src[i]; ++i) dst[i] = src[i];
     dst[i] = 0;
 }
 

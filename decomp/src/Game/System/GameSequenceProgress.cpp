@@ -14,6 +14,7 @@
 #include "Game/System/LuigiLeftSupplier.hpp"
 #include "Game/System/StarPointerOnOffController.hpp"
 #include "Game/System/StorySequenceExecutor.hpp"
+#include "Game/Util/EventUtil.hpp"
 #include "Game/Util/LayoutUtil.hpp"
 #include "Game/Util/NerveUtil.hpp"
 #include "Game/Util/PlayerUtil.hpp"
@@ -248,6 +249,7 @@ void GameSequenceProgress::requestGalaxyMove(const GalaxyMoveArgument& rMoveArg)
 
     GalaxyMoveArgument moveArg(rMoveArg);
     mStorySequenceExecutor->moveGalaxy(&moveArg, isNerve(GET_NERVE_ANON(GameSequenceProgressResetProcessing)) || mIsCancelScenarioSelect);
+    updateGameDataBeforeChangeScene();
 #ifdef TARGET_PC
     // MP3: the destination is final here: the host sends MOVE; a guest running a host command takes the host's destination
     if (mp_active()) {
@@ -257,7 +259,6 @@ void GameSequenceProgress::requestGalaxyMove(const GalaxyMoveArgument& rMoveArg)
 
     mGalaxyCometScheduler->syncWithFlags();
 
-    updateGameDataBeforeChangeScene();
     setMinFrameBeforeStartNextStage(moveArg);
 
     GameSystemSceneController* pController = SingletonHolder< GameSystem >::get()->mSceneController;
@@ -408,7 +409,7 @@ void GameSequenceProgress::updateGameDataBeforeChangeScene() {
     if (GameSequenceFunction::hasStageResultSequence() && GameSequenceFunction::isPowerStarAtResultSequence("KoopaBattleVs3Galaxy", 1)) {
         GameSequenceFunction::reflectStageResultSequenceCoin();
 
-        GameDataFunction::addStockedStarPiece(GameSequenceFunction::getClearedStarPieceNum());
+        MR::addStockedStarPiece(GameSequenceFunction::getClearedStarPieceNum());
 
         GameSequenceFunction::resetStageResultSequenceParam();
     }

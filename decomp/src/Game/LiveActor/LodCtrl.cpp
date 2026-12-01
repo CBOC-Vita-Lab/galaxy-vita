@@ -200,8 +200,21 @@ void LodCtrl::update() {
         {
             const f32 pbScale = port_pb_lod_flight(port_pb_lod_scale());  // (GXV_PB_LOD: 1 = as the game; popin25: GXV_PB_DEMO takes it back in a flight)
             if (pbScale < 1.0f) {
-                lowDistance = PbLodDist(lowDistance, pbScale);
-                middleDistance = PbLodDist(middleDistance, pbScale);
+                // Never let Performance mode's pb_lod downgrade a planet/interior model while Mario OR the camera
+                // is inside/touching its High bounding sphere, or when extent is unknown/giant (>= 99999 sentinel).
+                // Fixes #49 Haunted Mansion interior and large interior PlanetMaps / AstroDome swapping to Low shells.
+                const f32 ext = port::popin::CachedExtent(mPbFloorExt, mPbFloorAt, mActor);
+                const TVec3f cam = MR::getCamPos();
+                const f32 cdx = mActor->mPosition.x - cam.x;
+                const f32 cdy = mActor->mPosition.y - cam.y;
+                const f32 cdz = mActor->mPosition.z - cam.z;
+                const f32 camDist = __builtin_sqrtf(cdx * cdx + cdy * cdy + cdz * cdz);
+                const f32 nearDist = camDist < distance ? camDist : distance;
+                const bool insideExtent = (ext >= 99999.0f) || (ext > 0.0f && nearDist <= ext + 600.0f);
+                if (!insideExtent) {
+                    lowDistance = PbLodDist(lowDistance, pbScale);
+                    middleDistance = PbLodDist(middleDistance, pbScale);
+                }
             }
             // GXV_POPIN_ZOOM: a model at a distance is drawn zoom times larger under the handheld zoom; the distances (the port's earlier
             // ones with 1, the game's own too with 2) are seen at the size they were at zoom 1.0.

@@ -1,5 +1,5 @@
 {
-  "release": "galaxy-v3.0.2",
+  "release": "galaxy-v3.0.3",
   "scope": "Every source file of the release (decomp/, platform/, vita/, tests/, tools/, armhf/ and the root build files) with its SHA-256",
   "files": [
     {
@@ -2704,7 +2704,7 @@
     },
     {
       "path": "decomp/include/Game/MP/MpFlow.hpp",
-      "sha256": "713d2d05235f7c816b8036b6653ffd143d9a8b28ced73765ca3d59165244a644"
+      "sha256": "3457d69401edae485885f113427ee1f69d8a9c175cc8b956a9ad59b5c46f36e4"
     },
     {
       "path": "decomp/include/Game/MP/MpFlowLogic.hpp",
@@ -2764,11 +2764,11 @@
     },
     {
       "path": "decomp/include/Game/MP/MpMenuSequence.hpp",
-      "sha256": "16ff2c5f90950dca02942f62cfb97b82f429ad47c5365b0041ffbb81b8a578a5"
+      "sha256": "4815fb2d70586280d9dfc44f99bfa9654ee6956bd0836c9a4bd94006bf9d880a"
     },
     {
       "path": "decomp/include/Game/MP/MpMessages.hpp",
-      "sha256": "91d60f8a2beb32781dad392545329c445f60e521255ba7f332f7374969acb763"
+      "sha256": "6e3fc1999e97a2cef567495027ec558167eaec1f0ac1007228a9e5cea5e28e2c"
     },
     {
       "path": "decomp/include/Game/MP/MpPanelDraw.hpp",
@@ -2844,7 +2844,7 @@
     },
     {
       "path": "decomp/include/Game/MP/MpStarBits.hpp",
-      "sha256": "487838ae7b041eb9adfc11c56f4386d2321a99dcb66d8634177cf918dbd988f4"
+      "sha256": "d60f3b43bc0d2545562c8c230bea82d7035cfaa409423ee51a25a0b4309731e8"
     },
     {
       "path": "decomp/include/Game/MP/MpStarBitsLogic.hpp",
@@ -5972,7 +5972,7 @@
     },
     {
       "path": "decomp/include/Game/Screen/SysInfoWindow.hpp",
-      "sha256": "69ea23e91ed5495dc3e5300160107facfe2f92f6b8e577501bbe16eeaf6f05af"
+      "sha256": "369e0e698da5c2f0cb168ae8bb45a2e7cef3e380d222cbd27274fa95756aef03"
     },
     {
       "path": "decomp/include/Game/Screen/SystemWipeHolder.hpp",
@@ -10780,7 +10780,7 @@
     },
     {
       "path": "decomp/src/Game/Camera/CameraDirector.cpp",
-      "sha256": "99b6bfecca4729c73c14c1ecdcd73c0dc5b6e161f0e96657a382bb7a36f5e8c3"
+      "sha256": "e38bbfc5420f7bce6b03fc80f78ca0f440aa603bf6558c59e997ea9408b09ad6"
     },
     {
       "path": "decomp/src/Game/Camera/CameraFix.cpp",
@@ -11016,7 +11016,7 @@
     },
     {
       "path": "decomp/src/Game/Camera/CameraViewInterpolator.cpp",
-      "sha256": "9d7433e98cb2331ed49daeed39445e9be567c18c28a9c9330a2d98ca550e5544"
+      "sha256": "3591506735393b647fe29c835144deb175fff4ab2c25d112f50f2a7aa4b4bf3c"
     },
     {
       "path": "decomp/src/Game/Camera/CameraWaterFollow.cpp",
@@ -11836,7 +11836,7 @@
     },
     {
       "path": "decomp/src/Game/LiveActor/ClippingActorHolder.cpp",
-      "sha256": "3d79c2df9aefe0aaba5460bf2cada8f4e630d46d4ff5b60a5f09a41569570c52"
+      "sha256": "8cf5905269b66f3429865f2eba88f46e43aa5a2f660f8dda407725d52e6c0126"
     },
     {
       "path": "decomp/src/Game/LiveActor/ClippingActorInfo.cpp",
@@ -11908,7 +11908,7 @@
     },
     {
       "path": "decomp/src/Game/LiveActor/LodCtrl.cpp",
-      "sha256": "cf8989324542d5de7de5ff1b380dcb940e303cd1e753a6dd4b466aca42f27a62"
+      "sha256": "2cfa7b034997f4b412f818d90ed30713fd88e0f0a4e4a4968dba735984f4db98"
     },
     {
       "path": "decomp/src/Game/LiveActor/MaterialCtrl.cpp",
@@ -12068,7 +12068,7 @@
     },
     {
       "path": "decomp/src/Game/MP/MpFlow.cpp",
-      "sha256": "388aa93cf5398f184178588bc38a413b030454dfd5788703671215ba6ea1047e"
+      "sha256": "f8052621e01b7b16896025cec73704f5b2cee8c96de5bcec68c458c0e3e50d96"
     },
     {
       "path": "decomp/src/Game/MP/MpFormation.cpp",
@@ -12108,7 +12108,7 @@
     },
     {
       "path": "decomp/src/Game/MP/MpMenuGather.cpp",
-      "sha256": "4ed4a38eb3fedfb25e7a32d354b6c6280c84ae921237546fe9cc54492cda9bd3"
+      "sha256": "1584b0ae32435b0f918a11213d2990a6f475410a6819a6d96367ae01c68678cc"
     },
     {
       "path": "decomp/src/Game/MP/MpMenuInternal.hpp",
@@ -12116,7 +12116,7 @@
     },
     {
       "path": "decomp/src/Game/MP/MpMenuMain.cpp",
-      "sha256": "dc43665577be3285e1a39159f415252692cb1216c604850d54ffdb495f03709b"
+      "sha256": "f7dcc752005913909b77df1dbdabd39301db8d60dbff92d41df8c66717016eca"
     },
     {
       "path": "decomp/src/Game/MP/MpMenuReport.cpp",
@@ -12128,7 +12128,7 @@
     },
     {
       "path": "decomp/src/Game/MP/MpMenuSequence.cpp",
-      "sha256": "55be9958fa814f97c06e6106a33ba5199d1add4b29ba1a0e2b9056910611a1f3"
+      "sha256": "ca6cee8d07b21a21b8895adba2f422e26f4b1d377aea6237d12280099f30b625"
     },
     {
       "path": "decomp/src/Game/MP/MpMenuSession.cpp",
@@ -12140,11 +12140,11 @@
     },
     {
       "path": "decomp/src/Game/MP/MpMessages.cpp",
-      "sha256": "4bddd58cfa0fc8af09b132af542f0bb8ec169748e6e120a3f5264c1ead131046"
+      "sha256": "5161492ec83d98898e1527370e2bfe3bb7296850e95c978e235a5727ad3106c2"
     },
     {
       "path": "decomp/src/Game/MP/MpMessagesExtra.cpp",
-      "sha256": "af16170d3f37b4253388789ee63c501562cf224bbd79bc64fea55ed938f7e1fb"
+      "sha256": "de4727c901800e0fb522a8ddf85bf95a7828bd44cce25004fbf3cf9c33ad512d"
     },
     {
       "path": "decomp/src/Game/MP/MpNameTag.cpp",
@@ -12188,7 +12188,7 @@
     },
     {
       "path": "decomp/src/Game/MP/MpStarBits.cpp",
-      "sha256": "50669cd16e643afdf2e8f3b0a910c480cd3ee14c5b391def28a5154d34c7d931"
+      "sha256": "250b9169264d5e7be2b31d2ac9b3075011768eb1cfb24b46500cdedd8cfffadf"
     },
     {
       "path": "decomp/src/Game/MP/MpTeam.cpp",
@@ -12200,7 +12200,7 @@
     },
     {
       "path": "decomp/src/Game/MP/MpToast.cpp",
-      "sha256": "69c4323bdcea72c8e24b574e0b014c2b5a58cf01c689478366579708e63a02b0"
+      "sha256": "a908c1231a4f1a6cb827fef8f619cf34a5866415afeb3299d5d4662cc70adf58"
     },
     {
       "path": "decomp/src/Game/MP/MpUiLayouts.cpp",
@@ -12208,7 +12208,7 @@
     },
     {
       "path": "decomp/src/Game/MP/MpUiSystem.cpp",
-      "sha256": "a43b57d5b8533f9900287dd9d23fc25a49320c757e4619b4833a056e1126c01e"
+      "sha256": "249fb9375794d635b37ced74c5f4395c2bbdb39bece1ff98f86a0b4f0686fdd4"
     },
     {
       "path": "decomp/src/Game/MP/MpWarm.cpp",
@@ -14792,7 +14792,7 @@
     },
     {
       "path": "decomp/src/Game/Scene/GameScene.cpp",
-      "sha256": "d7ce24c387aa97b61b0d9dcaf123ef5d780173bf194511f321b107b4d812feaf"
+      "sha256": "a5e13a5748a9ddf652d0a058658d21361042d30c654e8ddabe541d3a2ccdefbe"
     },
     {
       "path": "decomp/src/Game/Scene/GameSceneFunction.cpp",
@@ -15332,7 +15332,7 @@
     },
     {
       "path": "decomp/src/Game/Screen/StageResultInformer.cpp",
-      "sha256": "64ea84bfcf7cc0b0d926b50cc8e81c6dfd8e925906dd015a545cf1384aa1e859"
+      "sha256": "7741c1f77cbdfad5a986475b475636e60730cc625b2184f4ac2441dfca753159"
     },
     {
       "path": "decomp/src/Game/Screen/StarCounter.cpp",
@@ -15384,7 +15384,7 @@
     },
     {
       "path": "decomp/src/Game/Screen/SysInfoWindow.cpp",
-      "sha256": "b0f93e036cf49c136c7dc247036f3ac2b0cec2c19d96cf0b45e4abc5a0e8ff67"
+      "sha256": "75dcdd89c07be4058bfe07a2d33709ae0484dc9d959edf5551e9f5e7ea1c0fd1"
     },
     {
       "path": "decomp/src/Game/Screen/SystemWipeHolder.cpp",
@@ -15624,7 +15624,7 @@
     },
     {
       "path": "decomp/src/Game/System/GameSequenceProgress.cpp",
-      "sha256": "a1c0e575d7d4650b236bba13c79276d3b3749927cf9b4fc02c5ffe5f7c146712"
+      "sha256": "be2e603f0698cc0704288ab411ec591580af6fbdf918dbe2d0bbfa3b9dd8103f"
     },
     {
       "path": "decomp/src/Game/System/GameSystem.cpp",
@@ -15952,7 +15952,7 @@
     },
     {
       "path": "decomp/src/Game/Util/EventUtil.cpp",
-      "sha256": "9585cddb7057a495bac8f9f063b65029fff2a451718a97c66b4a828f991e02f3"
+      "sha256": "04bb730adc7a789ffb7ac7769a87d6d01d99284064f660d8d9a784c4984724d8"
     },
     {
       "path": "decomp/src/Game/Util/FileUtil.cpp",
@@ -19224,7 +19224,7 @@
     },
     {
       "path": "net/src/online/np_turn.cpp",
-      "sha256": "e61da11ead697c7a2e87cb24b974cf1468fc5eaeec518bbdf0a6e541b44804b3"
+      "sha256": "82f662434336dbe50e77706cec00ddebf42e132e6bc7372a4919a48c49ca01f2"
     },
     {
       "path": "net/src/online/np_turn.h",
@@ -19456,7 +19456,7 @@
     },
     {
       "path": "platform/include/port/compat.h",
-      "sha256": "e9dbf53f3f142f3c0829cfc6ba15a615ece11fdd23f8fae2fd78d648e0ef6183"
+      "sha256": "dc97c67db5a15e8979099b864a0310160cbd7ca1871574f3b507850e45affd51"
     },
     {
       "path": "platform/include/port/console_stdio.h",
@@ -19572,7 +19572,7 @@
     },
     {
       "path": "platform/include/port/free_camera.h",
-      "sha256": "9bdbb3f96f11951ed3f745bbaea7321081b227cb3e7ae8c01795521ea77e0221"
+      "sha256": "a31d9449f8f1f5e85645c3ee9168d0b4c1d0dbd2141bf4398ff346371514b4ad"
     },
     {
       "path": "platform/include/port/fur25.h",
@@ -19852,7 +19852,7 @@
     },
     {
       "path": "platform/include/port/mp_ui_flow.h",
-      "sha256": "8781f05637919eb1dd4702bc9267401a7cae4b1a6d390f5316aac7663130e3cb"
+      "sha256": "150675545d011af8403218e828d7e90e6e0cc33133959179ceb23c642c1a3e39"
     },
     {
       "path": "platform/include/port/msl_ext.hpp",
@@ -19948,7 +19948,7 @@
     },
     {
       "path": "platform/include/port/port.h",
-      "sha256": "b8ccaee36a6295a29077ce9b334ffd910b03ef9377a12f7d1c3f052497c38719"
+      "sha256": "1d3463cfc38b32b6f6e2fa42ad8a8006252be32d3f18bae2aa04449a37255d0e"
     },
     {
       "path": "platform/include/port/pose_ondraw.h",
@@ -20012,7 +20012,7 @@
     },
     {
       "path": "platform/include/port/rear_aim.h",
-      "sha256": "7bf44d6c95e89f3345fd86dcf9b858cc9c2a22320946902e8f92474d49731c51"
+      "sha256": "7ca50fe978cbe4c22664c033d89c5e8770df6bbc943f4494d397d10924bebe2b"
     },
     {
       "path": "platform/include/port/reduced_motion.h",
@@ -20476,7 +20476,7 @@
     },
     {
       "path": "platform/src/mp/mp_core.cpp",
-      "sha256": "14983306248c03278658f5b20239b8e4132caf1d24266165fa234e1f4539b9fa"
+      "sha256": "dc9c8289599f21b697312768e7bb0eb1c2b7c8ea104f6c5c12b04a09bd3fbab0"
     },
     {
       "path": "platform/src/mp/mp_core.h",
@@ -20516,7 +20516,7 @@
     },
     {
       "path": "platform/src/mp/mp_gather.cpp",
-      "sha256": "fb9646b71aec9139c326ba6e94ca6b2a3af86441dddd824aaa644fddca54e761"
+      "sha256": "c28581d9ea3a091561a68f1c5384f94a02a4300d0c017c3901cd7c5ada45ea77"
     },
     {
       "path": "platform/src/mp/mp_gather.h",
@@ -20632,11 +20632,11 @@
     },
     {
       "path": "platform/src/mp/mp_service.cpp",
-      "sha256": "135d49bd26e891237248ee1d7a0e581a5066beb6fd4f95106acd20a49e18e400"
+      "sha256": "4af9a5278adb0f02e5484786eecd0ce918993dff5d871620b08432c82ba1f88e"
     },
     {
       "path": "platform/src/mp/mp_service.h",
-      "sha256": "ef29825f0c6ce83cd69c8c2c63c3db1a233564c2aeead2b8eac5e26a67ec00eb"
+      "sha256": "797cc0074f35bf0881df1ecc8f789a0817f3afbb1283695e10db378c3e52c4fa"
     },
     {
       "path": "platform/src/mp/mp_siphash.h",
@@ -20676,7 +20676,7 @@
     },
     {
       "path": "platform/src/mp/mp_ui_flow.cpp",
-      "sha256": "480e7a54fddf773c27af78907254ab07a398d2bd52c5948d8a34aee34f5a4b91"
+      "sha256": "3196021a71549f78a26c0f54f36e43defdf2c67980774129b6e5c7fa8f8724b5"
     },
     {
       "path": "platform/src/mp/mp_update.cpp",
@@ -20708,7 +20708,7 @@
     },
     {
       "path": "platform/src/port/cutscene_skip.cpp",
-      "sha256": "c287e5ca1e78f682150ce588321576f62f8d23d17b2ffb70963a5ce309ab77f9"
+      "sha256": "22e65d6b3f961fbbee525e9bddb1a605bacf6a42997609a60e0aee60602e853e"
     },
     {
       "path": "platform/src/port/drawdone_defer.cpp",
@@ -21608,7 +21608,7 @@
     },
     {
       "path": "server/src/core/app.js",
-      "sha256": "518cee6f9b8c786bf9984f458ad8d636507202e5365f3179720ad3a6cae31061"
+      "sha256": "81e9f1418af6b312d4dbe9fd85ed5cee92cd75ec613dae81e15da9ca5efd4517"
     },
     {
       "path": "server/src/core/archive.js",
@@ -21616,7 +21616,7 @@
     },
     {
       "path": "server/src/core/budget.js",
-      "sha256": "d24b6da165bc0251754ff6f198d76ee53bcd64051b596a405b17b16b7cb61aa1"
+      "sha256": "e2a7bee6eea3a840d10f9882eccc6ea1e6aafa65bc7231ac49ed5fa1afca3ebd"
     },
     {
       "path": "server/src/core/calendar.js",
@@ -21708,7 +21708,7 @@
     },
     {
       "path": "server/src/core/rooms4.js",
-      "sha256": "47ba38420ddbd4ff9689214895bb229e73ea6aafe6e87278be47df3adfa1f694"
+      "sha256": "b6a4e9273e22e3681a48d174da264d4a085031d0e66b1ab40f8bf231a0129634"
     },
     {
       "path": "server/src/core/schema.js",
@@ -21797,6 +21797,10 @@
     {
       "path": "server/test/core/e2e.test.js",
       "sha256": "0c52d9123420c0cc12bd848361a4368febe0813f0c86fadc88da085ded1dd85e"
+    },
+    {
+      "path": "server/test/core/f1-budget-save.test.js",
+      "sha256": "945cbbff9c459b145aea70ac1ccb7064fda9aefd4bb0270700a815caba8a1e3e"
     },
     {
       "path": "server/test/core/fake.test.js",
@@ -21888,11 +21892,11 @@
     },
     {
       "path": "server/test/core/smg-budget.test.js",
-      "sha256": "af57a46cf44aaf1423dc707a917062dad29d166d9f98c0dbaf70e43f505f8594"
+      "sha256": "52e9803c0d36cdf649d35f21bbcc636e634d6d95d7c7daace1237783d19fe35d"
     },
     {
       "path": "server/test/core/smg-edge.test.js",
-      "sha256": "178df5050f22b07a6dcbf9b4500d57840cc2af676bffdb9e6b66d3f6df4e21de"
+      "sha256": "a478a9bfb89d875dea521aaa05737dc0bc44afd6646440cfb2050dddc63beb94"
     },
     {
       "path": "server/test/core/smg-floors.test.js",
@@ -22304,7 +22308,7 @@
     },
     {
       "path": "tests/c184_zoom_census.cpp",
-      "sha256": "00088124f81cc36e8012a580bb0cd28942a3707810514ea17bc11bce9ad47df7"
+      "sha256": "63a59d7490619f0022c54aed0091a22027a8c315167115262bee1a97b8acadc1"
     },
     {
       "path": "tests/c185_astro_mask_backend.cpp",
@@ -22417,6 +22421,10 @@
     {
       "path": "tests/crisp31_warp_nearest.cpp",
       "sha256": "2f5a3c56385c770aa66f369510c1bd0348cbb56a147805a65700c552289aed07"
+    },
+    {
+      "path": "tests/cutscene_skip_vita.cpp",
+      "sha256": "2c2e644921c47f8bb837de7cbdacc45273c6401c3ab0c4b7753112e988e5e2bd"
     },
     {
       "path": "tests/data/q30cush_hitch_trace.txt",
@@ -22628,7 +22636,7 @@
     },
     {
       "path": "tests/free_camera.cpp",
-      "sha256": "fa749d8d06ab0a1b81037a7e10ae6351f88a6677f4e610f519befcb459e8371d"
+      "sha256": "7c461a8e4cd916aad753be1bdb59710731812f00559fe5035ff54e7f4376a0be"
     },
     {
       "path": "tests/fur25.cpp",
@@ -23076,7 +23084,7 @@
     },
     {
       "path": "tests/mp/costar_test.cpp",
-      "sha256": "4ec75b82607ea0c0a1d82dcb2415bb73b1d8caa32b41bc7c0488538dfca112b7"
+      "sha256": "c5f3fb29d3e48a98370844e336305763112b75511984f7d93e48316ac01ae463"
     },
     {
       "path": "tests/mp/cut_audit.py",
@@ -23848,7 +23856,7 @@
     },
     {
       "path": "tests/mp/service_test.cpp",
-      "sha256": "36b5f23dd5f3526ce996dcd6b11c5a4e11deed6e2e5e3d1ece8e5ed18fcab359"
+      "sha256": "1dd08ef6ddcf73c6c2c1ec276472e0ce7eaeec784013ae0a6beb583697730e64"
     },
     {
       "path": "tests/mp/service_test.sh",
@@ -23956,7 +23964,7 @@
     },
     {
       "path": "tests/mp/ui_menu/common.hpp",
-      "sha256": "fb439a4ce04ab7ecd494394474547e3891388c31844af534aea0f1dd699a054d"
+      "sha256": "a9cf8b4df6f8ace64a9e4905fbf6f12e3c2d4ca77547fa8f5f037ce1e1aae0fb"
     },
     {
       "path": "tests/mp/ui_menu/conntest_test.cpp",
@@ -23968,7 +23976,7 @@
     },
     {
       "path": "tests/mp/ui_menu/fake.cpp",
-      "sha256": "50612aa5afaf52f82ca41617fdbc9df15b5dc0dbbecce51164364d215137f7fa"
+      "sha256": "a2959f28510b689aea878dd8240294d5a517ea3e05b1df1993e63c5a72596fb3"
     },
     {
       "path": "tests/mp/ui_menu/files_test.cpp",
@@ -23992,15 +24000,15 @@
     },
     {
       "path": "tests/mp/ui_menu/lobby_test.cpp",
-      "sha256": "698a8d695affc4faba8c0151573bf0ed990a6572dff0fdbbfb822139111f3423"
+      "sha256": "254c49379730ea6d955afd21e96e98c94b89941bb3e4f721af40e62cbdef793a"
     },
     {
       "path": "tests/mp/ui_menu/main.cpp",
-      "sha256": "a3cd01a9c23a8196f90f86b16d8237d4ba8031296ff6a54f8e919cd14065a588"
+      "sha256": "4509525a35511b803941b94f3dd5b93777fe91e014f53707a6a4784bbd18096f"
     },
     {
       "path": "tests/mp/ui_menu/main_test.cpp",
-      "sha256": "f8ef36847e7e9a4e621084e9ae346482fa2ee100037d810934e7489ecac10279"
+      "sha256": "7ee3c7925d594948d8fa401922ab4ac09ea4802da28091904de527c8cc49db5a"
     },
     {
       "path": "tests/mp/ui_menu/monkey_test.cpp",
@@ -24032,7 +24040,7 @@
     },
     {
       "path": "tests/mp/ui_menu/session_test.cpp",
-      "sha256": "fbb4e50081bc1c619b74f35ddb38e0fc9cc61b7231a66fc26b4b33ffa5e8c023"
+      "sha256": "d40cfa6089c12ffc8c91d3758c5e76ba622e84478662d399e0554c850d0f6c0f"
     },
     {
       "path": "tests/mp/ui_menu/settings_test.cpp",
@@ -24500,7 +24508,7 @@
     },
     {
       "path": "tests/rear_aim.cpp",
-      "sha256": "00dd93d657a7a68ffe276af759c82a32f408c8b2adea1e6f0a678dce0d559ccf"
+      "sha256": "e5ce9ce9c4ab9fc4246a1de48f617353e7f099c1481dcf1e20eaaa25e44648fb"
     },
     {
       "path": "tests/recover30_gov_test.cpp",
@@ -26156,7 +26164,7 @@
     },
     {
       "path": "tests/vita_rear_touch.cpp",
-      "sha256": "e74e3c83825fd405ae4b13ce5a2728de0ceddb929a5d52ec3794fb6de7b9ed75"
+      "sha256": "ce9cf4870f2f6f964868eaa7905e0f18d731a2051ea48c465774826515081896"
     },
     {
       "path": "tests/vita_scheduling_audit.cpp",
@@ -28515,6 +28523,10 @@
       "sha256": "0e174885d21abd3f7e80af5a21fb8a5648189a0153af6aca0d2d8806f06deb3d"
     },
     {
+      "path": "tools/test_cutscene_skip_vita.sh",
+      "sha256": "6df57f9636ed9b439e8acf3485b0eecc2534720f819f7663a9524f10d820ae8e"
+    },
+    {
       "path": "tools/test_debtcap.sh",
       "sha256": "f9c555dc9cb68611469f1d406a537c5b8745dfab686efba32e9277b348187761"
     },
@@ -30564,7 +30576,7 @@
     },
     {
       "path": "tools/vita_must_define.txt",
-      "sha256": "fbf3fd70eafbaa38c2fe4c44ea050511e2b578c2f06da3fab543d105969e379f"
+      "sha256": "42afc52bb9a689f0f92d2517a1de98e325f8fe306eb6e5a9bfd50f41031a9db8"
     },
     {
       "path": "tools/vita_shader_pack.cpp",
@@ -31012,7 +31024,7 @@
     },
     {
       "path": "vita/runtime/input.cpp",
-      "sha256": "870e15826aff800d7259c5dd602df6c02a13b1baba0b9a972cbf15bdf15013b0"
+      "sha256": "5c7e7b5d3ce08e27f55b70c1e6ea5d23a2597a8ced2a8125c877c54d2c58118a"
     },
     {
       "path": "vita/runtime/input.h",
@@ -31044,7 +31056,7 @@
     },
     {
       "path": "vita/vgx-game/CMakeLists.txt",
-      "sha256": "d3c79192a189e61069f9de919f0917f276f85b8f7ad10b829b951b9b5567959f"
+      "sha256": "4b4c6adc6863a27ed5d02303a51e72942daeaa27c41aa07262dacc7352d275f6"
     },
     {
       "path": "vita/vgx-game/alloc_wrap.cpp",

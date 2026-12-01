@@ -217,6 +217,7 @@ enum MpText : uint16_t {
     MP_T_SET_D_PICTURE_SMOOTH_NEW, MP_T_SET_D_PICTURE_DETAILED_NEW,   // modeux32: the Picture sentence once the choice differs from what is running (names the restart)
     MP_T_SET_L_CAM_SPEED, MP_T_SET_V_FREE_CAM, MP_T_SET_V_CLASSIC_CAM, MP_T_SET_V_INVERT_Y, MP_T_SET_V_INVERT_X, MP_T_SET_V_INVERT_BOTH,
     MP_T_SET_D_RSTICK_FREE, MP_T_SET_D_CAM_SPEED, MP_T_SET_D_INVERT_Y, MP_T_SET_D_INVERT_X, MP_T_SET_D_INVERT_BOTH, MP_T_SET_D_INVERT_CLASSIC_X,   // freecam31: Free Camera settings
+    MP_T_ONLINE_ONE, MP_T_ONLINE_MANY, MP_T_OPEN_GAME_ONE, MP_T_OPEN_GAME_MANY, MP_T_ONLINE_NONE,   // 3.0.3: native Multiplayer menu online activity line
     MP_T_COUNT
 };
 

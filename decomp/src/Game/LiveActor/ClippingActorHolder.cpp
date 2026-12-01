@@ -18,6 +18,7 @@ extern "C" void port_cr_init(void);        // (cliprange25, below)
 #include "port/stage_knob.h"  // (stagepreset25)
 #include "port/obj_cut.h"
 #include "Game/Util/CameraUtil.hpp"  // (GXV_PB_DECOR: MR::getCamPos)
+#include "Game/Util/PlayerUtil.hpp"  // (ZoomCullJudge: MR::calcDistanceToPlayer)
 #include "Game/LiveActor/ModelManager.hpp"
 #include <JSystem/J3DGraphAnimator/J3DModel.hpp>
 #include <JSystem/J3DGraphBase/J3DPacket.hpp>  // (J3DPortPicture: GXV_ZOOM_DRAWCULL)
@@ -179,7 +180,16 @@ void ZoomCullJudge(ClippingActorInfo* pInfo, bool clipped, const ZoomCullTurn& t
     if (!clipped && t.judge->isJudgedToClipPictureFrustum(*pInfo->_4, pInfo->_8)) {
         ++sZoomKept;
         J3DModel* pModel = ZoomCullModel(pActor);
-        if (t.cull && pModel != nullptr && pActor->mLogicFreeJoints == 0) {
+        // Never zoom-cull a solid planet/interior actor or large visual interior layer (e.g. bloom/walls, r >= 400)
+        // while Mario OR the camera is inside or adjacent to its clipping sphere (fixes #49 Haunted Mansion / FreeCam).
+        const TVec3f camPos = MR::getCamPos();
+        const TVec3f& center = *pInfo->_4;
+        const f32 cdx = center.x - camPos.x, cdy = center.y - camPos.y, cdz = center.z - camPos.z;
+        const f32 keepDist = pInfo->_8 + 600.0f;
+        const bool nearActor = (MR::calcDistanceToPlayer(center) <= keepDist) ||
+                               (cdx * cdx + cdy * cdy + cdz * cdz <= keepDist * keepDist);
+        const bool keepNearSolid = ((pActor->mCollisionParts != nullptr || pInfo->_8 >= 400.0f) && nearActor);
+        if (t.cull && !keepNearSolid && pModel != nullptr && pActor->mLogicFreeJoints == 0) {
             pModel->mPortCullPicture = t.next;
             if (!pInfo->mPortZoomCulled && port::popin::LogOn() && !MR::isDead(pActor) && !MR::isHiddenModel(pActor)) {
                 port_popin_event(port::popin::kZoomCull, 0, pActor, pInfo->_4, pInfo->_8);  // (GXV_POPIN_LOG: no longer drawn)

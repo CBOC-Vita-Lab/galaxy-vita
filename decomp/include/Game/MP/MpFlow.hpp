@@ -41,6 +41,7 @@ namespace MpFlowHooks {
     bool keepLives();                                      // MR::decPlayerLeft: true = no life is lost (Play Together)
     void requestWarpTo(int slot);                          // session menu "Warp to <name>" (ui agent)
     bool guestMayStartGhostRace();                         // GhostPlayer (Cosmic Mario) in Play Together: host only
+    void onStageResultCommitted();                         // StageResultInformer finished banking Star Bits / best coins: refresh host snapshot & recovery checkpoint
 }
 
 // Internal (MpGame.cpp <-> MpFlow.cpp <-> MpRace.cpp).

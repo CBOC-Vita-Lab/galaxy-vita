@@ -906,6 +906,41 @@ export function memberAddr(c, code, pid) {
   return c.db.get(`SELECT src_ip FROM room_members WHERE code = ? AND pid = ?`, code, pid)?.src_ip || '';
 }
 
+/** Live counts for GET /v1/info: players recently active or in a live room, and open public rooms waiting for players. */
+export function liveStats(c) {
+  const activePids = new Set();
+  for (const [pid, t] of c.online) if (c.now - t < c.cfg.smg.onlineMs) activePids.add(pid);
+  const liveRooms = c.db.all(
+    `SELECT r.code, r.visibility, r.state, r.host_slot, r.max_members, r.settings_json
+       FROM rooms r
+      WHERE r.game = 'smg' AND r.state IN ('open','joined','ready','started') AND r.expires_ms >= ?`,
+    c.now,
+  );
+  let openRooms = 0;
+  if (liveRooms.length) {
+    const byCode = new Map();
+    for (const m of c.db.all(
+      `SELECT m.code, m.pid FROM room_members m JOIN rooms r ON r.code = m.code
+        WHERE r.game = 'smg' AND r.state IN ('open','joined','ready','started') AND r.expires_ms >= ?`,
+      c.now,
+    )) {
+      let a = byCode.get(m.code);
+      if (!a) { a = []; byCode.set(m.code, a); }
+      a.push(m.pid);
+    }
+    for (const r of liveRooms) {
+      if (linkState(c, r, r.host_slot) === 'lost') continue;
+      const pids = byCode.get(r.code) || [];
+      for (const pid of pids) activePids.add(pid);
+      if (r.visibility === 'public' && pids.length > 0 && pids.length < r.max_members
+          && (r.state !== 'started' || parseSettings(r.settings_json).dropIn !== false)) {
+        openRooms++;
+      }
+    }
+  }
+  return { online: activePids.size, openRooms };
+}
+
 /** Account deletion / ban: leave every smg room (hosted ones close). */
 export function dropPlayer(c, pid) {
   leaveOthers(c, pid, null, 'left');

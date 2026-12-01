@@ -23,6 +23,7 @@
 // cutscene or dialogue that follows within a second while A is still held
 // (the next part of the same scene) is skipped on at once.
 #include <atomic>
+#include <cstdlib>
 
 #include "port/heap_routing.h"
 #include "port/mp_bridge.h"  // MP3: skip vote in a multiplayer session
@@ -77,6 +78,30 @@ std::atomic<float> sProgress{0.0f};
 std::atomic<int64_t> sContextAt{0};    // last port_skip_context call
 std::atomic<bool> sMoviePlaying{false};
 std::atomic<unsigned> sSkips{0};       // skips triggered so far
+std::atomic<int> sPointerDragMode{0};  // 1 while Sling Pod / Pull Star / Bubble wants touch-and-drag A hold
+// On PS Vita there is no VR skip-hold indicator ring, so holding X during dialogue (which
+// speeds up text 3x in vanilla SMG) silently triggered unrendered muted fast-forward after 1 s,
+// appearing to freeze or cut off Rosalina's opening scene and NPC dialogues (GitHub #48).
+// Default off on Vita (GXV_SKIP_FASTFORWARD=1 opts back in); on VR/desktop default on.
+// Override for host unit tests via port_skip_set_fast_forward(0|1|-1).
+std::atomic<int> sFastForwardOverride{-1};
+
+bool fastForwardAllowedForLocalHold() {
+    const int ov = sFastForwardOverride.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool envDefault = [] {
+        const char* e = std::getenv("GXV_SKIP_FASTFORWARD");
+        if (e && *e) return std::atoi(e) != 0;
+#ifdef __vita__
+        return false;
+#else
+        return true;
+#endif
+    }();
+    return envDefault;
+}
+
+bool kindUsesFastForward(int kind) { return kind == PORT_SKIP_DEMO || kind == PORT_SKIP_TALK; }
 
 const char* kindName(int kind) {
     switch (kind) {
@@ -127,6 +152,18 @@ extern "C" {
 
 void port_skip_set_hold_seconds(float seconds) { sHoldSeconds = seconds; }
 
+void port_skip_set_fast_forward(int allow) {
+    sFastForwardOverride.store(allow < 0 ? -1 : (allow ? 1 : 0), std::memory_order_relaxed);
+}
+
+void port_pointer_set_drag_mode(int active) {
+    sPointerDragMode.store(active ? 1 : 0, std::memory_order_relaxed);
+}
+
+int port_pointer_drag_mode(void) {
+    return contextStale(port_host_time_ns()) ? 0 : sPointerDragMode.load(std::memory_order_relaxed);
+}
+
 int port_skip_movie_playing(void) { return sMoviePlaying.load(std::memory_order_relaxed) ? 1 : 0; }
 
 void port_skip_context(int kind) {
@@ -164,7 +201,8 @@ void port_skip_context(int kind) {
     // MP3 lodgate: continuing a skip the session voted (active) or one in a dialogue is fine; held but not active (a reconnect) it must not start a local skip, it waits like the full hold below.
     const bool sessionHeld = port_net_session_lockstep() != 0;
     const bool sessionActive = mp_active();
-    if (!sForward.load() && (kind == PORT_SKIP_DEMO || kind == PORT_SKIP_TALK) && held && sMaskA.load() && sForwardEndAt &&
+    const bool ffLocalAllowed = fastForwardAllowedForLocalHold();
+    if (!sForward.load() && kindUsesFastForward(kind) && ffLocalAllowed && held && sMaskA.load() && sForwardEndAt &&
         now - sForwardEndAt < 1000000000 && !port::mpgate::SkipHoldWaits(sessionHeld, sessionActive, kind == PORT_SKIP_TALK)) {
         port_log("skip: %s following, still skipping", kindName(kind));
         sKind = kind;
@@ -189,13 +227,16 @@ void port_skip_context(int kind) {
         sNeedRelease = false;
     }
     bool blocked = now - sBlockedAt < 100000000;
-    // MP3: in a session the others' votes can decide the skip without a local hold (dialogue stays local)
+    // MP3: in a session the others' votes can decide the skip without a local hold (dialogue stays local;
+    // never force unrendered fast-forward when local fast-forward is disabled, e.g. PS Vita default).
     bool groupSkip = false;
-    if (sessionActive && kind != PORT_SKIP_NONE && kind != PORT_SKIP_TALK && !blocked && mpSkipQuery(kind)) {
+    if (sessionActive && kind != PORT_SKIP_NONE && kind != PORT_SKIP_TALK &&
+        (!kindUsesFastForward(kind) || ffLocalAllowed) && !blocked && mpSkipQuery(kind)) {
         groupSkip = true;
         port_log("skip: %s (players voted)", kindName(kind));
     }
-    if (!groupSkip && (kind == PORT_SKIP_NONE || sHoldSeconds <= 0.0f || !held || sNeedRelease || blocked)) {
+    if (!groupSkip && (kind == PORT_SKIP_NONE || sHoldSeconds <= 0.0f || !held || sNeedRelease || blocked ||
+                       (kindUsesFastForward(kind) && !ffLocalAllowed))) {
         sHoldStart = 0;
         sProgress.store(0.0f);
         return;

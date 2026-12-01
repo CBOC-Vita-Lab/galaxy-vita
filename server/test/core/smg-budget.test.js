@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { makeSmg, smgSignUp } from '../smg-helpers.js';
 import { createApp } from '../../src/core/app.js';
+import { SAVE_EVERY } from '../../src/core/budget.js';
 
 describe('daily request budget', () => {
   it('beyond the budget every call is 503 over_budget (retry at midnight UTC); the admin still works; the next day it opens', async () => {
@@ -21,16 +22,17 @@ describe('daily request budget', () => {
     expect((await s.call('GET', '/v1/me', undefined, a.token)).status).toBe(200);
   });
 
-  it('the count is stored (every 200 calls): a restarted object goes on counting', async () => {
+  it('the count is stored (F1: first request after a start, then every SAVE_EVERY): a restarted object goes on counting', async () => {
     const s = makeSmg({ DAILY_REQUEST_BUDGET: '300', LIVE_RESERVE_PCT: '0' });
     for (let i = 0; i < 250; i++) await s.call('GET', '/v1/info');
+    const had = s.app.budget.used();
     const again = createApp({ sql: s.store.sql, tx: s.store.tx, env: s.env, now: () => s.clock.now });
     let first503 = -1;
     for (let i = 0; i < 200 && first503 < 0; i++) {
       const r = await again.handle(new Request('https://test.invalid/v1/info', { headers: { 'cf-connecting-ip': `198.51.100.${i % 250}` } }));
       if (r.status === 503) first503 = i;
     }
-    expect(first503).toBeGreaterThanOrEqual(99); // 200 stored + up to 100 more
-    expect(first503).toBeLessThanOrEqual(101);
+    expect(first503).toBeGreaterThanOrEqual(300 - had); // never more than what really happened
+    expect(first503).toBeLessThanOrEqual(300 - had + SAVE_EVERY); // a restart forgets at most SAVE_EVERY (was 200)
   });
 });

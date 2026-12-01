@@ -57,6 +57,9 @@ bool sCreated = false;
 SysInfoWindow* sWindow = nullptr;
 bool sWindowOpen = false;
 MpMenu::Dlg sWindowKind = MpMenu::Dlg::Ok;
+bool sPendingDialogOpen = false;
+char sPendingDialogId[64] = "";
+volatile bool sInitBusy = false;   // integ: between sceneBegin (the init thread) and the scene's first update: the main thread makes no layouts then (two threads in one scene heap / one file loader)
 int sSwallow = 0;            // frames of input ignored after the menu opens (the button that opened it)
 bool sWasOpen = false;
 bool sPlayerHeld = false;
@@ -119,22 +122,46 @@ struct GameIo : MpMenu::Io {
         if (name) MR::startSystemSE(name, -1, -1);
     }
     void dialogOpen(MpMenu::Dlg kind, const char* id) override {
-        if (!sWindow) {   // memfix: no layouts in this scene (none could be made): answered at once below, the safe way (No / Ok)
+        if (!sWindow) {   // memfix: no layouts in this scene (none could be made): defer if init is running, else answer safely
             sWindowOpen = true;
             sWindowKind = kind;
+            if (sInitBusy && id) {
+                snprintf(sPendingDialogId, sizeof sPendingDialogId, "%s", id);
+                sPendingDialogOpen = true;
+            } else {
+                sPendingDialogOpen = false;
+            }
             return;
         }
+        sPendingDialogOpen = false;
         if (!MR::isDead(sWindow)) sWindow->forceKill();
         sWindow->appear(id, kind == MpMenu::Dlg::YesNo ? SysInfoWindow::Type_YesNo : SysInfoWindow::Type_Key, SysInfoWindow::TextPos_Center,
                         SysInfoWindow::MessageType_System);
         if (kind == MpMenu::Dlg::YesNo) sWindow->setPortPadYesNo(true);   // setfix31: the pad answers it too (focus on No; Cross answers, Circle is No)
+        else sWindow->setPortPadCancelOk(true);   // allow Circle/Back in addition to Cross to dismiss MP OK/disconnect windows
         sWindowOpen = true;
         sWindowKind = kind;
     }
+    void dialogClose() override {
+        if (sWindow && !MR::isDead(sWindow)) sWindow->forceKill();
+        sWindowOpen = false;
+        sPendingDialogOpen = false;
+    }
     MpMenu::DlgState dialogState() override {
         if (!sWindowOpen) return MpMenu::DlgState::None;
+        if (sPendingDialogOpen && sWindow) {
+            sPendingDialogOpen = false;
+            if (!MR::isDead(sWindow)) sWindow->forceKill();
+            sWindow->appear(sPendingDialogId, sWindowKind == MpMenu::Dlg::YesNo ? SysInfoWindow::Type_YesNo : SysInfoWindow::Type_Key,
+                            SysInfoWindow::TextPos_Center, SysInfoWindow::MessageType_System);
+            if (sWindowKind == MpMenu::Dlg::YesNo) sWindow->setPortPadYesNo(true);
+            else sWindow->setPortPadCancelOk(true);
+            return MpMenu::DlgState::Open;
+        }
         if (!sWindow) {   // (see dialogOpen)
+            if (sInitBusy) return MpMenu::DlgState::Open;   // wait for layouts finishing init instead of auto-answering No
             sWindowOpen = false;
+            sPendingDialogOpen = false;
             return sWindowKind == MpMenu::Dlg::YesNo ? MpMenu::DlgState::No : MpMenu::DlgState::Yes;
         }
         if (!MR::isDead(sWindow)) return MpMenu::DlgState::Open;
@@ -262,7 +289,6 @@ uint32_t sFrames = 0;
 
 // ---- memfix: the layouts of this scene (MpUiLayouts.hpp). The SysInfoWindow (Yes / No dialogs) is a group of its own.
 bool sEager = false;           // SMG_MP_UI_EAGER=1 (measuring): everything at boot in the stationed heap, as before memfix
-volatile bool sInitBusy = false;   // integ: between sceneBegin (the init thread) and the scene's first update: the main thread makes no layouts then (two threads in one scene heap / one file loader)
 bool sGaveUp = false;          // integ: this session scene's init-thread creation was refused: the main thread does not retry (a mount there races the scene's own init)
 bool sNoLayoutsLogged = false; // (per scene) "wanted but cannot be made" said once
 bool sSceneLive = false;       // a scene is between its start and its end (its heap exists; none in the gaps between scenes)
@@ -274,6 +300,7 @@ void CreateDialog() {
 void ForgetDialog() {
     sWindow = nullptr;
     sWindowOpen = false;
+    sPendingDialogOpen = false;
 }
 constexpr uint32_t kDialogBudget = 96 * 1024;
 const char* const kDialogArchives[] = {"SysInfoWindow", "IconAButton"};   // (integ: SysInfoWindow::init and its A-button icon)
@@ -556,6 +583,9 @@ void sceneEnd() {
         HostAllocScope hostScope(true);
         MpMenu::sequence().close();   // settingsnative: the scene goes: what is changed is saved
     }
+    if (!mp_active() && !MpGame::sessionHeld()) {
+        MpOverlay::sticky(nullptr, 0);
+    }
     sSettingsLive = false;
     sSettingsOpenAtom.store(false, std::memory_order_relaxed);
     sSetOpenFree = 0;
@@ -709,8 +739,8 @@ void updateSystem() {
     // memfix: the scene's layouts are made on the first need (the file select; a session scene made them at its start). A scene
     // that has none and cannot make them shows nothing: a menu left open would hold the input unseen, so it is closed.
     if (!sEager && !MpUiLayouts::ready() && Wanted() && (sInitBusy || sGaveUp || !EnsureLayouts("need"))) {
-        if (!sInitBusy && (seq.isOpen() || seq.isBusy())) {
-            seq.close();
+        if (!sInitBusy && sGaveUp && (seq.isOpen() || seq.isBusy())) {
+            seq.forceClose();
             mp_log("ui: menu closed (this scene has no layouts)");
         }
         sQuiet = true;

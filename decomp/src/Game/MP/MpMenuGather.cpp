@@ -82,7 +82,7 @@ void Sequence::tickBusy() {
     // fix3: an Internet room that failed: the service's own reason when it gave one (banned, not friends, ...), else the core's
     const bool online = mConn == MP_CONN_ONLINE && !mByAddr && mBusy != B_ADDR;   // (play by address never asks the service)
     if (st.phase == MP_UI_FAILED) { online ? showServiceError(st.error) : showError(st.error); return; }
-    if (st.phase == MP_UI_IDLE && elapsed > 2 * kFps) {
+    if (st.phase == MP_UI_IDLE && (st.error != MP_ERR_NONE || elapsed > 2 * kFps)) {
         const int err = st.error != MP_ERR_NONE ? st.error : MP_ERR_INTERNAL;
         online ? showServiceError(err) : showError(err);
         return;

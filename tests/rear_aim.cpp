@@ -100,16 +100,23 @@ int main() {
         r.Sample(j, 1);
         assert(r.aim.stats().jumps == 1 && r.moved - before < 10);
     }
-    // 6. Contacts on the pad at a reset never take the pointer; a slide that started in a band does not either.
+    // 6. Contacts on the pad at a reset never take the pointer; top bezel slides stay ignored;
+    //    resting/wobbling outer-side fingers stay ignored, while a single deliberate straight slide
+    //    starting on the outer left or right side un-grips and moves the pointer (3.0.3 GitHub #47).
     {
         Run r(StrictParams());
         Contact c0[1] = {{3, 900, 450}};
         r.aim.Block(c0, 1);
         for (int i = 0; i < 60; i++) { Contact c[1] = {{3, 900 + 10.0f * i, 450}}; r.Sample(c, 1); }
         assert(r.moved == 0);
-        Run b(StrictParams());
-        for (int i = 0; i < 60; i++) { Contact c[1] = {{8, 100 + 15.0f * i, 450}}; b.Sample(c, 1); }
-        assert(b.moved == 0 && b.aim.stats().gripLandings == 1);
+        // Single resting/wobbling finger on the outer left edge: still 0 movement.
+        Run w(StrictParams());
+        for (int i = 0; i < 600; i++) {
+            Contact c[1] = {{8, 140 + Wob(i, 22, 48) + 0.04f * i, 450 + Wob(i, 16, 37)}};
+            w.Sample(c, 1);
+        }
+        assert(w.moved == 0 && w.aim.stats().gripLandings == 1 && w.aim.stats().arms == 0);
+        // Top narrow bezel band: still ignored.
         Run t(StrictParams());
         for (int i = 0; i < 60; i++) { Contact c[1] = {{8, 900 + 10.0f * i, 130}}; t.Sample(c, 1); } // the top band
         assert(t.moved == 0);
@@ -134,6 +141,72 @@ int main() {
         }
         std::printf("ghost contacts: moved %.0f, arms %u, jumps %u\n", r.moved, r.aim.stats().arms, r.aim.stats().jumps);
         assert(r.moved == 0 && r.aim.stats().arms == 0);
+    }
+    // 9. (3.0.3 GitHub #47) Deliberate aiming on the outer left AND outer right sides of the rear pad works,
+    //    even while a resting finger holds the opposite side; and keepAim=true prevents 1.5s idle-drop during Sling Pod / Pull Star.
+    {
+        // Outer left side (stays completely inside x < 480) with a resting finger on the right side (settled > 0.5s).
+        Run left(StrictParams());
+        for (int i = 0; i < 40; i++) { Contact c[1] = {{2, 1720 + Wob(i, 8, 50), 480}}; left.Sample(c, 1); }
+        for (int i = 0; i < 35; i++) {
+            Contact c[2] = {{2, 1720 + Wob(i, 8, 50), 480}, {10, 80 + 10.0f * i, 450}};
+            left.Sample(c, 2);
+        }
+        std::printf("outer-left slide: moved %.0f of 340, arms %u\n", left.moved, left.aim.stats().arms);
+        assert(left.aim.stats().arms == 1 && left.moved > 240.0f && left.moved < 300.0f);
+
+        // Outer right side (stays completely inside x > 1440) with a resting finger on the left side.
+        Run right(StrictParams());
+        for (int i = 0; i < 40; i++) { Contact c[1] = {{1, 180 + Wob(i, 8, 50), 480}}; right.Sample(c, 1); }
+        for (int i = 0; i < 35; i++) {
+            Contact c[2] = {{1, 180 + Wob(i, 8, 50), 480}, {11, 1840 - 10.0f * i, 450}};
+            right.Sample(c, 2);
+        }
+        std::printf("outer-right slide: moved %.0f of 340, arms %u\n", right.moved, right.aim.stats().arms);
+        assert(right.aim.stats().arms == 1 && right.moved > 240.0f && right.moved < 300.0f);
+
+        // Vita 2000 Slim narrower active rect (1400 wide) normalizes thresholds so proportional outer travel arms smoothly.
+        {
+            const Rect slimPad{260, 140, 1660, 740};
+            Aim slim;
+            slim.Configure(StrictParams());
+            slim.Reset();
+            float dx = 0, dy = 0; bool show = false, fresh = false;
+            float moved = 0;
+            for (int i = 0; i < 35; i++) {
+                Contact c[1] = {{13, 320 + 7.3f * i, 440}};
+                if (slim.Step(c, 1, kDt, slimPad, &dx, &dy, &show, &fresh)) {
+                    assert(std::fabs(dx) < 20.0f);  // zero arm-frame snap!
+                    moved += std::fabs(dx);
+                }
+            }
+            assert(slim.stats().arms == 1 && moved > 170.0f);
+        }
+
+        // keepAim=true holds lock beyond 1.5s while aiming a Sling Pod / Pull Star steady, then fine adjustment still moves.
+        Aim aim;
+        aim.Configure(StrictParams());
+        aim.Reset();
+        float dx = 0, dy = 0; bool show = false, fresh = false;
+        for (int i = 0; i < 20; i++) {
+            Contact c[1] = {{12, 900 + 8.0f * i, 450}};
+            aim.Step(c, 1, kDt, kPad, &dx, &dy, &show, &fresh, true);
+        }
+        assert(aim.aiming());
+        for (int i = 0; i < 180; i++) {  // 3.0 s completely still while holding Sling Pod
+            Contact c[1] = {{12, 1052, 450}};
+            const bool ok = aim.Step(c, 1, kDt, kPad, &dx, &dy, &show, &fresh, true);
+            assert(ok && show && aim.aiming());
+        }
+        assert(aim.stats().idleDrops == 0);
+        // Fine nudge still moves immediately without having to re-arm.
+        float fineMoved = 0;
+        for (int i = 1; i <= 15; i++) {
+            Contact c[1] = {{12, 1052 + 2.0f * i, 450}};
+            assert(aim.Step(c, 1, kDt, kPad, &dx, &dy, &show, &fresh, true));
+            fineMoved += std::fabs(dx);
+        }
+        assert(fineMoved > 24.0f);
     }
     std::printf("rear_aim: ok\n");
     return 0;

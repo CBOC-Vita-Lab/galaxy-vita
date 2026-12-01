@@ -558,6 +558,90 @@ int main() {
         assert(st.recentering && st.TurnBlend() > 0.99f && st.ClipPadFactor(30.8f) > 1.05f);
     }
 
-    std::puts("PASS: free_camera (all Carbon Pass 1, Pass 2 & camera smoothness regressions verified)");
+    // 20. 3.0.3 CAMERA-STUCK REGRESSION (Bowser Jr. / Bowser convex sphere horizon):
+    //     When anchored at low pitch and LOS hits convex sphere / floor geometry (upCos > 0.55),
+    //     ApplyCollisionPull must lift anchorPitch automatically so pull recovers instead of staying
+    //     trapped zoomed-in at 0.05! Vertical walls (upCos == 0) stay untouched (test #13).
+    {
+        State st;
+        StepInput in = MakeFlatInput();
+        in.worldAnchored = true;
+        // Orbit and lower camera pitch to ~5 deg (stickY > 0 lowers anchorPitch) near the planet horizon.
+        in.stickX = 0.8f;
+        in.stickY = 1.0f;
+        for (int i = 0; i < 40; ++i) st.Step(in);
+        assert(st.anchored && st.anchorPitch < 15.0f * kDegToRad);
+        in.stickX = 0.0f;
+        in.stickY = 0.0f;
+
+        // Simulate steeper convex planet horizon (upCos = 0.35) blocking rays whenever anchorPitch < 34 deg.
+        const float startPitch = st.anchorPitch;
+        float peakEscapeBlend = 0.0f;
+        for (int i = 0; i < 90; ++i) {
+            StepOutput out = st.Step(in);
+            const bool blocked = st.anchorPitch < 34.0f * kDegToRad;
+            const float hitFrac = blocked ? 0.25f : 2.0f;
+            const Vec3 hitNormal = blocked ? Vec3{0.0f, 0.35f, 0.9367f} : Vec3{0.0f, 0.0f, 0.0f};
+            st.ApplyCollisionPull(in.baseWatch, out.pos, hitFrac, hitNormal, st.smoothUp, in.dt);
+            if (blocked && st.TurnBlend() > peakEscapeBlend) peakEscapeBlend = st.TurnBlend();
+        }
+        assert(st.anchorPitch > 33.0f * kDegToRad && st.anchorPitch > startPitch + 18.0f * kDegToRad);
+        assert(peakEscapeBlend > 0.50f);
+        assert(st.pull > 0.90f);  // escaped convex-sphere zoom trap cleanly!
+
+        // Actively lowering camera pitch (stickY > 0) must still be respected (no fighting the player's stick).
+        st.ResetHard();
+        in = MakeFlatInput();
+        in.worldAnchored = true;
+        in.stickY = 1.0f;
+        for (int i = 0; i < 25; ++i) {
+            StepOutput out = st.Step(in);
+            st.ApplyCollisionPull(in.baseWatch, out.pos, 0.25f, {0.0f, 0.95f, 0.312f}, st.smoothUp, in.dt);
+        }
+        assert(st.anchorPitch < 15.0f * kDegToRad);
+    }
+
+    // 21. 3.0.3 CAMERA-STUCK REGRESSION: chunkChanged while trapped zoomed-in (pull < 0.75) releases
+    //     anchored state and recovers pull smoothly instead of carrying zoomed-in state into a new area.
+    {
+        State st;
+        StepInput in = MakeFlatInput();
+        in.worldAnchored = true;
+        in.stickX = 1.0f;
+        for (int i = 0; i < 25; ++i) st.Step(in);
+        in.stickX = 0.0f;
+        st.pull = 0.25f;
+        in.chunkChanged = true;
+        StepOutput out = st.Step(in);
+        assert(st.anchored && st.recentering && st.recenterRelease);
+        in.chunkChanged = false;
+        for (int i = 0; i < 90; ++i) {
+            out = st.Step(in);
+            st.ApplyCollisionPull(in.baseWatch, out.pos, 2.0f, {0.0f, 0.0f, 0.0f}, st.smoothUp, in.dt);
+        }
+        assert(!st.anchored && st.IsNeutral() && st.pull > 0.99f);
+    }
+
+    // 22. 3.0.3 CAMERA-STUCK REGRESSION: Triangle tap while trapped zoomed-in (pull < 0.80) rescues
+    //     pull immediately to >= 0.80 and lifts recenterTargetPitch to >= 24 deg even on a low base pitch.
+    {
+        State st;
+        StepInput in = MakeFlatInput();
+        in.worldAnchored = true;
+        // Low 5 deg base camera.
+        const float p5 = 5.0f * kDegToRad;
+        in.basePos = {0.0f, 100.0f + 1200.0f * std::sin(p5), 1200.0f * std::cos(p5)};
+        in.stickX = 0.8f;
+        for (int i = 0; i < 20; ++i) st.Step(in);
+        in.stickX = 0.0f;
+        st.pull = 0.15f;
+        in.resetTrigger = true;
+        StepOutput out = st.Step(in);
+        assert(out.handledReset && st.recentering);
+        assert(st.pull >= 0.80f);
+        assert(st.recenterTargetPitch >= 24.0f * kDegToRad - 1e-4f);
+    }
+
+    std::puts("PASS: free_camera (all Carbon Pass 1, Pass 2 & 3.0.3 camera-stuck regressions verified)");
     return 0;
 }

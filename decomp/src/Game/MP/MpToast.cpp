@@ -485,7 +485,19 @@ void update(bool okPressed, bool hold) {
         sLive[w++] = l;
     }
     sLiveCount = w;
-    if (sSticky) ++sStickyAge;
+    if (sSticky) {
+        ++sStickyAge;
+        // Backstop: never leave "Reconnecting..." stuck on screen after a session ends and Sequence stops ticking.
+        if (!mp_active()) {
+            MpUiStatus st{};
+            mp_ui_status(&st);
+            if (st.phase != MP_UI_RECONNECTING && st.phase != MP_UI_JOINING && st.phase != MP_UI_CONNECTING) {
+                sSticky = false;
+                sStickyAge = 0;
+                mp_log("ui: sticky banner off (session gone)");
+            }
+        }
+    }
     if (sBanner && (!mp_active() || !mp_slot_present(sBannerSlot))) {   // uxwait backstop: never names a player who left, or outlives the session / a reconnect
         sBanner = false;
         sBannerSlot = -1;

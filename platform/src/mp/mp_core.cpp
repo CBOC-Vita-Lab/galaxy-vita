@@ -5718,6 +5718,7 @@ void MpCore::uiLeave() {
             m_error = MP_ERR_NONE;
             return;
         case MP_UI_LEAVING:
+            m_error = MP_ERR_NONE;
             return;
         case MP_UI_LOBBY:
         case MP_UI_PLAYING:

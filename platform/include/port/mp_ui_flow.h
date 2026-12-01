@@ -27,6 +27,13 @@ struct MpNetInfo {
 };
 void mp_ui_net_info(MpNetInfo* out) MP_UI_FLOW_WEAK;
 
+// ---- lightweight live online counts for the Multiplayer menu (GET /v1/info "live"; -1 = unknown / offline / older server) ---
+struct MpOnlineStats {
+    int online;        // players active online or in live rooms (-1 unknown)
+    int openRooms;     // open public games waiting for players (-1 unknown)
+};
+void mp_ui_online_stats(MpOnlineStats* out, bool refresh) MP_UI_FLOW_WEAK;
+
 // ---- rejoin (mp_core_resume): back into the session this console dropped out of, within the core's window (120 s) ----------
 // False when there is nothing to rejoin (left on purpose, kicked, too late) or a session exists; the menus then say so.
 bool mp_ui_rejoin(void) MP_UI_FLOW_WEAK;

@@ -684,6 +684,94 @@ static void testReconnectAckAdvancesLastSeq() {
     CHECK(g.lastSeq == 7);
 }
 
+static void testObservatoryResultBanking() {
+    // 3.0.3 (Issue 1): Returning to Comet Observatory after clearing a galaxy with 87 Star Bits.
+    // initFor() snapshots pre-stage mStockedStarPiece (0) BEFORE StageResultInformer banks cleared Star Bits
+    // via MR::addStockedStarPiece(). Host's onStockedAdd() advances sHost.total while StageResultInformer
+    // pauses reconcile() on both consoles; neither console resets to 0 nor double-counts, in BOTH skip orders!
+    for (int skipOrder = 0; skipOrder < 3; skipOrder++) {
+        // skipOrder 0: both count up slowly (1/frame); 1: host skips immediately, guest counts slowly;
+        // 2: guest skips immediately, host counts slowly.
+        Host h;
+        Guest g;
+        uint32_t turn = 100;
+        const int preStock = (skipOrder == 2) ? 120 : 0;
+        const int cleared = 87;
+        int hostStock = preStock, guestStock = preStock;
+        int hostRem = cleared, guestRem = cleared;
+        bool hostBanking = true, guestBanking = true;
+        h.reset(15, 1, kCapStock, preStock, turn, 1);
+        g.reset(15, kCapStock, turn);
+
+        // Initial pre-banking TOTAL(preStock) reaches guest right as Observatory loads.
+        Total t0{};
+        CHECK(h.poll(turn, &t0) && t0.total == preStock);
+        CHECK(g.onTotal(t0, 1, turn));
+
+        for (int step = 0; step < 180; step++) {
+            turn++;
+            // Simulate StageResultInformer::exeDisplayGetStarPiece / exeWaitBeforeDisappearGetStarPiece
+            if (hostBanking) {
+                int add = 0;
+                if (skipOrder == 1 && step == 2) { add = hostRem; hostRem = 0; }
+                else if (hostRem > 0) { add = 1; hostRem--; }
+                if (add > 0) {
+                    const int eff = clampi(hostStock + add, 0, kCapStock) - hostStock;
+                    hostStock += eff;
+                    h.applyLocal(eff, 0);   // MpStarBits::onStockedAdd() on host
+                } else if (hostRem == 0 && step >= (skipOrder == 1 ? 5 : cleared + 2)) {
+                    hostBanking = false;    // MpStarBits::setResultBanking(false)
+                }
+            }
+            if (guestBanking) {
+                int add = 0;
+                if (skipOrder == 2 && step == 2) { add = guestRem; guestRem = 0; }
+                else if (guestRem > 0) { add = 1; guestRem--; }
+                if (add > 0) {
+                    guestStock = clampi(guestStock + add, 0, kCapStock);
+                    // Guest onStockedAdd() does NOT emit a DELTA (host banks authoritatively -> no 2x!)
+                } else if (guestRem == 0 && step >= (skipOrder == 2 ? 5 : cleared + 2)) {
+                    guestBanking = false;
+                }
+            }
+            // Network tick
+            Total t{};
+            if (h.poll(turn, &t)) g.onTotal(t, 1, turn);
+            // Reconcile (paused while sResultBanking is true)
+            if (!hostBanking) {
+                if (int st = nextStep(hostStock, h.total)) hostStock = clampi(hostStock + st, 0, kCapStock);
+            }
+            if (!guestBanking && g.known) {
+                if (int st = nextStep(guestStock, g.view())) guestStock = clampi(guestStock + st, 0, kCapStock);
+            }
+        }
+        CHECK(h.total == preStock + cleared);
+        CHECK(hostStock == preStock + cleared);
+        CHECK(guestStock == preStock + cleared);
+    }
+
+    // Mid-banking host migration: guest banked locally while old host disconnected before broadcasting;
+    // setResultBanking(false) reconciles new host's sHost.total up to stocked so banked Star Bits are kept!
+    {
+        Host h;
+        Guest g;
+        uint32_t turn = 500;
+        h.reset(16, 1, kCapStock, 0, turn, 1);
+        g.reset(16, kCapStock, turn);
+        Total t0{};
+        CHECK(h.poll(turn, &t0));
+        CHECK(g.onTotal(t0, 1, turn));
+        int guestStock = 64;   // guest finished banking 64 Star Bits during StageResultInformer
+        Host newHost;
+        g.becomeHost(&newHost, 1, 2, turn + 5);
+        CHECK(newHost.total == 0);
+        // setResultBanking(false) guard on new host:
+        if (guestStock > newHost.total) newHost.applyLocal(guestStock - newHost.total, 1);
+        CHECK(newHost.total == 64);
+        CHECK(nextStep(guestStock, newHost.total) == 0);
+    }
+}
+
 int main() {
     testSceneGate();
     testReviewFixes();
@@ -708,6 +796,7 @@ int main() {
     testHoldClock();
     testSweep();
     testReconnectAckAdvancesLastSeq();
+    testObservatoryResultBanking();
     printf("costar_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

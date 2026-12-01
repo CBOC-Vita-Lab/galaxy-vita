@@ -69,6 +69,8 @@ public:
     /* 0x28 */ YesNoController* mYesNoSelector;
 #ifdef TARGET_PC
     void setPortPadYesNo(bool on);   // setfix31: the pad answers this window's Yes / No too (YesNoController::setPortPad)
+    void setPortPadCancelOk(bool on) { mPortPadCancelOk = on; }   // allow Circle/Back to dismiss MP OK/error windows
+    bool mPortPadCancelOk;
 #endif
     /* 0x2C */ IconAButton* mIconAButton;
     /* 0x30 */ const char* mTextParentPaneName;

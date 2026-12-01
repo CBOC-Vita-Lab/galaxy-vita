@@ -10,6 +10,10 @@ int port_language_count(void) { return static_cast<int>(fake::cfg.languages.size
 const char* port_language_name(int i) { return i >= 0 && i < static_cast<int>(fake::cfg.languages.size()) ? fake::cfg.languages[static_cast<size_t>(i)].c_str() : ""; }
 // flow (port/mp_ui_flow.h)
 void mp_ui_net_info(MpNetInfo* out) { out->wifiUp = fake::wifi, out->service = fake::service, out->registered = fake::profile.registered; }
+void mp_ui_online_stats(MpOnlineStats* out, bool refresh) {
+    if (refresh) ++fake::onlineStatsRefreshes;
+    if (out) *out = (fake::wifi && fake::service) ? fake::onlineStats : MpOnlineStats{-1, -1};
+}
 bool mp_ui_rejoin(void) {
     ++fake::rejoins;
     if (!fake::rejoinOk) return false;
@@ -133,7 +137,7 @@ bool mp_ui_join_local_room(MpConn, uint32_t id) {
     return false;
 }
 bool mp_ui_start(void) { ++fake::starts; return !fake::startFails; }
-void mp_ui_leave(void) { ++fake::leaves; fake::status.phase = MP_UI_IDLE; fake::active = false; }
+void mp_ui_leave(void) { ++fake::leaves; fake::status.phase = MP_UI_IDLE; fake::status.error = MP_ERR_NONE; fake::active = false; }
 void mp_ui_kick(int) { ++fake::kicks; }
 void mp_ui_status(MpUiStatus* out) { *out = fake::status; }
 int mp_ui_local_scan(MpConn) { return fake::roomCount; }

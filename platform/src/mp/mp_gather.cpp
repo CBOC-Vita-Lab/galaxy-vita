@@ -178,8 +178,15 @@ bool MpGather::start(MpMode mode, MpConn conn, uint64_t t) {
         noteFail(MP_ERR_INTERNAL, "bad-conn", "");
         return false;
     }
-    if (PhaseOf(m_c) == MP_UI_FAILED) m_c->uiLeave();   // (mpwifi44: an attempt that failed and was not left: back to idle, as the menu's error window does)
-    if (PhaseOf(m_c) != MP_UI_IDLE) {
+    {
+        MpUiStatus st{};
+        m_c->uiStatus(&st);
+        if (st.phase == MP_UI_FAILED || st.phase == MP_UI_RECONNECTING || st.phase == MP_UI_LEAVING ||
+            (st.phase == MP_UI_IDLE && st.error != MP_ERR_NONE)) {
+            m_c->uiLeave();   // (mpwifi44 / 3.0.3: clear stale disconnect/reconnecting/leaving error before a fresh gather)
+        }
+    }
+    if (PhaseOf(m_c) != MP_UI_IDLE && PhaseOf(m_c) != MP_UI_LEAVING) {
         char d[24];
         snprintf(d, sizeof d, "phase %d", (int)PhaseOf(m_c));
         noteFail(MP_ERR_INTERNAL, "core-busy", d);
@@ -328,7 +335,7 @@ void MpGather::follow(uint32_t target, uint64_t t) {
 void MpGather::tick(uint64_t t) {
     m_lastT = t;
     if (m_state == MP_GATHER_OFF || m_state == MP_GATHER_FAILED) return;
-    const MpUiPhase ph = PhaseOf(m_c);
+    MpUiPhase ph = PhaseOf(m_c);
     Room r[16];
     const int n = rooms(r, 16);
     for (int i = 0; i < n; i++)
@@ -418,7 +425,11 @@ void MpGather::tick(uint64_t t) {
                 m_codePortFollow = port;
                 return;
             }
-            if (m_conn == MP_CONN_DIRECT && m_codeSub == CODE_NONE && ph == MP_UI_IDLE) {   // a by-address room went: no LAN to look in
+            if (ph == MP_UI_FAILED) {
+                m_c->uiLeave();
+                ph = PhaseOf(m_c);
+            }
+            if (m_conn == MP_CONN_DIRECT && m_codeSub == CODE_NONE && (ph == MP_UI_IDLE || ph == MP_UI_LEAVING)) {   // a by-address room went: no LAN to look in
                 noteFail(MP_ERR_HOST_LEFT, "room-gone", "the by-address room is gone");
                 m_state = MP_GATHER_FAILED;
                 mp_log("gather: the by-address room is gone");
@@ -431,10 +442,14 @@ void MpGather::tick(uint64_t t) {
                 follow(to, t);
                 return;
             }
-            if (ph == MP_UI_IDLE) {   // the room went (its host left without a merge): look again
+            if (ph == MP_UI_IDLE || ph == MP_UI_LEAVING) {   // the room went (its host left without a merge): look again
                 m_state = MP_GATHER_LISTENING;
                 m_phaseAt = t;
-                m_c->uiLocalScan(m_conn);
+                if (ph == MP_UI_IDLE) m_c->uiLocalScan(m_conn);
+            } else if (ph == MP_UI_RECONNECTING && t - m_phaseAt > 35000) {
+                m_c->uiLeave();
+                m_state = MP_GATHER_LISTENING;
+                m_phaseAt = t;
             }
             return;
         }
@@ -778,7 +793,7 @@ bool MpGather::getCode(char* out, size_t cap, uint64_t t) {
 // The leader's switch: tell the members (done), wait for them to go, leave the LAN room, host by address with the secret, and make the
 // code once the address is known.
 void MpGather::codeTick(uint64_t t) {
-    const MpUiPhase ph = PhaseOf(m_c);
+    MpUiPhase ph = PhaseOf(m_c);
     switch (m_codeSub) {
     case CODE_REDIRECTING:
         if (m_c->active() && m_c->guestCount() > 0 && t - m_codeAt < kRedirectMs) return;

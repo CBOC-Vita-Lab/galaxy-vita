@@ -18,7 +18,8 @@
 // ---- the system, as the input code sees it
 static SceCtrlData gCtrl;
 static SceTouchData gFront, gRear;
-static int gRearAim = 1, gZoomMenu = 0, gMenus = 0, gToggles = 0;
+static int gRearAim = 1, gZoomMenu = 0, gMenus = 0, gToggles = 0, gDragMode = 0, gTapJump = 1;
+static int gRearMinAaX = 0, gRearMaxAaX = 0, gRearMinAaY = 0, gRearMaxAaY = 0;
 extern "C" {
 int sceCtrlSetSamplingMode(SceCtrlPadInputMode) { return 0; }
 int sceCtrlPeekBufferPositive(int, SceCtrlData* d, int) { *d = gCtrl; return 1; }
@@ -32,6 +33,10 @@ int sceTouchGetPanelInfo(SceUInt32 port, SceTouchPanelInfo* p) {
     std::memset(p, 0, sizeof(*p));
     p->minDispX = 0; p->minDispY = 0;
     p->maxDispX = 1919; p->maxDispY = port == SCE_TOUCH_PORT_FRONT ? 1087 : 889;
+    if (port == SCE_TOUCH_PORT_BACK && gRearMaxAaX > gRearMinAaX && gRearMaxAaY > gRearMinAaY) {
+        p->minAaX = gRearMinAaX; p->maxAaX = gRearMaxAaX;
+        p->minAaY = gRearMinAaY; p->maxAaY = gRearMaxAaY;
+    }
     return 0;
 }
 int sceTouchSetSamplingState(SceUInt32, SceTouchSamplingState) { return 0; }
@@ -45,6 +50,10 @@ int port_rear_aim_toggle(void) { ++gToggles; gRearAim = !gRearAim; return gRearA
 int port_stick_pointer_enabled(void) { return 0; }
 int port_stick_pointer_toggle(void) { return 0; }
 int port_star_bit_reach_next(void) { return 1; }
+int port_tap_jump_enabled(void) { return gTapJump; }
+int port_settings_hint_visible(void) { return 1; }
+void port_settings_open_request(void) { ++gToggles; }
+int port_pointer_drag_mode(void) { return gDragMode; }
 }
 
 struct Contact { int id; float x, y; };
@@ -136,16 +145,16 @@ int main() {
         assert(pad.pointerX == offX);
     }
 
-    // 6. Triangle in the pause menu toggles it once per press, and the game does not see Triangle there.
+    // 6. Triangle in the pause menu requests native Settings once per press, and the game does not see Triangle there.
     gZoomMenu = 1;
     poll({});
     PortPadState pad = poll({}, {}, SCE_CTRL_TRIANGLE);
-    assert(gToggles == 1 && gRearAim == 1 && (pad.buttons & 0x4000) == 0);
+    assert(gToggles == 1 && (pad.buttons & 0x4000) == 0);
     for (int t = 0; t < 30; t++) poll({}, {}, SCE_CTRL_TRIANGLE);
     assert(gToggles == 1);
     poll({});
     poll({}, {}, SCE_CTRL_TRIANGLE);
-    assert(gToggles == 2 && gRearAim == 0);
+    assert(gToggles == 2);
     gZoomMenu = 0;
     pad = poll({}, {}, SCE_CTRL_TRIANGLE);
     assert(gToggles == 2 && (pad.buttons & 0x4000));  // in play Triangle is C again
@@ -202,7 +211,119 @@ int main() {
     }
     assert(!pad.pointerValid);
 
-    std::puts("PASS: rear touch aiming (resting fingers ignored, tracked contact, no jumps, front wins, option and toggle, "
-              "aiming right after a reset, whole quick slides, creeping and gripping fingers never aim, let go at rest)");
+    // 13. (3.0.3 GitHub #47) Deliberate aiming on the outer left and outer right sides of the rear pad works cleanly,
+    //     even while a resting finger holds the opposite side.
+    {
+        for (int t = 0; t < 200; t++) poll({});
+        // Settle a resting finger on the right side, then slide deliberately on the outer left side (x = 80..420).
+        for (int t = 0; t < 40; t++) poll({{30, 1740 + noise(4), 480}});
+        float maxX = -2.0f;
+        for (int t = 0; t < 35; t++) {
+            pad = poll({{30, 1740 + noise(4), 480}, {31, 80 + t * 10.0f, 440}});
+            if (pad.pointerValid && pad.pointerX > maxX) maxX = pad.pointerX;
+        }
+        assert(maxX > 0.35f);
+
+        // Now slide deliberately on the outer right side (x = 1840..1500) with a resting finger on the left side.
+        for (int t = 0; t < 200; t++) poll({});
+        for (int t = 0; t < 40; t++) poll({{32, 180 + noise(4), 480}});
+        float minX = 2.0f;
+        for (int t = 0; t < 35; t++) {
+            pad = poll({{32, 180 + noise(4), 480}, {33, 1840 - t * 10.0f, 440}});
+            if (pad.pointerValid && pad.pointerX < minX) minX = pad.pointerX;
+        }
+        assert(minX < -0.35f);
+    }
+
+    // 14. (3.0.3 GitHub #47) Front touch in Sling Pod / Pull Star / Bubble drag mode (port_pointer_drag_mode() == 1)
+    //     waits 1 poll (preventing stale rear-touch hover false-latch), then latches held A immediately across a
+    //     full-screen drag (and when dragging from empty space onto a target), releasing cleanly with zero tap pulse.
+    {
+        for (int t = 0; t < 30; t++) poll({});
+        // Quick drag in normal play (gDragMode == 0): sweeps Star Bits, ZERO A press.
+        gDragMode = 0;
+        for (int t = 0; t < 10; t++) {
+            pad = poll({}, {{1, 960 + t * 40.0f, 544}});
+            assert((pad.buttons & 0x0800) == 0);
+        }
+        for (int t = 0; t < 15; t++) assert((poll({}).buttons & 0x0800) == 0);
+
+        // Stale rear-touch hover (gDragMode == 1 on frame 0, clears to 0 on frame 1 when touching empty space):
+        // must NOT false-latch A!
+        gDragMode = 1;
+        pad = poll({}, {{10, 400, 300}});
+        assert((pad.buttons & 0x0800) == 0);
+        gDragMode = 0;
+        for (int t = 0; t < 8; t++) {
+            pad = poll({}, {{10, 400 + t * 40.0f, 300}});
+            assert((pad.buttons & 0x0800) == 0);
+        }
+        for (int t = 0; t < 10; t++) assert((poll({}).buttons & 0x0800) == 0);
+
+        // Touch Sling Pod (frame 0 lands on pod, frame 1 game enters BlueStarReady -> gDragMode = 1),
+        // then drag across the entire screen for 40 frames: A stays held continuously, then releases immediately!
+        gDragMode = 0;
+        pad = poll({}, {{2, 960, 544}});
+        gDragMode = 1;
+        int heldDragFrames = 0;
+        for (int t = 0; t < 40; t++) {
+            pad = poll({}, {{2, 960 - t * 18.0f, 544 + t * 6.0f}});
+            if (pad.buttons & 0x0800) ++heldDragFrames;
+        }
+        assert(heldDragFrames == 40);
+        // Lift finger -> immediate release, NO extra tapA pulse!
+        for (int t = 0; t < 10; t++) assert((poll({}).buttons & 0x0800) == 0);
+
+        // Drag from empty space (> 0.20s, touchMoved == true) ONTO a Pull Star (gDragMode flips 0 -> 1):
+        // latches held A on hover transition and keeps holding until finger lift!
+        gDragMode = 0;
+        for (int t = 0; t < 15; t++) {
+            pad = poll({}, {{11, 400 + t * 25.0f, 544}});
+            assert((pad.buttons & 0x0800) == 0);
+        }
+        gDragMode = 1;
+        for (int t = 0; t < 15; t++) {
+            pad = poll({}, {{11, 775 + t * 10.0f, 544}});
+            assert((pad.buttons & 0x0800) != 0);
+        }
+        assert((poll({}).buttons & 0x0800) == 0);
+
+        // Even with Tap to Jump OFF, touching a Sling Pod / Pull Star in dragHoldMode still works!
+        gTapJump = 0;
+        gDragMode = 1;
+        poll({}, {{3, 960, 544}});          // frame 0
+        pad = poll({}, {{3, 960, 544}});    // frame 1: confirmed on target -> latches!
+        assert((pad.buttons & 0x0800) != 0);
+        pad = poll({}, {{3, 600, 700}});
+        assert((pad.buttons & 0x0800) != 0);
+        assert((poll({}).buttons & 0x0800) == 0);
+        gTapJump = 1;
+
+        // Normal play (gDragMode == 0): hold still >= 0.20s then drag -> A stays held throughout the drag!
+        gDragMode = 0;
+        for (int t = 0; t < 15; t++) pad = poll({}, {{4, 960, 544}});
+        assert((pad.buttons & 0x0800) != 0);
+        for (int t = 0; t < 20; t++) {
+            pad = poll({}, {{4, 960 + t * 25.0f, 544}});
+            assert((pad.buttons & 0x0800) != 0);
+        }
+        assert((poll({}).buttons & 0x0800) == 0);
+    }
+
+    // 15. (3.0.3 GitHub #47) Vita 2000 Slim narrower active area (Aa) scales rear gain cleanly so the same
+    //     fraction of rear pad travel produces the same cursor travel as Vita 1000.
+    {
+        gRearMinAaX = 260; gRearMaxAaX = 1660;  // 1400 active units wide
+        gRearMinAaY = 140; gRearMaxAaY = 740;   // 600 active units tall
+        assert(port_vita_input_init());
+        for (int t = 0; t < 200; t++) poll({});
+        float xSlim = 0;
+        // Slide 292 units (~20.8% of 1400 active width, matching 400/1919 = 20.8% of Vita 1000)
+        for (int t = 0; t <= 40; t++) xSlim = poll({{40, 800 + t * 7.3f, 440}}).pointerX;
+        for (int t = 0; t < 20; t++) xSlim = poll({{40, 800 + 40 * 7.3f, 440}}).pointerX;
+        assert(std::fabs(xSlim - 400 * 2.0f / 1100.0f) < 0.02f);
+    }
+
+    std::puts("PASS: rear touch aiming + outer left/right + Vita 2000 Aa scaling + front touch Sling Pod/Pull Star drag-hold");
     return 0;
 }

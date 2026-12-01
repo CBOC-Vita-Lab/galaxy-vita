@@ -1,17 +1,17 @@
 {
   "schemaVersion": 1,
-  "releaseId": "galaxy-v3.0.2",
+  "releaseId": "galaxy-v3.0.3",
   "titleId": "SMGV00001",
   "displayName": "Super Mario Galaxy",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "minInstallerVersion": "1.1",
   "visibility": "public",
   "releaseState": "ready",
   "recipeId": "galaxy",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "a854b8bcdcf7d1e760d6bd76e4dc6bbec0eeabad18e805b3e0a5091129ac5117",
-    "runtimeSha256": "ae57de0d0ff3adf396f68b5fd93d49845e1da998640a9d7f8febaa840bc3cfb0"
+    "sha256": "287f0d2c6026a83a9650192149809f8a87b30c6cff289c33ca1be6a8941aaa3b",
+    "runtimeSha256": "d60801c653ecbf36d4ead5f378b1a32b84d9731d77bfec83a9eaae958db81648"
   },
   "requiredInputs": [
     {
@@ -54,6 +54,7 @@
     "bc2f009887fe769fa4037e3fe543691051765abacd980374f460e4e1e1a13c4b",
     "49352f73a44c9d026566b531215c4c498e8146d312e15354d10a05e7099f7a9b",
     "dc7a1e51f873ed8eaf1829eee07be814e023aa36c504609e85491b352d93326a",
-    "2435735b633df3047cea89eea424e891e5ee3105d5c04911900345310fb7b264"
+    "2435735b633df3047cea89eea424e891e5ee3105d5c04911900345310fb7b264",
+    "0ba2980c4b1cbd3776d6146d4fa212d2a1ab3526b248c9e8efb0bb560025ace1"
   ]
 }

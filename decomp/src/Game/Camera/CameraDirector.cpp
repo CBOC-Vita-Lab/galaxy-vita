@@ -94,12 +94,17 @@ namespace {
         bool lastEligible = false;
         unsigned logCounter = 0;
         float lastHitFrac = 2.0f;
+        port::freecam::Vec3 lastHitNormal{0.0f, 0.0f, 0.0f};
         float lastDesiredLift = 0.0f;
         unsigned floorProbeTick = 0;
         int64_t raycastSumNs = 0;
         unsigned raycastTicks = 0;
         bool lastModified = false;
         float turnBlend = 0.0f;
+        CameraPoseParam preFreeCamPose;
+        bool hasPreFreeCamPose = false;
+        CameraPoseParam preEventPose;
+        bool hasPreEventPose = false;
 
         // Explicitly called from CameraDirector::CameraDirector() so deterministic JKRHeap address
         // reuse across stage loads never leaves a stale prevChunk or single-player/MP mask.
@@ -115,12 +120,15 @@ namespace {
             lastEligible = false;
             logCounter = 0;
             lastHitFrac = 2.0f;
+            lastHitNormal = {0.0f, 0.0f, 0.0f};
             lastDesiredLift = 0.0f;
             floorProbeTick = 0;
             raycastSumNs = 0;
             raycastTicks = 0;
             lastModified = false;
             turnBlend = 0.0f;
+            hasPreFreeCamPose = false;
+            hasPreEventPose = false;
             state.ResetHard();
         }
 
@@ -154,6 +162,20 @@ namespace {
                 "CAM_TYPE_MP_WATCH",
                 "CAM_TYPE_DPD",
                 "CAM_TYPE_MEDIAN_PLANET",
+                // Scripted boss, charmed, rail, and tight-corridor cameras whose framing/collision
+                // breaks if overridden by free orbit (3.0.3 camera-stuck audit).
+                "CAM_TYPE_TRIPOD_BOSS",
+                "CAM_TYPE_TRIPOD_BOSS_JOINT",
+                "CAM_TYPE_CHARMED_TRIPOD_BOSS",
+                "CAM_TYPE_CHARMED_FIX",
+                "CAM_TYPE_CHARMED_VECREG",
+                "CAM_TYPE_CHARMED_VECREG_TOWER",
+                "CAM_TYPE_RAIL_WATCH",
+                "CAM_TYPE_RAIL_FOLLOW",
+                "CAM_TYPE_OBJ_PARALLEL",
+                "CAM_TYPE_MEDIAN_TOWER",
+                "CAM_TYPE_TWISTED_PASSAGE",
+                "CAM_TYPE_INNER_CYLINDER",
             };
             for (const char* name : kBlocked) {
                 const s32 idx = holder->getIndexOf(name);
@@ -307,13 +329,23 @@ namespace {
         }
         if (!out.modified || hardCut) {
             sFreeCam.lastHitFrac = 2.0f;
+            sFreeCam.lastHitNormal = {0.0f, 0.0f, 0.0f};
             sFreeCam.lastDesiredLift = 0.0f;
+            sFreeCam.hasPreFreeCamPose = false;
+        } else if (chunkChanged) {
+            sFreeCam.lastHitFrac = 2.0f;
+            sFreeCam.lastHitNormal = {0.0f, 0.0f, 0.0f};
         }
         const bool activeOrbit = out.modified && out.needsLosCheck && !hardCut;
         sFreeCam.lastModified = activeOrbit;
         sFreeCam.turnBlend = activeOrbit ? sFreeCam.state.TurnBlend() : 0.0f;
         if (out.modified) {
-            if (!out.needsLosCheck) sFreeCam.lastHitFrac = 2.0f;
+            sFreeCam.preFreeCamPose.copyFrom(*dir->mPoseParam1);
+            sFreeCam.hasPreFreeCamPose = true;
+            if (!out.needsLosCheck) {
+                sFreeCam.lastHitFrac = 2.0f;
+                sFreeCam.lastHitNormal = {0.0f, 0.0f, 0.0f};
+            }
             if (!out.needsFloorCheck) sFreeCam.lastDesiredLift = sFreeCam.state.floorLift;
             port::freecam::Vec3 finalPos = out.pos;
             port::freecam::Vec3 finalUp = out.up;
@@ -326,6 +358,7 @@ namespace {
             if (out.needsLosCheck && out.baseDist > 1.0f) {
                 if (!undrawnTurn) {
                     float hitFrac = 2.0f;
+                    port::freecam::Vec3 hitNormal{0.0f, 0.0f, 0.0f};
                     const TVec3f watch(in.baseWatch.x, in.baseWatch.y, in.baseWatch.z);
                     const TVec3f ray(out.pos.x - in.baseWatch.x, out.pos.y - in.baseWatch.y, out.pos.z - in.baseWatch.z);
                     TVec3f hitPos;
@@ -333,10 +366,14 @@ namespace {
                     if (MR::getFirstPolyOnLineToMap(&hitPos, &tri, watch, ray, nullptr, &filter)) {
                         const TVec3f toHit = hitPos - watch;
                         hitFrac = toHit.length() / out.baseDist;
+                        if (const TVec3f* hn = tri.getNormal(0)) {
+                            hitNormal = toFcVec(*hn);
+                        }
                     }
                     sFreeCam.lastHitFrac = hitFrac;
+                    sFreeCam.lastHitNormal = hitNormal;
                 }
-                finalPos = sFreeCam.state.ApplyCollisionPull(in.baseWatch, out.pos, sFreeCam.lastHitFrac, {0.0f, 0.0f, 0.0f}, sFreeCam.state.smoothUp, in.dt);
+                finalPos = sFreeCam.state.ApplyCollisionPull(in.baseWatch, out.pos, sFreeCam.lastHitFrac, sFreeCam.lastHitNormal, sFreeCam.state.smoothUp, in.dt);
             }
             if (out.needsFloorCheck) {
                 // Continuous downward floor probe + upward ceiling clamp (prevents near-plane/mBinder
@@ -717,6 +754,13 @@ void CameraDirector::checkStartCondition() {
 void CameraDirector::startEvent(s32 zoneID, const char* pName, const CameraTargetArg& rTargetArg, s32 frame) {
 #ifdef TARGET_PC
     port_hrw_camera_cut();
+    // Preserve the pre-FreeCam game pose across the entire event duration (pendingHardCut clears
+    // hasPreFreeCamPose on frame 1 of the event, so preEventPose is stored separately for endEvent).
+    if (sFreeCam.lastModified && sFreeCam.hasPreFreeCamPose && !sFreeCam.hasPreEventPose) {
+        sFreeCam.preEventPose.copyFrom(sFreeCam.preFreeCamPose);
+        sFreeCam.hasPreEventPose = true;
+    }
+    sFreeCam.pendingHardCut = true;
 #endif
     mViewInterpolator->mIsInterpolationOff = false;
     removeEndEventAtLanding(zoneID, pName);
@@ -738,6 +782,7 @@ void CameraDirector::startEvent(s32 zoneID, const char* pName, const CameraTarge
 void CameraDirector::endEvent(s32 zoneID, const char* pName, bool resetView, s32 frame) {
 #ifdef TARGET_PC
     port_hrw_camera_cut();
+    sFreeCam.pendingHardCut = true;
 #endif
     if (getCurrentCameraMan() == mCameraManEvent) {
         mCameraManEvent->end(zoneID, pName, frame);
@@ -746,8 +791,26 @@ void CameraDirector::endEvent(s32 zoneID, const char* pName, bool resetView, s32
             pop();
 
             if (!isForceCameraChange() && resetView && getCurrentCameraMan() == mCameraManGame) {
+#ifdef TARGET_PC
+                // Never feed a FreeCam-pulled or zoomed-in close-up event pose back into distance-retaining
+                // game cameras (e.g. CameraWonderPlanet / CameraFollow), which would lock at mDistMin.
+                if (sFreeCam.hasPreEventPose) {
+                    mCameraManGame->mPoseParam->copyFrom(sFreeCam.preEventPose);
+                } else if (sFreeCam.lastModified && sFreeCam.hasPreFreeCamPose) {
+                    mCameraManGame->mPoseParam->copyFrom(sFreeCam.preFreeCamPose);
+                } else {
+                    mCameraManGame->mPoseParam->copyFrom(*mPoseParam1);
+                }
+                sFreeCam.hasPreEventPose = false;
+                sFreeCam.hasPreFreeCamPose = false;
+#else
                 mCameraManGame->mPoseParam->copyFrom(*mPoseParam1);
+#endif
                 mCameraManGame->mMatrix.set(MR::getCameraInvViewMtx());
+            } else {
+#ifdef TARGET_PC
+                sFreeCam.hasPreEventPose = false;
+#endif
             }
 
             mViewInterpolator->mIsInterpolationOff = true;
@@ -758,6 +821,7 @@ void CameraDirector::endEvent(s32 zoneID, const char* pName, bool resetView, s32
 void CameraDirector::endEventAtLanding(s32 zoneID, const char* pName, s32 frame) {
 #ifdef TARGET_PC
     port_hrw_camera_cut();
+    sFreeCam.pendingHardCut = true;
 #endif
     if (getCurrentCameraMan() == mCameraManEvent) {
         mEvents[mEventNum].mZoneID = zoneID;

@@ -38,6 +38,7 @@ struct Input {
 struct Io {
     virtual void sound(Se se) = 0;
     virtual void dialogOpen(Dlg kind, const char* messageId) = 0;
+    virtual void dialogClose() {}
     virtual DlgState dialogState() = 0;
     virtual int galaxyCount() = 0;
     virtual int galaxyName(int galaxy, char16_t* out, int cap) = 0;      // returns the length
@@ -128,6 +129,7 @@ public:
     bool keyboardActive() const { return mKb != 0; }
     const char* lastDialog() const { return mLastDialogId; }
     void close();
+    void forceClose();   // also cancels any stuck/dangling dialog & queued disconnect error (scene loss / missing layouts)
     // MP3 demo (SMG_MP_DEMO=menus, MpDemo.cpp): a screen shown for a tour, with none of its flow (no request, nothing started, nothing
     // saved, no profile set); and the way back out of it.
     void demoShow(Scr s, uint8_t param = 0);

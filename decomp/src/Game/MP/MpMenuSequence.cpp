@@ -105,6 +105,17 @@ void Sequence::close() {
     if (mSettingsOn) settingsClosed();   // settingsnative
 }
 
+void Sequence::forceClose() {
+    close();
+    if (mDlg != 0 && mIo) mIo->dialogClose();
+    mDlg = 0;
+    mDlgParam = 0;
+    mEndedPending = 0;
+    mEndedErr = 0;
+    mEndedText = MP_T_NONE;
+    mOfferTest = false;
+}
+
 bool Sequence::isBusy() const { return mDepth > 0 || mDlg != 0 || mKb != 0; }
 
 int Sequence::items(Scr s, uint8_t param, int* out) const {
@@ -171,9 +182,9 @@ void Sequence::showError(int err) {
                             mBusy == B_SIGNIN;   // 13 Nov: the silent sign-in that Play with Anyone / Friends need is the commonest way a missing connection shows: the offer follows it too
     mOfferTest = connecting && !addrTimeout && mp_conntest_start &&
                  (err == MP_ERR_NO_WIFI || err == MP_ERR_SERVICE_DOWN || err == MP_ERR_TIMEOUT || err == MP_ERR_NAT);
-    MpUiStatus st;
+    MpUiStatus st{};
     mp_ui_status(&st);
-    if (st.phase == MP_UI_FAILED) mp_ui_leave();   // (always back to IDLE)
+    if (st.phase == MP_UI_FAILED || (st.phase == MP_UI_IDLE && st.error != MP_ERR_NONE)) mp_ui_leave();   // (always clear stale error in IDLE/FAILED)
     mBusy = B_NONE;
     if (mDepth > 0) cutToSafe();
     noteErrorShown(err);
@@ -204,9 +215,9 @@ void Sequence::showServiceError(int err, MpText fallback) {
     if (err == MP_ERR_NONE) err = MP_ERR_INTERNAL;
     // a friend request that failed: back on the friend list (no session was involved); else as showError
     const bool friendOp = mBusy == B_FRIEND_ADD || mBusy == B_ACCT_DELETE || (mDepth > 0 && top().scr == S_FRIENDS);
-    MpUiStatus st;
+    MpUiStatus st{};
     mp_ui_status(&st);
-    if (st.phase == MP_UI_FAILED && !friendOp) mp_ui_leave();   // (always back to IDLE)
+    if ((st.phase == MP_UI_FAILED || (st.phase == MP_UI_IDLE && st.error != MP_ERR_NONE)) && !mp_active()) mp_ui_leave();   // (always clear stale error when idle/failed)
     if (friendOp) {
         if (mDepth > 0 && top().scr == S_BUSY) pop();
     } else if (mDepth > 0) {
@@ -312,6 +323,11 @@ void Sequence::sessionEnded(bool byUs, int err) {
     if (mDepth > 0) {
         if (mFromFileSelect) cutToSafe();
         else close();
+    }
+    {
+        MpUiStatus st{};
+        mp_ui_status(&st);
+        if (st.phase == MP_UI_FAILED || (st.phase == MP_UI_IDLE && st.error != MP_ERR_NONE)) mp_ui_leave();   // clear latched disconnect error once captured for UI
     }
     MpText t = err != MP_ERR_NONE ? txt::errorText(err) : MP_T_DLG_EVERYONE_LEFT;
     if (dropped) t = MP_T_ERR_DROPPED;
@@ -543,6 +559,15 @@ void Sequence::update(const Input& in) {
             mKb = 0;
             out[sizeof out - 1] = 0;
             onKeyboard(p, r > 0, out);
+            if (mEndedPending && !mDlg && !mKb && !mp_active()) {
+                const int err = mEndedErr;
+                const bool played = mEndedPending == 2;
+                mEndedPending = 0;
+                if (mIo) mIo->sound(Se::Buzzer);
+                if (err != MP_ERR_NONE) noteErrorShown(err);
+                ask(P_ENDED, mEndedText != MP_T_NONE ? mEndedText : (err != MP_ERR_NONE ? txt::errorText(err) : MP_T_DLG_EVERYONE_LEFT), Args(), Dlg::Ok, played ? 1 : 0);
+                mEndedText = MP_T_NONE;
+            }
         }
         return;
     }

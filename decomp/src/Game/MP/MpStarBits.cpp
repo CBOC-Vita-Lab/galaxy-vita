@@ -14,6 +14,7 @@
 #include "Game/MP/MpFlow.hpp"
 #include "Game/MP/MpStarBitsLogic.hpp"
 #include "Game/MapObj/StarPieceDirector.hpp"
+#include "Game/System/GameSequenceFunction.hpp"
 #include "Game/Util/DemoUtil.hpp"
 #include "Game/Util/EventUtil.hpp"
 #include "Game/Util/SceneUtil.hpp"
@@ -37,6 +38,10 @@ namespace {
     unsigned sOwn = 0;
     bool sApplying = false;
     bool sSilent = false;           // a catch-up jump: no 1-Up for it
+    bool sResultBanking = false;    // StageResultInformer is banking cleared Star Bits into mStockedStarPiece
+    bool sPendingResult = false;    // AstroLocation loaded with cleared Star Bits waiting for StageResultInformer
+    int sGuestBankedFloor = 0;      // guest grace floor after finishing StageResultInformer before host's TOTAL arrives
+    uint32_t sGuestBankedUntil = 0;
     unsigned sPresent = 0;
     int sLogBudget = 0;
     uint32_t sDeltasSent = 0, sTotalsSent = 0, sTotalsGot = 0, sDeltasGot = 0;
@@ -58,6 +63,11 @@ namespace {
         sOwn = 0;
         sSeenCount = sLoggedCount = -1;
         sSilent = false;
+        sPendingResult = sceneReady && MR::isStageAstroLocation() &&
+                         GameSequenceFunction::hasStageResultSequence() &&
+                         GameSequenceFunction::getClearedStarPieceNum() > 0;
+        sGuestBankedFloor = 0;
+        sGuestBankedUntil = 0;
         sLogBudget = 60;
         sDeltasSent = sTotalsSent = sTotalsGot = sDeltasGot = 0;
         sPresent = MpGameInternal::presentMask();
@@ -98,6 +108,14 @@ namespace {
         } else if (sIsHost != mp_is_host()) {
             if (mp_is_host() && sGuest.valid) {   // this console became the host: what it knew, plus its own unacknowledged pick-ups
                 sGuest.becomeHost(&sHost, mp_local_slot(), (uint8_t)mp_host_epoch(), sTurn);
+                if (sceneReady && MR::isStageAstroLocation() && (sResultBanking || sPendingResult || sGuestBankedFloor > 0)) {
+                    const int stocked = MR::getStockedStarPieceNum();
+                    if (stocked > sHost.total) {
+                        sHost.cap = kCapStock;
+                        sHost.applyLocal(stocked - sHost.total, mp_local_slot());
+                    }
+                }
+                sGuestBankedFloor = 0;
                 sIsHost = true;
                 sGuest.valid = false;
                 mp_log("starbits migrated: now host epoch=%u total=%d acks=%u,%u,%u,%u", (unsigned)sHost.epoch, sHost.total, (unsigned)sHost.acks[0],
@@ -129,6 +147,10 @@ namespace {
 
     // Bring the game's count to the team's number: one step a turn.
     void reconcile() {
+        if (sPendingResult && (!GameSequenceFunction::hasStageResultSequence() || GameSequenceFunction::getClearedStarPieceNum() <= 0)) {
+            sPendingResult = false;
+        }
+        if (sResultBanking || sPendingResult) return;
         int want;
         if (sIsHost) {
             if (!sHost.valid) return;
@@ -136,6 +158,13 @@ namespace {
         } else {
             if (!sGuest.known) return;
             want = sGuest.view();
+            if (sGuestBankedFloor > 0) {
+                if (sGuest.hostTotal >= sGuestBankedFloor || (int32_t)(sTurn - sGuestBankedUntil) >= 0) {
+                    sGuestBankedFloor = 0;
+                } else if (want < sGuestBankedFloor) {
+                    want = sGuestBankedFloor;
+                }
+            }
         }
         const int cur = MR::getStarPieceNum();
         const int step = nextStep(cur, want);
@@ -192,6 +221,9 @@ namespace MpStarBits {
             if (MpGame::sessionHeld() && MpGame::heldMode() == MP_MODE_TOGETHER) return;   // preserve sInit / sGuest across silent reconnect
             sInit = false;
             sWaiting = false;
+            sResultBanking = false;
+            sPendingResult = false;
+            sGuestBankedFloor = 0;
             sHostEver = false;
             sHostRev = 0;
             return;
@@ -271,10 +303,50 @@ namespace MpStarBits {
         eff = eff < 0 ? 0 : eff > cap ? cap : eff;
         eff -= cur;
         if (eff == 0) return false;
+        if (eff < 0) sGuestBankedFloor = 0;   // player spent Star Bits (e.g. Hungry Luma): never hold old floor
         if (eff > 0) sOwn += (unsigned)eff;
         if (sIsHost) sHost.applyLocal(eff, mp_local_slot());
         else sGuest.localAdd(eff);
         return false;
+    }
+
+    void onStockedAdd(int num) {
+        if (sApplying || num == 0 || !together() || !MpGameInternal::sceneExists()) return;
+        ensure(true);
+        if (!sInit) return;
+        const int cur = MR::getStockedStarPieceNum();
+        const int cap = kCapStock;
+        int eff = cur + num;
+        eff = eff < 0 ? 0 : eff > cap ? cap : eff;
+        eff -= cur;
+        if (eff == 0) return;
+        if (sIsHost) {
+            if (!sHost.valid) return;
+            // StageResultInformer banks cleared Star Bits into mStockedStarPiece after initFor() already
+            // snapshotted the pre-stage total. Advance the host's authoritative total so reconcile()
+            // never wipes the banked Star Bits back to 0 and guests receive the updated TOTAL.
+            sHost.cap = cap;
+            sHost.applyLocal(eff, mp_local_slot());
+        } else if (eff > 0) {
+            // Guest finished banking locally (possibly ahead of host): hold a short grace floor so
+            // reconcile() never flickers back to 0 while waiting for host's post-banking TOTAL.
+            const int bankedTotal = cur + eff;
+            if (bankedTotal > sGuestBankedFloor) sGuestBankedFloor = bankedTotal;
+            sGuestBankedUntil = sTurn + 900u;
+        }
+    }
+
+    void setResultBanking(bool active) {
+        const bool was = sResultBanking;
+        sResultBanking = active;
+        if (!active) sPendingResult = false;
+        if (was && !active && together() && sInit && sIsHost && sHost.valid && MR::isStageAstroLocation()) {
+            const int stocked = MR::getStockedStarPieceNum();
+            if (stocked > sHost.total) {
+                sHost.cap = kCapStock;
+                sHost.applyLocal(stocked - sHost.total, mp_local_slot());
+            }
+        }
     }
 
     bool oneUpAllowed() {
@@ -286,7 +358,8 @@ namespace MpStarBits {
     void sceneEnd() {
         sInit = false;
         sWaiting = false;
-        sApplying = sSilent = false;
+        sApplying = sSilent = sResultBanking = sPendingResult = false;
+        sGuestBankedFloor = 0;
         sOwn = 0;
     }
 }  // namespace MpStarBits

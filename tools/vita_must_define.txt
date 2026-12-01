@@ -97,3 +97,9 @@ port_free_camera_take_parallel_reset # decomp/src/Game/Camera/CameraDirector.cpp
 port_free_camera_active          # decomp/src/Game/Camera/CameraDirector.cpp: Free Camera active (prevents mBinder 75% orbit brake)
 port_free_camera_turn_blend      # decomp/src/Game/Camera/CameraDirector.cpp: smooth [0..1] turn activity (ViewInterpolator, HRW, GXV_LATE_TURN)
 port_free_camera_clip_pad        # decomp/src/Game/Camera/CameraDirector.cpp: frustum lead pad for GXV_CLIP_PAIR & fast turns
+
+# --- 3.0.3 input/pointer & online stats bridges ---
+port_pointer_set_drag_mode       # platform/src/port/cutscene_skip.cpp: Sling Pod / Pull Star / Bubble touch-drag A hold
+port_pointer_drag_mode           # platform/src/port/cutscene_skip.cpp: polled weakly by vita/runtime/input.cpp
+mp_ui_online_stats               # platform/src/mp/mp_ui_flow.cpp: Multiplayer menu live player / open game count
+mp_service_live_stats            # platform/src/mp/mp_service.cpp: cached GET /v1/info live stats reader

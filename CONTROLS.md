@@ -84,8 +84,8 @@ This is the default when no profile has been chosen by hand in **Settings**. On 
 
 ## Touch
 
-- **Front screen:** your pointer. Touch to point, and Star Bits fly to you. A quick tap presses A where you touch (open, choose, talk). Hold a finger still to grab a Pull Star.
-- **Rear touch aiming (optional):** slide a finger on the rear pad to move the pointer by how far you slide, like a laptop trackpad. It never jumps to where your finger is. Aim with one finger in the middle of the pad: a short, deliberate slide takes the pointer, and it lets go when the finger rests. Fingers holding the console (the outer quarter of the pad on each side) and two fingers moving at once are ignored. It's off until you turn it on, and it pauses while a finger is on the front screen.
+- **Front screen:** your pointer. Touch to point, and Star Bits fly to you. A quick tap presses A where you touch (open, choose, talk). Touch and hold (or drag) on a Pull Star, Sling Pod, Spider Web, or Bubble to keep holding A until you lift your finger.
+- **Rear touch aiming (optional):** slide a finger on the rear pad to move the pointer by how far you slide, like a laptop trackpad. It never jumps to where your finger is. A deliberate single-finger slide takes the pointer anywhere across the left, middle, or right of the pad, and it lets go when the finger rests (staying locked while holding a Sling Pod or Pull Star). Resting/wobbling grip fingers and two fingers moving at once are ignored. It's off until you turn it on, and it pauses while a finger is on the front screen.
 
 ## Tilt
 

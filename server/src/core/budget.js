@@ -37,6 +37,9 @@ const MAX_KEYS = 20000;
 export const FLUSH_STEP = 20;
 const FIRST_WRITE = new Set(['open', 'bad', 'player']);
 const KEY = 'budget_day';
+/** F1 (28 Nov 2026, VitAdhoc's rule): the day's counts are saved on the first counted request after a start or a new day, then every
+ *  SAVE_EVERY object requests (was 200), and by the alarm (the trailing save). A restart forgets at most SAVE_EVERY - 1 requests; no margin is added. */
+export const SAVE_EVERY = 20;
 /** A registration writes about 4-5 rows (profile, token, name index, counters); the worst case of the sign-up share is taken at 5 each. */
 export const ROWS_PER_REGISTER = 5;
 /** The free plan's SQLite rows written per day, for the whole account. */
@@ -61,7 +64,7 @@ export function createBudget(db, cfg, rateScale, cal) {
   // n admitted, ra refused for abuse, rb refused over budget, ob = EVERY request that reached the object (the platform bills those whatever we answer)
   // su = sign-up requests admitted (a share of n), rs = sign-up requests refused for their share (counted apart from rb)
   // rw = SQLite rows written today (an ESTIMATE, see addRows); rwEst = how many of them are statement-count estimates (not stored)
-  const st = { day: -1, n: 0, ra: 0, rb: 0, ob: 0, su: 0, rs: 0, rw: 0, rwEst: 0, stored: 0 };
+  const st = { day: -1, n: 0, ra: 0, rb: 0, ob: 0, su: 0, rs: 0, rw: 0, rwEst: 0, stored: 0, force: false, alarmsUnsaved: 0 };
   /** Sign-up's own share of the new-session limit, in requests (0 = no separate share). */
   const signupLimit = () => (cfg.signupSharePct > 0 ? Math.floor((newLimit() * Math.min(100, cfg.signupSharePct)) / 100) : 0);
   /** @type {Record<'open'|'player'|'live'|'pid'|'bad'|'resRoom'|'resIp', Map<string, number>>} */
@@ -76,16 +79,23 @@ export function createBudget(db, cfg, rateScale, cal) {
   const scaled = (v) => (v > 0 ? Math.max(1, Math.ceil(v * rateScale)) : 0);
 
   function save(now) {
-    st.stored = st.ob;
-    db.run(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, KEY, `${cal.dayIndex(now)}:${st.n}:${st.ra}:${st.rb}:${st.ob}:${st.su}:${st.rs}:${st.rw}`);
+    const ob = st.ob;
+    try {
+      db.run(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, KEY, `${st.day}:${st.n}:${st.ra}:${st.rb}:${st.ob}:${st.su}:${st.rs}:${st.rw}`);
+      st.stored = ob;
+      st.force = false;
+      st.alarmsUnsaved = 0;
+    } catch (e) { /* never let bookkeeping fail a request: `force` stays as it was and the next counted request tries again */ }
   }
   /** Loads today's stored counts when the day changed (or on the first call after a restart). */
   function roll(now) {
     const day = cal.dayIndex(now);
     if (st.day === day) return;
+    if (st.day !== -1 && day < st.day) return; // F1 (Fable): a held poll resuming after midnight with its old `now` must not flip the day back
     const row = db.get(`SELECT value FROM settings WHERE key = ?`, KEY);
     const s = parse(row && row.value, day);
-    st.day = day; st.n = s.n; st.ra = s.ra; st.rb = s.rb; st.ob = s.ob; st.su = s.su; st.rs = s.rs; st.rw = s.rw; st.rwEst = 0; st.stored = s.ob;
+    st.day = day; st.n = s.n; st.ra = s.ra; st.rb = s.rb; st.ob = s.ob; st.su = s.su; st.rs = s.rs; st.rw = s.rw; st.rwEst = 0; st.stored = s.ob; st.alarmsUnsaved = 0;
+    st.force = true; // F1: a start or a new day saves at the end of its first request (settle); no margin: a margin per restart would compound
     counts = emptyMaps();
     flushed = new Map();
     touched = new Set();
@@ -123,9 +133,10 @@ export function createBudget(db, cfg, rateScale, cal) {
       flushed.set(`${cls}\0${key}`, v);
     } catch (e) { /* no table: memory only */ }
   }
-  /** Stored every 200 counted events (a restart loses at most that many). */
+  /** F1: stored every SAVE_EVERY object requests (was 200). The first request after a start or a new day is saved when it ENDS (`settle`),
+   *  so its admitted / refused count is in the row too; the alarm is the trailing save. A restart forgets at most about SAVE_EVERY requests. */
   function dirty(now) {
-    if (st.ob - st.stored >= 200) save(now);
+    if (st.ob - st.stored >= SAVE_EVERY) save(now);
   }
   /** Counts one request of `key`. Written (see FLUSH_STEP): at every multiple of FLUSH_STEP, when the count reaches `cap`, and on the first count after a wake for the classes in FIRST_WRITE. */
   function bump(cls, key, cap = 0) {
@@ -165,6 +176,20 @@ export function createBudget(db, cfg, rateScale, cal) {
       dirty(now);
     },
     objects: () => st.ob,
+    /** F1: the alarm run is an object request (counted) and the trailing save: every request arms the alarm (do.js), so a short burst is
+     *  written about a minute later instead of being lost when the idle object is evicted. At most one save (one row) per alarm run, and none
+     *  when nothing but the alarm itself is unsaved (a live room's steady alarms then cost a row per SAVE_EVERY runs, not one per run). */
+    alarm(now) {
+      roll(now); // a life woken by its alarm: `force` is set first, so that life's count is saved too
+      const pending = st.force || st.ob - st.stored > st.alarmsUnsaved;
+      api.touch(now);
+      if (pending) save(now); // only when something besides the alarms' own counts is unsaved: an idle alarm writes nothing
+      else if (st.ob !== st.stored) st.alarmsUnsaved++; // (the every-SAVE_EVERY save in touch still writes them)
+    },
+    /** F1: the end of every request (app.js handle). The first request after a start or a new day saves here, with its own counts in. Never throws. */
+    settle(now) {
+      try { roll(now); if (st.force) save(now); } catch (e) { /* bookkeeping never fails a request */ }
+    },
     /** SQLite rows written by one statement: the platform's own `rowsWritten` when the cursor has it (it includes index rows), else `estimated` = true and n = 1. */
     addRows(now, n, estimated = false) {
       roll(now);

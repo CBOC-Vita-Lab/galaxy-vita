@@ -32,6 +32,7 @@
 #endif
 
 extern "C" bool mp_service_enabled(void) __attribute__((weak));   // platform/src/mp/mp_service.cpp (defined with C linkage: without extern "C" this weak reference never matched it, so the menu always showed "no service")
+extern "C" void mp_service_live_stats(int* online, int* openRooms, bool refresh) __attribute__((weak));
 
 namespace {
 
@@ -309,6 +310,17 @@ void mp_ui_net_info(MpNetInfo* out) {
     memset(&p, 0, sizeof p);
     mp_ui_profile(&p);
     out->registered = p.registered;
+}
+
+void mp_ui_online_stats(MpOnlineStats* out, bool refresh) {
+    if (!out) return;
+    out->online = -1;
+    out->openRooms = -1;
+    if (!mp_service_live_stats) return;
+    MpNetInfo net;
+    mp_ui_net_info(&net);
+    if (!net.wifiUp || !net.service) return;
+    mp_service_live_stats(&out->online, &out->openRooms, refresh);
 }
 
 bool mp_ui_rejoin(void) {

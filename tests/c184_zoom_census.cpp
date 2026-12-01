@@ -2,17 +2,22 @@
 #include <cassert>
 #include <cstdio>
 using u32 = unsigned;
-struct TVec3f {};
+using f32 = float;
+struct TVec3f { float x = 0, y = 0, z = 0; };
 struct J3DModel { u32 mPortCullPicture = 0; };
 struct ModelManager { J3DModel* mModel; };
-struct LiveActor { ModelManager* mModelManager; int mLogicFreeJoints = 0; bool dead = false, hidden = false, clipped = false; };
+struct LiveActor { ModelManager* mModelManager; int mLogicFreeJoints = 0; bool dead = false, hidden = false, clipped = false; void* mCollisionParts = nullptr; };
 struct ClippingActorInfo { LiveActor* mActor; TVec3f* _4; float _8 = 100; bool mPortZoomCulled = false; };
 struct Judge { bool outside = false; bool isJudgedToClipPictureFrustum(const TVec3f&, float) const { return outside; } };
 struct ZoomCullTurn { Judge* judge; u32 next; bool zoomed, cull; };
+static float playerDist = 5000.0f;
+static TVec3f camPosStub{5000.0f, 0.0f, 0.0f};
 namespace MR {
 bool isDead(const LiveActor* a) { return a->dead; }
 bool isHiddenModel(const LiveActor* a) { return a->hidden; }
 bool isClipped(const LiveActor* a) { return a->clipped; }
+float calcDistanceToPlayer(const TVec3f&) { return playerDist; }
+TVec3f getCamPos() { return camPosStub; }
 }
 static bool logging = true;
 namespace port { namespace popin { enum { kZoomCull }; bool LogOn() { return logging; } } }
@@ -42,5 +47,33 @@ int main() {
     logging = true; appears = 0;
     ZoomUncull(&info);
     assert(!info.mPortZoomCulled && !m.mPortCullPicture && !appears);
-    std::puts("C184 zoom census: 64 combinations + release outside judging; real draw stamps unchanged, clipped/hidden/missing/dead actors not reported");
+    // 3.0.3 (#49): a solid planet/interior actor OR large visual interior layer (r >= 400) whose clipping sphere
+    // Mario OR the camera is inside/near (<= r + 600) must NEVER be zoom-culled, while distant actors still cull.
+    {
+        int dummyCol = 1;
+        J3DModel sm{0}; ModelManager smm{&sm};
+        LiveActor solidActor{&smm, 0, false, false, false, &dummyCol};
+        TVec3f sc{0.0f, 0.0f, 0.0f}; ClippingActorInfo sinfo{&solidActor, &sc, 1000.0f, false};
+        Judge judge{true}; ZoomCullTurn turn{&judge, 42, true, true};
+        camPosStub = {5000.0f, 0.0f, 0.0f};
+        playerDist = 1500.0f;  // Mario inside 1000 + 600 -> protected!
+        ZoomCullJudge(&sinfo, false, turn);
+        assert(!sinfo.mPortZoomCulled && sm.mPortCullPicture == 0u);
+        playerDist = 2500.0f;  // Mario far, camera far -> zoom-culled normally!
+        ZoomCullJudge(&sinfo, false, turn);
+        assert(sinfo.mPortZoomCulled && sm.mPortCullPicture == 42u);
+
+        // Visual-only interior layer (mCollisionParts == nullptr, r = 800) near camera (FreeCam): protected!
+        J3DModel vm{0}; ModelManager vmm{&vm};
+        LiveActor visInterior{&vmm, 0, false, false, false, nullptr};
+        ClippingActorInfo vinfo{&visInterior, &sc, 800.0f, false};
+        playerDist = 3000.0f;
+        camPosStub = {1200.0f, 0.0f, 0.0f};  // camera within 800 + 600 -> protected!
+        ZoomCullJudge(&vinfo, false, turn);
+        assert(!vinfo.mPortZoomCulled && vm.mPortCullPicture == 0u);
+        camPosStub = {5000.0f, 0.0f, 0.0f};  // both far -> zoom-culled normally!
+        ZoomCullJudge(&vinfo, false, turn);
+        assert(vinfo.mPortZoomCulled && vm.mPortCullPicture == 42u);
+    }
+    std::puts("C184 zoom census: 64 combinations + release outside judging + near-solid interior guard; PASS");
 }

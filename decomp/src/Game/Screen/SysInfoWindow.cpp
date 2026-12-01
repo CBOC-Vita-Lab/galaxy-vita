@@ -25,6 +25,7 @@ SysInfoWindow::SysInfoWindow(SysInfoWindowType windowType, SysInfoExecuteType ex
       mIconAButton(nullptr), mTextParentPaneName(nullptr), mWindowParentPaneName(nullptr), _38(executeType == ExecuteType_Children) {
 #ifdef TARGET_PC
     mPortMenu = true;   // (14 Nov: a menu over a live scene: no re-projected in-between pictures while it is shown; LayoutActor::movement)
+    mPortPadCancelOk = false;
 #endif
     switch (windowType) {
     case WindowType_Normal:
@@ -147,6 +148,9 @@ void SysInfoWindow::disappear() {
 }
 
 void SysInfoWindow::kill() {
+#ifdef TARGET_PC
+    mPortPadCancelOk = false;
+#endif
     LayoutActor::kill();
     mIconAButton->kill();
 }
@@ -211,7 +215,12 @@ void SysInfoWindow::exeWait() {
     }
 
     if (mType == Type_Key) {
-        if (MR::testSystemPadTriggerDecide()) {
+#ifdef TARGET_PC
+        const bool dismissed = MR::testSystemPadTriggerDecide() || (mPortPadCancelOk && MR::testCorePadTriggerB(0));
+#else
+        const bool dismissed = MR::testSystemPadTriggerDecide();
+#endif
+        if (dismissed) {
             MR::startSystemSE("SE_SY_TALK_OK");
             MR::startCSSound("CS_CLICK_CLOSE", nullptr, 0);
             setNerve(GET_NERVE(SysInfoWindow, SysInfoWindowNrvDisappear));

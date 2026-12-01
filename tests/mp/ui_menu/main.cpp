@@ -19,6 +19,7 @@ void testAnyoneDoesNotStrand();
 void testGatherStartReasons();   // mpwifi44
 void testGatherStarCache();
 void testMessagesTapTwice();
+void testDisconnectErrorClears();
 void testMeMark();
 void testWaitLook();
 void testRaceNeverAsksFile();
@@ -150,6 +151,7 @@ int main(int argc, char** argv) {
     testGatherStartReasons();
     testGatherStarCache();
     testMessagesTapTwice();
+    testDisconnectErrorClears();
     testMeMark();
     testWaitLook();
     testRaceNeverAsksFile();
