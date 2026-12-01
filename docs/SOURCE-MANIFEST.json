@@ -24824,7 +24824,7 @@
     },
     {
       "path": "tests/test_player_settings_assets.py",
-      "sha256": "df751d8b993b2a2ec324aa39b5711a5b122d84cc65bc9fb35349c3a950c1facc"
+      "sha256": "5f384ca317476b50c3e5befa92a33a59fd2b24df26c2fd755a1488933dfcced1"
     },
     {
       "path": "tests/test_rarc_crar.py",
@@ -24836,7 +24836,7 @@
     },
     {
       "path": "tests/test_stagetags_package.py",
-      "sha256": "d77542c9a7c4ae5d55c00e8c3bfa056a5af4543628ae78ed43c02b6478befe7a"
+      "sha256": "ee1b3330a4196d1e192ecf4da95d6c2880371ae6b23f16afa8a73e72f1b73034"
     },
     {
       "path": "tests/test_stagetags_seed.py",
@@ -28192,7 +28192,7 @@
     },
     {
       "path": "tools/release30_gates.py",
-      "sha256": "1845c9e34edc1dada6e7b6800213e30efe79975e31b17861e853dafdaeafc2fb"
+      "sha256": "d39afce96bd7137e547f739d84b2bb8d0b4034f431bab0975268061405d7f013"
     },
     {
       "path": "tools/release_c186/BUILD-C186.md",
@@ -31096,15 +31096,15 @@
     },
     {
       "path": "vita/vgx-game/sce_sys/ARTWORK.md",
-      "sha256": "44708d4e2ef9c7b69fd07320bf4b9f863347c6248814d371c1d1e71eca811d95"
+      "sha256": "4f24098f86af3e753b12a21a608b9c1a317802ce9d064abe04327585b41fb231"
     },
     {
       "path": "vita/vgx-game/sce_sys/icon0.png",
-      "sha256": "7fa63a19c822bff68d23aacada5b7e1fc97d698364a1145b4159c72ec82a7b2a"
+      "sha256": "e359aaab21bd454bbf431bf466daa820941c63c0ef12b54732934401f89c06a6"
     },
     {
       "path": "vita/vgx-game/sce_sys/livearea/contents/bg.png",
-      "sha256": "3d57068135279416adc97b7fe99e2b96fa7d26fdbeb2d493ba63210c0343fa3a"
+      "sha256": "438a2ca57b7f6e86b952687c52d3cedfffc5558e06ae8c3cb94f29353168870e"
     },
     {
       "path": "vita/vgx-game/sce_sys/livearea/contents/settings.png",
@@ -31112,15 +31112,15 @@
     },
     {
       "path": "vita/vgx-game/sce_sys/livearea/contents/startup.png",
-      "sha256": "d1f6e806f1f11f0613abd3ae65dad066eccbde148a8bf47e3ea6f0c91f1bd2c2"
+      "sha256": "750fccf12a5cc9310fc8d4c88e65c39d7b5a53e8f1208e7e9f8fa3ccacaa1a42"
     },
     {
       "path": "vita/vgx-game/sce_sys/livearea/contents/template.xml",
-      "sha256": "3688d79576ef79867f0f8c364c9dd1b3fc8b1708fcddc08dfbca5aa46de4395a"
+      "sha256": "7ae5ddb706b68ea969ef60b4859f86659d14632f3c4e802bcd5e2796c29d481e"
     },
     {
       "path": "vita/vgx-game/sce_sys/pic0.png",
-      "sha256": "59668c9c65aa3b6550bb4ecee07ab3158f74bf8e28070c9a14da07569b681096"
+      "sha256": "2363aef76499f0f5a6f3c5c5134f6fa51dc7743147e0a571fe72780f1fe4959e"
     },
     {
       "path": "vita/vgx-game/settings_runtime.cpp",

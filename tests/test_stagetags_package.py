@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools/seedrun/stagetags.py"
 SEED = Path(os.environ.get("STAGETAGS_SEED", "/home/claude/w/in/test19/Galaxy-Vita-2.3-test19.vpk"))
 SYS = ROOT / "vita/vgx-game/sce_sys"
-# git blob ids (first 8 hex) of the approved 3.0 artwork: icon0, pic0, bg, startup, settings
-ART = {"sce_sys/icon0.png": "89b908c9", "sce_sys/pic0.png": "e533f76d", "sce_sys/livearea/contents/bg.png": "ccbcfb11",
-       "sce_sys/livearea/contents/startup.png": "050a4dee", "sce_sys/livearea/contents/settings.png": "e124ce7e"}
+# git blob ids (first 8 hex) of the approved artwork (PR #46): icon0, pic0, bg, startup, settings
+ART = {"sce_sys/icon0.png": "b1b3cadf", "sce_sys/pic0.png": "e5f04b86", "sce_sys/livearea/contents/bg.png": "d08b1b34",
+       "sce_sys/livearea/contents/startup.png": "ef53fa43", "sce_sys/livearea/contents/settings.png": "e124ce7e"}
 PACKAGED = [n for n in ART if not n.endswith("settings.png")]   # CMakeLists.txt packages four; settings.png stays in the tree only
 
 

@@ -50,7 +50,7 @@ Every single pain point from earlier releases has been hunted down and squashed 
 * **Blinking Ground Shadows:** Stabilized Mario's shadow on small planets and Dreadnought's starting disc.
 * **No Vanishing Objectives:** Distant Bunnies, Toads, Rosalina, Lumas, switches, and bosses are guaranteed to stay visible in Performance mode.
 * **Bad Precompiled Shader Glitches (2.1):** Removed misplaced-object shader bugs — all 5,401 shaders in 3.0 are compiled directly on real PS Vita hardware.
-* **Upgraded Home Screen Bubble, LiveArea & Launch Splash (`content-rev 5`):** Refreshed 8-bit palette artwork built specifically for the PS Vita's LiveArea and circular Home icon.
+* **Upgraded Home Screen Bubble, LiveArea & Launch Splash (`content-rev 6`):** Community-contributed 8-bit palette artwork built specifically for the PS Vita's LiveArea and Home Screen bubble.
 
 #### Stutter, Audio & Engine Fixes
 * **20-Second Micro-Hitch Eliminated:** Fixed the periodic "little stutter here and there" by spreading thread checks smoothly across frames.

@@ -14,6 +14,9 @@ A comprehensive gameplay, controls, rendering, and multiplayer polish release on
 - **Native Multiplayer online activity counter:** The Multiplayer menu now quietly displays live online players and open public games (`"3 players online · 1 open game"` / `"No players online right now."` in all 5 languages) in Mario Galaxy's native bottom banner once the server responds — throttled to once per 60 seconds and hidden cleanly when offline or unreachable.
 - **Server & TURN hardening:** Fixed an out-of-bounds read in TURN attribute string copying (`np_turn.cpp`), added Durable Object budget persistence across evictions (`f1-galaxy` — saving on first request, every 20 requests, and trailing alarm), and added lightweight `live: { online, openRooms }` counts to `GET /v1/info`.
 
+### Home Screen Bubble & LiveArea Artwork (#45, PR #46)
+- **Updated Home Screen bubble, LiveArea background, Start gate, and launch splash (`content-rev 6`):** Integrated community-contributed official-style 8-bit palette LiveArea artwork from PR #46 (`@BetterWinds`). Existing Vita installs refresh LiveArea automatically on reinstall or via VitaShell *Refresh LiveArea*.
+
 ---
 
 # Version 3.0.2 — November 2026

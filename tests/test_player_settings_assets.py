@@ -56,11 +56,11 @@ class PackagePictures(unittest.TestCase):
                'livearea/contents/bg.png': ('vita/vgx-game/sce_sys/livearea/contents/bg.png', (840, 500)),
                'livearea/contents/startup.png': ('vita/vgx-game/sce_sys/livearea/contents/startup.png', (280, 158)),
                'livearea/contents/settings.png': ('vita/vgx-game/sce_sys/livearea/contents/settings.png', (280, 158))}
-    # sha256 of the approved 3.0 bubble & LiveArea files: any accidental regeneration fails here
-    APPROVED = {'icon0.png': '7fa63a19c822bff68d23aacada5b7e1fc97d698364a1145b4159c72ec82a7b2a',
-                'pic0.png': '59668c9c65aa3b6550bb4ecee07ab3158f74bf8e28070c9a14da07569b681096',
-                'livearea/contents/bg.png': '3d57068135279416adc97b7fe99e2b96fa7d26fdbeb2d493ba63210c0343fa3a',
-                'livearea/contents/startup.png': 'd1f6e806f1f11f0613abd3ae65dad066eccbde148a8bf47e3ea6f0c91f1bd2c2',
+    # sha256 of the approved bubble & LiveArea files (PR #46): any accidental regeneration fails here
+    APPROVED = {'icon0.png': 'e359aaab21bd454bbf431bf466daa820941c63c0ef12b54732934401f89c06a6',
+                'pic0.png': '2363aef76499f0f5a6f3c5c5134f6fa51dc7743147e0a571fe72780f1fe4959e',
+                'livearea/contents/bg.png': '438a2ca57b7f6e86b952687c52d3cedfffc5558e06ae8c3cb94f29353168870e',
+                'livearea/contents/startup.png': '750fccf12a5cc9310fc8d4c88e65c39d7b5a53e8f1208e7e9f8fa3ccacaa1a42',
                 'livearea/contents/settings.png': '3ed8b34c9e5dcee4df2dcd75728641c577b12fa2affe0e6ee3eca1c7451796ed'}
 
     def test_pictures_are_8bit_palette_pngs_of_the_right_size(self):
