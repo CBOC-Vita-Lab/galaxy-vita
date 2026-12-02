@@ -29,7 +29,9 @@ extern "C" void port_handheld_pictures_changed(void) __attribute__((weak));  // 
 extern "C" void port_settings_open_request(void);  // the same file: Triangle in the pause menu asks for the native Settings
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));  // the basic log (os_alarm.cpp)
 extern "C" int port_skip_context_kind(void) __attribute__((weak));  // platform/src/port/cutscene_skip.cpp: 4 cutscene, 5 dialogue, 0 none
-extern "C" int port_pointer_drag_mode(void) __attribute__((weak));  // platform/src/port/cutscene_skip.cpp: 1 during Sling Pod / Pull Star / Bubble
+extern "C" int port_pointer_drag_mode(void) __attribute__((weak));  // platform/src/port/cutscene_skip.cpp: 1 Sling Pod/Pull Star/Bubble, 2 Dome/File globe
+extern "C" unsigned long long port_game_frames(void) __attribute__((weak));  // game update frame counter (synchronizes touch hover settle)
+extern "C" int port_input_rumble(int chan) __attribute__((weak));   // platform/src/input/wpad.cpp: WPADControlMotor rumble state (0/1)
 
 namespace {
 struct Vec { float x, y, z; };
@@ -65,10 +67,12 @@ std::atomic<bool> mouseAim{false};   // GXV_MOUSE_AIM (settingsnative: Settings 
 bool mouseAimSeen;       // (the poll thread's last look at it: a flip zeroes mouseHeld there, not on the setter's thread)
 float mouseHeld;         // port::aim::State::held
 // The touch in progress.
-bool touching, touchMoved, touchHoldingA, touchPrevDragMode;
+bool touching, touchMoved, touchHoldingA;
+int touchPrevDragMode;
 unsigned touchPolls;
+unsigned long long touchStartFrame, tapReadyFrame;
 float touchTime, touchX0, touchY0;
-float tapA; // seconds of A still to give after a tap
+float tapA, tapWaitTime; // seconds of A still to give after a tap (deferred on maps/menus until hover settles)
 // GXV_TAP_CLEAN=1 (read once, default off): during a dialogue or a cutscene a touch is only ever a press of A, never a held
 // A.  The game finishes a page of text when A is held for 11 updates (TalkStateEvent::talk) and the port skips the whole
 // dialogue when A is held for a second (platform/src/port/cutscene_skip.cpp), and a finger resting on the screen held A for
@@ -99,9 +103,46 @@ unsigned blockedButtons;
 bool blockLeftStick, blockRightStick, blockFront, blockRear;
 int gameSource = -1;
 unsigned gameType;
+int extMirrorPort = -1;      // 3.0.4: handheld + ds34vita paired DS3/DS4 on port[1..4] (mirrors L2/R2 + drives rumble)
+unsigned extMirrorType = 0;
+int rumblePort = -1;
+bool rumbleActive = false;
 uint64_t rawPrevious;
 int rawSource = -1;
 unsigned rawType;
+
+bool supportsRumbleType(unsigned t) {
+    return t == SCE_CTRL_TYPE_DS3 || t == SCE_CTRL_TYPE_DS4;
+}
+void stopRumbleIfActive() {
+#ifdef __vita__
+    if (rumbleActive && rumblePort >= 0) {
+        SceCtrlActuator zero{};
+        sceCtrlSetActuator(rumblePort, &zero);
+    }
+#endif
+    rumbleActive = false;
+    rumblePort = -1;
+}
+void updateRumble(int activeSource, unsigned activeType) {
+#ifdef __vita__
+    int target = -1;
+    if (activeSource >= 0 && supportsRumbleType(activeType)) target = activeSource;
+    else if (extMirrorPort >= 0 && supportsRumbleType(extMirrorType)) target = extMirrorPort;
+    if (target < 0) { stopRumbleIfActive(); return; }
+    if (rumblePort >= 0 && rumblePort != target && rumbleActive) stopRumbleIfActive();
+    const bool want = port_input_rumble && port_input_rumble(0) != 0;
+    if (want == rumbleActive && rumblePort == target) return;
+    SceCtrlActuator act{};
+    act.small = want ? 180 : 0;
+    act.large = want ? 220 : 0;
+    sceCtrlSetActuator(target, &act);
+    rumbleActive = want;
+    rumblePort = target;
+#else
+    (void)activeSource; (void)activeType;
+#endif
+}
 
 void resetTransient();
 bool rawFallback(SceCtrlData& data, PortVitaRawInput& out, bool* outPositive2 = nullptr);
@@ -202,6 +243,30 @@ bool selectRaw(SceCtrlData& data, PortVitaRawInput& out, bool poll = false, bool
     out.caps.motion = physical && motionStarted;
     out.caps.tiltFallback = !out.caps.motion;
     out.held = normalizeButtons(data.buttons, true) & out.caps.availableButtons;
+    // 3.0.4 (Strikers ds34vita extPort mirroring): when a handheld Vita (port[0]==PHY) has a paired DS3/DS4 on port[1..4],
+    // mirror its L2/R2 triggers onto P1 and expose its port for hardware rumble without losing Vita touch/motion.
+    int nextExtPort = -1;
+    unsigned nextExtType = 0;
+    if (physical && source == 0 && !isVitaTvModel()) {
+        for (int i = 1; i < 5; ++i) {
+            if (supportsRumbleType(info.port[i])) {
+                nextExtPort = i;
+                nextExtType = info.port[i];
+                break;
+            }
+        }
+    }
+    if (nextExtPort != extMirrorPort) stopRumbleIfActive();
+    extMirrorPort = nextExtPort;
+    extMirrorType = nextExtType;
+    if (extMirrorPort >= 0) {
+        SceCtrlData extData{};
+        if (sceCtrlPeekBufferPositive2(extMirrorPort, &extData, 1) > 0) {
+            out.caps.availableButtons |= (L2 | R2);
+            if (extData.buttons & SCE_CTRL_L2) out.held |= L2;
+            if (extData.buttons & SCE_CTRL_R2) out.held |= R2;
+        }
+    }
     if (outPositive2) *outPositive2 = true;
     return true;
 }
@@ -299,10 +364,12 @@ void pcTick(float dt) {
 }
 
 void resetTransient() {
-    calibrated = pointerValid = touching = touchMoved = touchHoldingA = touchPrevDragMode = menuPointer = tiltWasActive = false;
+    calibrated = pointerValid = touching = touchMoved = touchHoldingA = menuPointer = tiltWasActive = false;
+    touchPrevDragMode = 0;
     touchPolls = 0;
+    touchStartFrame = tapReadyFrame = 0;
     neutral = right = forward = {};
-    pointerX = pointerY = pointerLife = tapA = touchTime = touchX0 = touchY0 = 0;
+    pointerX = pointerY = pointerLife = tapA = tapWaitTime = touchTime = touchX0 = touchY0 = 0;
     mouseHeld = 0;
     holdPulsed = false;
     rearAimState.Reset();
@@ -698,11 +765,15 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         touching = false;
         touchMoved = false;
         touchHoldingA = false;
-        touchPrevDragMode = false;
+        touchPrevDragMode = 0;
         touchPolls = 0;
+        touchStartFrame = 0;
+        tapReadyFrame = 0;
         tapA = 0;
+        tapWaitTime = 0;
         holdPulsed = false;
         autoStick.Reset();
+        stopRumbleIfActive();
         sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
         if (touchStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
         if (rearStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
@@ -725,9 +796,10 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     bool ok = remap ? selectRaw(control, sampled, true, &usedPositive2) : (usedPositive2 = false, sceCtrlPeekBufferPositive(0, &control, 1) > 0);
     if (!ok && remap && portCache.age == kPortCachePolls && (padLean() & 1)) ok = selectRaw(control, sampled, true, &usedPositive2);   // (thr24: a cached port failed: once more with a fresh query)
     if (!ok && remap) ok = rawFallback(control, sampled, &usedPositive2);
-    if (!ok) { heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); return; }
-    if (remap && (sampled.source != gameSource || sampled.controllerType != gameType)) resetTransient();
+    if (!ok) { stopRumbleIfActive(); extMirrorPort = -1; extMirrorType = 0; heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); return; }
+    if (remap && (sampled.source != gameSource || sampled.controllerType != gameType)) { stopRumbleIfActive(); resetTransient(); }
     gameSource = remap ? sampled.source : 0; gameType = remap ? sampled.controllerType : SCE_CTRL_TYPE_PHY;
+    updateRumble(gameSource, gameType);
     blockedButtons &= control.buttons;
     control.buttons &= ~blockedButtons;
     float gateX, gateY;
@@ -743,7 +815,7 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     if (remap) {
         using namespace port::controls;
         const auto& active = ActiveMapping();
-        uint64_t normalized = normalizeButtons(control.buttons, usedPositive2) & sampled.caps.availableButtons;
+        uint64_t normalized = (normalizeButtons(control.buttons, usedPositive2) | (sampled.held & (L2 | R2))) & sampled.caps.availableButtons;
         heldNormalized.store(normalized, std::memory_order_relaxed);   // settingsnative: the capture hook (port_vita_input_held_buttons)
         commandButtons = 0;
         if (normalized & L1) commandButtons |= SCE_CTRL_LTRIGGER;
@@ -831,6 +903,8 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     const bool usePointer = aiming || (hasUnifiedMode ? (unifiedMode == 2)
                                                       : (rstickPointer || padPointer || (!rstickCamera && !rstickFree && port_stick_pointer_enabled())));
     if (aiming) ++pc.circle;
+    const int rawDragMode = port_pointer_drag_mode ? port_pointer_drag_mode() : 0;
+    const bool pointerUiActive = port_pointer_on_menus() != 0 || rawDragMode == 4;
     if (usePointer) {
         const float cx0 = pointerX, cy0 = pointerY;
         if (aiming && pointerLife <= 0) pointerX = pointerY = 0; // (a fresh aim starts from the middle)
@@ -854,7 +928,7 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
             ? (unifiedMode == 0)
             : (!rstickCamera && (rstickFree || (freeCamEnv >= 0 ? (freeCamEnv != 0) : (port_free_camera_enabled && port_free_camera_enabled() != 0))));
         if (freeCam) {
-            const bool inUi = zoomMenu || port_pointer_on_menus() != 0 ||
+            const bool inUi = zoomMenu || pointerUiActive ||
                 (port_settings_native_menu_open && port_settings_native_menu_open()) ||
                 (mp_menu_wants_no_idle_pointer && mp_menu_wants_no_idle_pointer() != 0) ||
                 (mp_dialog_active && mp_dialog_active());
@@ -867,10 +941,10 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
             if (ry > 0.6f) pad->buttons |= 0x0008;
         }
     }
-    // On the game's 2D menus (file select, pause, yes/no, the galaxy domes) the left stick and
+    // On the game's 2D menus (file select, pause, yes/no, galaxy maps, the galaxy domes) the left stick and
     // the D-pad move the pointer too and it stays on screen: everything can be chosen with
     // the stick and Cross.
-    if (port_pointer_on_menus()) {
+    if (pointerUiActive) {
         float mx = pad->stickX, my = pad->stickY;
         if (control.buttons & SCE_CTRL_LEFT) mx -= 0.7f;
         if (control.buttons & SCE_CTRL_RIGHT) mx += 0.7f;
@@ -892,6 +966,8 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     const bool down = contact && !blockFront;
     const bool tapJump = touchA && port_tap_jump_enabled();   // settingsnative: Settings > Controls > Tap to Jump (PETARI_TOUCH_A=0 still wins)
     pad->touched = down ? 1 : 0;
+    const unsigned long long curGameFrame = port_game_frames ? port_game_frames() : 0;
+    const int dragMode = (touchA && !talkOrDemoOnScreen()) ? rawDragMode : (rawDragMode == 4 ? 4 : 0);
     if (down) {
         // The pointer's -1..1 spans the game's picture: the middle 4:3 part of the screen unless
         // the picture is stretched.
@@ -904,34 +980,42 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         pointerY = clamp(2.0f * v - 1.0f, -1, 1);
         pcMove(kSrcFront, cx0, cy0);
         if (!touching) {
+            const bool movedSpot = fabsf(pointerX - touchX0) > 0.08f || fabsf(pointerY - touchY0) > 0.08f;
             touching = true;
             touchMoved = false;
             touchHoldingA = false;
-            touchPrevDragMode = false;
+            touchPrevDragMode = 0;
             touchPolls = 0;
+            touchStartFrame = curGameFrame;
             touchTime = 0;
             touchX0 = pointerX;
             touchY0 = pointerY;
             holdPulsed = false;
-            if (tapCleanOn()) tapA = 0;  // (a press of the tap before is over: this touch makes its own edge)
+            if (tapCleanOn() || movedSpot) { tapA = 0; tapReadyFrame = 0; tapWaitTime = 0; }
         }
         ++touchPolls;
         touchTime += dt;
         if (fabsf(pointerX - touchX0) > 0.08f || fabsf(pointerY - touchY0) > 0.08f) touchMoved = true;
-        // 3.0.3 (GitHub #47): in pointer-drag mechanics (Sling Pods, Pull Stars, Spider Webs, Bubble Breeze, Dome Globe),
-        // wait 1 poll after touchdown so stale rear-touch hover never false-latches on an empty spot, then latch held A
-        // immediately on target hover (or whenever dragging onto a target flips dragHoldMode 0 -> 1) and keep holding A
-        // across the full drag until finger lift.
-        const bool dragHoldMode = touchA && !talkOrDemoOnScreen() && port_pointer_drag_mode && port_pointer_drag_mode() != 0;
-        if (dragHoldMode && touchPolls >= 2 && (!touchMoved || touchTime <= 0.16f || !touchPrevDragMode)) {
+        // Wait for at least 2 game turns (or 250 ms safety fallback) at the new touch coordinates so stale hover from the
+        // previous cursor position never false-latches on the old target even at 30 FPS or brief hitches.
+        const bool hoverSettled = port_game_frames
+            ? (curGameFrame >= touchStartFrame + 2 || touchTime >= 0.25f)
+            : (touchPolls >= 2);
+        const bool needsHoverSettleNow = menuPointer || dragMode == 2 || dragMode == 3 || touchPrevDragMode == 2 || touchPrevDragMode == 3;
+        // 3.0.4: mode 1 (Sling Pods, Pull Stars, Spider Webs, Bubble Breeze, aim tutorial) latches held A once hover
+        // settles; mode 2 (3D Dome / File Select globe over empty space) latches held A only when dragging to spin;
+        // mode 3 (hovering a planet/BackButton) never latches drag-A so dragging off a planet spins once clear instead of clicking it.
+        if (dragMode == 1 && hoverSettled && (!touchMoved || touchTime <= 0.16f || touchPrevDragMode != 1)) {
+            touchHoldingA = true;
+        } else if (dragMode == 2 && hoverSettled && touchMoved) {
             touchHoldingA = true;
         }
-        touchPrevDragMode = dragHoldMode;
+        touchPrevDragMode = dragMode;
         if (touchHoldingA) {
             pad->buttons |= 0x0800;
-        } else if (tapJump && !touchMoved && touchTime >= 0.20f) {
+        } else if (tapJump && !touchMoved && touchTime >= 0.20f && (!needsHoverSettleNow || hoverSettled)) {
             if (tapCleanOn() && talkOrDemoOnScreen()) {
-                if (!holdPulsed) { holdPulsed = true; tapA = 0.10f; }  // one press, not a hold
+                if (!holdPulsed) { holdPulsed = true; tapA = 0.10f; tapReadyFrame = 0; tapWaitTime = 0; }  // one press, not a hold
             } else {
                 touchHoldingA = true;
                 pad->buttons |= 0x0800; // a finger held still: A held (pull stars, dome globe)
@@ -939,18 +1023,29 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         }
     } else if (touching) {
         const bool wasHoldingA = touchHoldingA;
+        const bool needsHoverSettle = menuPointer || dragMode == 2 || dragMode == 3 || touchPrevDragMode == 2 || touchPrevDragMode == 3;
         touching = false;
         touchHoldingA = false;
-        touchPrevDragMode = false;
+        touchPrevDragMode = 0;
         touchPolls = 0;
-        if (tapJump && !wasHoldingA && !touchMoved && touchTime < 0.20f) tapA = 0.10f; // a tap: A where it landed
+        if (tapJump && !wasHoldingA && !touchMoved && touchTime < 0.20f) {
+            tapA = 0.10f; // a tap: A where it landed
+            tapReadyFrame = (needsHoverSettle && port_game_frames) ? (touchStartFrame + 3) : 0;
+            tapWaitTime = 0.0f;
+        }
     }
     pcFront(contact, contact ? float(touch.report[0].x) : 0.0f, contact ? float(touch.report[0].y) : 0.0f);
     // the rear pad (if chosen): in play only, never with a finger on the front screen
     rearAim(contact || menuPointer || (remap && !sampled.caps.rearTouch), dt);
     if (tapA > 0) {
-        pad->buttons |= 0x0800;
-        tapA -= dt;
+        const bool ready = !port_game_frames || tapReadyFrame == 0 || curGameFrame >= tapReadyFrame || tapWaitTime >= 0.20f;
+        if (ready) {
+            pad->buttons |= 0x0800;
+            tapA -= dt;
+            if (tapA <= 0) { tapA = 0; tapReadyFrame = 0; tapWaitTime = 0; }
+        } else {
+            tapWaitTime += dt;
+        }
     }
     pcTick(dt);
     if (pointerLife > 0) pointerLife -= dt;
@@ -1010,6 +1105,9 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
 }
 
 extern "C" void port_vita_input_shutdown(void) {
+    stopRumbleIfActive();
+    extMirrorPort = -1;
+    extMirrorType = 0;
     if (motionStarted) sceMotionStopSampling();
     if (touchStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_STOP);
     if (rearStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_STOP);

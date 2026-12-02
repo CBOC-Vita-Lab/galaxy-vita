@@ -130,13 +130,15 @@ void NoteClockFault(int on) { __atomic_store_n(&g_clockFault, on, __ATOMIC_RELAX
 
 #if defined(NP_HTTPS_HAVE_TLS)
 // The earliest time the console clock can truthfully show: the later of the day the root list was made and NP_HTTPS_CLOCK_FLOOR_UTC (np_https.h: a
-// fixed day in the source, not the build's date, so builds are reproducible), minus a day for time zones. A Vita whose clock was reset (battery gone,
-// never set) shows 2011 or 2000: certificates would all look "not yet valid", which a player cannot act on; "set your clock" is what they can do.
+// fixed day in the source, not the build's date, so builds are reproducible), minus 180 days (floored at 2026-01-01) so mildly drifted clocks still
+// connect while a dead-CMOS 2000/2011 clock still gets the helpful "set your clock" prompt.
 int64_t BuildFloor() {
     if (g_floorOverride) return g_floorOverride;
     int64_t t = NP_HTTPS_ROOTS_DAY;
     if (NP_HTTPS_CLOCK_FLOOR_UTC > t) t = NP_HTTPS_CLOCK_FLOOR_UTC;
-    return t - 86400;
+    const int64_t min_floor = 1767225600LL;   // 2026-01-01 00:00:00Z
+    int64_t val = t - 180LL * 86400LL;
+    return val < min_floor ? min_floor : val;
 }
 #else
 int64_t BuildFloor() { return g_floorOverride; }
@@ -159,6 +161,54 @@ struct Conn {
     uint32_t version;
 };
 Conn g_conn;
+
+// Worker-thread-only 4-entry, 300 s DNS cache: avoids repeating sceNetResolverStartNtoa on every fresh connection (e.g. after keep-alive expiry).
+// Tracks both monotonic ms and wall clock seconds so entries expire immediately across Vita suspend/sleep.
+struct DnsCacheEnt {
+    char host[256];
+    uint32_t ip;
+    int64_t at_ms;
+    int64_t wall_sec;
+};
+DnsCacheEnt g_dnsCache[4];
+
+bool DnsCacheGet(const char* host, uint32_t* ip, int64_t now) {
+    if (!host || !host[0] || strcmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0) return false;
+    const int64_t wall = WallSeconds();
+    for (int i = 0; i < 4; i++) {
+        if (g_dnsCache[i].at_ms && (now - g_dnsCache[i].at_ms) >= 0 && (now - g_dnsCache[i].at_ms) < 300000 &&
+            strcmp(g_dnsCache[i].host, host) == 0) {
+            if (wall > 0 && g_dnsCache[i].wall_sec > 0) {
+                const int64_t dw = wall - g_dnsCache[i].wall_sec;
+                if (dw < 0 || dw >= 300) {
+                    g_dnsCache[i].at_ms = 0;
+                    return false;
+                }
+            }
+            *ip = g_dnsCache[i].ip;
+            return true;
+        }
+    }
+    return false;
+}
+void DnsCachePut(const char* host, uint32_t ip, int64_t now) {
+    if (!host || !host[0] || strcmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0) return;
+    int slot = 0;
+    for (int i = 0; i < 4; i++) {
+        if (g_dnsCache[i].at_ms && strcmp(g_dnsCache[i].host, host) == 0) { slot = i; break; }
+        if (!g_dnsCache[i].at_ms) { slot = i; break; }
+        if (g_dnsCache[i].at_ms < g_dnsCache[slot].at_ms) slot = i;
+    }
+    snprintf(g_dnsCache[slot].host, sizeof g_dnsCache[slot].host, "%s", host);
+    g_dnsCache[slot].ip = ip;
+    g_dnsCache[slot].at_ms = now ? now : 1;
+    g_dnsCache[slot].wall_sec = WallSeconds();
+}
+void DnsCacheDrop(const char* host) {
+    if (!host || !host[0]) return;
+    for (int i = 0; i < 4; i++)
+        if (g_dnsCache[i].at_ms && strcmp(g_dnsCache[i].host, host) == 0) g_dnsCache[i].at_ms = 0;
+}
 
 void ConnClose(bool graceful) {
     if (!g_conn.open) return;
@@ -295,11 +345,13 @@ int Connect(Ctx& c) {
     uint32_t ip = 0;
     int sys = 0;
     int64_t left = c.limit - t0;
-    int r = Resolve(s->host, &ip, left > 0 ? (uint32_t)left : 1, &s->cancel, &sys);
+    bool dns_cached = DnsCacheGet(s->host, &ip, t0);
+    int r = dns_cached ? 0 : Resolve(s->host, &ip, left > 0 ? (uint32_t)left : 1, &s->cancel, &sys);
     s->res.dns_ms = (uint32_t)(MonoMs() - t0);
     if (r == NET_CANCELLED) return Fail(c, NP_HTTPS_E_CANCELLED, "cancelled");
     if (r == NET_TIMEOUT) return Fail(c, NP_HTTPS_E_TIMEOUT, "name lookup took too long", 0, sys);
     if (r != 0) return Fail(c, NP_HTTPS_E_DNS, "name did not resolve", 0, sys);
+    if (!dns_cached) DnsCachePut(s->host, ip, MonoMs());
 
     SetStage(c, NP_HTTPS_S_CONNECT);
     t0 = MonoMs();
@@ -307,8 +359,8 @@ int Connect(Ctx& c) {
     r = SockConnect(&g_conn.sock, ip, s->port, left > 0 ? (uint32_t)left : 1, &s->cancel, &sys);
     s->res.connect_ms = (uint32_t)(MonoMs() - t0);
     if (r == NET_CANCELLED) { SockClose(&g_conn.sock); return Fail(c, NP_HTTPS_E_CANCELLED, "cancelled"); }
-    if (r == NET_TIMEOUT) { SockClose(&g_conn.sock); return Fail(c, NP_HTTPS_E_TIMEOUT, "connect took too long", 0, sys); }
-    if (r != 0) { SockClose(&g_conn.sock); return Fail(c, NP_HTTPS_E_CONNECT, "TCP connect failed", 0, sys); }
+    if (r == NET_TIMEOUT) { if (dns_cached) DnsCacheDrop(s->host); SockClose(&g_conn.sock); return Fail(c, NP_HTTPS_E_TIMEOUT, "connect took too long", 0, sys); }
+    if (r != 0) { if (dns_cached) DnsCacheDrop(s->host); SockClose(&g_conn.sock); return Fail(c, NP_HTTPS_E_CONNECT, "TCP connect failed", 0, sys); }
 
     SetStage(c, NP_HTTPS_S_TLS);
     t0 = MonoMs();
@@ -321,7 +373,7 @@ int Connect(Ctx& c) {
     for (;;) {
         tr = tls::Handshake(g_conn.tls, &code);
         if (tr == tls::T_WANT_READ || tr == tls::T_WANT_WRITE) {
-            if (WaitIo(c, tr == tls::T_WANT_WRITE) != 0) { ConnClose(false); return -1; }
+            if (WaitIo(c, tr == tls::T_WANT_WRITE) != 0) { if (dns_cached) DnsCacheDrop(s->host); ConnClose(false); return -1; }
             continue;
         }
         break;
@@ -331,6 +383,7 @@ int Connect(Ctx& c) {
     tls::GetDetails(g_conn.tls, &d);
     if (tr != tls::T_OK) {
         const int saved = g_conn.sys;
+        if (dns_cached) DnsCacheDrop(s->host);
         if (tr == tls::T_CERT) {
             uint32_t raw = 0;
             const uint32_t flags = tls::CertFlags(g_conn.tls, &raw);
@@ -744,10 +797,26 @@ void RunRequest(Slot* s) {
     for (int attempt = 0; attempt < 2; attempt++) {
         bool reused = false;
         if (g_conn.open) {
-            // a kept connection serves only the same host and port, while fresh, and only if the server has not spoken (a close) meanwhile
-            const bool fresh = s->keep_alive && (MonoMs() - g_conn.last_used) < 10000 && g_conn.port == s->port && strcmp(g_conn.host, s->host) == 0;
-            if (fresh && attempt == 0 && SockWait(&g_conn.sock, false, 0) == 0 && tls::Pending(g_conn.tls) == 0) reused = true;
-            else ConnClose(true);
+            // a kept connection serves only the same host and port, while fresh; drain post-handshake TLS 1.3 NewSessionTicket records
+            // (non-app-data -> T_WANT_READ, got == 0) so Cloudflare's tickets do not poison keep-alive reuse.
+            const bool fresh = s->keep_alive && (MonoMs() - g_conn.last_used) < 30000 && g_conn.port == s->port && strcmp(g_conn.host, s->host) == 0;
+            if (fresh && attempt == 0 && tls::Pending(g_conn.tls) == 0) {
+                int w = SockWait(&g_conn.sock, false, 0);
+                for (int tries = 0; w > 0 && tries < 4; tries++) {
+                    uint8_t probe = 0;
+                    size_t got = 0;
+                    int code = 0;
+                    const tls::Result pr = tls::Read(g_conn.tls, &probe, 1, &got, &code);
+                    if (pr == tls::T_WANT_READ && got == 0) {
+                        w = SockWait(&g_conn.sock, false, 0);
+                        continue;
+                    }
+                    w = -1;
+                    break;
+                }
+                if (w == 0 && tls::Pending(g_conn.tls) == 0) reused = true;
+            }
+            if (!reused) ConnClose(true);
         }
         if (!reused) {
             memset(&s->res, 0, sizeof s->res);
@@ -837,14 +906,14 @@ void WorkerMain(void*) {
         }
         if (next) next->state = SS_RUNNING;
         g_lock.unlock();
-        if (g_quit) {
+        if (__atomic_load_n(&g_quit, __ATOMIC_ACQUIRE)) {
             if (next) { g_lock.lock(); next->state = SS_QUEUED; g_lock.unlock(); }
             break;
         }
         if (!next) {
             EventWait(g_event, 1000);
 #if defined(NP_HTTPS_HAVE_TLS)
-            if (g_conn.open && MonoMs() - g_conn.last_used > 10000) ConnClose(true);   // an idle kept connection is not held longer than its life
+            if (g_conn.open && MonoMs() - g_conn.last_used > 30000) ConnClose(true);   // an idle kept connection is not held longer than its life
 #endif
             continue;
         }
@@ -865,15 +934,15 @@ void WorkerMain(void*) {
 }
 
 bool EnsureWorker() {
-    if (g_running) return true;
+    if (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) return true;
     g_workerLock.lock();
     bool ok = true;
-    if (!g_running) {
-        g_quit = 0;
+    if (!__atomic_load_n(&g_running, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_quit, 0, __ATOMIC_RELEASE);
         if (!g_event) g_event = EventCreate();
         if (g_event) g_thread = ThreadStart(WorkerMain, nullptr);
         ok = g_event && g_thread;
-        if (ok) g_running = 1;
+        if (ok) __atomic_store_n(&g_running, 1, __ATOMIC_RELEASE);
     }
     g_workerLock.unlock();
     return ok;
@@ -1117,8 +1186,8 @@ void np_https_release(NpHttpsHandle h) {
 
 void np_https_shutdown(uint32_t timeout_ms) {
     g_workerLock.lock();
-    if (g_running) {
-        g_quit = 1;
+    if (__atomic_load_n(&g_running, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_quit, 1, __ATOMIC_RELEASE);
         g_lock.lock();
         for (int i = 0; i < NP_HTTPS_SLOTS; i++)
             if (g_slots[i].state == SS_RUNNING) g_slots[i].cancel = 1;
@@ -1127,7 +1196,7 @@ void np_https_shutdown(uint32_t timeout_ms) {
         EventSignal(g_event);
         if (ThreadJoin(g_thread, timeout_ms)) {
             g_thread = nullptr;
-            g_running = 0;
+            __atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
             EventDestroy(g_event);
             g_event = nullptr;
             g_lock.lock();

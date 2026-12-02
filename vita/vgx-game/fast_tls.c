@@ -1,25 +1,22 @@
-// fast_tls (tls40): shorter paths for the two calls the vitasdk's emulated thread-local storage is built on (MH3 Vita port,
-// vita-tls-lookups.md: 30 instructions and a 192-byte frame down to about 15). Linked with -Wl,--wrap=__getreent -Wl,--wrap=pte_osTlsGetValue
-// (vita/vgx-game/CMakeLists.txt, FAST_TLS=ON, the default). Everything that reaches them is covered, on every thread (the game's, vitaGL's,
-// audio, workers, any sceKernelCreateThread thread): errno, malloc/stdio's _REENT, pthread_getspecific / pthread_self and the compiler's
-// __emutls_get_address (thread_local).
-//  * __getreent: newlib's __getreent_for_thread(0) reads the thread's _reent* from TLS slot 0x89 (sceKernelGetTLSAddr(0x89)), and only when it is
-//    0 (a thread's first call) takes a mutex and builds one. The wrap reads the slot straight from TPIDRURO (the TLS block, slot n at +4n)
-//    and returns it when set; when it is 0 it calls the real function, which makes it.
-//  * pte_osTlsGetValue: the real one gets the reent through vitasdk_get_tls_data and walks the key list; the wrap does the same walk with the
-//    reent from the slot read above; reent 0 goes to the real function.
-// Safety: the wraps do nothing until port_fast_tls_init (main thread, before any other thread) has checked the layout on the live console:
-// the slot's place from TPIDRURO is MEASURED (sceKernelGetTLSAddr(0x89) - TPIDRURO) and must be one of the two known layouts (fast_tls_walk.h
-// fast_tls_delta_ok: the firmware's TPIDRURO - 0x800 + 4*0x89, or TPIDRURO + 4*0x89); the slot must hold what __real___getreent returns; for a test
-// key the walk must give what the real pte_osTlsGetValue gives; and a second thread, made for the check, must find the same offset, its own reent in
-// its own slot and its own key value by the walk. Any mismatch leaves it off (every call then goes to the real function) and says which check it was
-// (port_fast_tls_reason, the "fasttls:" line).
-// fix47 (22 Nov): the second thread's check walks with the OS key (measured: fast_tls_key_of_value), not the pthread_key_t handle. imp45's check
-// passed the handle (a struct pthread_key_t_*, whose first word is the OS key) to pte_osTlsGetValue and to the walk: both gave NULL, so a correct
-// layout was refused ("a second thread's key walk differs from the library's", console c35t3 and Vita3K).
-// imp45 (22 Nov): the first version required TPIDRURO + 4*0x89 == sceKernelGetTLSAddr(0x89), which is not the firmware's layout: it was off in every
-// console run.
-// GXV_FAST_TLS=0 in env.txt: off (A/B; read after env.txt is loaded, port_fast_tls_env). port_fast_tls_status(): 0 not initialised, 1 on, 2 off by env, 3 off: layout check failed.
+// fast_tls (tls40 + 3.0.4 emutls): shorter paths for the three calls vitasdk's emulated thread-local storage is built on:
+// __getreent, pte_osTlsGetValue, and libgcc's __emutls_get_address. Linked with:
+//   -Wl,--wrap=__getreent -Wl,--wrap=pte_osTlsGetValue -Wl,--wrap=__emutls_get_address
+// (vita/vgx-game/CMakeLists.txt, FAST_TLS=ON, the default).
+//
+// Safety contract (real PS Vita AND Vita3K):
+//   * Every wrapper forwards to __real_* until port_fast_tls_init() passes ALL live checks on BOTH the main thread and a freshly
+//     spawned probe thread:
+//       - TPIDRURO != 0 and sceKernelGetTLSAddr(0x89) - TPIDRURO matches a known layout (fast_tls_delta_ok)
+//       - 10 additional TLS slots agree on the exact linear formula TPIDRURO + offset + 4 * (k - 0x89)
+//       - *(slot 0x89) == __real___getreent()
+//       - OS key measured from the reent-8 singly linked list (fix47) matches __real_pte_osTlsGetValue() and fast walk matches
+//         pthread_getspecific() for unset/set/cleared keys on both threads
+//       - libgcc emutls OS key is learned live from one real call (bit-31-safe: emu_key != 0 && emu_key != 0xffffffffu) and verified
+//         with 3 noinline/noipa probes covering hits, first-touch fallback allocation, and post-alloc hits
+//   * Single-word atomic gate sFastWord publishes ((uintptr_t)offset | 1u) so no thread can see "on" with a stale offset.
+//   * Separate sEmuKey + sEmuReady with __ATOMIC_RELEASE / __ATOMIC_ACQUIRE ensures bit-31 OS keys and SMP visibility are exact.
+//   * Kill switch: GXV_FAST_TLS=0 in ux0:data/smg/env.txt disables all fast paths at runtime.
+//   * port_fast_tls_status(): 0 not initialised, 1 on, 2 off by env, 3 off: layout check failed.
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -29,72 +26,140 @@
 
 extern struct _reent* __real___getreent(void);
 extern void* __real_pte_osTlsGetValue(unsigned int key);
+extern void* __real___emutls_get_address(void* obj);
 
-static volatile int sOn = 0;
+/* Single word per decision: 0 = wraps forward; else ((uintptr_t)offset | 1u) (offset is 4-byte aligned). */
+static volatile uintptr_t sFastWord = 0;
+static uint32_t sEmuKey = 0;
+static uint8_t sEmuReady = 0;
 static volatile int sStatus = 0;
-static intptr_t sDelta = 0;          /* the slot's place from TPIDRURO, measured by port_fast_tls_init before sOn is ever 1 */
+static volatile int sEmuOn = 0;
 static const char* sReason = "";
 static intptr_t sSeenDelta = 0;
 
-static inline char* thread_pointer(void) {
-    char* tp;
+/* Learning state for libgcc's emutls OS key (main thread only during port_fast_tls_init). */
+static volatile uintptr_t sLearnTp = 0;
+static volatile unsigned sLearnN = 0;
+static volatile uint32_t sLearnKey = 0;
+
+static inline uintptr_t read_tpidruro(void) {
+    uintptr_t tp = 0;
     __asm__ volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(tp));   /* TPIDRURO */
     return tp;
 }
-static inline struct _reent* fast_reent(void) {
-    return *(struct _reent**)(thread_pointer() + sDelta);
+
+static inline struct _reent* fast_reent_from(uintptr_t fast_word) {
+    const uintptr_t addr = read_tpidruro() + (fast_word & ~(uintptr_t)1u);
+    return *(struct _reent* const*)addr;
 }
 
 struct _reent* __wrap___getreent(void) {
-    if (__builtin_expect(sOn, 1)) {
-        struct _reent* r = fast_reent();
+    const uintptr_t f = __atomic_load_n(&sFastWord, __ATOMIC_RELAXED);
+    if (__builtin_expect(f != 0, 1)) {
+        struct _reent* r = fast_reent_from(f);
         if (__builtin_expect(r != NULL, 1)) return r;
     }
     return __real___getreent();
 }
 
 void* __wrap_pte_osTlsGetValue(unsigned int key) {
-    if (__builtin_expect(sOn, 1)) {
-        struct _reent* r = fast_reent();
+    if (__builtin_expect(sLearnTp != 0, 0) && sLearnTp == read_tpidruro()) {
+        ++sLearnN;
+        sLearnKey = key;
+    }
+    const uintptr_t f = __atomic_load_n(&sFastWord, __ATOMIC_RELAXED);
+    if (__builtin_expect(f != 0, 1)) {
+        struct _reent* r = fast_reent_from(f);
         if (__builtin_expect(r != NULL, 1)) return fast_tls_walk(r, key);
     }
     return __real_pte_osTlsGetValue(key);
 }
 
+void* __wrap___emutls_get_address(void* obj) {
+    const uint8_t ready = __atomic_load_n(&sEmuReady, __ATOMIC_ACQUIRE);
+    const uintptr_t f = __atomic_load_n(&sFastWord, __ATOMIC_RELAXED);
+    if (__builtin_expect(ready != 0u && f != 0, 1)) {
+        const uint32_t ek = __atomic_load_n(&sEmuKey, __ATOMIC_RELAXED);
+        struct _reent* r = fast_reent_from(f);
+        if (__builtin_expect(r != NULL, 1)) {
+            const size_t offset = __atomic_load_n(&((const size_t*)obj)[2], __ATOMIC_ACQUIRE);
+            void* p = fast_emutls_peek(fast_tls_walk(r, ek), offset);
+            if (__builtin_expect(p != NULL, 1)) return p;
+        }
+    }
+    return __real___emutls_get_address(obj);
+}
+
 int port_fast_tls_status(void) { return sStatus; }
-/* Why it is off (status 3), or "" ; and the offset seen (for the log line). */
 const char* port_fast_tls_reason(void) { return sReason; }
 int port_fast_tls_delta(void) { return (int)sSeenDelta; }
+int port_fast_tls_emutls_on(void) { return sEmuOn; }
 
-/* The second thread's check (sOn is 0 while it runs: every library call it makes takes the real path). */
-/* fix47: the walk is given the OS key (measured on the main thread, fast_tls_key_of_value), not the pthread_key_t handle: imp45 passed the handle
-   to both __real_pte_osTlsGetValue and the walk, no node has a handle for a key, both gave NULL, and a correct layout was refused on the console and in
-   Vita3K alike ("a second thread's key walk differs from the library's"). */
-struct fast_tls_probe { pthread_key_t key; uintptr_t oskey; int ok; const char* why; };
+#if defined(__GNUC__) && __GNUC__ >= 8
+#define FAST_TLS_NOIPA __attribute__((noinline, noipa))
+#else
+#define FAST_TLS_NOIPA __attribute__((noinline))
+#endif
+static __thread int t_probe_a = 0;
+static __thread int t_probe_b = 0;
+static __thread int t_probe_c = 0;
+static FAST_TLS_NOIPA int* probe_a(void) { __asm__ volatile("" ::: "memory"); return &t_probe_a; }
+static FAST_TLS_NOIPA int* probe_b(void) { __asm__ volatile("" ::: "memory"); return &t_probe_b; }
+static FAST_TLS_NOIPA int* probe_c(void) { __asm__ volatile("" ::: "memory"); return &t_probe_c; }
+
+static int check_thread_layout(intptr_t* delta_out, const char** why) {
+    const uintptr_t tp = read_tpidruro();
+    void** slot = (void**)sceKernelGetTLSAddr(FAST_TLS_REENT_SLOT);
+    if (!tp || !slot) { *why = "no thread pointer or no slot address"; return 0; }
+    const intptr_t delta = (intptr_t)((char*)slot - (char*)tp);
+    if (!fast_tls_delta_ok(delta)) {
+        *why = "the slot is at an offset from the thread pointer that is not a known layout";
+        return 0;
+    }
+    static const int keys[] = {0, 1, 0x10, 0x20, 0x7f, 0x80, 0x88, 0x8a, 0x8b, 0xff};
+    const uintptr_t diff_u = (uintptr_t)slot - tp;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        const uintptr_t ak = (uintptr_t)sceKernelGetTLSAddr(keys[i]);
+        const int ds = keys[i] - (int)FAST_TLS_REENT_SLOT;
+        const uintptr_t db = ds >= 0 ? (uintptr_t)(ds * 4) : (uintptr_t)0u - (uintptr_t)((-ds) * 4);
+        if (ak == 0 || ak != tp + diff_u + db) {
+            *why = "TLS slots are not linear at TPIDRURO + delta + 4*key";
+            return 0;
+        }
+    }
+    struct _reent* real = __real___getreent();
+    if (!real || *slot != (void*)real) {
+        *why = "the slot does not hold the reent";
+        return 0;
+    }
+    *delta_out = delta;
+    return 1;
+}
+
+/* The second thread's check (sFastWord is 0 while it runs: every library call it makes takes the real path). */
+struct fast_tls_probe { pthread_key_t key; uintptr_t oskey; intptr_t expect_delta; int ok; const char* why; };
 static void* fast_tls_probe_thread(void* arg) {
     struct fast_tls_probe* p = (struct fast_tls_probe*)arg;
     static int mark;
-    char* tp = thread_pointer();
-    void** slot = (void**)sceKernelGetTLSAddr(FAST_TLS_REENT_SLOT);
-    struct _reent* real = __real___getreent();
-    if (!tp || !slot || (char*)slot - tp != sDelta) { p->why = "a second thread has its slot at another offset"; return NULL; }
-    if (!real || *slot != (void*)real) { p->why = "a second thread's slot does not hold its reent"; return NULL; }
-    /* a key this thread never set (the main thread's value must not show here): NULL by the library and by the walk */
-    if (pthread_getspecific(p->key) != NULL || fast_tls_walk(*(struct _reent**)(tp + sDelta), p->oskey) != NULL) {
+    intptr_t delta = 0;
+    if (!check_thread_layout(&delta, &p->why)) return NULL;
+    if (delta != p->expect_delta) { p->why = "a second thread has its slot at another offset"; return NULL; }
+    struct _reent* r = *(struct _reent* const*)(read_tpidruro() + (uintptr_t)delta);
+    if (pthread_getspecific(p->key) != NULL || fast_tls_walk(r, p->oskey) != NULL) {
         p->why = "a second thread sees a key value before it set one"; return NULL;
     }
     if (pthread_setspecific(p->key, &mark) != 0) { p->why = "a second thread could not set the test key"; return NULL; }
     {
-        void* lib = pthread_getspecific(p->key);                         /* the library's whole path (sOn is 0) */
-        void* os = __real_pte_osTlsGetValue((unsigned int)p->oskey);      /* the wrapped function itself, with the OS key */
-        void* walk = fast_tls_walk(*(struct _reent**)(tp + sDelta), p->oskey);
+        void* lib = pthread_getspecific(p->key);
+        void* os = __real_pte_osTlsGetValue((unsigned int)p->oskey);
+        void* walk = fast_tls_walk(r, p->oskey);
         uintptr_t k2 = 0;
         if (lib != (void*)&mark) { p->why = "a second thread could not read the test key back"; return NULL; }
         if (os != lib) { p->why = "a second thread: the measured OS key is not the one the library uses"; return NULL; }
         if (walk != lib) { p->why = "a second thread's key walk differs from the library's"; return NULL; }
-        if (!fast_tls_key_of_value(*(struct _reent**)(tp + sDelta), &mark, &k2) || k2 != p->oskey) { p->why = "a second thread keeps the test key under another OS key"; return NULL; }
+        if (!fast_tls_key_of_value(r, &mark, &k2) || k2 != p->oskey) { p->why = "a second thread keeps the test key under another OS key"; return NULL; }
     }
-    if (pthread_setspecific(p->key, NULL) != 0 || pthread_getspecific(p->key) != NULL || fast_tls_walk(*(struct _reent**)(tp + sDelta), p->oskey) != NULL) {
+    if (pthread_setspecific(p->key, NULL) != 0 || pthread_getspecific(p->key) != NULL || fast_tls_walk(r, p->oskey) != NULL) {
         p->why = "a second thread: a cleared key still reads a value"; return NULL;
     }
     p->ok = 1;
@@ -102,48 +167,91 @@ static void* fast_tls_probe_thread(void* arg) {
 }
 
 void port_fast_tls_init(void) {
-    {
-        char* tp = thread_pointer();
+    intptr_t delta = 0;
+    const char* why = "";
+    if (!check_thread_layout(&delta, &why)) {
+        const uintptr_t tp = read_tpidruro();
         void** slot = (void**)sceKernelGetTLSAddr(FAST_TLS_REENT_SLOT);
-        struct _reent* real = __real___getreent();   /* makes this thread's reent if it had none */
-        if (!tp || !slot) { sStatus = 3; sReason = "no thread pointer or no slot address"; goto done; }
-        sSeenDelta = (char*)slot - tp;
-        if (!fast_tls_delta_ok(sSeenDelta)) { sStatus = 3; sReason = "the slot is at an offset from the thread pointer that is not a known layout"; goto done; }
-        if (!real || *slot != (void*)real) { sStatus = 3; sReason = "the slot does not hold the reent"; goto done; }
-        sDelta = sSeenDelta;
-        pthread_key_t k;
-        if (pthread_key_create(&k, NULL) != 0) { sStatus = 3; sReason = "no test key"; goto done; }
-        static int probe;
-        uintptr_t oskey = 0;
-        int ok = pthread_setspecific(k, &probe) == 0;
-        /* fix47: the OS key behind the handle, measured (the one node of this thread's list that holds &probe), and proven against the library */
-        if (ok && !(fast_tls_key_of_value(real, &probe, &oskey) && __real_pte_osTlsGetValue((unsigned int)oskey) == (void*)&probe)) {
-            pthread_key_delete(k); sStatus = 3; sReason = "the test key's OS key could not be measured"; goto done;
-        }
-        if (ok) {
-            sOn = 0; void* a = pthread_getspecific(k);   /* real path */
-            sOn = 1; void* b = pthread_getspecific(k);   /* fast path */
-            sOn = 0;
-            ok = a == (void*)&probe && b == a;
-            /* a key this thread never set must give NULL on both */
-            if (ok) { pthread_setspecific(k, NULL); sOn = 1; ok = pthread_getspecific(k) == NULL; sOn = 0; }
-        }
-        if (!ok) { pthread_key_delete(k); sStatus = 3; sReason = "the key walk differs from the library's"; goto done; }
-        {   /* the same on a second thread: the offset is the kernel's for every thread, not this one's alone */
-            struct fast_tls_probe p = {k, oskey, 0, "a second thread could not be made for the check"};
-            pthread_t t;
-            if (pthread_create(&t, NULL, fast_tls_probe_thread, &p) == 0) pthread_join(t, NULL);
-            pthread_key_delete(k);
-            if (!p.ok) { sStatus = 3; sReason = p.why; goto done; }
-        }
-        sOn = 1; sStatus = 1;
+        if (tp && slot) sSeenDelta = (intptr_t)((char*)slot - (char*)tp);
+        sStatus = 3; sReason = why;
+        return;
     }
-done:
-    return;
+    sSeenDelta = delta;
+    struct _reent* real = __real___getreent();
+    pthread_key_t k;
+    if (pthread_key_create(&k, NULL) != 0) { sStatus = 3; sReason = "no test key"; return; }
+    static int probe;
+    uintptr_t oskey = 0;
+    int ok = pthread_setspecific(k, &probe) == 0;
+    if (ok && !(fast_tls_key_of_value(real, &probe, &oskey) && __real_pte_osTlsGetValue((unsigned int)oskey) == (void*)&probe)) {
+        pthread_key_delete(k); sStatus = 3; sReason = "the test key's OS key could not be measured"; return;
+    }
+    const uintptr_t word = ((uintptr_t)delta) | (uintptr_t)1u;
+    if (ok) {
+        __atomic_store_n(&sFastWord, 0, __ATOMIC_RELEASE);
+        void* a = pthread_getspecific(k);   /* real path */
+        __atomic_store_n(&sFastWord, word, __ATOMIC_RELEASE);
+        void* b = pthread_getspecific(k);   /* fast path */
+        __atomic_store_n(&sFastWord, 0, __ATOMIC_RELEASE);
+        ok = a == (void*)&probe && b == a;
+        if (ok) {
+            pthread_setspecific(k, NULL);
+            __atomic_store_n(&sFastWord, word, __ATOMIC_RELEASE);
+            ok = pthread_getspecific(k) == NULL;
+            __atomic_store_n(&sFastWord, 0, __ATOMIC_RELEASE);
+        }
+    }
+    if (!ok) { pthread_key_delete(k); sStatus = 3; sReason = "the key walk differs from the library's"; return; }
+    {
+        struct fast_tls_probe p = {k, oskey, delta, 0, "a second thread could not be made for the check"};
+        pthread_t t;
+        if (pthread_create(&t, NULL, fast_tls_probe_thread, &p) == 0) pthread_join(t, NULL);
+        pthread_key_delete(k);
+        if (!p.ok) { sStatus = 3; sReason = p.why; return; }
+    }
+
+    /* Discover & verify libgcc emutls OS key while wraps still forward to library. */
+    int* const real_a = probe_a();
+    int* const real_b = probe_b();
+    *real_a = 11;
+    *real_b = 22;
+    sLearnN = 0;
+    sLearnKey = 0;
+    sLearnTp = read_tpidruro();
+    int* const again_b = probe_b();
+    sLearnTp = 0;
+    const unsigned seen = sLearnN;
+    const uint32_t emu_key = sLearnKey;
+
+    /* Publish __getreent + pte_osTlsGetValue fast path. */
+    __atomic_store_n(&sFastWord, word, __ATOMIC_RELEASE);
+
+    int emu_ok = 0;
+    if (seen == 1u && again_b == real_b && emu_key != 0u && emu_key != 0xffffffffu) {
+        __atomic_store_n(&sEmuKey, emu_key, __ATOMIC_RELAXED);
+        __atomic_store_n(&sEmuReady, 1u, __ATOMIC_RELEASE);
+        int* const c1 = probe_c();  /* tests first-touch fallback allocation */
+        *c1 = 33;
+        int* const c2 = probe_c();  /* tests fast path hit on newly allocated entry */
+        if (probe_a() == real_a && probe_b() == real_b &&
+            *probe_a() == 11 && *probe_b() == 22 &&
+            c1 != NULL && c1 == c2 && c1 != real_a && c1 != real_b && *c2 == 33) {
+            emu_ok = 1;
+        } else {
+            __atomic_store_n(&sEmuReady, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    sEmuOn = emu_ok;
+    sStatus = 1;
 }
 
-/* After env.txt is loaded (entry.cpp): GXV_FAST_TLS=0 switches it off. Safe with other threads running: both paths give the same answers. */
+/* After env.txt is loaded (entry.cpp): GXV_FAST_TLS=0 switches all fast paths off atomically. */
 void port_fast_tls_env(void) {
     const char* e = getenv("GXV_FAST_TLS");
-    if (e && e[0] == '0' && sStatus == 1) { sOn = 0; sStatus = 2; }
+    if (e && e[0] == '0' && sStatus == 1) {
+        __atomic_store_n(&sEmuReady, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sFastWord, 0, __ATOMIC_RELEASE);
+        sEmuOn = 0;
+        sStatus = 2;
+    }
 }

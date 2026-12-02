@@ -10,6 +10,8 @@
 #include <string.h>
 
 #if defined(NP_TARGET_VITA)
+enum NpHttpsSysEnumCheck { NP_HTTPS_SYS_ENUM_0 = 0 };
+static_assert(sizeof(NpHttpsSysEnumCheck) == 4, "np_https_sys.cpp requires -fno-short-enums");
 #include "vlink_vita_radio.h"   // Galaxy: NP_NET_POOL_BYTES
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/rng.h>
@@ -171,28 +173,31 @@ bool ThreadJoin(Thread* t, uint32_t timeout_ms) {
 static bool g_netUp;   // sceNet and sceNetCtl are initialised (by us or by the LAN code: either way they stay up for the process)
 static SpinLock g_netLock;
 static bool EnsureNet() {
-    if (g_netUp) return true;
+    if (__atomic_load_n(&g_netUp, __ATOMIC_ACQUIRE)) return true;
     g_netLock.lock();
-    bool ok = true;
-    if (sceSysmoduleIsLoaded(SCE_SYSMODULE_NET) != SCE_SYSMODULE_LOADED && sceSysmoduleLoadModule(SCE_SYSMODULE_NET) < 0 && sceSysmoduleIsLoaded(SCE_SYSMODULE_NET) != SCE_SYSMODULE_LOADED) ok = false;   // rev32 F3: re-test after a refusal
-    if (ok) {
-        static const int kPool = int(NP_NET_POOL_BYTES);   // Galaxy: the stack-wide size (vlink_vita_radio.h); if the LAN code got there first sceNetInit answers EBUSY and its pool is used; we free only a pool we made
-        void* pool = malloc(kPool);
-        SceNetInitParam param;
-        memset(&param, 0, sizeof param);
-        param.memory = pool;
-        param.size = kPool;
-        const int rc = pool ? sceNetInit(&param) : -1;
-        if (rc < 0) {
-            free(pool);
-            if ((uint32_t)rc != (uint32_t)SCE_NET_ERROR_EBUSY) ok = false;
+    bool ok = __atomic_load_n(&g_netUp, __ATOMIC_RELAXED);
+    if (!ok) {
+        ok = true;
+        if (sceSysmoduleIsLoaded(SCE_SYSMODULE_NET) != SCE_SYSMODULE_LOADED && sceSysmoduleLoadModule(SCE_SYSMODULE_NET) < 0 && sceSysmoduleIsLoaded(SCE_SYSMODULE_NET) != SCE_SYSMODULE_LOADED) ok = false;   // rev32 F3: re-test after a refusal
+        if (ok) {
+            static const int kPool = int(NP_NET_POOL_BYTES);   // Galaxy: the stack-wide size (vlink_vita_radio.h); if the LAN code got there first sceNetInit answers EBUSY and its pool is used; we free only a pool we made
+            void* pool = malloc(kPool);
+            SceNetInitParam param;
+            memset(&param, 0, sizeof param);
+            param.memory = pool;
+            param.size = kPool;
+            const int rc = pool ? sceNetInit(&param) : -1;
+            if (rc < 0) {
+                free(pool);
+                if ((uint32_t)rc != (uint32_t)SCE_NET_ERROR_EBUSY) ok = false;
+            }
         }
+        if (ok) {
+            const int rc = sceNetCtlInit();
+            if (rc < 0 && (uint32_t)rc != 0x80412102u) ok = false;
+        }
+        __atomic_store_n(&g_netUp, ok, __ATOMIC_RELEASE);
     }
-    if (ok) {
-        const int rc = sceNetCtlInit();
-        if (rc < 0 && (uint32_t)rc != 0x80412102u) ok = false;
-    }
-    g_netUp = ok;
     g_netLock.unlock();
     return ok;
 }
@@ -292,6 +297,10 @@ int SockConnect(Sock* s, uint32_t ip, uint16_t port, uint32_t timeout_ms, const 
     }
     if (const int rc = sceNetSetsockopt(s->fd, SCE_NET_IPPROTO_TCP, SCE_NET_TCP_NODELAY, &one, sizeof one); rc < 0)
         nph::Log("TCP_NODELAY refused 0x%08x", (unsigned)rc);
+    {
+        int rcv = 65536;
+        sceNetSetsockopt(s->fd, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &rcv, sizeof rcv);
+    }
     SceNetSockaddrIn sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_len = sizeof sa;

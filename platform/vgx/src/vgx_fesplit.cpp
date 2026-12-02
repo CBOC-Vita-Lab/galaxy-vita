@@ -18,6 +18,7 @@
 #include "vgx_fepar.h"
 #include "vgx_fixes.h"
 #include "vgx_twocore.h"
+#include "../../include/port/vita_lwcond.h"
 
 #include <algorithm>
 #include <atomic>

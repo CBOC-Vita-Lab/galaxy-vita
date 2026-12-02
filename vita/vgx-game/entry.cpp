@@ -23,6 +23,7 @@
 //   ux0:data/smg/shadercache  vitaGL's compiled-shader cache
 #include <bits/gthr.h>
 #include <malloc.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/ctrl.h>
 #include <psp2/kernel/processmgr.h>
@@ -61,8 +62,11 @@
 #include "port/perf_defaults.h"  // (pace33 PATCH8)
 #include "port/settings_launch.h"  // (gfx26: ApplyQualitySetFromEnv)
 #include "port/sampler_vita.h"  // (sampler30: GXV_SAMPLER)
+#include "port/launch_guard.h"  // (3.0.4: boot-to-title launch guard)
 
 #define SMG_DATA "ux0:data/smg"
+// (3.0.4) wait_wrap.cpp: two-strike SceShaccCg crash sentinel
+extern "C" void port_shader_sentinel_init(const char* cacheDir) __attribute__((weak));
 // stdio31 (vita/vgx-game/stdio_safe.cpp, the diagnostic build only; weak: absent from the player build, which discards console output)
 extern "C" void port_console_configure(void) __attribute__((weak));
 extern "C" void port_fd_guard_configure(const char* fcloseLock);   // (fd_guard.cpp: GXV_FCLOSE_LOCK, strk1118)
@@ -423,7 +427,7 @@ static unsigned MeasureArmMHz() {
     for (int lap = 0; lap < 3; ++lap) {
         uint32_t n = iterations;
         const uint64_t t0 = sceKernelGetProcessTimeWide();
-        __asm__ volatile("1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+        __asm__ volatile(".balign 4\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
         const uint64_t t1 = sceKernelGetProcessTimeWide();
         if (t1 > t0) best = std::max(best, static_cast<double>(iterations) / static_cast<double>(t1 - t0));
     }
@@ -436,7 +440,7 @@ static unsigned MeasureArmMHzQuick() {
     for (int lap = 0; lap < 4; ++lap) {
         uint32_t n = 250000;
         const uint64_t t0 = sceKernelGetProcessTimeWide();
-        __asm__ volatile("1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+        __asm__ volatile(".balign 4\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
         const uint64_t t1 = sceKernelGetProcessTimeWide();
         if (t1 > t0) best = std::max(best, 250000.0 / static_cast<double>(t1 - t0));
     }
@@ -596,13 +600,123 @@ extern "C" __attribute__((noreturn, noinline)) void __wrap_abort(void) {
     if (!trap || *trap != '0') __builtin_trap();
     __real_abort();
 }
+// ---- 3.0.4: pure userland PSVshellPlus auto-profile & Boot-to-Title Launch Guard ----
+#ifndef SMG_TITLE_ID
+#define SMG_TITLE_ID "SMGV00001"
+#endif
+static void EnsurePsvshellProfile() {
+    const char* e = std::getenv("GXV_PSVSHELL_AUTO");
+    if (e && *e == '0') return;
+    SceIoStat st{};
+    const bool hasPlugin = sceIoGetstat("ur0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0;
+    const bool hasDir = sceIoGetstat("ur0:data/PSVshell/profiles", &st) >= 0;
+    if (!hasPlugin && !hasDir) return;
+    sceIoMkdir("ur0:data/PSVshell", 0777);
+    sceIoMkdir("ur0:data/PSVshell/profiles", 0777);
+    static constexpr const char* kProfile = "ur0:data/PSVshell/profiles/" SMG_TITLE_ID;
+    static constexpr const char* kBak = "ur0:data/PSVshell/profiles/" SMG_TITLE_ID ".bak";
+    static constexpr const char* kTmp = "ur0:data/PSVshell/profiles/" SMG_TITLE_ID ".tmp";
+    if (sceIoGetstat(kProfile, &st) >= 0) {
+        port_log_summary("psvshell: existing " SMG_TITLE_ID " profile preserved");
+        return;
+    }
+    if (sceIoGetstat(kBak, &st) >= 0) {
+        if (sceIoRename(kBak, kProfile) >= 0) {
+            port_log_summary("psvshell: restored SMGV00001 profile from .bak");
+            return;
+        }
+    }
+    // PSVshellPlus v3 binary profile: "PSVS0300", lock=0x0b (CPU+GPU+XBAR), 500 / 222 / 222 / 166 MHz.
+    static constexpr uint8_t kData[28] = {
+        'P','S','V','S','0','3','0','0',
+        0x0b, 0x00, 0x00, 0x00,
+        0xf4, 0x01, 0x00, 0x00,  // 500 MHz ARM
+        0xde, 0x00, 0x00, 0x00,  // 222 MHz Bus
+        0xde, 0x00, 0x00, 0x00,  // 222 MHz GPU
+        0xa6, 0x00, 0x00, 0x00,  // 166 MHz Xbar
+    };
+    const SceUID fd = sceIoOpen(kTmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return;
+    const int written = sceIoWrite(fd, kData, sizeof kData);
+    sceIoClose(fd);
+    if (written == static_cast<int>(sizeof kData) && sceIoRename(kTmp, kProfile) >= 0) {
+        port_log_summary("psvshell: wrote 500/222/222/166 MHz profile (%s)", kProfile);
+    } else {
+        sceIoRemove(kTmp);
+    }
+}
+
+namespace {
+constexpr const char* kLaunchGuardFile = SMG_DATA "/launch_guard.txt";
+std::atomic<uint32_t> g_lgFrames{0};
+std::atomic<bool> g_lgArmed{false};
+std::atomic<bool> g_lgCleared{false};
+}  // namespace
+
+static void LaunchGuardWrite(int count) {
+    char buf[16];
+    const int n = std::snprintf(buf, sizeof buf, "%d\n", count);
+    if (n <= 0) return;
+    const SceUID fd = sceIoOpen(kLaunchGuardFile, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd >= 0) {
+        sceIoWrite(fd, buf, static_cast<SceSize>(n));
+        sceIoClose(fd);
+    }
+}
+
+static void LaunchGuardClear(const char* why) {
+    if (!g_lgArmed.load(std::memory_order_acquire)) return;
+    if (g_lgCleared.exchange(true, std::memory_order_acq_rel)) return;
+    LaunchGuardWrite(0);
+    if (why) port_log_summary("launchguard: cleared (%s)", why);
+}
+
+extern "C" void port_launch_guard_frame(void) {
+    if (g_lgCleared.load(std::memory_order_relaxed)) return;
+    if (!g_lgArmed.load(std::memory_order_relaxed)) return;
+    g_lgFrames.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void LaunchGuardBegin() {
+    const char* e = std::getenv("GXV_LAUNCH_GUARD");
+    if (e && *e == '0') return;
+    int prev = 0;
+    const SceUID fd = sceIoOpen(kLaunchGuardFile, SCE_O_RDONLY, 0);
+    if (fd >= 0) {
+        char buf[32] = {};
+        const int r = sceIoRead(fd, buf, sizeof buf - 1);
+        sceIoClose(fd);
+        if (r > 0) prev = port::launchguard::ParseCount(buf);
+    }
+    const int next = port::launchguard::NextCount(prev);
+    LaunchGuardWrite(next);
+    g_lgArmed.store(true, std::memory_order_release);
+    const auto mode = port::launchguard::Decide(prev);
+    if (mode == port::launchguard::Mode::Safe) {
+        int suppressed = 0;
+        for (const char* key : port::launchguard::kSafeDisableKeys) {
+            const char* cur = std::getenv(key);
+            if (!(cur && *cur)) {
+                setenv(key, "0", 0);
+                ++suppressed;
+            }
+        }
+        port_log_summary("launchguard: safe boot (previous early crashes=%d; suppressed %d optional parallel/core default(s))", prev, suppressed);
+    } else if (mode == port::launchguard::Mode::GaveUp) {
+        port_log_summary("launchguard: previous early count=%d (> %d); normal defaults restored", prev, port::launchguard::kSafeMax);
+    }
+}
+
 // vitaGL's collector failure and other fail-stops call sceKernelExitProcess(1) directly: log it, and stop with a dump
 // when the code is not 0 (the game's own clean exits use 0).
 extern "C" int __real_sceKernelExitProcess(int res);
 extern "C" void port_card_write_flush(unsigned waitMs);  // (hitch30: platform/src/os/os_alarm.cpp, the card-write queue)
 extern "C" int __wrap_sceKernelExitProcess(int res) {
     port_log_summary("%s: sceKernelExitProcess(%d) called from %p", res ? "FATAL" : "exit", res, __builtin_return_address(0));
-    if (res == 0) port_card_write_flush(3000);  // (hitch30: a clean exit: what is queued for the card is written first)
+    if (res == 0) {
+        LaunchGuardClear("clean exit");
+        port_card_write_flush(3000);  // (hitch30: a clean exit: what is queued for the card is written first)
+    }
     port_log_flush();
 #if GXV_PGO_GENERATE
     port_pgo_at_exit(res ? "exit-error" : "exit");
@@ -613,6 +727,7 @@ extern "C" int __wrap_sceKernelExitProcess(int res) {
 }
 static void Port23AtExit(void) {
     port_log_summary("exit: the game called exit() (not a crash by itself; the line before says why if anything did)");
+    LaunchGuardClear("atexit");
     port_card_write_flush(3000);  // (hitch30)
     port_log_flush();
 }
@@ -627,10 +742,12 @@ extern "C" int port_fast_tls_status(void) __attribute__((weak));
 extern "C" void port_fast_tls_env(void) __attribute__((weak));
 extern "C" const char* port_fast_tls_reason(void) __attribute__((weak));  // (imp45: which layout check failed)
 extern "C" int port_fast_tls_delta(void) __attribute__((weak));           // (the slot's measured offset from the thread pointer)
+extern "C" int port_fast_tls_emutls_on(void) __attribute__((weak));       // (3.0.4: __emutls_get_address fast path armed)
 extern "C" int port_vita_game_entry(int argc, char** argv) {
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir(SMG_DATA, 0777);
     sceIoMkdir(SMG_DATA "/saves", 0777);
+    sceIoMkdir(SMG_DATA "/shadercache", 0777);
     port_log_file(SMG_DATA "/log.txt");
     std::set_terminate(Port23Terminate);
     atexit(Port23AtExit);
@@ -642,14 +759,21 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // requires it (vita/vgx-game/CMakeLists.txt). One line so that a log shows it.
     port_log_summary("threads: libstdc++ locking %s", __gthread_active_p() ? "active" : "INACTIVE (std::mutex does nothing)");
     LoadEnvFile(SMG_DATA "/env.txt");
+    EnsurePsvshellProfile();
+    LaunchGuardBegin();
+    if (port_shader_sentinel_init) port_shader_sentinel_init(SMG_DATA "/shadercache");
     {   // tls40: vita/vgx-game/fast_tls.c (initialised by main before this thread did anything)
         if (port_fast_tls_env) port_fast_tls_env();
         const int st = port_fast_tls_status ? port_fast_tls_status() : -1;
         const int delta = port_fast_tls_delta ? port_fast_tls_delta() : 0;
+        const int emu = port_fast_tls_emutls_on ? port_fast_tls_emutls_on() : 0;
         if (st == 3)
             port_log_summary("fasttls: off (layout check failed: %s; slot 0x89 at thread pointer %+d)", port_fast_tls_reason ? port_fast_tls_reason() : "?", delta);
         else
-            port_log_summary("fasttls: %s (slot 0x89 at thread pointer %+d)", st == 1 ? "on (__getreent, pte_osTlsGetValue)" : st == 2 ? "off (GXV_FAST_TLS=0)" : "not linked", delta);
+            port_log_summary("fasttls: %s (slot 0x89 at thread pointer %+d)",
+                             st == 1 ? (emu ? "on (__getreent, pte_osTlsGetValue, __emutls_get_address)" : "on (__getreent, pte_osTlsGetValue)")
+                                     : st == 2 ? "off (GXV_FAST_TLS=0)" : "not linked",
+                             delta);
     }
     port_log_summary("envlock: active (getenv / setenv / unsetenv are serialized; the SDK's own lock is empty)");
     EnvLockSelfTest();   // (GXV_ENVLOCK_SELFTEST, default 0)
@@ -2733,6 +2857,10 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
         }
         port_input_set(0, &pad);
         padLock.unlock();
+        if (!g_lgCleared.load(std::memory_order_relaxed) &&
+            port::launchguard::IsStable(g_lgFrames.load(std::memory_order_relaxed))) {
+            LaunchGuardClear("300 frames presented");
+        }
         {
             // movie47 + keepawake33 (ported from Strikers 2.0 int33): OLED-safe 1 Hz sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT)
             // preventing VitaOS's ~15.2-15.5 s unattended foreground auto-suspend during:

@@ -15,6 +15,7 @@
 namespace NpNet {
 
 const char kDefaultStunServers[] = "stun.cloudflare.com:3478,stun.cloudflare.com:53";
+static const char kFallbackStunServers[] = "stun.l.google.com:19302,stun1.l.google.com:19302";
 
 namespace {
 uint32_t Mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
@@ -86,7 +87,7 @@ bool ParseTurnUrl(const char* url, char* host, size_t cap, uint16_t* port) {
 
 OnlineNet::OnlineNet()
     : udp_(0), ownUdp_(false), signal_(0), phase_(OFF), mySlot_(-1), myVip_(0), gen_(0), host_(false), started_(false), published_(false),
-      stunStarted_(false), rebuild_(false), refreshing_(false), startedSent_(false), closedHandled_(false), signalLost_(false), memberGone_(false), keyWaitSince_(0), lastPublishAt_(0), stagePhase_(OFF), stageAt_(0), rebuildDeadline_(0), nextStats_(0), roomVersion_(0), startedAt_(0), lastTick_(0),
+      stunStarted_(false), stunFallbackTried_(false), rebuild_(false), refreshing_(false), startedSent_(false), closedHandled_(false), signalLost_(false), memberGone_(false), keyWaitSince_(0), lastPublishAt_(0), stagePhase_(OFF), stageAt_(0), rebuildDeadline_(0), nextStats_(0), roomVersion_(0), startedAt_(0), lastTick_(0),
       nextSignalPoll_(0), resolver_(0), relayStage_(RL_OFF), relayWanted_(false), rotating_(false), relayEnabled_(false), skipDirect_(false), swapPending_(false), credRetries_(0), relayStageAt_(0),
       credsAt_(0), usageSent_(0), swapAt_(0), rotateRetryAt_(0), haveCreds_(false), turnResolve_(0), nRelayServers_(0), relayGenSeen_(0), relayWaitDeadline_(0), nStunAddrs_(0) {
     relayWhy_[0] = relayError_[0] = 0;
@@ -173,7 +174,7 @@ bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char
     host_ = invite == 0 || *invite == 0;
     CopyStr(invite_, sizeof invite_, host_ ? "" : invite);
     started_ = true;
-    published_ = stunStarted_ = rebuild_ = false;
+    published_ = stunStarted_ = stunFallbackTried_ = rebuild_ = false;
     gen_ = 1;
     mySlot_ = -1;
     myVip_ = 0;
@@ -207,63 +208,9 @@ bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char
     } else if (cfg_.nStunAddrs > 0) {
         for (int i = 0; i < cfg_.nStunAddrs && i < kMaxStunServers; ++i) stunAddrs_[nStunAddrs_++] = cfg_.stunAddrs[i];
     } else {
-        Resolver* r = new Resolver;
-        char copy[256];
-        CopyStr(copy, sizeof copy, list);
-        bool needThread = false;
-        Addr direct[kMaxStunServers];
-        bool isDirect[kMaxStunServers];
-        int n = 0;
-        for (char* item = strtok(copy, ","); item && n < kMaxStunServers; item = strtok(0, ",")) {
-            Addr a;
-            if (ParseAddr(item, 3478, &a)) {
-                direct[n] = a;
-                isDirect[n] = true;
-            } else {
-                isDirect[n] = false;
-                char* colon = strrchr(item, ':');
-                r->port[n] = colon ? uint16_t(atoi(colon + 1)) : 3478;
-                if (colon) *colon = 0;
-                CopyStr(r->host[n], sizeof r->host[n], item);
-                needThread = true;
-            }
-            ++n;
-        }
-        if (!needThread) {
-            for (int i = 0; i < n; ++i) stunAddrs_[nStunAddrs_++] = direct[i];
-            delete r;
-        } else {
-            // keep the order: the thread resolves the names, direct entries are merged afterwards by index
-            r->n = n;
-            for (int i = 0; i < n; ++i) {
-                if (isDirect[i]) {
-                    r->ips[i][0] = direct[i].ip;
-                    r->nips[i] = -1 - int(direct[i].port);   // marker: already numeric
-                    r->host[i][0] = 0;
-                    r->port[i] = direct[i].port;
-                }
-            }
-            resolver_ = r;
-            // numeric entries must not be looked up: Run skips empty names
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setstacksize(&attr, 128 * 1024);   // getaddrinfo / sceNetResolver need little; the Vita's default is small
-            const int rc = pthread_create(&r->thread, &attr, [](void* arg) -> void* {
-                    Resolver* rr = static_cast<Resolver*>(arg);
-                    for (int i = 0; i < rr->n; ++i)
-                        if (rr->host[i][0]) rr->nips[i] = ResolveIpv4(rr->host[i], rr->ips[i], 4);
-                    int expected = 0;
-                    if (!__atomic_compare_exchange_n(&rr->done, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) delete rr;   // abandoned meanwhile
-                    return 0;
-                }, r);
-            if (rc == 0) pthread_detach(r->thread);
-            pthread_attr_destroy(&attr);
-            if (rc != 0) {
-                delete r;
-                resolver_ = 0;
-                Fail("cannot start the resolver thread");
-                return false;
-            }
+        if (!StartStunResolve(list)) {
+            Fail("cannot start the resolver thread");
+            return false;
         }
     }
     if (host_) signal_->Host(name_);
@@ -273,6 +220,87 @@ bool OnlineNet::Start(const OnlineConfig& config, const char* invite, const char
     // (the invite code is not logged: a saved bug report would carry a room code; mp_conn_online logs it as code=, which the report scrubber hides)
     NPN_LOG("online session started (%s), local port %u, %s topology\n", host_ ? "hosting" : "joining a room", unsigned(cfg_.port),
             cfg_.topology == TOPOLOGY_MESH ? "mesh" : "star");
+    return true;
+}
+
+bool OnlineNet::StartStunResolve(const char* list) {
+    AbandonResolver();
+    nStunAddrs_ = 0;
+    Resolver* r = new Resolver;
+    char copy[256];
+    CopyStr(copy, sizeof copy, list);
+    bool needThread = false;
+    Addr direct[kMaxStunServers];
+    bool isDirect[kMaxStunServers];
+    int n = 0;
+    for (char* item = strtok(copy, ","); item && n < kMaxStunServers; item = strtok(0, ",")) {
+        Addr a;
+        if (ParseAddr(item, 3478, &a)) {
+            direct[n] = a;
+            isDirect[n] = true;
+        } else {
+            isDirect[n] = false;
+            char* colon = strrchr(item, ':');
+            r->port[n] = colon ? uint16_t(atoi(colon + 1)) : 3478;
+            if (colon) *colon = 0;
+            CopyStr(r->host[n], sizeof r->host[n], item);
+            needThread = true;
+        }
+        ++n;
+    }
+    if (!needThread) {
+        for (int i = 0; i < n; ++i) stunAddrs_[nStunAddrs_++] = direct[i];
+        delete r;
+        return true;
+    }
+    // keep the order: the thread resolves the names, direct entries are merged afterwards by index
+    r->n = n;
+    for (int i = 0; i < n; ++i) {
+        if (isDirect[i]) {
+            r->ips[i][0] = direct[i].ip;
+            r->nips[i] = -1 - int(direct[i].port);   // marker: already numeric
+            r->host[i][0] = 0;
+            r->port[i] = direct[i].port;
+        }
+    }
+    resolver_ = r;
+    // numeric entries must not be looked up: Run skips empty names
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 128 * 1024);   // getaddrinfo / sceNetResolver need little; the Vita's default is small
+    const int rc = pthread_create(&r->thread, &attr, [](void* arg) -> void* {
+            Resolver* rr = static_cast<Resolver*>(arg);
+            for (int i = 0; i < rr->n; ++i)
+                if (rr->host[i][0]) rr->nips[i] = ResolveIpv4(rr->host[i], rr->ips[i], 4);
+            int expected = 0;
+            if (!__atomic_compare_exchange_n(&rr->done, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) delete rr;   // abandoned meanwhile
+            return 0;
+        }, r);
+    if (rc == 0) pthread_detach(r->thread);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        delete r;
+        resolver_ = 0;
+        return false;
+    }
+    return true;
+}
+
+bool OnlineNet::TryStunFallback() {
+    if (stunFallbackTried_ || cfg_.relayOnly || cfg_.nStunAddrs > 0) return false;
+    if (cfg_.stun[0] && strcmp(cfg_.stun, kDefaultStunServers) != 0) return false;
+    stunFallbackTried_ = true;
+    NPN_LOG("primary STUN failed: trying fallback STUN (%s)\n", kFallbackStunServers);
+    if (!StartStunResolve(kFallbackStunServers)) return false;
+    stunStarted_ = false;
+    if (resolver_) {
+        if (!RoomUsable()) phase_ = RESOLVING;
+        stagePhase_ = RESOLVING;
+        stageAt_ = env_.Now();
+    } else {
+        if (!RoomUsable()) phase_ = STUN;
+        BeginStun();
+    }
     return true;
 }
 
@@ -309,6 +337,7 @@ void OnlineNet::CheckResolver() {
         stunAddrs_[nStunAddrs_++] = Addr(r->ips[i][use], r->port[i]);
     }
     delete r;
+    if (nStunAddrs_ == 0 && TryStunFallback()) return;
     if (phase_ == RESOLVING) phase_ = STUN;
     BeginStun();
 }
@@ -417,6 +446,7 @@ void OnlineNet::PublishIfReady() {
         return;
     }
     if (!stunStarted_ || !stun_.Done()) return;
+    if (stun_.GetState() == StunClient::FAILED && TryStunFallback()) return;
     mine_ = SigCandidates();
     mine_.valid = true;
     if (relayStage_ == RL_READY && turn_.Ready()) {
@@ -635,6 +665,7 @@ void OnlineNet::Tick() {
     CheckResolver();
     PumpSocket();
     stun_.Tick();
+    if (!published_ && stunStarted_ && stun_.GetState() == StunClient::FAILED) TryStunFallback();
     lastTick_ = env_.Now();
     if (signal_ && !signalLost_ && lastTick_ >= nextSignalPoll_) {
         nextSignalPoll_ = lastTick_ + cfg_.signalPollMs;
@@ -809,8 +840,9 @@ void OnlineNet::CheckLimits(uint64_t now) {
     }
     const uint64_t inStage = SinceMs(now, stageAt_);
     if (phase_ == RESOLVING && cfg_.resolveLimitMs && inStage >= cfg_.resolveLimitMs) {
-        NPN_LOG("looking up the STUN servers took more than %u ms: going on without STUN\n", unsigned(cfg_.resolveLimitMs));
         AbandonResolver();
+        if (TryStunFallback()) return;
+        NPN_LOG("looking up the STUN servers took more than %u ms: going on without STUN\n", unsigned(cfg_.resolveLimitMs));
         nStunAddrs_ = 0;
         CopyStr(warning_, sizeof warning_, "The internet address could not be found: only players on the same network can connect.");
         phase_ = STUN;

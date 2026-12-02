@@ -47,6 +47,8 @@ struct SettingsSession {
     mutable int layerPage=-1;
     // False when the HD texture pack (ux0:data/smg/hdtex.pack, or GXV_HDTEX_PATH) is not installed: the HD textures row says so.
     bool hdtexPack=true;
+    // True on Japanese/Asian Vitas where SCE_SYSTEM_PARAM_ID_ENTER_BUTTON == 0 (Circle confirms, Cross cancels).
+    bool enterIsCircle=false;
 };
 enum class Page : uint8_t { Display, Controls };
 enum class Modal : uint8_t { None, Discard, Restart, Capture, Conflict, ButtonPicker, ResetProfile, Overrides };

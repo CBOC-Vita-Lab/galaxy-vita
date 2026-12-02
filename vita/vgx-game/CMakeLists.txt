@@ -22,7 +22,7 @@ if(VGL_SHADER_READER_ARCHIVE)
 endif()
 set(SMG_TITLE_ID "SMGV00001" CACHE STRING "Title ID")
 add_executable(galaxy_native main.cpp entry.cpp settings_runtime.cpp title_art_runtime.cpp fd_guard.cpp)
-target_link_options(galaxy_native PRIVATE "-Wl,--wrap=_lseek_r" "-Wl,--wrap=fopen" "-Wl,--wrap=freopen" "-Wl,--wrap=fclose")
+target_link_options(galaxy_native PRIVATE "-Wl,--wrap=_lseek_r" "-Wl,--wrap=fopen" "-Wl,--wrap=freopen" "-Wl,--wrap=fclose" "-Wl,--wrap=remove")
 # Profile recording on the console (environment VITA_PGO_GENERATE=1, as vita/CMakeLists.txt; tools/pgo/README.md): the instrumented game and
 # renderer need clang's profile runtime, which has no Vita platform. vita/pgo/ has the upstream writer sources (vendored, Apache-2.0 with the LLVM
 # exception, licenses/), the platform layer on the linker's __start_/__stop_ section symbols and the dump thread (vita_pgo.cpp); entry.cpp starts
@@ -50,7 +50,8 @@ endif()
 # GXV_FAST_TLS=0 turns it off. The wraps are inert until port_fast_tls_init (main) has checked the TLS layout on the console.
 if(NOT "$ENV{FAST_TLS}" STREQUAL "0" AND NOT DEFINED FAST_TLS_OFF)
     target_sources(galaxy_native PRIVATE fast_tls.c)
-    target_link_options(galaxy_native PRIVATE "-Wl,--wrap=__getreent" "-Wl,--wrap=pte_osTlsGetValue")
+    set_source_files_properties(fast_tls.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-math-errno")
+    target_link_options(galaxy_native PRIVATE "-Wl,--wrap=__getreent" "-Wl,--wrap=pte_osTlsGetValue" "-Wl,--wrap=__emutls_get_address")
 endif()
 # (2.3: abort() logs a FATAL line and stops with a core dump instead of a silent exit; entry.cpp)
 target_link_options(galaxy_native PRIVATE "-Wl,--wrap=abort" "-Wl,--wrap=sceKernelExitProcess")
@@ -228,7 +229,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${root}/platform
 set_source_files_properties(settings_runtime.cpp PROPERTIES COMPILE_DEFINITIONS "GALAXY_SETTINGS_VERSION=\"${GALAXY_SETTINGS_VERSION}\"")
 target_include_directories(smg_net PUBLIC "${root}/net/include")
 target_compile_options(smg_net PRIVATE -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fsigned-char -fno-short-enums
-    -fno-strict-aliasing -fwrapv -ffunction-sections -fdata-sections $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++20 -fno-exceptions -fno-rtti>
+    -fno-strict-aliasing -fwrapv -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
+    $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++20 -fno-exceptions -fno-rtti>
     $<$<COMPILE_LANGUAGE:C>:-std=gnu99 -w>)
 set(smg_mbedtls_libs)
 if(SMG_MBEDTLS)
@@ -248,9 +250,20 @@ target_include_directories(galaxy_native PRIVATE "${root}/platform/include" "${r
 target_include_directories(galaxy_native PRIVATE "${root}/platform/vgx/src" "${root}/vita/runtime")
 target_compile_features(galaxy_native PRIVATE cxx_std_20)
 target_compile_options(galaxy_native PRIVATE -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb
-    -fsigned-char -fshort-wchar -fno-builtin-wcslen -fno-fast-math -ffunction-sections -fdata-sections)
+    -fsigned-char -fshort-wchar -fno-builtin-wcslen -fno-fast-math -ffunction-sections -fdata-sections
+    -fno-unwind-tables -fno-asynchronous-unwind-tables)
 set_source_files_properties(entry.cpp settings_runtime.cpp title_art_runtime.cpp PROPERTIES COMPILE_OPTIONS "-fno-short-enums")
 set_source_files_properties(main.cpp PROPERTIES COMPILE_OPTIONS "-fshort-enums")
+# 3.0.4: optional PGO hot-function link ordering (tools/pgo/gen_section_order.py)
+set(SMG_ORDER_FILE "" CACHE FILEPATH "Optional ld --section-ordering-file fragment generated from PGO counts")
+if(SMG_ORDER_FILE)
+    if(NOT EXISTS "${SMG_ORDER_FILE}")
+        message(FATAL_ERROR "SMG_ORDER_FILE does not exist: ${SMG_ORDER_FILE}")
+    endif()
+    target_link_options(galaxy_native PRIVATE "-Wl,--section-ordering-file=${SMG_ORDER_FILE}")
+    set_property(TARGET galaxy_native APPEND PROPERTY LINK_DEPENDS "${SMG_ORDER_FILE}")
+    message(STATUS "PGO section ordering enabled: ${SMG_ORDER_FILE}")
+endif()
 # The SDK converter appends SCE metadata to RX before the next load segment.
 target_link_options(galaxy_native PRIVATE -Wl,--gc-sections -Wl,--no-undefined -Wl,-Map,galaxy_native.map
     -Wl,--defsym=__sce_headroom=0x1000
@@ -280,7 +293,7 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 # key art and logo, shipped as supplied (owner, 17 Nov; never regenerated). The loading-screen pictures are made from the player's own
 # title screen on the first start (title_art_runtime.cpp, docs/ASSETS.md).
 set(sys "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys")
-vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.03 NAME "Super Mario Galaxy"
+vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.04 NAME "Super Mario Galaxy"
     FILE "${sys}/icon0.png" sce_sys/icon0.png
     FILE "${sys}/pic0.png" sce_sys/pic0.png
     FILE "${sys}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png

@@ -243,13 +243,16 @@ async function publicBoard(request, env, smg) {
 // so a spent budget costs no Durable Object requests. For `new-over` that means every request EXCEPT the room and relay routes a running
 // session uses (requestClass 'live'). Every request here still counts as a Worker request: this protects the object's quota and makes
 // the game's clients back off and give up; it cannot stop traffic from anyone else (README.md "Quota defence").
-const over = { hard: { until: 0, probeAt: 0, body: null }, soft: { until: 0, probeAt: 0, body: null } };
+const over = { hard: { until: 0, probeAt: 0, payload: null, body: null }, soft: { until: 0, probeAt: 0, payload: null, body: null } };
 function overAnswer(st, now) {
   if (!st.until) return null;
   if (now >= st.until) { st.until = 0; return null; }
   if (now >= st.probeAt) { st.probeAt = now + 600_000; return null; }
   const wait = Math.max(60, Math.ceil((st.until - now) / 1000));
-  return new Response(st.body, { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'retry-after': String(wait), 'x-msc-budget': 'over' } });
+  const body = st.payload
+    ? JSON.stringify({ ...st.payload, error: { ...st.payload.error, retryAfterSec: wait } })
+    : st.body;
+  return new Response(body, { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'retry-after': String(wait), 'x-msc-budget': 'over' } });
 }
 async function forward(request, env) {
   let resp;
@@ -267,16 +270,28 @@ async function forward(request, env) {
     if (quota) return errorResponse(new ApiError(503, 'over_budget', 'online play is busy, please try again later', { retryAfterSec: 120, reason: 'object_unavailable' }, { 'retry-after': '120' }));
     return errorResponse(new ApiError(503, 'busy', 'online play is busy, please try again in a moment', { retryAfterSec: 3, reason: 'object_error' }, { 'retry-after': '3' }));
   }
+  const cls = requestClass(request, env);
   const flag = resp.headers.get('x-msc-budget');
   if (flag === 'over' || flag === 'new-over') {
     const wait = Number(resp.headers.get('retry-after')) || 600;
+    const now = Date.now();
     const st = flag === 'over' ? over.hard : over.soft;
-    st.until = Date.now() + wait * 1000;
-    st.probeAt = Date.now() + 600_000;
+    st.until = now + wait * 1000;
+    st.probeAt = now + 600_000;
     st.body = await resp.clone().text();
+    try {
+      const parsed = JSON.parse(st.body);
+      st.payload = parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object' ? parsed : null;
+    } catch {
+      st.payload = null;
+    }
+  } else if ((resp.status < 400 || AFTER_AUTH_4XX.has(resp.status)) && cls && cls !== 'admin' && !isFreeing(request, env)) {
+    // A probe that actually passed bud.admit() clears cached over_budget immediately (e.g. after UTC midnight rollover or raised quota).
+    over.hard.until = 0;
+    if (cls !== 'live' && !isMaybeLive(request, env)) over.soft.until = 0;
   }
   noteBlock(request, resp, routeKey(request, env));
-  noteAuth(request, resp, requestClass(request, env));
+  noteAuth(request, resp, cls);
   return resp;
 }
 

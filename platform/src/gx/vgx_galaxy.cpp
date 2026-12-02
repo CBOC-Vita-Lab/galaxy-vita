@@ -39,6 +39,7 @@
 #include "port/stage_knob.h"  // (hrw28: Quality() forces HRW off)
 #include "port/qemu_hooks.h"
 #include "port/vclock.h"
+#include "port/vita_lwcond.h"
 #include "port/settings_lifecycle.h"
 #include "vgx_arena.h"
 #include "vgx_fesplit.h"
@@ -572,8 +573,8 @@ void PeToken(uint16_t token, bool interrupt) {
 // Owns the GL context. Frames (command buffers) are handed over through a short queue: the
 // front end blocks only when `sMaxInFlight` frames are waiting, which is what paces a game
 // that produces frames faster than they can be drawn.
-std::mutex sMtx;
-std::condition_variable sCv;
+port::LwMutex& sMtx = *new port::LwMutex("smg_gx_m");
+port::LwCond& sCv = *new port::LwCond(sMtx, "smg_gx_c");
 // crash36 (15 Nov): these were std::vector. The global operator new (JKRHeap.cpp gameAlloc) serves a game thread outside a PortHostAllocScope from the game's CURRENT heap,
 // which in play is the scene's heap, and the game thread pushes here: port_hrw_undrawn_begin / port_hrw_fresh_draw -> HrwSendAsk -> PushAskLocked -> sJobs.push_back, with no
 // scope. When that push was the one that made the vector grow, the queue's storage moved into the scene's heap and died with the scene: the next scene built its models over
@@ -765,7 +766,7 @@ unsigned long long sCapFrame = 0;
 
 #if defined(__vita__)
 port::settings::HoldGate sSettingsRenderHold;
-void ServiceSettingsHold(std::unique_lock<std::mutex>& lock) {
+void ServiceSettingsHold(std::unique_lock<port::LwMutex>& lock) {
     const unsigned generation = sSettingsRenderHold.Requested();
     if (!generation || !sJobs.empty()) return;
     lock.unlock();
@@ -1005,7 +1006,7 @@ vgx::CmdBuf* PrepareReplay(const vgx::CmdBuf& ask) {
         vgx::backend::HrwRunResources(ask);
         bool late = false;
         {   // (warp32 PATCH23: its pair's second picture already went out as the plain re-projection)
-            std::lock_guard<std::mutex> lk(sMtx);
+            std::lock_guard<port::LwMutex> lk(sMtx);
             if (HrwProv* e = HrwProvFindLocked(ask.hrwReplayId)) {
                 late = e->state == 3;
                 e->state = 0;
@@ -1192,17 +1193,17 @@ void RenderMain() {
 #endif
     }
     {
-        std::lock_guard<std::mutex> lk(sMtx);
+        std::lock_guard<port::LwMutex> lk(sMtx);
         sStarted = true;
         sStartOk = ok;
+        sCv.notify_all();
     }
-    sCv.notify_all();
     if (!ok) return;
 #if defined(__vita__)
     port_vgx_vita_ready();
 #endif
     for (;;) {
-        std::unique_lock<std::mutex> lk(sMtx);
+        std::unique_lock<port::LwMutex> lk(sMtx);
 #if defined(__vita__)
         // While the loading screen is up the wait has a timeout: the picture moves although no frame comes.
         // GXV_WARM_IDLE=1: the deferred shader warm-up is worked off here too, whenever no frame is waiting. While the game loads a frame
@@ -1273,8 +1274,8 @@ void RenderMain() {
                     job->clear();
                     sHrwSpare.push_back(job);
                     if (sHrwTiny) --sHrwTiny;
-                    lk.unlock();
                     sCv.notify_all();
+                    lk.unlock();
                     continue;
                 }
                 if (e->state == 2) { sHrwDl[3].fetch_add(1, std::memory_order_relaxed); e->state = 0; }  // (no partial draw this pair: the plain picture, as always)
@@ -1424,8 +1425,8 @@ void RenderMain() {
         }
         else sFree.push_back(job);
         if (cap && !hrwAsk) { sCapWanted = false; sCapDone = true; sCapFrame = shown; }
-        lk.unlock();
         sCv.notify_all();
+        lk.unlock();
     }
 }
 
@@ -1465,7 +1466,7 @@ void GraphicsWaitTimedOut(const char* where, double seconds) {
 // wait: return when the render thread has its graphics up (otherwise at once: the front end can fill its frames meanwhile, they wait in the
 // queue, and FrameSink watches for a thread that failed to start).
 bool EnsureThread(bool wait = true) {
-    std::unique_lock<std::mutex> lk(sMtx);
+    std::unique_lock<port::LwMutex> lk(sMtx);
     if (!sThreadMade) {
         sThreadMade = true;
         // The frame buffers' arenas at their floors now, while the C heap is still in one piece (vgx_arena.h): they then need not
@@ -1539,7 +1540,7 @@ bool EnsureThread(bool wait = true) {
 
 // The front end finished a frame: swap its buffer for an empty one and queue it.
 void FrameSink(vgx::CmdBuf& buf) {
-    std::unique_lock<std::mutex> lk(sMtx);
+    std::unique_lock<port::LwMutex> lk(sMtx);
     if (buf.hrwFresh) {
         // GXV_HRW (hrw27): a pair's partial draw. It is not a picture: it is copied into one of the partial-draw jobs (so the front end keeps its own arenas), carries the pair's second-picture
         // parameters, and is queued behind the first picture like the plain ask, outside the queue's limit. Its resource commands must reach the render thread: if every job is in use the front end waits for one.
@@ -1628,8 +1629,8 @@ void FrameSink(vgx::CmdBuf& buf) {
         Jc36PushLocked();
         sJobs.push_back(r);
         ++sHrwTiny;
-        lk.unlock();
         sCv.notify_all();
+        lk.unlock();
         return;
     }
     if (sFif.Enabled()) {   // (strk27 GXV_FIF: a picture counts from here to the display's flip; the wait is the game thread's, before its next turn reads the pad)
@@ -1712,8 +1713,8 @@ void FrameSink(vgx::CmdBuf& buf) {
     }
     if (sJobs.size() - sHrwTiny > sQueueMax.load(std::memory_order_relaxed)) sQueueMax.store(static_cast<unsigned>(sJobs.size() - sHrwTiny), std::memory_order_relaxed);
     sFramesQueued.fetch_add(1);
-    lk.unlock();
     sCv.notify_all();
+    lk.unlock();
 }
 
 // A display copy is the end of the game's frame.
@@ -2869,7 +2870,7 @@ extern "C" void port_hrw_draw_begin(void) {
     if (port_hrw_set_begin && m != 2 && (m == 3 || sHrwFreshOn)) port_hrw_set_begin(g.id, m == 3 ? 0 : 1);  // (hrw28: the set; mode 3 counts only)
 }
 static void HrwSendAsk(uint32_t id, uint32_t stamp, const float* d) {
-    std::unique_lock<std::mutex> lk(sMtx);
+    std::unique_lock<port::LwMutex> lk(sMtx);
     if (sHrwQueued == id) hrwrt::PushAskLocked(id, stamp, d);
     else { sHrwAsk.valid = true; sHrwAsk.id = id; sHrwAsk.stamp = stamp; std::memcpy(sHrwAsk.d, d, 12 * sizeof(float)); }
     // crash36: this is the game thread's push. One line for each time it would have moved the old queue's storage into the game's current heap (at most 8; the scene's
@@ -2877,8 +2878,8 @@ static void HrwSendAsk(uint32_t id, uint32_t stamp, const float* d) {
     const bool c36 = sJc36.game != sJc36.logged && sJc36.logged < 8;
     const unsigned c36n = sJc36.game, c36cap = sJc36.gameCap, c36size = sJc36.gameSize;
     if (c36) sJc36.logged = sJc36.game;
-    lk.unlock();
     sCv.notify_all();
+    lk.unlock();
     if (c36 && port_log_summary)
         port_log_summary("crash36: the render job queue grew on the game thread (time %u: job %u of the queue, capacity %u): before crash36 this storage came from the scene's heap "
                          "and was gone at the next stage change (the library crash); it is host memory now", c36n, c36size, c36cap);
@@ -2892,7 +2893,7 @@ std::atomic<uint32_t> sHrwDlShift{0};
 extern "C" void port_hrw_fresh_deadline_push(long long sleepNs) {
     HrwGame& g = sHg;
     if (!g.freshProv || HrwFreshDeadline10() <= 0) return;
-    std::lock_guard<std::mutex> lk(sMtx);
+    std::lock_guard<port::LwMutex> lk(sMtx);
     HrwProv* e = HrwProvFindLocked(g.freshId);
     if (!e || e->state != 1) return;
     const int64_t d = port_host_time_ns() + (sleepNs > 0 ? static_cast<int64_t>(sleepNs) : 0) + HrwFreshDeadline10() * 100000ll;
@@ -3009,7 +3010,7 @@ extern "C" void port_hrw_undrawn_begin(void) {
         g.freshProv = false;
         if (m == vgx::hrw::kWarp && HrwFreshDeadline10() > 0) {  // (warp32 PATCH23: the plain ask now, with the partial draw's deadline)
             {
-                std::lock_guard<std::mutex> lk(sMtx);
+                std::lock_guard<port::LwMutex> lk(sMtx);
                 HrwProv& e = sHrwProv[sHrwProvNext++ & 7u];
                 e.id = g.id; e.state = 1; e.deadlineNs = port_host_time_ns() + HrwFreshDeadline10() * 100000ll;
             }
@@ -3043,7 +3044,7 @@ extern "C" void port_hrw_fresh_draw(void) {
         if (!g.open || !sHrwFreshOn || !port_hrw_fresh_scene) return;
         const uint32_t nid = g.id;
         const int64_t t0 = port_host_time_ns();
-        { std::lock_guard<std::mutex> lk(sMtx); sHrwFreshAsk.valid = false; }
+        { std::lock_guard<port::LwMutex> lk(sMtx); sHrwFreshAsk.valid = false; }
         const int n = port_hrw_fresh_scene(nid, port::getenv25::HrwPointer());
         if (n && port_hrw_fresh_finish) port_hrw_fresh_finish();
         const double ms = (port_host_time_ns() - t0) / 1e6;
@@ -3057,7 +3058,7 @@ extern "C" void port_hrw_fresh_draw(void) {
     const int64_t t0 = port_host_time_ns();
     if (port_hrw_fresh_scene) {
         {
-            std::lock_guard<std::mutex> lk(sMtx);
+            std::lock_guard<port::LwMutex> lk(sMtx);
             sHrwFreshAsk.valid = true; sHrwFreshAsk.id = g.freshId; sHrwFreshAsk.stamp = g.freshStamp;
             std::memcpy(sHrwFreshAsk.d, g.freshD, sizeof sHrwFreshAsk.d);
         }
@@ -3071,11 +3072,12 @@ extern "C" void port_hrw_fresh_draw(void) {
     g.pairFreshMs = ms;
     if (!n && MarioTimeCensus()) ++g.mt.empty;
     if (!n) {
-        std::lock_guard<std::mutex> lk(sMtx);
+        std::lock_guard<port::LwMutex> lk(sMtx);
         sHrwFreshAsk.valid = false;
     }
     if (!n && g.freshProv) {  // (warp32 PATCH23: the plain ask is out already; the render thread need not wait for a partial draw)
-        { std::lock_guard<std::mutex> lk(sMtx); if (HrwProv* e = HrwProvFindLocked(g.freshId)) { if (e->state == 1) e->state = 2; } }
+        std::lock_guard<port::LwMutex> lk(sMtx);
+        if (HrwProv* e = HrwProvFindLocked(g.freshId)) { if (e->state == 1) e->state = 2; }
         sCv.notify_all();
     } else
     if (!n) HrwSendAsk(g.freshId, g.freshStamp, g.freshD);
@@ -3568,7 +3570,7 @@ extern "C" unsigned long long port_game_frames(void) {
 extern "C" void port_vgx_fif_retire(void) {
     if (!sFif.Enabled()) return;
     sFifShown.fetch_add(1, std::memory_order_relaxed);
-    { std::lock_guard<std::mutex> g(sMtx); }   // (no wake-up is lost between the gate's check and its wait)
+    std::lock_guard<port::LwMutex> g(sMtx);   // (no wake-up is lost between the gate's check and its wait; VitaOS requires mutex held across signal)
     sCv.notify_all();
 }
 extern "C" unsigned long long port_vgx_frames(void) { return sFramesShown.load(); }
@@ -3778,6 +3780,7 @@ extern "C" int port_vgx_player(void) { return sPlayerOn.load(std::memory_order_r
 extern "C" void __PortGXFifoFlush(void);
 extern "C" void port_vgx_settings_release(unsigned generation) {
     sSettingsRenderHold.Cancel(generation);
+    std::lock_guard<port::LwMutex> lk(sMtx);
     sCv.notify_all();
 }
 
@@ -3792,7 +3795,10 @@ extern "C" int port_vgx_settings_hold(unsigned generation, unsigned timeoutMs) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     if (!sSettingsRenderHold.Begin(generation)) return 0;
-    sCv.notify_all();
+    {
+        std::lock_guard<port::LwMutex> lk(sMtx);
+        sCv.notify_all();
+    }
     while (!sSettingsRenderHold.Acknowledged(generation)) {
         if (sSettingsRenderHold.Requested() != generation || port_host_time_ns() >= deadline) {
             port_vgx_settings_release(generation);
@@ -3896,7 +3902,7 @@ extern "C" size_t port_vgx_endwait_line(int64_t t0, int64_t t1, int where, char*
         in.stream.fullMs = (sSeg.fullNs - sEwSeg0.fullNs) / 1e6;
     }
     {
-        std::lock_guard<std::mutex> lk(sMtx);
+        std::lock_guard<port::LwMutex> lk(sMtx);
         in.be.jobs = static_cast<unsigned>(sJobs.size());
         in.be.limit = sDepthCap && sDepthCap < sQueueLimit ? sDepthCap : sQueueLimit;
         in.be.freeBufs = static_cast<unsigned>(sFree.size());
@@ -4025,7 +4031,7 @@ extern "C" void port_vgx_census_log(const char* when) {
     size_t ring = 0, vtx = 0, other = 0;
     unsigned bufs = 0;
     {
-        std::lock_guard<std::mutex> lk(sMtx);
+        std::lock_guard<port::LwMutex> lk(sMtx);
         for (const vgx::CmdBuf* b : sFree) { ring += b->HostBytes(); vtx += b->vtx.capacity(); ++bufs; }
         for (const vgx::CmdBuf* b : sJobs) { ring += b->HostBytes(); vtx += b->vtx.capacity(); ++bufs; }
     }
@@ -4044,7 +4050,7 @@ extern "C" void port_vgx_debug_dump(void) {
     const uint64_t pub = sPubState.load(), done = sPlDone.load();
     size_t jobs = 0, freeBufs = 0;
     {
-        std::lock_guard<std::mutex> lk(sMtx);
+        std::lock_guard<port::LwMutex> lk(sMtx);
         jobs = sJobs.size();
         freeBufs = sFree.size();
     }
@@ -4073,7 +4079,7 @@ extern "C" void port_vgx_scene_heaps_gone(const void* lo0, const void* hi0, cons
         unsigned bad = 0, game = 0, was = 0, size = 0, cap = 0;
         const void* at = nullptr;
         {
-            std::lock_guard<std::mutex> lk(sMtx);
+            std::lock_guard<port::LwMutex> lk(sMtx);
             const void* const p[4] = {sJobs.data(), sFree.data(), sHrwSpare.data(), sHrwFreshSpare.data()};
             for (unsigned i = 0; i < 4; ++i)
                 if (p[i] && port_is_game_heap_ptr(p[i])) { bad |= 1u << i; at = p[i]; }
@@ -4102,7 +4108,7 @@ extern "C" void port_vgx_notify_write(const void* p, size_t n) {
 
 extern "C" unsigned long long port_vgx_capture(const char* path, int) {
     PortHostAllocScope hostAlloc;  // (the harness calls this on a game thread; sCapPath outlives any scene's heap)
-    std::unique_lock<std::mutex> lk(sMtx);
+    std::unique_lock<port::LwMutex> lk(sMtx);
     sCapPath = path;
     sCapDone = false;
     sCapWanted = true;

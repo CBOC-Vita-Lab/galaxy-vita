@@ -60,6 +60,9 @@ static_assert(sizeof(PackHeader) == 32 && sizeof(PackEntry) == 32, "pack layout"
 void (*g_log)(const char*, ...) = nullptr;
 int g_mode = 0; // 0 off, 1 replace, 2 dry run, 3 identification only (GXV_HDTEX=0 with GXV_CHARAA on)
 FILE* g_file = nullptr;
+std::string g_path;
+unsigned g_resumeSeen = 0;
+extern "C" unsigned port_resume_generation(void) __attribute__((weak));
 std::vector<PackEntry> g_index;
 std::vector<uint64_t> g_shapes; // sorted ShapeKey()s of the originals: the filter in front of the hash
 std::vector<char> g_names;
@@ -135,13 +138,36 @@ __attribute__((format(printf, 1, 2))) void Basic(const char* fmt, ...) {
 // [off, off + n) lies in the preloaded prefix of the pack
 inline bool InMemory(uint32_t off, uint32_t n) { return static_cast<uint64_t>(off) + n <= g_preload.size(); }
 
+bool ReopenPackFile() {
+    if (g_path.empty()) return false;
+    if (g_file) { std::fclose(g_file); g_file = nullptr; }
+    bootio::Options opt;
+    opt.budgetMs = 500;
+    opt.stepMs = 25;
+    opt.missingMs = 0;
+    FILE* f = bootio::FopenRetry(g_path.c_str(), "rb", "hdtex.pack", opt);
+    if (!f) return false;
+    std::setvbuf(f, nullptr, _IONBF, 0);
+    g_file = f;
+    if (port_resume_generation) g_resumeSeen = port_resume_generation();
+    return true;
+}
+
 bool ReadAt(uint32_t off, void* dst, uint32_t n) {
     if (InMemory(off, n)) {
         std::memcpy(dst, g_preload.data() + off, n);
         return true;
     }
-    if (!g_file || std::fseek(g_file, static_cast<long>(off), SEEK_SET) != 0) return false;
-    const bool ok = std::fread(dst, 1, n, g_file) == n;
+    if (port_resume_generation) {
+        const unsigned cur = port_resume_generation();
+        if (cur != g_resumeSeen) ReopenPackFile();
+    }
+    auto tryRead = [&]() -> bool {
+        if (!g_file || std::fseek(g_file, static_cast<long>(off), SEEK_SET) != 0) return false;
+        return std::fread(dst, 1, n, g_file) == n;
+    };
+    bool ok = tryRead();
+    if (!ok && ReopenPackFile()) ok = tryRead();
     g_cardReads.fetch_add(1, std::memory_order_relaxed);
     g_cardBytes.fetch_add(n, std::memory_order_relaxed);
     return ok;
@@ -336,6 +362,8 @@ void Install(void (*log)(const char* fmt, ...)) {
         g_preload.resize(preload);
         if (std::fseek(f, 0, SEEK_SET) != 0 || std::fread(g_preload.data(), 1, preload, f) != preload) g_preload.clear();
     }
+    g_path = path;
+    if (port_resume_generation) g_resumeSeen = port_resume_generation();
     if (g_preload.size() == h.fileSize) std::fclose(f); // (all of it in memory: the file is not needed again)
     else g_file = f;
     SetTextureReplaceHook(&Replace, g_mipFilter);

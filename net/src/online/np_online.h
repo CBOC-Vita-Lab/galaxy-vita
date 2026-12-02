@@ -173,6 +173,8 @@ public:
 private:
     struct Resolver;
     void BeginStun();
+    bool StartStunResolve(const char* list);
+    bool TryStunFallback();
     void CheckResolver();
     void PumpSocket();
     void PublishIfReady();
@@ -220,7 +222,7 @@ private:
     int mySlot_;
     uint32_t myVip_;
     uint32_t gen_;
-    bool host_, started_, published_, stunStarted_, rebuild_;
+    bool host_, started_, published_, stunStarted_, stunFallbackTried_, rebuild_;
     char invite_[16], name_[16], error_[96], warning_[96], endReason_[96];
     char errorCode_[32] = {};   // Galaxy (fix3): the signaling's ErrorCode() behind a failure (OnlineInfo::errorCode)
     bool reportedOk_[kMaxSlots], reportedFail_[kMaxSlots];

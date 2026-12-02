@@ -8,7 +8,9 @@
 #include <errno.h>
 #include <reent.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <mutex>
 
 extern "C" {
@@ -74,4 +76,22 @@ int __wrap_fclose(FILE* stream) {
     std::lock_guard<std::recursive_mutex> hold(StdioOpenLock());
     return __real_fclose(stream);
 }
+
+#ifdef __vita__
+// VitaSDK's newlib remove() only calls sceIoRemove(), failing on directories (and returning ENOENT on non-empty dirs in Vita3K,
+// which makes std::filesystem::remove_all spin). Fall back to rmdir() for directories and return EISDIR if non-empty.
+int __real_remove(const char* path);
+int __wrap_remove(const char* path) {
+    if (__real_remove(path) == 0) return 0;
+    const int saved = errno;
+    struct stat st{};
+    if (path && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (rmdir(path) == 0) return 0;
+        errno = EISDIR;
+        return -1;
+    }
+    errno = saved;
+    return -1;
+}
+#endif
 }

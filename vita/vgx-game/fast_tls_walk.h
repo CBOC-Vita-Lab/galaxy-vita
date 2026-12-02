@@ -35,4 +35,11 @@ static inline int fast_tls_key_of_value(const void* reent, const void* value, ui
         if (n->value == value) { if (found++ == 0) *key = n->key; }
     return found == 1 && n == NULL;
 }
+/* 3.0.4: libgcc emutls fast path: obj->loc.offset sits at word index 2; arr[0] is the array size, arr[offset] is the slot pointer. */
+static inline void* fast_emutls_peek(void* arrv, size_t offset) {
+    if (offset == 0 || arrv == NULL) return NULL;
+    void* const* arr = (void* const*)arrv;
+    if ((size_t)arr[0] < offset) return NULL;
+    return arr[offset];
+}
 #endif

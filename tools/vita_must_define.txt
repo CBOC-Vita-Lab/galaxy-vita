@@ -64,16 +64,11 @@ vgx_tex_decode_counts            # platform/vgx/src/vgx_texcache.cpp: texup31 ce
 vgxvita_swizzleLeftPending       # vgx_host_galaxy_vita.cpp: texup31 lazy fence (weak)
 vgxvita_texupCensusLine          # vgx_host_galaxy_vita.cpp: texup31 phase line (weak)
 
-# --- gxdedup31: GXV_GX_DEDUP's gate (platform/src/gx/gx_dedup.inc, in gx_fifo.cpp); port/gx_dedup.h declares them weak so host tests link without it ---
-__PortGXDedupBP                  # gx_dedup.inc: the BP write gate (GXRegs.h GX_WRITE_RA_REG, J3DFifo.hpp J3DFifoLoadBPCmd)
-__PortGXDedupCP                  # gx_dedup.inc: the CP write gate (GX_WRITE_CP_STRM_REG, J3DFifoLoadCPCmd, J3DLoadCPCmd)
-__PortGXDedupXF                  # gx_dedup.inc: the one-word XF register gate (GX_WRITE_XF_REG)
-__PortGXDedupXF2                 # gx_dedup.inc: J3DShapeMtxIdx::load's two matrix-index words
-__PortGXDedupBumpAt              # gx_dedup.inc: the invalidations (list calls, markers, pictures, GXInit, FIFO rebinds)
+# --- gxdedup31: GXV_GX_DEDUP's gate (platform/src/gx/gx_dedup.inc, in gx_fifo.cpp); note: with -ffunction-sections -fdata-sections + --gc-sections,
+# the PORT_GX_DEDUP_BUILD=1-only gate functions (__PortGXDedupBP/CP/XF/XF2/BumpAt/Keep) are dead-stripped when PORT_GX_DEDUP_BUILD is unset (release builds) ---
 __PortGXDedupOn                  # gx_dedup.inc (data): the switch byte; every other unit has a weak zero that must lose
 __PortGXDedupOnBP                # gx_dedup.inc (data): the BP writes go through the gate (GXV_GX_DEDUP_CLASSES)
 __PortGXDedupOnCX                # gx_dedup.inc (data): the CP / XF writes go through the gate
-__PortGXDedupKeep                # gx_dedup.inc (data): what a caller vouches for at a list call
 __PortGXPeekConst                # platform/src/gx/gx_fifo.cpp: VGX constant-peek probe (BrightObj.cpp occlusion gate, weak)
 
 # --- keepawake33: OLED-safe VitaOS ~15 s auto-suspend guard during boot & shader compiles ---
@@ -98,8 +93,12 @@ port_free_camera_active          # decomp/src/Game/Camera/CameraDirector.cpp: Fr
 port_free_camera_turn_blend      # decomp/src/Game/Camera/CameraDirector.cpp: smooth [0..1] turn activity (ViewInterpolator, HRW, GXV_LATE_TURN)
 port_free_camera_clip_pad        # decomp/src/Game/Camera/CameraDirector.cpp: frustum lead pad for GXV_CLIP_PAIR & fast turns
 
-# --- 3.0.3 input/pointer & online stats bridges ---
-port_pointer_set_drag_mode       # platform/src/port/cutscene_skip.cpp: Sling Pod / Pull Star / Bubble touch-drag A hold
+# --- 3.0.3 / 3.0.4 input/pointer, online stats & Vita runtime bridges ---
+port_pointer_set_drag_mode       # platform/src/port/cutscene_skip.cpp: Sling Pod / Pull Star / Bubble / Galaxy Map touch-drag modes (0..4)
 port_pointer_drag_mode           # platform/src/port/cutscene_skip.cpp: polled weakly by vita/runtime/input.cpp
+port_game_frames                 # platform/src/port/perf.cpp: monotonic game frame counter for Galaxy Map touch hover settle
 mp_ui_online_stats               # platform/src/mp/mp_ui_flow.cpp: Multiplayer menu live player / open game count
 mp_service_live_stats            # platform/src/mp/mp_service.cpp: cached GET /v1/info live stats reader
+port_shader_sentinel_init        # vita/vgx-game/wait_wrap.cpp: two-strike SceShaccCg crash sentinel
+port_launch_guard_frame          # vita/vgx-game/entry.cpp: Boot-to-Title Launch Guard frame counter
+port_fast_tls_emutls_on          # vita/vgx-game/fast_tls.c: __emutls_get_address fast-path status

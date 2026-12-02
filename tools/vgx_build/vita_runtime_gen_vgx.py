@@ -39,6 +39,14 @@ EXCLUDE_REGEX = [
 
 # The runtime units a profile (tools/pgo/smg.profdata.gz) is recorded for: the renderer, as the armhf harness builds it.
 PGO_PREFIXES = ("platform/vgx/src/", "platform/src/gx/")
+# 3.0.4: hot audio/input/disc runtime units upgraded to -O3 -fno-math-errno (auto-vectorization + tighter inner loops).
+HOT_O3_UNITS = {
+    "platform/src/audio/aaudio_out.cpp",
+    "platform/src/audio/ai_dsp.cpp",
+    "platform/src/dvd/dvd.cpp",
+    "vita/runtime/audio.cpp",
+    "vita/runtime/input.cpp",
+}
 
 
 def base_command(entry):
@@ -164,6 +172,8 @@ def main():
                 extra.append(f"-DPORT_MEM1_SIZE={int(os.environ['VITA_MEM1_MIB']) << 20}u")
             if group == "SDK-short":
                 extra.append("-fshort-enums")
+            if source in HOT_O3_UNITS:
+                extra.extend(["-O3", "-fno-math-errno"])
         # Experiment switch: extra compiler flags for every runtime unit (for example -ftrivial-auto-var-init=zero).
         extra = extra + shlex.split(os.environ.get("VITA_EXTRA_CFLAGS", ""))
         # Profile-guided optimisation (build.py --pgo-profile, tools/pgo/README.md): the renderer's units, i.e. the vgx front end

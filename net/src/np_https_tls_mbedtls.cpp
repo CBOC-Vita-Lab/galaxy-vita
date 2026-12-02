@@ -1,6 +1,10 @@
 // np_https_tls_mbedtls.cpp: the mbedtls backend of np_https (interface: np_https_tls.h). Build profile: dependencies/mbedtls/np_user_config.h.
 #include "np_https_tls.h"
 
+#if defined(__ARM_EABI__) && defined(__ARM_SIZEOF_MINIMAL_ENUM) && __ARM_SIZEOF_MINIMAL_ENUM != 4
+#error "np_https_tls_mbedtls.cpp must be built with -fno-short-enums, matching libmbedtls"
+#endif
+
 #if defined(NP_HAVE_MBEDTLS)
 
 #include <stdio.h>

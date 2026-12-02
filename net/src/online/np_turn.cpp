@@ -124,7 +124,7 @@ bool TurnClient::AddIntegrity(uint8_t* msg, size_t* len, size_t cap, const uint8
     return true;
 }
 
-TurnClient::TurnClient() : env_(0), state_(IDLE), nServers_(0), serverIdx_(0), haveNonce_(false), lifetime_(0), generation_(0), refreshAt_(0), expiresAt_(0), credsRejected_(false), authRefused_(false), randomFailed_(false),
+TurnClient::TurnClient() : env_(0), state_(IDLE), nServers_(0), serverIdx_(0), haveNonce_(false), nonceGen_(0), lifetime_(0), generation_(0), refreshAt_(0), expiresAt_(0), credsRejected_(false), authRefused_(false), randomFailed_(false),
       released_(false), wasReady_(false), reallocAfterRelease_(false), allocRetryAt_(0), orphanSince_(0), refreshFails_(0), nextChannel_(0x4000), lastAuthLen_(0) {
     memset(&stats_, 0, sizeof stats_);
     memset(txns_, 0, sizeof txns_);
@@ -141,6 +141,7 @@ void TurnClient::Reset() {
     memset(slots_, 0, sizeof slots_);
     relayed_ = mapped_ = Addr();
     haveNonce_ = false;
+    nonceGen_ = 0;
     credsRejected_ = authRefused_ = randomFailed_ = released_ = wasReady_ = reallocAfterRelease_ = false;
     allocRetryAt_ = orphanSince_ = 0;
     refreshFails_ = 0;
@@ -225,6 +226,7 @@ void TurnClient::Rebuild(Txn* t) {
     }
     t->len = m.n;
     t->authed = false;
+    t->nonceGen = 0;
     if (haveNonce_) {
         m.AttrStr(aUsername, user_);
         m.AttrStr(aRealm, realm_);
@@ -232,6 +234,7 @@ void TurnClient::Rebuild(Txn* t) {
         t->len = m.n;
         if (AddIntegrity(t->msg, &t->len, sizeof t->msg, key_)) {
             t->authed = true;
+            t->nonceGen = nonceGen_;
             memcpy(lastAuth_, t->msg, t->len);
             lastAuthLen_ = t->len;
         }
@@ -326,6 +329,7 @@ void TurnClient::NextServerOrFail(const char* why) {
     if (serverIdx_ + 1 < nServers_ && !wasReady_) {
         ++serverIdx_;
         haveNonce_ = false;
+        nonceGen_ = 0;
         NPN_LOG("turn: %s: trying the next relay address %s\n", why, AddrLog(servers_[serverIdx_]));
         StartAlloc();
         return;
@@ -479,6 +483,7 @@ void TurnClient::OnSuccess(Txn* t, const Parsed& p) {
         if (p.hasLifetime) lifetime_ = p.lifetime < 10 ? 10 : (p.lifetime > 86400 ? 86400 : p.lifetime);
         expiresAt_ = now + uint64_t(lifetime_) * 1000u;
         refreshAt_ = now + uint64_t(lifetime_ ? lifetime_ : cfg_.lifetimeSec) * 10u * cfg_.refreshPct;
+        if (lifetime_ > 20 && refreshAt_ > now + uint64_t(lifetime_ - 10) * 1000u) refreshAt_ = now + uint64_t(lifetime_ - 10) * 1000u;
         refreshFails_ = 0;
         ++stats_.refreshes;
         break;
@@ -512,17 +517,25 @@ void TurnClient::OnError(Txn* t, const Parsed& p) {
     // realm / nonce and send the request again
     if ((code == 401 || code == 438) && p.hasNonce && p.hasRealm) {
         const bool changed = !haveNonce_ || strcmp(nonce_, p.nonce) != 0 || strcmp(realm_, p.realm) != 0;
-        if (!t->authed || (changed && t->authRetries < 3)) {
-            CopyStr(realm_, sizeof realm_, p.realm);
-            CopyStr(nonce_, sizeof nonce_, p.nonce);
-            haveNonce_ = true;
-            LongTermKey(key_, user_, realm_, pass_);
+        if (!t->authed || ((changed || t->nonceGen != nonceGen_) && t->authRetries < 3)) {
+            if (changed) {
+                CopyStr(realm_, sizeof realm_, p.realm);
+                CopyStr(nonce_, sizeof nonce_, p.nonce);
+                haveNonce_ = true;
+                ++nonceGen_;
+                LongTermKey(key_, user_, realm_, pass_);
+            }
             const int tries = t->authRetries + 1;
             const int arg = t->arg;
             const Kind kind = k;
             t->active = false;
             Txn* n = Free();
-            if (!n) return;
+            if (!n) {
+                if (kind == TK_REFRESH) refreshAt_ = Now() + 1000;
+                else if (kind == TK_PERM) { slots_[arg].permBusy = false; slots_[arg].retryAt = Now() + 1000; }
+                else if (kind == TK_BIND) { slots_[arg].bindBusy = false; slots_[arg].retryAt = Now() + 1000; }
+                return;
+            }
             memset(n, 0, sizeof *n);
             n->active = true;
             n->kind = uint8_t(kind);
@@ -586,7 +599,8 @@ void TurnClient::OnError(Txn* t, const Parsed& p) {
     case 403:
         if (k == TK_PERM || k == TK_BIND) {
             Slot& s = slots_[t->arg];
-            s.permBusy = s.bindBusy = false;
+            if (k == TK_PERM) s.permBusy = false;
+            else s.bindBusy = false;
             s.retryAt = Now() + 5000;
             return;
         }
@@ -599,9 +613,12 @@ void TurnClient::OnError(Txn* t, const Parsed& p) {
         char s[96];
         snprintf(s, sizeof s, "The relay server refused to set up the connection (error %d).", code);
         Fail(s);
+    } else if (k == TK_REFRESH) {
+        refreshAt_ = Now() + 5000;
     } else if (k == TK_PERM || k == TK_BIND) {
         Slot& s = slots_[t->arg];
-        s.permBusy = s.bindBusy = false;
+        if (k == TK_PERM) s.permBusy = false;
+        else s.bindBusy = false;
         s.retryAt = Now() + 3000;
     }
 }

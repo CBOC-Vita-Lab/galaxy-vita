@@ -12,6 +12,9 @@
 #if defined(__vita__)
 #include <psp2/power.h>
 #endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 extern "C" void port_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
@@ -94,7 +97,7 @@ void startResumeWatcher() {
     const char* e = getenv("GXV_RESUME_RESET");
     if (started || (e && e[0] == '0')) return;  // (default on since 3.0)
     started = true;
-    const SceUID watcher = sceKernelCreateThread("galaxy_power", powerThread, 0xA0, 16 * 1024, 0, 0, nullptr); // (16 KiB: port_log formats into a 1100-byte line on this stack, plus the C library's vfprintf frame)
+    const SceUID watcher = sceKernelCreateThread("galaxy_power", powerThread, 0xA0, 64 * 1024, 0, 0, nullptr); // (64 KiB: plenty of room for port_log_summary + vfprintf frames)
     if (watcher >= 0) sceKernelStartThread(watcher, 0, nullptr);
 }
 #else
@@ -134,10 +137,23 @@ int audioThread(SceSize, void*) {
             next = (next + 1) % buffers;
         }
         int loud = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        uint16x8_t vmax = vdupq_n_u16(0);
+        for (int i = 0; i < kFrames * 2; i += 8) {
+            const int16x8_t v = vld1q_s16(samples + i);
+            // Clamp -32768 to -32767 before vabsq_s16 so signed abs never overflows (peak saturates at 32767)
+            const uint16x8_t mag = vreinterpretq_u16_s16(vabsq_s16(vmaxq_s16(v, vdupq_n_s16(-32767))));
+            vmax = vmaxq_u16(vmax, mag);
+        }
+        uint16_t lanes[8];
+        vst1q_u16(lanes, vmax);
+        for (int j = 0; j < 8; ++j) if (lanes[j] > loud) loud = lanes[j];
+#else
         for (int i = 0; i < kFrames * 2; ++i) {
             const int v = samples[i] < 0 ? -samples[i] : samples[i];
             if (v > loud) loud = v;
         }
+#endif
         if (loud > peak.load(std::memory_order_relaxed)) peak.store(loud, std::memory_order_relaxed);
         const int r = sceAudioOutOutput(sAudioPort, samples);
         outputs.fetch_add(1, std::memory_order_relaxed);

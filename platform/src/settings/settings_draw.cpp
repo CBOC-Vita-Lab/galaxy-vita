@@ -287,20 +287,22 @@ struct LegendBuilder {
 };
 void Legend(Raster& r,const UiState& state,const SettingsSession& session) {
     LegendBuilder l{r};
+    const Icon acceptIcon = session.enterIsCircle ? Icon::Circle : Icon::Cross;
+    const Icon backIcon = session.enterIsCircle ? Icon::Cross : Icon::Circle;
     l.text("Up/Down: select");l.gap();
     if(state.page==Page::Display) {
-        l.text("Left/Right,");l.icon(Icon::Cross);l.text("change");l.gap();
+        l.text("Left/Right,");l.icon(acceptIcon);l.text("change");l.gap();
         l.text("L / R: page");l.gap();
         if(!session.overrides.empty()) {char label[40];std::snprintf(label,sizeof label,"overrides (%u)",static_cast<unsigned>(session.overrides.size()));l.icon(Icon::Triangle);l.text(label);l.gap();}
     } else {
         const bool extra=state.row>session.controls->actionCount&&state.row<=session.controls->actionCount+kControlExtras;
         l.text(extra?"Left/Right: change":"Left/Right: slot");l.gap();
-        if(!extra) {l.icon(Icon::Cross);l.text("rebind");l.gap();}
+        if(!extra) {l.icon(acceptIcon);l.text("rebind");l.gap();}
         if(extra) {if(state.row==session.controls->actionCount+1+ExtraTiltGain) {l.icon(Icon::Triangle);l.text("reset to 5");l.gap();}}
         else if(session.features.remap) {l.icon(Icon::Triangle);l.text(state.row>0&&state.row<=session.controls->actionCount?"button list":"reset profile");l.gap();}
         l.text("L / R: page");l.gap();
     }
-    l.icon(Icon::Circle);l.text("back");
+    l.icon(backIcon);l.text("back");
 }
 void Help(Raster& r,const UiState& state,const char* h1,const char* h2) {
     if(!state.message.empty()) {
@@ -445,9 +447,9 @@ void ModalDraw(Raster& r,const UiState& state,const SettingsSession& session) {
             const size_t optional=state.bindingSlot>0?1:0,count=buttons.size()+optional,index=state.picker%count;
             const std::string label=optional&&index==0?"Unassigned":Button(session,state.working.profile,buttons[index-optional]->id);
             r.text(104,298,("<   "+label+"   >").c_str(),cyan,748);
-            r.asset(104,369,28,kButtonCross);r.text(145,373,"Select",muted,180,true);
+            DrawIcon(r,104,369,session.enterIsCircle?Icon::Circle:Icon::Cross);r.text(145,373,"Select",muted,180,true);
         } else r.text(104,298,"No buttons available",muted,748);
-        r.asset(322,369,28,kButtonCircle);r.text(363,373,"Cancel",muted,420,true);
+        DrawIcon(r,322,369,session.enterIsCircle?Icon::Cross:Icon::Circle);r.text(363,373,"Cancel",muted,420,true);
     } else if(state.modal==Modal::Discard) {
         static const char* const labels[3]={"Keep editing","Discard","Save"};
         for(int i=0;i<3;++i) {

@@ -80,6 +80,7 @@ target_compile_definitions(vita_source_options INTERFACE ${MP_BUILD_DEFS})   # s
 # -fno-math-errno: sqrt / sqrtf compile to the bare vsqrt.f32 (no compare and call that would set errno; nothing reads errno after a math call).
 target_compile_options(vita_source_options INTERFACE
   -O2 -fshort-wchar -fno-builtin-wcslen -fsigned-char -fno-strict-aliasing -fwrapv -ffp-contract=on
+  -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
   # The decompiled game passes uninitialised values around where the original did (harmless there). Without this the compiler
   # may treat such a call as unreachable and drop the code after it (JASChannel, 11 Nov): arguments and returns are not
   # marked "never undefined".

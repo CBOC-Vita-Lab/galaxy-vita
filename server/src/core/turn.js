@@ -160,9 +160,9 @@ function counter(c, key) {
 }
 function bumpCounter(c, key, by) {
   c.db.run(
-    `INSERT INTO counters (key, value, updated_ms) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = value + excluded.value, updated_ms = excluded.updated_ms`,
-    key, by, c.now,
+    `INSERT INTO counters (key, value, updated_ms) VALUES (?, MAX(0, ?), ?)
+     ON CONFLICT(key) DO UPDATE SET value = MAX(0, value + ?), updated_ms = excluded.updated_ms`,
+    key, by, c.now, by,
   );
 }
 

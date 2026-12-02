@@ -324,6 +324,35 @@ int main() {
         assert(std::fabs(xSlim - 400 * 2.0f / 1100.0f) < 0.02f);
     }
 
-    std::puts("PASS: rear touch aiming + outer left/right + Vita 2000 Aa scaling + front touch Sling Pod/Pull Star drag-hold");
+    // 16. (3.0.4) Dome Galaxy Map (gDragMode == 2): touching a planet never presses A on touchdown,
+    //     fires tapA cleanly on finger lift at the tapped position, and dragging > 0.08 spins the globe.
+    {
+        gRearMinAaX = gRearMaxAaX = gRearMinAaY = gRearMaxAaY = 0;
+        assert(port_vita_input_init());
+        for (int t = 0; t < 30; t++) poll({});
+        gDragMode = 2;
+        gTapJump = 1;
+        // Touch down on Planet B (stationary 6 polls ~ 100 ms): A must stay 0 while finger rests < 0.20s!
+        PortPadState pad{};
+        for (int t = 0; t < 6; t++) {
+            pad = poll({}, {{50, 1440, 544}});
+            assert(std::fabs(pad.pointerX - 0.5f) < 0.02f);
+            assert((pad.buttons & 0x0800) == 0);
+        }
+        // Lift finger -> tapA fires A at Planet B's coordinates!
+        pad = poll({});
+        assert((pad.buttons & 0x0800) != 0);
+        assert(std::fabs(pad.pointerX - 0.5f) < 0.02f);
+        for (int t = 0; t < 10; t++) poll({});
+        // Swipe/drag across empty space (> 0.08) -> latches A to rotate the 3D globe!
+        pad = poll({}, {{51, 960, 544}});
+        assert((pad.buttons & 0x0800) == 0);
+        pad = poll({}, {{51, 1200, 544}});
+        assert((pad.buttons & 0x0800) != 0);
+        assert((poll({}).buttons & 0x0800) == 0);
+        gDragMode = 0;
+    }
+
+    std::puts("PASS: rear touch aiming + outer left/right + Vita 2000 Aa scaling + front touch Sling Pod/Pull Star/Dome Map");
     return 0;
 }

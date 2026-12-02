@@ -340,8 +340,8 @@ double g_minShare = 5.0;
 uint64_t g_playRun = 0, g_restLeft = 0, g_restLen = 0;
 uint64_t g_useWinPics = 0, g_useWinMade = 0, g_useWinBytes = 0;
 const uint8_t* g_lastGiven = nullptr; // (the picture start of the last picture given to B: its bytes for the window)
-std::mutex& g_mtx = *new std::mutex;
-std::condition_variable& g_cv = *new std::condition_variable;
+port::LwMutex& g_mtx = *new port::LwMutex("smg_two_m");
+port::LwCond& g_cv = *new port::LwCond(g_mtx, "smg_two_c");
 
 // ---- the log line's counters (the player's; B's are in the segments)
 struct Totals {
@@ -473,7 +473,7 @@ void Finish() {
     Report(true);
     vgx2_b_exit.store(1, std::memory_order_release);
     {
-        std::lock_guard<std::mutex> lk(g_mtx);
+        std::lock_guard<port::LwMutex> lk(g_mtx);
         g_cv.notify_all();
     }
     vgx2_mode = 0;
@@ -774,7 +774,7 @@ void StartPicture(const uint8_t* first) {
     g_segsThisPic = g_segBytesThisPic = 0;
     const uint32_t pic = vgx2_pic.fetch_add(1, std::memory_order_release) + 1;
     {
-        std::lock_guard<std::mutex> lk(g_mtx);
+        std::lock_guard<port::LwMutex> lk(g_mtx);
         g_cv.notify_all();
     }
     if (__builtin_expect(vgx2_inject == 4, 0)) {
@@ -939,7 +939,7 @@ void PictureEnd() {
         const int64_t t0 = NowNs();
         bool idle = !vgx2_b_busy.load(std::memory_order_seq_cst);
         if (!idle) {
-            std::lock_guard<std::mutex> lk(g_mtx); // (twocore25: B asleep in its wait for bytes wakes at once, vgx2_b_nap)
+            std::lock_guard<port::LwMutex> lk(g_mtx); // (twocore25: B asleep in its wait for bytes wakes at once, vgx2_b_nap)
             g_cv.notify_all();
         }
         for (unsigned spins = 0; !idle && g_aDepth == 0 && !g_tripped; ++spins) { // (off for the session: B is only looked at, never waited for)
@@ -1080,7 +1080,7 @@ extern "C" int vgx2_wait_picture(uint32_t seen) {
     vgx2_b_unboost();
     // (twocore25: asleep, no spin first: StartPicture notifies; the timeout only bounds a missed notification. B's CPU while it gets no
     // picture: a wake-up every 20 ms)
-    std::unique_lock<std::mutex> lk(g_mtx);
+    std::unique_lock<port::LwMutex> lk(g_mtx);
     g_cv.wait_for(lk, std::chrono::milliseconds(20), [seen] {
         return vgx2_pic.load(std::memory_order_acquire) != seen || vgx2_b_exit.load(std::memory_order_acquire);
     });
@@ -1090,7 +1090,7 @@ extern "C" int vgx2_wait_picture(uint32_t seen) {
 // a plain sleep, so a picture's end waited for the rest of B's nap (the player's "for B to let go" was 0.2-0.4 ms a picture on the console).
 extern "C" void vgx2_b_nap(uint32_t us, const uint8_t* avail) {
     using namespace vgx::two;
-    std::unique_lock<std::mutex> lk(g_mtx);
+    std::unique_lock<port::LwMutex> lk(g_mtx);
     g_cv.wait_for(lk, std::chrono::microseconds(us), [avail] {
         return vgx2_cancel.load(std::memory_order_acquire) != 0 || vgx2_pub_end.load(std::memory_order_acquire) != avail;
     });

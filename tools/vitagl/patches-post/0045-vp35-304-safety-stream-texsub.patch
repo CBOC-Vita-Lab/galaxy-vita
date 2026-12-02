@@ -1,0 +1,174 @@
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -106,6 +106,9 @@
+ 	
+ 	void *dst;
+ 	if (active_read_fb) {
++		if (!active_read_fb->data) {
++			return GL_FALSE;
++		}
+ 		SceGxmTransferFormat src_fmt = tex_format_to_transfer(active_read_fb->format);
+ 		if (src_fmt == 0xFFFFFFFF) {
+ 			return GL_FALSE;
+@@ -857,9 +860,16 @@
+ 	case GL_COLOR_BUFFER_BIT:
+ 		break;
+ 	default:
++		active_write_fb = real_write_fb;
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_OPERATION, mask)
+ 	}
+ 
++	framebuffer *read_fb = (framebuffer *)readFramebuffer;
++	if (readFramebuffer && !read_fb->tex) {
++		active_write_fb = real_write_fb;
++		return;
++	}
++
+ 	if (!scene_reset()) {
+ 		active_write_fb = real_write_fb; // No scene began: nothing may be submitted
+ 		return;
+@@ -893,7 +903,6 @@
+ #endif
+ 	
+ 	// Set fragment texture to read framebuffer bound color attachment
+-	framebuffer *read_fb = (framebuffer *)readFramebuffer;
+ 	SceGxmTexture *tex = readFramebuffer ? &read_fb->tex->gxm_tex : &gxm_color_surfaces[display_read_mode == GL_BACK ? gxm_back_buffer_index : gxm_front_buffer_index].backgroundTex;
+ 	if (filter == GL_LINEAR) {
+ 		vglSetTexMagFilter(tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -193,6 +193,8 @@
+ const SceGxmTexture *gxm_sc_ftex_src[SCE_GXM_MAX_TEXTURE_UNITS]; // Descriptor address last set on each fragment texture unit
+ SceGxmTexture gxm_sc_ftex[SCE_GXM_MAX_TEXTURE_UNITS]; // and the descriptor's words at that time
+ uint32_t gxm_sc_ftex_valid; // Bit per fragment texture unit: the two above are what the context holds
++const void *gxm_sc_vstream[SCE_GXM_MAX_VERTEX_STREAMS]; // Vertex stream base address last set on each stream slot
++uint32_t gxm_sc_vstream_valid; // Bit per vertex stream slot: gxm_sc_vstream[idx] is what the context holds
+ #endif
+ /* GXM_STATE_CACHE end */
+ 
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -1443,6 +1443,7 @@
+ 				fb->target = NULL;
+ 			}
+ 			fb->tex = NULL;
++			fb->data = NULL;
+ 			return;
+ 		} else if (old_w != fb->width || old_h != fb->height) {
+ 			if (fb->target) {
+@@ -1496,10 +1497,13 @@
+ extern const SceGxmTexture *gxm_sc_ftex_src[SCE_GXM_MAX_TEXTURE_UNITS];
+ extern SceGxmTexture gxm_sc_ftex[SCE_GXM_MAX_TEXTURE_UNITS];
+ extern uint32_t gxm_sc_ftex_valid;
++extern const void *gxm_sc_vstream[SCE_GXM_MAX_VERTEX_STREAMS];
++extern uint32_t gxm_sc_vstream_valid;
+ static inline void gxm_sc_reset(void) {
+ 	gxm_sc_fprog = NULL;
+ 	gxm_sc_vprog = NULL;
+ 	gxm_sc_ftex_valid = 0;
++	gxm_sc_vstream_valid = 0;
+ }
+ static inline void gxm_sc_set_fprog(SceGxmContext *ctx, const SceGxmFragmentProgram *p) {
+ 	if (ctx == gxm_context) {
+@@ -1536,6 +1540,24 @@
+ 		gxm_sc_ftex_valid &= ~(1u << idx);
+ 	return sceGxmSetFragmentTexture(ctx, idx, tex);
+ }
++static inline int gxm_sc_set_vstream(SceGxmContext *ctx, unsigned int idx, const void *ptr) {
++	if (ctx == gxm_context && ptr && idx < SCE_GXM_MAX_VERTEX_STREAMS) {
++		const uint32_t bit = 1u << idx;
++		if ((gxm_sc_vstream_valid & bit) && gxm_sc_vstream[idx] == ptr)
++			return 0;
++		int r = sceGxmSetVertexStream(ctx, idx, ptr);
++		if (r) {
++			gxm_sc_vstream_valid &= ~bit;
++		} else {
++			gxm_sc_vstream[idx] = ptr;
++			gxm_sc_vstream_valid |= bit;
++		}
++		return r;
++	}
++	if (ctx == gxm_context && idx < SCE_GXM_MAX_VERTEX_STREAMS)
++		gxm_sc_vstream_valid &= ~(1u << idx);
++	return sceGxmSetVertexStream(ctx, idx, ptr);
++}
+ static inline int gxm_sc_scene_result(int r) {
+ 	gxm_sc_reset();
+ 	return r;
+@@ -1566,6 +1588,7 @@
+ #define sceGxmSetFragmentProgram(ctx, p) gxm_sc_set_fprog(ctx, p)
+ #define sceGxmSetVertexProgram(ctx, p) gxm_sc_set_vprog(ctx, p)
+ #define sceGxmSetFragmentTexture(ctx, idx, tex) gxm_sc_set_ftex(ctx, idx, tex)
++#define sceGxmSetVertexStream(ctx, idx, ptr) gxm_sc_set_vstream(ctx, idx, ptr)
+ // (a macro name inside its own replacement list is the function itself)
+ #define sceGxmBeginScene(...) gxm_sc_scene_result(sceGxmBeginScene(__VA_ARGS__))
+ #define sceGxmEndScene(...) gxm_sc_scene_result(sceGxmEndScene(__VA_ARGS__))
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -1001,7 +1001,26 @@
+ 			size = orig_h * VGL_ALIGN(orig_w, 8) * bpp;
+ 		}
+ 		void *texture_data = gpu_alloc_mapped_for_gpu_tex(size);
+-		vgl_fast_memcpy(texture_data, tex->data, size);
++		const GLboolean full_overwrite =
++			target == GL_TEXTURE_2D && pixels != NULL && level == 0 &&
++			xoffset == 0 && yoffset == 0 && width > 0 && height > 0 &&
++			(uint32_t)width == orig_w && (uint32_t)height == orig_h &&
++			tex->mip_count <= 1 &&
++			sceGxmTextureGetType(&tex->gxm_tex) == SCE_GXM_TEXTURE_LINEAR &&
++			((type == GL_UNSIGNED_BYTE &&
++			  (format == GL_RGBA || format == GL_RGB || format == GL_BGRA || format == GL_BGR ||
++			   format == GL_RED || format == GL_ALPHA || format == GL_LUMINANCE ||
++			   format == GL_LUMINANCE_ALPHA || format == GL_RG || format == GL_RG8)) ||
++			 (format == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5) ||
++			 (format == GL_RGBA &&
++			  (type == GL_UNSIGNED_SHORT_5_5_5_1 || type == GL_UNSIGNED_SHORT_4_4_4_4 ||
++			   type == GL_UNSIGNED_SHORT_1_5_5_5_REV)) ||
++			 (format == GL_BGRA &&
++			  (type == GL_UNSIGNED_INT_8_8_8_8_REV || type == GL_UNSIGNED_INT_8_8_8_8 ||
++			   type == GL_UNSIGNED_SHORT_1_5_5_5_REV)));
++		if (!full_overwrite) {
++			vgl_fast_memcpy(texture_data, tex->data, size);
++		}
+ 		gpu_free_texture_data(tex);
+ 		sceGxmTextureSetData(&tex->gxm_tex, texture_data);
+ 		tex->data = texture_data;
+@@ -1855,6 +1874,7 @@
+ 								fb->target = NULL;
+ 							}
+ 							fb->tex = NULL;
++							fb->data = NULL;
+ 						} else {
+ 							texture_slots[i].dirty = GL_TRUE;
+ 						}
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -821,6 +821,7 @@
+ 		if (mip_count >= mip_level)
+ 			texture_data = tex->data;
+ 		else {
++			sceGxmTransferFinish();
+ 			texture_data = vgl_realloc(tex->data, tex_size);
+ 			if (!texture_data) {
+ 				// Reallocation in the same mspace failed, try manually.
+--- a/source/utils/mem_utils.h
++++ b/source/utils/mem_utils.h
+@@ -153,11 +153,14 @@
+ // Helper function for fastest memory copy on uncached mem
+ static inline __attribute__((always_inline)) void vgl_memcpy(void *dst, const void *src, size_t size) {
+ #ifndef DISABLE_DMAC
+-	if (size >= 0x2000 && (uint32_t)src < 0x81000000 && (uint32_t)dst < 0x81000000)
+-		sceDmacMemcpy(dst, src, size);
+-	else
++	uintptr_t s = (uintptr_t)src, d = (uintptr_t)dst;
++	if (size >= 0x2000 && s < 0x81000000u && d < 0x81000000u &&
++	    size <= (0x81000000u - s) && size <= (0x81000000u - d)) {
++		if (sceDmacMemcpy(dst, src, size) >= 0)
++			return;
++	}
+ #endif
+-		vgl_fast_memcpy(dst, src, size);
++	vgl_fast_memcpy(dst, src, size);
+ }
+ 
+ #endif

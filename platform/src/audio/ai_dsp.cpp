@@ -29,6 +29,7 @@
 #include "port/port.h"
 #include "port/diagnostics.h"
 #include "port/qemu_hooks.h"
+#include "port/vita_lwcond.h"
 #include "../../vgx/src/vgx_workload.h"
 #include "revolution/ai.h"
 #include "revolution/dsp.h"
@@ -380,8 +381,8 @@ static std::atomic<bool> sDmaRunning{false};
 // AIInitDMA signals, and wakes by itself when the device queue would reach kLow (the moment the block would be called late). Only a signal that changes
 // what the clock does moves it earlier: the block is played the moment the game latches it instead of up to 500 us later (never later), and the late verdict is
 // reached at the same queue level, at most 1 ms later (the device holds 22 ms or more then: the margin to the verdict is kLow, the margin to an underrun 22 ms more). The playing, the silence on a late block and the queue levels are the code below unchanged.
-static std::mutex& sAiEvMutex = *new std::mutex;
-static std::condition_variable& sAiEvCv = *new std::condition_variable;
+static port::LwMutex& sAiEvMutex = *new port::LwMutex("smg_ai_m");
+static port::LwCond& sAiEvCv = *new port::LwCond(sAiEvMutex, "smg_ai_c");
 static std::atomic<bool> sAiEvent{false};
 static std::atomic<u32> sSampleRate{32000};
 static bool sAiThreadStarted;
@@ -582,10 +583,10 @@ static void aiClock() {
             if (slack) {
                 ++clockWaits;
                 if (aiEvent && queued >= 0) {
-                    // (queued - kLow: the time until this would be a late block; never under 1 ms (the console's condition wait counts whole milliseconds), never over 4 ms: the device's level is read again at every pass)
+                    // (queued - kLow: time until this would be a late block; native SceKernelLwCondWork on Vita has microsecond resolution, capped at 4 ms)
                     int64_t w = queued - kLow;
-                    w = w < 1000000 ? 1000000 : (w > 4000000 ? 4000000 : w);
-                    std::unique_lock<std::mutex> lk(sAiEvMutex);
+                    w = w < 250000 ? 250000 : (w > 4000000 ? 4000000 : w);
+                    std::unique_lock<port::LwMutex> lk(sAiEvMutex);
                     if (sDmaLatched.load() == answered) {
                         if (sAiEvCv.wait_for(lk, std::chrono::nanoseconds(w)) == std::cv_status::no_timeout) ++clockSignals;
                     }
@@ -719,8 +720,8 @@ void AIInitDMA(u32 addr, u32 length) {
     sDmaAddr.store(addr);
     sDmaLen.store(length);
     sDmaLatched++;
-    if (sAiEvent.load(std::memory_order_relaxed)) {  // (thr24 GXV_AI_EVENT: the mutex makes the clock either see the new count before it waits or be in the wait)
-        { std::lock_guard<std::mutex> lk(sAiEvMutex); }
+    if (sAiEvent.load(std::memory_order_relaxed)) {  // (thr24 GXV_AI_EVENT: hold LwMutex across signal for VitaOS sceKernelSignalLwCond)
+        std::lock_guard<port::LwMutex> lk(sAiEvMutex);
         sAiEvCv.notify_one();
     }
 }

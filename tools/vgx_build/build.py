@@ -398,7 +398,8 @@ def main():
             for opt in os.environ.get("GAME_LTO_MLLVM", "").split():
                 lto_mllvm += ["-mllvm", opt]
             run(["ld.lld", "-r", "-o", lto / "galaxy_lto.o", f"--thinlto-jobs={args.jobs}", f"--lto-O{lto_opt}",
-                 "-mllvm", "-emulated-tls", *lto_mllvm, f"@{lto / 'objects.txt'}"], env, logs / "lto-link.log")
+                 "-mllvm", "-emulated-tls", "-mllvm", "-function-sections", "-mllvm", "-data-sections",
+                 *lto_mllvm, f"@{lto / 'objects.txt'}"], env, logs / "lto-link.log")
             (lto / "libgalaxy_vita_sources.a").unlink(missing_ok=True)
             run(["llvm-ar", "rcs", lto / "libgalaxy_vita_sources.a", lto / "galaxy_lto.o"], env, logs / "lto-archive.log")
         elif stage == "runtime":
@@ -413,12 +414,28 @@ def main():
         else:
             require_files(build, (game_archive, ARTIFACTS["runtimeArchive"]), "Link inputs")
             cxx_flags = "" if args.logging else QUIET_FLAGS
+            order_defs = []
+            if not pgo_generate and env.get("SMG_NO_SECTION_ORDER") != "1":
+                order_src = None
+                if args.pgo_profile is not None:
+                    order_src = args.pgo_profile.resolve()
+                elif (build / "pgo").is_dir():
+                    existing_pgo = sorted((build / "pgo").glob("*.profdata"), key=lambda p: p.stat().st_mtime)
+                    if existing_pgo:
+                        order_src = existing_pgo[-1]
+                order_gen = ROOT / "tools/pgo/gen_section_order.py"
+                prof_tool = shutil.which("llvm-profdata", path=env["PATH"]) or shutil.which("llvm-profdata-18", path=env["PATH"])
+                if order_src is not None and order_gen.is_file() and prof_tool:
+                    order_ld = build / "pgo/order.ld"
+                    run([sys.executable, "-I", order_gen, order_src, "-o", order_ld, "--llvm-profdata", prof_tool],
+                        env, logs / "section-order.log")
+                    order_defs.append(f"-DSMG_ORDER_FILE={order_ld}")
             run(["cmake", "-G", "Ninja", "-S", ROOT / "vita/vgx-game", "-B", game,
                  f"-DCMAKE_TOOLCHAIN_FILE={sdk}/share/vita.toolchain.cmake", "-DCMAKE_BUILD_TYPE=Release",
                  "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", f"-DPORT_SILENT_STDIO={'OFF' if args.logging else 'ON'}",
                  f"-DRUNTIME_ARCHIVE={build / ARTIFACTS['runtimeArchive']}",
                  f"-DGAME_ARCHIVE={build / game_archive}", f"-DVGL_DEPS={deps}", f"-DSMG_MBEDTLS={mbedtls or ''}",
-                 f"-DCMAKE_CXX_FLAGS={cxx_flags}"] + mp_defs, env, logs / "link-configure.log")
+                 f"-DCMAKE_CXX_FLAGS={cxx_flags}"] + order_defs + mp_defs, env, logs / "link-configure.log")
             run(["cmake", "--build", game, "--target", "eboot.bin", "--parallel", args.jobs], env, logs / "link.log")
             link_check(build, env, logs / "link-check.log")
             print(f"eboot.bin: {digest(build / ARTIFACTS['runtime'])}")

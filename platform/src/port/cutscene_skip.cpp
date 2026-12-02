@@ -157,7 +157,8 @@ void port_skip_set_fast_forward(int allow) {
 }
 
 void port_pointer_set_drag_mode(int active) {
-    sPointerDragMode.store(active ? 1 : 0, std::memory_order_relaxed);
+    const int mode = active < 0 ? 0 : (active > 4 ? 4 : active);
+    sPointerDragMode.store(mode, std::memory_order_relaxed);
 }
 
 int port_pointer_drag_mode(void) {

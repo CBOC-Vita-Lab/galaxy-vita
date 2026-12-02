@@ -50,6 +50,8 @@ extern "C" int port_xskip_cinema_blank(void);  // (Screen/CinemaFrame.cpp)
 #include "Game/Util/GravityUtil.hpp"
 #include "Game/Map/HitInfo.hpp"  // (warp36: Triangle::getFaceNormal, port_hrw_player36)
 #include "Game/Map/CollisionParts.hpp"  // (hold36: has the ground under him moved lately, port_hrw_player36)
+#include "Game/Map/SphereSelector.hpp"  // (3.0.4: dragMode 2 vs 3 on 3D dome/file-select globes)
+#include "Game/Map/SphereSelectorHandle.hpp"
 #include "Game/LiveActor/Binder.hpp"  // (ground38: the ground polygon of what he rides, port_hrw_player36)
 #include "port/hrw36.h"  // (hold36: HoldGround)
 #include "Game/Util/LiveActorUtil.hpp"
@@ -558,15 +560,34 @@ void GameScene::update() {
 #ifdef TARGET_PC
     {
         const s32 pMode = MR::getStarPointerModeForPort();
-        const bool pointerDragHold =
-            pMode == StarPointerMode_CommandStream ||
+        // 3.0.4: split pointer drag mode so:
+        //   1 = Sling Pods / Pull Stars / Bubbles / Aim Tutorial (hover-settled touch-drag A hold)
+        //   2 = 3D Dome / File Select globe over empty space (drag spins globe; tap never presses A on touchdown)
+        //   3 = 3D Dome / File Select globe hovering a planet/BackButton (tap selects planet after hover settle; drag never clicks it)
+        //   4 = 2D Galaxy Map / Pause Menu / PictureBook with 3D draw paused (keeps pointer UI active without 300 ms expiry)
+        int dragMode = 0;
+        if (pMode == StarPointerMode_CommandStream ||
             pMode == StarPointerMode_BlueStar ||
             pMode == StarPointerMode_BlueStarReady ||
             pMode == StarPointerMode_BigBubble ||
-            pMode == StarPointerMode_SphereSelectorOnReaction ||
-            pMode == StarPointerMode_SphereSelectorFinger ||
-            pMode == StarPointerMode_DemoWithStarPointer;
-        port_pointer_set_drag_mode(pointerDragHold ? 1 : 0);
+            pMode == StarPointerMode_DemoWithStarPointer) {
+            dragMode = 1;
+        } else if (pMode == StarPointerMode_SphereSelectorOnReaction ||
+                   pMode == StarPointerMode_SphereSelectorFinger) {
+            dragMode = 2;
+            if (MR::isExistSceneObj(SceneObj_SphereSelector)) {
+                const SphereSelector* sel = MR::getSceneObj< SphereSelector >(SceneObj_SphereSelector);
+                if (sel != nullptr && sel->mPointingTarget != nullptr &&
+                    sel->mPointingTarget != static_cast< const LiveActor* >(sel->mHandle)) {
+                    dragMode = 3;
+                }
+            }
+        } else if (isNerve(GET_NERVE(GameScene, GameSceneGalaxyMap)) ||
+                   isNerve(GET_NERVE(GameScene, GameScenePauseMenu)) ||
+                   (!mDraw3D && pMode <= StarPointerMode_PictureBook)) {
+            dragMode = 4;
+        }
+        port_pointer_set_drag_mode(dragMode);
 
         // What holding A would skip now (see port_skip_context).
         // Interactive pointer demos (e.g. Toad's Sling Pod aim tutorial) must NOT report

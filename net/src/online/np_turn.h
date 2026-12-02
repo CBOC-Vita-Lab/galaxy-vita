@@ -101,6 +101,7 @@ private:
         uint64_t nextMs;
         int authRetries;
         bool authed;
+        uint32_t nonceGen;       // nonceGen_ when this request was signed (438 concurrent-txn retry tracking)
         uint32_t peerIp;         // PERM / BIND: the address and channel the request was built for (the slot may be bound elsewhere by the time the answer comes)
         uint16_t peerPort, channel;
     };
@@ -138,6 +139,7 @@ private:
     int nServers_, serverIdx_;
     char user_[160], pass_[160], realm_[128], nonce_[160];
     bool haveNonce_;
+    uint32_t nonceGen_;
     uint8_t key_[16];
     Addr relayed_, mapped_;
     uint32_t lifetime_, generation_;

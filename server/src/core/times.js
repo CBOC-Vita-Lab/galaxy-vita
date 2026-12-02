@@ -25,7 +25,7 @@
 
 import { ApiError, strict, isInt } from './util.js';
 import { normalizeCode } from './rooms.js';
-import { members } from './rooms4.js';
+import { members, liveStats } from './rooms4.js';
 import { GALAXIES } from './smg_floors.js';
 
 export const MAX_GALAXY = GALAXIES.length - 1; // 41: only 42 galaxies exist
@@ -340,7 +340,7 @@ function buildPublic(c, q) {
       `SELECT s.galaxy, s.star, COUNT(DISTINCT s.pid) AS players, MIN(s.frames) AS best FROM star_times s JOIN profiles pr ON pr.pid = s.pid
         WHERE s.flagged = 0 AND pr.banned = 0 ${show ? '' : 'AND s.verified > 0'} GROUP BY s.galaxy, s.star ORDER BY s.galaxy, s.star LIMIT 600`,
     );
-    return { updatedMs: c.now, stars };
+    return { updatedMs: c.now, stars, live: liveStats(c) };
   }
   const rows = c.db.all(
     `${boardSql(q.category, '', show)} SELECT b.frames, b.players, b.verified, b.updated_ms, pr.name FROM b JOIN profiles pr ON pr.pid = b.pid
@@ -349,7 +349,7 @@ function buildPublic(c, q) {
   );
   let rank = 0;
   return {
-    galaxy: q.galaxy, star: q.star, category: q.category, updatedMs: c.now,
+    galaxy: q.galaxy, star: q.star, category: q.category, updatedMs: c.now, live: liveStats(c),
     rows: rows.map((r, i) => {
       if (i === 0 || r.frames !== rows[i - 1].frames) rank = i + 1;
       return { rank, name: r.name, frames: r.frames, players: r.players, verified: !!r.verified, dateMs: Math.floor(r.updated_ms / HOURMS) * HOURMS };

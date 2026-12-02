@@ -43,6 +43,8 @@ extern "C" void port_input_settings_rearm(void);
 extern "C" void port_log_summary(const char*, ...) __attribute__((format(printf, 1, 2)));
 extern "C" int sceAppMgrReceiveEvent(SceAppMgrEvent*);  // (in the SceAppMgr stub; the SDK header only declares the underscore form)
 extern "C" const char* port_dvd_root(void);
+extern "C" int native_apputil_init(void* init, void* boot) __asm__("sceAppUtilInit") __attribute__((weak));
+extern "C" int native_sys_param_int(int id, int* value) __asm__("sceAppUtilSystemParamGetInt") __attribute__((weak));
 // MP3: the multiplayer toast (ui module, decomp/src/Game/MP; game thread). 0x0306 = MP_TXT_NO_SETTINGS (Game/MP/MpFlow.hpp).
 // Both are WEAK: this file is also built by the host tests (tests/settings_runtime.cpp, tests/settings_save_guard.cpp) and by builds
 // without multiplayer, where neither exists; they are tested for null before every call. (mp_active: same signature as port/mp_bridge.h.)
@@ -259,6 +261,7 @@ struct Screen {
     bool published = false, pendingFrame = false, front = false, reserved = false;
     int inputSource = -2;
     unsigned controllerType = 0;
+    bool enterIsCircle = false;
     const char* why = "";  // what the last failed Reserve / Acquire lacked (for the log line)
     Screen() = default;
     Screen(const Screen&) = delete;
@@ -386,8 +389,10 @@ bool Poll(void* context, UiInput& input) {
     if ((raw.held & Button::Down) || raw.leftY < -0.6f) input.menuHeld |= MenuKey::Down;
     if ((raw.held & Button::Left) || raw.leftX < -0.6f) input.menuHeld |= MenuKey::Left;
     if ((raw.held & Button::Right) || raw.leftX > 0.6f) input.menuHeld |= MenuKey::Right;
-    if (raw.held & Cross) input.menuHeld |= Accept;
-    if (raw.held & Circle) input.menuHeld |= Back;
+    const uint64_t acceptBtn = screen.enterIsCircle ? Circle : Cross;
+    const uint64_t backBtn = screen.enterIsCircle ? Cross : Circle;
+    if (raw.held & acceptBtn) input.menuHeld |= Accept;
+    if (raw.held & backBtn) input.menuHeld |= Back;
     if (raw.held & Triangle) input.menuHeld |= Reset;
     if (raw.held & L1) input.menuHeld |= PreviousPage;
     if (raw.held & R1) input.menuHeld |= NextPage;
@@ -396,16 +401,33 @@ bool Poll(void* context, UiInput& input) {
 bool Present(void* context, const Surface& surface) { return static_cast<Screen*>(context)->Present(surface); }
 uint64_t HostNow(void*) { return Now(); }
 void Wait(void*, uint64_t until) { const auto now = Now(); if (until > now) sceKernelDelayThread(unsigned(std::min<uint64_t>(until-now, 100000))); }
+static bool NativeEnterButtonIsCircle() {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    if (native_apputil_init) {
+        alignas(8) unsigned char init[0x40] = {}, boot[0x28] = {};
+        native_apputil_init(init, boot);
+    }
+    int enter = 1;  // SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS = 1, CIRCLE = 0
+    if (native_sys_param_int && native_sys_param_int(2 /* SCE_SYSTEM_PARAM_ID_ENTER_BUTTON */, &enter) >= 0) {
+        cached = (enter == 0) ? 1 : 0;
+    } else {
+        cached = 0;
+    }
+    return cached != 0;
+}
 RunResult Menu(Screen& screen, OpenMode mode) {
     PortHostAllocScope allocations;
     const auto& api = port::controls::GetControlApi();
     const auto loaded = LoadDocument(kPath, api, kFiles, sDocument);
+    screen.enterIsCircle = NativeEnterButtonIsCircle();
     UiInput initial{}; Poll(&screen, initial);
     // The same choice the game made at start-up, so the menu shows the profile that is in use (and is not "changed" by it).
     port::settings::ApplyPadDefaults(sDocument.config, initial.caps.connected && initial.detectedProfile == port::controls::ProfileId::PlayStation);
     SettingsSession session{mode, sDocument, sActiveConfig, ReadLanguages(), sOverrides, initial.caps,
         {port_vgx_vita_fixed_cap_supported() != 0, port::controls::RemapEnabled()},
         {screen.pixels, 960, 544, 960}, {&screen, Poll, Present, HostNow, Wait}, kPath, &kFiles, &api};
+    session.enterIsCircle = screen.enterIsCircle;
     session.statusMessage = sStatus.empty() ? loaded.message : sStatus;
     session.detectedProfile = initial.detectedProfile;
     const auto fonts = LoadMenuFonts();
@@ -767,8 +789,6 @@ extern "C" void port_settings_game_boundary(int safe) {
 extern "C" void port_card_write_flush(unsigned waitMs) __attribute__((weak));
 extern "C" unsigned port_card_write_pending(void) __attribute__((weak));
 extern "C" void port_zoom_save_now(void) __attribute__((weak));   // (perf.cpp, setnat-pause)
-extern "C" int native_apputil_init(void* init, void* boot) __asm__("sceAppUtilInit") __attribute__((weak));
-extern "C" int native_sys_param_int(int id, int* value) __asm__("sceAppUtilSystemParamGetInt") __attribute__((weak));
 namespace {
 bool NativeRelaunch() {   // (the menu has polled relaunchReady frame by frame; nothing waits here)
     if (mp_port_quit) mp_port_quit(300);

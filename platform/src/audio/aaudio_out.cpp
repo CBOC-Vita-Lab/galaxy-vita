@@ -28,6 +28,7 @@ int port_vita_audio_failed(void);
 #include <mutex>
 #include <vector>
 
+#include "port/audio_resampler.h"
 #include "port/port.h"
 #include "port/resume.h"
 #include "revolution/types.h"
@@ -63,35 +64,7 @@ unsigned sResumeSeen;
 int32_t sDeviceRate = 0;
 std::vector<s16> sLR, sOut;
 
-// Stereo resampling with 4-point cubic (Catmull-Rom) interpolation, across
-// block boundaries.
-struct Resampler {
-    s16 hist[3][2] = {};  // the previous block's last 3 frames
-    double pos = 1.0;     // next output position; index 0 = hist[0]
-
-    void process(const s16* in, u32 frames, double step, std::vector<s16>& out) {
-        auto at = [&](int k, int c) -> float { return k < 3 ? hist[k][c] : in[(k - 3) * 2 + c]; };
-        int total = (int)frames + 3;
-        for (;;) {
-            int i = (int)pos;
-            if (i + 2 >= total) break;
-            float t = (float)(pos - i);
-            for (int c = 0; c < 2; c++) {
-                float p0 = at(i - 1, c), p1 = at(i, c), p2 = at(i + 1, c), p3 = at(i + 2, c);
-                float v = p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
-                out.push_back((s16)(v < -32768.0f ? -32768.0f : v > 32767.0f ? 32767.0f : v));
-            }
-            pos += step;
-        }
-        s16 last[3][2];
-        for (int k = 0; k < 3; k++) {
-            last[k][0] = (s16)at(total - 3 + k, 0);
-            last[k][1] = (s16)at(total - 3 + k, 1);
-        }
-        memcpy(hist, last, sizeof(hist));
-        pos -= frames;
-    }
-};
+using Resampler = port::audio::Resampler;
 Resampler sResampler;
 
 // Interleaved L/R frames at the device rate: written by port_audio_submit,
@@ -378,10 +351,7 @@ bool openStream(u32 rate) {
 extern "C" void port_audio_submit(const s16* rightLeft, u32 frames, u32 rate) {
     std::lock_guard<std::mutex> lock(sLock);
     sLR.resize(frames * 2);
-    for (u32 i = 0; i < frames; i++) {
-        sLR[i * 2] = rightLeft[i * 2 + 1];
-        sLR[i * 2 + 1] = rightLeft[i * 2];
-    }
+    port::audio::SwapStereoRL(rightLeft, sLR.data(), frames);
     mixSpeaker(sLR.data(), frames, rate);
     applySkipGain(sLR.data(), frames, rate);
 
@@ -457,11 +427,10 @@ extern "C" void port_audio_submit(const s16* rightLeft, u32 frames, u32 rate) {
     if (outFrames > space) {
         outFrames = space;  // the device stopped reading; the AI clock waits for it
     }
-    for (u32 i = 0; i < outFrames; i++) {
-        u32 idx = (w + i) & (kRingFrames - 1);
-        sRing[idx * 2] = out[i * 2];
-        sRing[idx * 2 + 1] = out[i * 2 + 1];
-    }
+    const u32 idx = w & (kRingFrames - 1);
+    const u32 first = (idx + outFrames <= kRingFrames) ? outFrames : (kRingFrames - idx);
+    if (first > 0) memcpy(sRing + idx * 2, out, first * 4);
+    if (first < outFrames) memcpy(sRing, out + first * 2, (outFrames - first) * 4);
     sRingWrite.store(w + outFrames, std::memory_order_release);
 }
 

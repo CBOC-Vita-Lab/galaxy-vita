@@ -15,7 +15,10 @@
 #include <vitashark.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
+#include "port/shader_sentinel.h"
 
 // (dma31) clock_census.cpp: told of every picture (GXV_CLOCK_CENSUS)
 extern "C" void vgxvita_clockCensusPicture_v1(void);
@@ -23,8 +26,12 @@ extern "C" void vgxvita_clockCensusPicture_v1(void);
 extern "C" void vgxvita_copyCensusPicture_v1(void);
 // (packrefill25) vgx_host_galaxy_vita.cpp: the compiler run just made, its microseconds (weak: absent in the coldtrace build and on the desktop)
 extern "C" void vgxvita_packNoteCompile_v1(uint64_t us) __attribute__((weak));
+// (3.0.4) entry.cpp: Boot-to-Title Launch Guard frame tick & summary logging
+extern "C" void port_launch_guard_frame(void) __attribute__((weak));
+extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
 
 namespace {
+port::shadersentinel::Sentinel g_sentinel;
 enum : unsigned {
     kCompiles, kCompileUs, kFinishes, kFinishUs, kSceneUs, kSlowScenes, kFenceUs, kFences, // (v1: out[8])
     // bowser24 (v2): the render thread's other waits. us and calls; a call is also counted when it did not wait.
@@ -58,6 +65,17 @@ inline uint64_t NowUs() { return sceKernelGetProcessTimeWide(); }
 } // namespace
 
 extern "C" {
+void port_shader_sentinel_init(const char* cacheDir) {
+    const char* e = std::getenv("GXV_SHADER_SENTINEL");
+    if (e && *e == '0') return;
+    g_sentinel.Init(cacheDir);
+    if (port_log_summary) {
+        const size_t bad = g_sentinel.BadCount();
+        const unsigned promoted = g_sentinel.PromotedOnBoot();
+        if (bad || promoted)
+            port_log_summary("sentinel: active (%zu blacklisted shader(s), %u newly promoted from previous crash)", bad, promoted);
+    }
+}
 void vgxvita_waitStatsStart_v1(int on) {
     g_thread.store(sceKernelGetThreadId(), std::memory_order_relaxed);
     g_on.store(on ? 1 : 0, std::memory_order_relaxed);
@@ -115,6 +133,7 @@ int __wrap_sceGxmEndScene(SceGxmContext* c, const SceGxmNotification* v, const S
 int __wrap_sceGxmDisplayQueueAddEntry(SceGxmSyncObject* oldBuffer, SceGxmSyncObject* newBuffer, const void* callbackData) {
     vgxvita_clockCensusPicture_v1(); // (dma31, GXV_CLOCK_CENSUS: a picture ends; returns at once when off)
     vgxvita_copyCensusPicture_v1();  // (copy49: the first call reads GXV_SMALLCOPY / GXV_COPY_CENSUS; then returns at once when both are off)
+    if (port_launch_guard_frame) port_launch_guard_frame();
     if (!Mine()) return __real_sceGxmDisplayQueueAddEntry(oldBuffer, newBuffer, callbackData);
     const uint64_t t0 = NowUs();
     const int r = __real_sceGxmDisplayQueueAddEntry(oldBuffer, newBuffer, callbackData);
@@ -171,11 +190,33 @@ decltype(sceGxmNotificationWait) __real_sceGxmNotificationWait;
 
 SceGxmProgram* __wrap_shark_compile_shader_extended(const char* src, uint32_t* size, shark_type type, shark_opt opt, int32_t fastmath, int32_t fastprecision,
                                                     int32_t fastint) {
+    bool sentinelArmed = false;
+    if (g_sentinel.Enabled() && src) {
+        const uint32_t srcLen = (size && *size) ? *size : static_cast<uint32_t>(std::strlen(src));
+        if (srcLen > 0) {
+            const uint64_t shKey = port::shadersentinel::HashSource(static_cast<int>(type), src, srcLen);
+            if (!g_sentinel.BeginCompile(shKey)) {
+                if (size) *size = 0;
+                if (port_log_summary) {
+                    port_log_summary("sentinel: skipped blacklisted %s shader %016llx",
+                                     type == SHARK_FRAGMENT_SHADER ? "frag" : "vert",
+                                     static_cast<unsigned long long>(shKey));
+                }
+                return nullptr;
+            }
+            sentinelArmed = true;
+        }
+    }
     const bool counting = g_on.load(std::memory_order_relaxed) != 0;
-    if (!counting && !vgxvita_packNoteCompile_v1) return __real_shark_compile_shader_extended(src, size, type, opt, fastmath, fastprecision, fastint);
+    if (!counting && !vgxvita_packNoteCompile_v1) {
+        SceGxmProgram* const result = __real_shark_compile_shader_extended(src, size, type, opt, fastmath, fastprecision, fastint);
+        if (sentinelArmed) g_sentinel.EndCompile();
+        return result;
+    }
     const uint64_t t0 = NowUs();
     SceGxmProgram* const result = __real_shark_compile_shader_extended(src, size, type, opt, fastmath, fastprecision, fastint);
     const uint64_t us = NowUs() - t0;
+    if (sentinelArmed) g_sentinel.EndCompile();
     if (counting) {
         Add(kCompiles, 1);
         Add(kCompileUs, us);
