@@ -1,3 +1,5 @@
+Version 3.1 was withdrawn on 8 December 2026 after reports of a crash at launch; 3.0.4 is the current version while we fix it.
+
 # Version 3.0.4 — December 2026
 
 A focused performance, controls, stability, and online-reliability update on top of 3.0.3 — **100% compatible with the shipped 5,401-shader Wave 6 seed pack and fully cross-compatible with 3.0–3.0.3 multiplayer sessions and online play (`galaxy.psvita.dev`)**. Upgrading keeps all saves, settings, and your compiled shader cache intact.
