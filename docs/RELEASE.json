@@ -1,26 +1,26 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.0.4",
-  "version": "3.0.4",
-  "date": "2026-12-01",
+  "releaseId": "galaxy-v3.1",
+  "version": "3.1",
+  "date": "2026-12-08",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "3e7d8d8c087be4bb41f76c7aee52dc8f4ee6ca11ec06092f273eb1343746d24a",
-    "runtimeSha256": "18988865de8c467e7c52f4ac51cf787d7b9538e61a280c6d74ecb1085d9a870d"
+    "sha256": "f02434081cc3eb2d6f1447fc196753a329122ed8f1adfe6bff57307c208476f6",
+    "runtimeSha256": "eb591c0578790490204b2f34c80f2fa151012c413c16dead216224651a2f9683"
   },
   "source": {
-    "revision": "3.0.4",
+    "revision": "3.1",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
-    "driver": "tools/vgx_build stages (source, lto, runtime+link) with CPU PGO profile tools/pgo/smg.profdata.gz and PGO hot-function link ordering",
+    "driver": "tools/vgx_build stages (source, lto, runtime+link) with real-PS-Vita hardware Clang IR PGO profile tools/pgo/smg.profdata.gz and PGO hot-function link ordering",
     "PORT_RUNTIME_DIAGNOSTICS": 0,
     "PORT_LOGGING": 1,
     "PORT_SILENT_STDIO": true,
-    "gameLTO": "ThinLTO + profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO section ordering",
+    "gameLTO": "ThinLTO + real-hardware profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO section ordering",
     "rendererOpt": "-O3",
-    "vitaGL": "cdbba42 + tools/vitagl/patches 0001-0045 (SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE, ring 8 MiB, RAM shader reader, vp34 fast detach/write-copy/intensity, vp35 DMA bounds/FBO null guards/TexSubImage2D full-surface skip/vertex-stream state cache)"
+    "vitaGL": "a226645 + tools/vitagl/patches 0001-0050 (Wave 7 FP16FS SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE, ring 8 MiB, RAM shader reader, vp36-vp38 FP16 fragment shader compilation with FP32 vertex precision, scoped AF, lazy shark allocation, per-draw upload optimizations)"
   },
   "toolchain": {
     "clang": "18.1.3",
@@ -33,12 +33,12 @@
     "destination": "ux0:data/smg/game"
   },
   "verification": {
-    "hostTests": "macOS & Linux ARM64 NEON+UBSan Docker + VitaSDK suites (all 0 failures): tests/galaxy304_unit_test (Galaxy Map/3D Dome dragMode 0..4 touch-to-select & hover settle, Launch Guard, 2-strike SceShaccCg sentinel, NEON SwapStereoRL incl. in-place + Catmull-Rom resampler parity, fast_emutls_peek, LwCond), tests/vita_rear_touch (16 tests incl. drag-hold & Galaxy Map), tests/fast_tls_walk, tools/test_fclose_lock.sh (0 locked vs 25k-38k unlocked), tests/free_camera, tests/cutscene_skip_vita (host + __vita__), net/tests/run_online_tests (1,173 checks incl. TURN nonceGen & refresh retry, TLS 1.3 ticket drain, sleep-safe DNS cache, 12 OpenSSL-validated CA roots, Google STUN fallback), server Vitest (746/746 incl. galaxy304-updates: /v1/public/times live badge, TURN SQL clamp, over.hard retryAfterSec), release30_gates.py art (byte-identical), stagetags.py checkvpk --closure (stamp (1, 168, 3)), check_livearea.py, check-files.py (8,234 files), check_weak_links (RESULT: OK), test_player_audit + test_check_weak_links + test_release_metadata (38/38 with VitaSDK ELF), Carbon adversarial review (all P0/P1/P2 findings resolved)",
-    "emulator": "Armhf PGO profile recording across 8 gameplay routes (tools/pgo/smg.profdata.gz; 0 profile warnings on 3.0.4 rebuild; 815 hot functions = 96.0% PGO weight packed at 0x810000d8 via order.ld)",
-    "earlierConsoleRuns": "2.x, 3.0, 3.0.1, 3.0.2, and 3.0.3 PGO builds verified live on PS Vita (498 MHz, CapUnlocker) through 1 Dec 2026 across cold-boot Title, Observatory, Good Egg, Ghostly, Dusty Dune, Honeyhive, Phantom, Bowser Jr.'s Airship, Bowser's Star Reactor, AstroDome, and LiveArea/power-callback BGM resume with 0 crashes",
+    "hostTests": "macOS ARM64 NEON + ASan/UBSan & Linux ARM64 Docker suites (0 failures): Wave F bit-exact tests (SameWords/CopyWords all lengths/alignments, DrawRecUninit zero-store 0x5A proof, EncodeDxt1 NEON == Scalar across 100,000 blocks + 13 odd dims, Welder bucket dedup/wraparound), test_vgx_texcomp.sh, test_vgx_texdecode_fast.sh (654/654), test_copy49.sh (-O1/-O3 + CDRAM guard), test_core_layout.sh, check_printf_args.py (0 unsupported specifiers), check_weak_links.py (RESULT: OK, 91/91 must-define strong), 0 VFP/NEON in __wrap___aeabi_mem*, 0 R_ARM_THM_JUMP19, refill_pack.py --closure require (5,506/5,506 Wave 7 FP16 shaders, 16,401 stage records, 0 open, 0 missing recipes, 0 missing files), stagetags.py checkvpk (stamp (1, 175, 3)), release30_gates.py art & strings, public_scan.py, unittest discover -s tests, check-files.py",
+    "emulator": "Real PS Vita hardware Clang IR PGO profile recorded on-console across 6 gameplay routes (tools/pgo/smg.profdata.gz: 13,253 hot functions, 4.54B real-Vita execution counts, 99.0% game-side match with 0 mismatches, 4 summary-skewing records filtered)",
+    "earlierConsoleRuns": "2.x through 3.0.4 PGO builds verified live on retail PS Vita (498 MHz, CapUnlocker) with 0 crashes",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "Verified live on retail PS Vita (498 MHz, CapUnlocker 4 cores, eboot.bin 18988865..., param.sfo 03.04) across 3 hardware runs with 0 new crash dumps (149->149) and all saves/settings byte-for-byte identical: (1) FileSelect cold boot confirmed psvshell existing profile preserved, fasttls on (__getreent, pte_osTlsGetValue, __emutls_get_address) at TP-1500, calibrated 498 MHz clocks, Wave 6 RAM shader pack preloaded all 5,401 records (3.57 MiB) in 420-423 ms with 0 cold compiles, launchguard cleared after 300 presented frames (launch_guard.txt=0), FileSelect steady 59.4 fps (297 frames / 5 s, 2.77 ms back-end CPU/frame); (2) Performance 60 (960x544) multi-stage tour across EggStarGalaxy:1 (632/632 programs in 197 ms, 571 visible frames, worst frame 16 ms, 0 cold compiles) and AstroGalaxy:1 (624/624 programs in 29 ms, 559 visible frames, worst frame 24 ms, 0 cold compiles) with NEON audio thread using 23.2-29.5 ms per 10 s (0.23-0.30% core, 0 yields, longest run 0.06-0.10 ms, 0 underruns); (3) AstroDome:1 standalone run (567/567 programs in 172 ms + 153 can-draw in 70 ms, 2,158 frames, 540 pictures/10 s, 41.4 MiB VRAM free, 0 cold compiles, 0 SceKernelLwCond stalls). Live smg-online Worker deployed and verified (GET /v1/info 200, GET /v1/public/times live counts 200, GET /times 200, TURN relay self-check PASS)."
+    "consoleRuns": "Verified live on retail PS Vita (498 MHz ARM / 222 MHz GPU / 222 MHz BUS / 166 MHz XBAR, CapUnlocker 4 cores, eboot.bin eb591c05..., param.sfo 03.10) across cold boot, 5-stage apples-to-apples benchmark tour, and quiet release verification with 0 crashes and all saves/settings intact: (1) Wave 7 FP16 RAM shader pack preloaded all 5,506 records (3.45 MiB, ABI 36a1ddf20df1d2e6) in 411 ms with 0 gameplay shader compiles and 0 loose card lookups; (2) Performance 60 (960x544) held plain 60 across ALL 5 stages with 0 drops to even 30 (vs 3.0.4 dropping to 30 in Beach Bowl) while running 260 live auto-mipmapped textures, Catmull-Rom upscaling, scoped 4x AF, -2/8 LOD bias, and IGN FP32 debanding: HeavenlyBeachGalaxy steady 47.2-54.8 fps (peak 58.1 fps, Game 13.1 ms [-39%], FE 16.3 ms [-22%], GPU 20.0-24.2 ms [-27% to -39%]), IceVolcanoGalaxy sustained 58.5-59.9 fps (peak 59.9 fps, 0 dropped frames, full background quality held, GPU 16.7-16.8 ms), HoneyBeeKingdomGalaxy full quality peak 60.0 fps (warm load 1.14 s, 0 disc probes), EggStarGalaxy 57.9-60.1 fps full quality, AstroGalaxy load 0.99 s (-18% CPU); (3) Boot disc probes reduced 97 -> 19 (-80%), stage load CPU down 14-20%, Honeyhive visible holds down 32% (81 -> 55); (4) Final quiet release eboot.bin cleared Launch Guard (300+ frames presented, 0 crash.txt)."
   },
   "publicReleaseAccepted": true
 }

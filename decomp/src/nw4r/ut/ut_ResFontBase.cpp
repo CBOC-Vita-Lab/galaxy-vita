@@ -1,8 +1,43 @@
 #include "nw4r/ut/ResFontBase.h"
+#include <atomic>
+#include <cstdint>
 
 namespace nw4r {
     namespace ut {
         namespace detail {
+            namespace {
+#if defined(__vita__)
+                extern "C" int port_on_frame_thread(void);
+#else
+                extern "C" __attribute__((weak)) int port_on_frame_thread(void) {
+                    return 0;
+                }
+#endif
+                struct GlyphCacheEntry {
+                    u32 gen;
+                    const FontInformation* info;
+                    u16 ch;
+                    u16 glyphIdx;
+                };
+
+                enum { kGlyphCacheSlots = 512 };
+                static std::atomic< u32 > sFontCacheGen{1};
+                static GlyphCacheEntry sGlyphCache[kGlyphCacheSlots];
+
+                inline u32 glyphCacheSlot(const FontInformation* info, u16 ch) {
+                    const u32 a = static_cast< u32 >(reinterpret_cast< uintptr_t >(info) >> 3) * 0x9E3779B1u;
+                    return ((a ^ (static_cast< u32 >(ch) * 0x85EBCA6Bu)) * 0xC2B2AE35u) >> 23;
+                }
+
+                inline void bumpFontCacheGen() {
+                    u32 next = sFontCacheGen.fetch_add(1, std::memory_order_acq_rel) + 1u;
+                    if (next == 0u) {
+                        u32 expected = 0u;
+                        sFontCacheGen.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel);
+                    }
+                }
+            }  // namespace
+
             ResFontBase::ResFontBase() : mResource(nullptr), mFontInfo(nullptr) {
             }
 
@@ -12,12 +47,14 @@ namespace nw4r {
             void ResFontBase::SetResourceBuffer(void* pUserBuffer, FontInformation* pFontInfo) {
                 mResource = pUserBuffer;
                 mFontInfo = pFontInfo;
+                bumpFontCacheGen();
             }
 
             void* ResFontBase::RemoveResourceBuffer() {
                 void* pUserData = mResource;
                 mResource = nullptr;
                 mFontInfo = nullptr;
+                bumpFontCacheGen();
                 return pUserData;
             }
 
@@ -114,7 +151,31 @@ namespace nw4r {
             }
 
             u16 ResFontBase::FindGlyphIndex(u16 ch) const {
-                for (const FontCodeMap* pIt = mFontInfo->pMap; pIt != NULL; pIt = pIt->pNext) {
+                const FontInformation* info = mFontInfo;
+                if (port_on_frame_thread() != 0 && info != nullptr) {
+                    const u32 gen = sFontCacheGen.load(std::memory_order_acquire);
+                    const u32 idx = glyphCacheSlot(info, ch);
+                    GlyphCacheEntry& e = sGlyphCache[idx];
+                    if (e.gen == gen && e.info == info && e.ch == ch) {
+                        return e.glyphIdx;
+                    }
+                    u16 glyphIdx = 0xFFFF;
+                    for (const FontCodeMap* pIt = info->pMap; pIt != NULL; pIt = pIt->pNext) {
+                        if (pIt->ccodeBegin <= ch && ch <= pIt->ccodeEnd) {
+                            glyphIdx = FindGlyphIndex(pIt, ch);
+                            break;
+                        }
+                    }
+                    if (sFontCacheGen.load(std::memory_order_acquire) == gen) {
+                        e.gen = gen;
+                        e.info = info;
+                        e.ch = ch;
+                        e.glyphIdx = glyphIdx;
+                    }
+                    return glyphIdx;
+                }
+
+                for (const FontCodeMap* pIt = info->pMap; pIt != NULL; pIt = pIt->pNext) {
                     if (pIt->ccodeBegin <= ch && ch <= pIt->ccodeEnd) {
                         return FindGlyphIndex(pIt, ch);
                     }

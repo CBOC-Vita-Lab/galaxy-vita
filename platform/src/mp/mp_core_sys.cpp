@@ -129,20 +129,55 @@ bool mp_sys_mkdirs(const char* path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-uint32_t mp_crc32(uint32_t crc, const void* data, size_t len) {
-    static uint32_t table[256];
-    static bool ready = false;
-    if (!ready) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
-        }
-        ready = true;   // (idempotent: a race only recomputes the same table)
+namespace {
+struct CrcSlice8Tables {
+    uint32_t t[8][256];
+};
+constexpr CrcSlice8Tables MakeCrcSlice8Tables() {
+    CrcSlice8Tables tbl{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        tbl.t[0][i] = c;
     }
-    const uint8_t* p = (const uint8_t*)data;
+    for (int s = 1; s < 8; ++s) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            const uint32_t prev = tbl.t[s - 1][i];
+            tbl.t[s][i] = (prev >> 8) ^ tbl.t[0][prev & 0xFFu];
+        }
+    }
+    return tbl;
+}
+constexpr CrcSlice8Tables kCrc8 = MakeCrcSlice8Tables();
+} // namespace
+
+uint32_t mp_crc32(uint32_t crc, const void* data, size_t len) {
+    if (!data || len == 0) return crc;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
     crc = ~crc;
-    for (size_t i = 0; i < len; i++) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (len > 0 && (reinterpret_cast<uintptr_t>(p) & 7u) != 0) {
+        crc = kCrc8.t[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+        --len;
+    }
+    while (len >= 8) {
+        uint32_t lo = 0, hi = 0;
+        memcpy(&lo, p, 4);
+        memcpy(&hi, p + 4, 4);
+        lo ^= crc;
+        crc = kCrc8.t[7][lo & 0xFFu] ^
+              kCrc8.t[6][(lo >> 8) & 0xFFu] ^
+              kCrc8.t[5][(lo >> 16) & 0xFFu] ^
+              kCrc8.t[4][(lo >> 24) & 0xFFu] ^
+              kCrc8.t[3][hi & 0xFFu] ^
+              kCrc8.t[2][(hi >> 8) & 0xFFu] ^
+              kCrc8.t[1][(hi >> 16) & 0xFFu] ^
+              kCrc8.t[0][(hi >> 24) & 0xFFu];
+        p += 8;
+        len -= 8;
+    }
+#endif
+    while (len--) crc = kCrc8.t[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
     return ~crc;
 }
 

@@ -60,10 +60,13 @@ extern "C" uint32_t port_scene_key(void) __attribute__((weak));
 
 namespace vgx {
 
+extern bool g_clipDirty;
+
 namespace {
 
 CmdBuf g_buf;
 uint64_t g_frame = 1;
+std::atomic<uint64_t> g_uniEpoch{1};
 
 // (dma31) The front end's clock. Each log line below checks "is it time for my line yet" once a picture; each check used to read the
 // clock itself (a system call on the console, ~0.87 us). They now share one read per picture: FeClock::Picture() reads the clock the
@@ -457,31 +460,134 @@ void EnsureShaderList() {
     bool rewrite = true; // the file is missing, from another generator, damaged or has duplicates
     uint32_t nVs = 0, nFs = 0, nProg = 0, nVar = 0;
     if (FILE* f = std::fopen(g_shaderListPath.c_str(), "rb")) {
-        std::vector<char> ioBuf(65536);
-        std::setvbuf(f, ioBuf.data(), _IOFBF, ioBuf.size());
-        ListHeader hd;
-        if (std::fread(&hd, sizeof hd, 1, f) == 1 && std::memcmp(hd.magic, kListMagic, 8) == 0 && hd.vsKeySize == sizeof(VsKey) &&
-            hd.fsKeySize == sizeof(FsKey) && hd.genVersion == kShaderGenVersion) {
+        constexpr size_t kMaxShaderListBytes = 64u << 20;
+        ListHeader hd{};
+        const bool headerOk = std::fread(&hd, 1, sizeof hd, f) == sizeof hd && std::memcmp(hd.magic, kListMagic, 8) == 0 &&
+                              hd.vsKeySize == sizeof(VsKey) && hd.fsKeySize == sizeof(FsKey) && hd.genVersion == kShaderGenVersion;
+        std::vector<uint8_t> buf;
+        bool readOk = false;
+        bool tooLarge = false;
+        if (headerOk) {
+            if (std::fseek(f, 0, SEEK_END) == 0) {
+                const long sz = std::ftell(f);
+                if (sz >= static_cast<long>(sizeof hd)) {
+                    if (static_cast<size_t>(sz) > kMaxShaderListBytes) {
+                        tooLarge = true;
+                    } else if (std::fseek(f, static_cast<long>(sizeof hd), SEEK_SET) == 0) {
+                        buf.resize(static_cast<size_t>(sz) - sizeof hd);
+                        size_t got = 0;
+                        while (got < buf.size()) {
+                            const size_t r = std::fread(buf.data() + got, 1, buf.size() - got, f);
+                            if (r == 0) break;
+                            got += r;
+                        }
+                        buf.resize(got);
+                        readOk = !std::ferror(f);
+                    }
+                }
+            }
+            if (!readOk && !tooLarge && !std::ferror(f)) {
+                const size_t maxPayload = kMaxShaderListBytes - sizeof hd;
+                uint8_t chunk[65536];
+                for (;;) {
+                    const size_t rem = maxPayload - buf.size();
+                    if (rem == 0) {
+                        uint8_t extra = 0;
+                        if (std::fread(&extra, 1, 1, f) == 1) tooLarge = true;
+                        break;
+                    }
+                    const size_t want = rem < sizeof chunk ? rem : sizeof chunk;
+                    const size_t r = std::fread(chunk, 1, want, f);
+                    if (r > 0) buf.insert(buf.end(), chunk, chunk + r);
+                    if (r < want) break;
+                }
+                if (tooLarge) buf.clear();
+                else readOk = !std::ferror(f);
+            }
+        }
+        if (headerOk && readOk && !tooLarge) {
             rewrite = false;
             g_shaderListReplay = true;
+            uint32_t nVsRec = 0, nFsRec = 0, nProgRec = 0, nVarRec = 0;
+            for (size_t p = 0; p + sizeof(uint32_t) <= buf.size();) {
+                uint32_t type = 0;
+                std::memcpy(&type, buf.data() + p, sizeof type);
+                p += sizeof type;
+                if (type == 1) { if (p + sizeof(VsKey) > buf.size()) break; ++nVsRec; p += sizeof(VsKey); }
+                else if (type == 2) { if (p + sizeof(FsKey) > buf.size()) break; ++nFsRec; p += sizeof(FsKey); }
+                else if (type == 3) { if (p + 8 > buf.size()) break; ++nProgRec; p += 8; }
+                else if (type == 4) { if (p + 16 > buf.size()) break; ++nVarRec; p += 16; }
+                else break;
+            }
+            // Prune orphaned/unreachable VS and FS keys before Lookup() generates GLSL strings,
+            // gated on nProgRec > 0 so standalone key-only lists (tests/vgx_canon24_fe_gl.cpp) keep all keys.
+            std::vector<uint8_t> vsUsed, fsUsed;
+            if (nProgRec > 0) {
+                vsUsed.assign(nVsRec, 0);
+                fsUsed.assign(nFsRec, 0);
+                for (size_t p = 0; p + sizeof(uint32_t) <= buf.size();) {
+                    uint32_t type = 0;
+                    std::memcpy(&type, buf.data() + p, sizeof type);
+                    p += sizeof type;
+                    if (type == 1) { if (p + sizeof(VsKey) > buf.size()) break; p += sizeof(VsKey); }
+                    else if (type == 2) { if (p + sizeof(FsKey) > buf.size()) break; p += sizeof(FsKey); }
+                    else if (type == 3) {
+                        uint32_t v[2];
+                        if (p + sizeof v > buf.size()) break;
+                        std::memcpy(v, buf.data() + p, sizeof v);
+                        p += sizeof v;
+                        if (v[0] < nVsRec) vsUsed[v[0]] = 1;
+                        if (v[1] < nFsRec) fsUsed[v[1]] = 1;
+                    } else if (type == 4) {
+                        uint32_t v[4];
+                        if (p + sizeof v > buf.size()) break;
+                        std::memcpy(v, buf.data() + p, sizeof v);
+                        p += sizeof v;
+                        if (v[0] < nVsRec) vsUsed[v[0]] = 1;
+                        if (v[1] < nFsRec) fsUsed[v[1]] = 1;
+                    } else break;
+                }
+            }
             std::vector<uint16_t> vsIds, fsIds; // id in this run of the n-th key in the file
             std::vector<uint32_t> k27Pairs;     // (keys27 GXV_KEYS27_EXPAND: the program pairs of the file)
-            uint32_t type;
-            for (;;) {
-                const size_t typeBytes = std::fread(&type, 1, sizeof type, f);
-                if (typeBytes != sizeof type) {
-                    if (typeBytes || std::ferror(f)) rewrite = true;
-                    break;
-                }
+            vsIds.reserve(nVsRec);
+            fsIds.reserve(nFsRec);
+            g_vsReg.keys.reserve(g_vsReg.keys.size() + nVsRec);
+            g_vsReg.sources.reserve(g_vsReg.sources.size() + nVsRec);
+            g_vsReg.map.reserve(g_vsReg.map.size() + nVsRec);
+            g_fsReg.keys.reserve(g_fsReg.keys.size() + nFsRec);
+            g_fsReg.sources.reserve(g_fsReg.sources.size() + nFsRec);
+            g_fsReg.map.reserve(g_fsReg.map.size() + nFsRec);
+            g_progSeen.reserve(g_progSeen.size() + nProgRec);
+            g_varSeen.reserve(g_varSeen.size() + nVarRec);
+            size_t pos = 0;
+            while (pos + sizeof(uint32_t) <= buf.size()) {
+                uint32_t type = 0;
+                std::memcpy(&type, buf.data() + pos, sizeof type);
+                pos += sizeof type;
                 if (type == 1) {
+                    if (pos + sizeof(VsKey) > buf.size()) { rewrite = true; break; }
                     VsKey k;
-                    if (std::fread(&k, sizeof k, 1, f) != 1) { rewrite = true; break; }
+                    std::memcpy(&k, buf.data() + pos, sizeof k);
+                    pos += sizeof k;
+                    if (!vsUsed.empty() && !vsUsed[vsIds.size()]) {
+                        vsIds.push_back(0xFFFFu);
+                        rewrite = true;
+                        continue;
+                    }
                     const uint16_t id = Lookup(g_vsReg, k, false, GenerateVertexShader);
                     if (id != vsIds.size()) rewrite = true;
                     vsIds.push_back(id);
                 } else if (type == 2) {
+                    if (pos + sizeof(FsKey) > buf.size()) { rewrite = true; break; }
                     FsKey k;
-                    if (std::fread(&k, sizeof k, 1, f) != 1) { rewrite = true; break; }
+                    std::memcpy(&k, buf.data() + pos, sizeof k);
+                    pos += sizeof k;
+                    if (!fsUsed.empty() && !fsUsed[fsIds.size()]) {
+                        fsIds.push_back(0xFFFFu);
+                        rewrite = true;
+                        continue;
+                    }
                     // (canon24b, GXV_TEVIN_CANON=2: a marked key of a list made under =0 / =1 is warmed as the key BuildFsKey now makes for that
                     // material, with its preWrap mask; the list's own form would never be drawn. A =2 list read under =0 / =1 loses the mask
                     // for the same reason. The file is then written anew with the keys as drawn.)
@@ -491,7 +597,10 @@ void EnsureShaderList() {
                     fsIds.push_back(id);
                 } else if (type == 3) {
                     uint32_t v[2];
-                    if (std::fread(v, sizeof v, 1, f) != 1 || v[0] >= vsIds.size() || v[1] >= fsIds.size()) { rewrite = true; break; }
+                    if (pos + sizeof v > buf.size()) { rewrite = true; break; }
+                    std::memcpy(v, buf.data() + pos, sizeof v);
+                    pos += sizeof v;
+                    if (v[0] >= vsIds.size() || v[1] >= fsIds.size() || vsIds[v[0]] == 0xFFFFu || fsIds[v[1]] == 0xFFFFu) { rewrite = true; break; }
                     // (a pair whose shaders disagree on the texture coordinates is never made by a draw, BuildVsKey takes the fragment
                     // key's count: a damaged list. It ends the read and the list is written anew; from Producdevity's fork, 9624529)
                     if (g_vsReg.keys[vsIds[v[0]]].numTexGens != g_fsReg.keys[fsIds[v[1]]].numTexGens) { rewrite = true; break; }
@@ -501,7 +610,10 @@ void EnsureShaderList() {
                     if (k27Expand) k27Pairs.push_back(pk);
                 } else if (type == 4) {
                     uint32_t v[4];
-                    if (std::fread(v, sizeof v, 1, f) != 1 || v[0] >= vsIds.size() || v[1] >= fsIds.size() || v[2] > 0xFFFu || v[3] > 0x1FFFu) { rewrite = true; break; }
+                    if (pos + sizeof v > buf.size()) { rewrite = true; break; }
+                    std::memcpy(v, buf.data() + pos, sizeof v);
+                    pos += sizeof v;
+                    if (v[0] >= vsIds.size() || v[1] >= fsIds.size() || vsIds[v[0]] == 0xFFFFu || fsIds[v[1]] == 0xFFFFu || v[2] > 0xFFFu || v[3] > 0x1FFFu) { rewrite = true; break; }
                     if (g_vsReg.keys[vsIds[v[0]]].numTexGens != g_fsReg.keys[fsIds[v[1]]].numTexGens) { rewrite = true; break; }
                     if (g_varSeen.insert(VariantKey(vsIds[v[0]], fsIds[v[1]], v[2], v[3])).second) {
                         g_buf.variants.push_back(VariantCmd{vsIds[v[0]], fsIds[v[1]], static_cast<uint16_t>(v[2]), static_cast<uint16_t>(v[3])});
@@ -515,6 +627,7 @@ void EnsureShaderList() {
                     break;
                 }
             }
+            if (pos < buf.size() || std::ferror(f)) rewrite = true;
             if (k27Expand) K27ExpandPairs(k27Pairs); // (still in replay mode: nothing of it is appended to a list)
             g_shaderListReplay = false;
             nVs = static_cast<uint32_t>(g_vsReg.sources.size());
@@ -1150,26 +1263,27 @@ void BuildProjC(BlockCtx& c, const State& g) {
 // Returns the rows of the position / texture matrix memory the blocks depend on.
 // (MtxReads below names the rows this reads: keep the two together.)
 uint64_t BuildMtxC(BlockCtx& c, const State& g, const VsKey& vs, bool soft) {
-    float mv[24] = {};
-    const uint32_t pi = g.matIdxA & 0x3F;
     uint64_t rows = 0;
     auto use = [&rows](uint32_t first) {
         for (uint32_t r = first; r < first + 3; ++r) rows |= 1ull << (r < 64 ? r : 63);
     };
-    if (!soft) use(pi);
     if (soft) {
         // Vertices arrive in eye space already (see SoftTransform).
-        mv[0] = mv[5] = mv[10] = 1.0f;
-        mv[12] = mv[17] = mv[22] = 1.0f;
+        static constexpr float kIdentMv[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+                                               1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        PushBlock(c, UB_MV, kIdentMv, 24);
     } else {
+        float mv[24] = {};
+        const uint32_t pi = g.matIdxA & 0x3F;
+        use(pi);
         for (int r = 0; r < 3; ++r) {
             const uint32_t row = pi + r < 64 ? pi + r : 63;
             std::memcpy(&mv[r * 4], g.xfPos[row], 16);
             const uint32_t nrow = (pi + r) & 31;
             std::memcpy(&mv[12 + r * 4], g.xfNrm[nrow], 12);
         }
+        PushBlock(c, UB_MV, mv, 24);
     }
-    PushBlock(c, UB_MV, mv, 24);
     // Texture matrices [0, 96) and post-transform matrices [96, 192), 12 floats per texgen.
     // Packed: only up to the last texgen, and the second half only when a texgen uses it.
     const bool pack = UniformPacking();
@@ -1353,6 +1467,24 @@ namespace {
 inline float FogFloat(uint32_t r) { // sign(1) exp(8) mantissa(11) packed in the low 20 bits
     return u2f((bits(r, 19, 1) << 31) | (bits(r, 11, 8) << 23) | (bits(r, 0, 11) << 12));
 }
+constexpr std::array<float, 256> MakeU8Div255() {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) t[static_cast<size_t>(i)] = static_cast<float>(i) / 255.0f;
+    return t;
+}
+constexpr std::array<float, 2048> MakeS11Div255() {
+    std::array<float, 2048> t{};
+    for (int i = 0; i < 2048; ++i) t[static_cast<size_t>(i)] = static_cast<float>(i - 1024) / 255.0f;
+    return t;
+}
+constexpr std::array<float, 256> kU8Div255 = MakeU8Div255();
+constexpr std::array<float, 2048> kS11Div255 = MakeS11Div255();
+inline float S11Div255(int v) {
+    return static_cast<unsigned>(v + 1024) < 2048u ? kS11Div255[static_cast<size_t>(v + 1024)] : static_cast<float>(v) / 255.0f;
+}
+inline float Pow2Exp(int sc) {
+    return (sc >= -126 && sc <= 127) ? u2f(static_cast<uint32_t>(127 + sc) << 23) : std::ldexp(1.0f, sc);
+}
 } // namespace
 // (reads of the registers: TEV colour / konst registers, BP 0x06-0x0E, 0x25-0x26, 0x42, 0xEE-0xF4; of the key: fog,
 // numIndStages (the split sends exactly these: vgx_fesplit.cpp, Tev))
@@ -1360,21 +1492,22 @@ uint64_t TevInPrewrapKeys() { return g_tevDualKeys; } // (tests)
 void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint16_t texW[8], const uint16_t texH[8], bool fold) {
     float tb[128]; // (28 rows, and the four of GXV_TEVIN_PREWRAP's wrapped copies)
     const uint32_t tevLen = static_cast<uint32_t>(FsTevCount(fs)) * 4;
-    // (nothing beyond tevLen is written: fog and indirect values only with their keys. A word loop: tevLen is 28..112 floats,
-    // and the library call for those few bytes cost more than the stores)
+    // (tb[0..31] = TEV_REG + TEV_KONST are unconditionally overwritten below; zero-fill starts at TEV_MISC = 32.
+    // tevLen is 36..128 floats, a multiple of 4, and the library call for those few bytes cost more than the stores)
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON)
-    for (uint32_t i = 0; i < tevLen; i += 4) vst1q_f32(tb + i, vdupq_n_f32(0.0f)); // (tevLen: a multiple of 4)
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (uint32_t i = TEV_MISC; i < tevLen; i += 4) vst1q_f32(tb + i, zero); // (tevLen: a multiple of 4)
 #else
-    std::memset(tb, 0, tevLen * sizeof(float));
+    if (tevLen > TEV_MISC) std::memset(tb + TEV_MISC, 0, (tevLen - TEV_MISC) * sizeof(float));
 #endif
     for (int i = 0; i < 4; ++i)
         for (int c = 0; c < 4; ++c) {
             // (folded: registers 0 and 1 travel in the vertices, and the block must not differ by them)
-            tb[TEV_REG + i * 4 + c] = (fold && (i == 1 || i == 2)) ? 0.0f : static_cast<float>(g.tevReg[i][c]) / 255.0f;
+            tb[TEV_REG + i * 4 + c] = (fold && (i == 1 || i == 2)) ? 0.0f : S11Div255(g.tevReg[i][c]);
             // (GXV_TEVIN_CANON=2, FsKey::preWrap: the register is only read as A / B / C: its low byte, as GX's input and vgx_w1 give it)
             if (((fs.preWrap() >> (c < 3 ? i : i + 4)) & 1u) && (fs.inWrap & 1) && !(fold && (i == 1 || i == 2)))
-                tb[TEV_REG + i * 4 + c] = static_cast<float>(g.tevReg[i][c] & 255) / 255.0f;
-            tb[TEV_KONST + i * 4 + c] = static_cast<float>(g.tevKonst[i][c] & 0xFF) / 255.0f;
+                tb[TEV_REG + i * 4 + c] = kU8Div255[g.tevReg[i][c] & 255];
+            tb[TEV_KONST + i * 4 + c] = kU8Div255[g.tevKonst[i][c] & 0xFF];
         }
     if (fs.dualWrap()) { // (GXV_TEVIN_PREWRAP: register r's four components wrapped to their low byte, (v & 255) / 255, as vgx_w1 / GX's inputs A, B, C give them)
         const uint32_t wb = static_cast<uint32_t>(FsTevBase(fs)) * 4;
@@ -1382,12 +1515,12 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
         for (int r = 0; r < 4; ++r)
             for (int c = 0; c < 4; ++c)
                 tb[wb + r * 4 + c] = (((fs.dualWrap() >> r) & 1u) && !(fold && (r == 1 || r == 2)))
-                                         ? static_cast<float>(brk ? g.tevReg[r][c] : (g.tevReg[r][c] & 255)) / 255.0f
+                                         ? (brk ? S11Div255(g.tevReg[r][c]) : kU8Div255[g.tevReg[r][c] & 255])
                                          : 0.0f;
     }
     tb[TEV_MISC + 0] = static_cast<float>(bits(g.bp[0xF3], 0, 8));
     tb[TEV_MISC + 1] = static_cast<float>(bits(g.bp[0xF3], 8, 8));
-    tb[TEV_MISC + 2] = static_cast<float>(bits(g.bp[0x42], 0, 8)) / 255.0f;
+    tb[TEV_MISC + 2] = kU8Div255[bits(g.bp[0x42], 0, 8)];
     tb[TEV_MISC + 3] = static_cast<float>(g.bp[0xF4]) / 16777215.0f;
     if (FsAtFastKey(fs)) { // GXV_FS_ATFAST: the cut-out's thresholds in alpha units, in the fog row (a key without fog has none; FsTevCount gives it 10 rows)
         float thr[2];
@@ -1398,7 +1531,7 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
     if (fs.fog) {
         const float a = FogFloat(g.bp[0xEE]);
         const float bm = static_cast<float>(g.bp[0xEF]);
-        const float sh = std::ldexp(1.0f, static_cast<int>(bits(g.bp[0xF0], 0, 5)));
+        const float sh = Pow2Exp(static_cast<int>(bits(g.bp[0xF0], 0, 5)));
         if (fs.fog & 8) { tb[TEV_FOG + 0] = a; tb[TEV_FOG + 1] = 0; }
         else { tb[TEV_FOG + 0] = a * sh; tb[TEV_FOG + 1] = bm * sh / 16777216.0f; }
         tb[TEV_FOG + 2] = FogFloat(g.bp[0xF1]);
@@ -1427,9 +1560,9 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
                 if (l.wide) g_fogHalfWide.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        tb[TEV_FOGCOL + 0] = static_cast<float>(bits(g.bp[0xF2], 16, 8)) / 255.0f;
-        tb[TEV_FOGCOL + 1] = static_cast<float>(bits(g.bp[0xF2], 8, 8)) / 255.0f;
-        tb[TEV_FOGCOL + 2] = static_cast<float>(bits(g.bp[0xF2], 0, 8)) / 255.0f;
+        tb[TEV_FOGCOL + 0] = kU8Div255[bits(g.bp[0xF2], 16, 8)];
+        tb[TEV_FOGCOL + 1] = kU8Div255[bits(g.bp[0xF2], 8, 8)];
+        tb[TEV_FOGCOL + 2] = kU8Div255[bits(g.bp[0xF2], 0, 8)];
     }
     if (fs.numIndStages) {
         for (int m = 0; m < 3; ++m) {
@@ -1438,15 +1571,15 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
             auto s11 = [](uint32_t v) { return static_cast<float>(static_cast<int>(v << 21) >> 21) / 1024.0f; };
             float* o = &tb[TEV_INDMTX + m * 8];
             // Offsets are produced in texels of the regular texture coordinate (see shadergen).
-            const float scale = std::ldexp(1.0f, sc);
+            const float scale = Pow2Exp(sc);
             o[0] = s11(bits(r0, 0, 11)) * scale; o[1] = s11(bits(r1, 0, 11)) * scale; o[2] = s11(bits(r2, 0, 11)) * scale; o[3] = scale;
             o[4] = s11(bits(r0, 11, 11)) * scale; o[5] = s11(bits(r1, 11, 11)) * scale; o[6] = s11(bits(r2, 11, 11)) * scale;
         }
         for (int i = 0; i < fs.numIndStages; ++i) {
             const uint32_t r = g.bp[0x25 + (i >> 1)] >> ((i & 1) * 8);
             float* o = &tb[TEV_INDSCALE + i * 4];
-            o[0] = std::ldexp(1.0f, -static_cast<int>(bits(r, 0, 4)));
-            o[1] = std::ldexp(1.0f, -static_cast<int>(bits(r, 4, 4)));
+            o[0] = Pow2Exp(-static_cast<int>(bits(r, 0, 4)));
+            o[1] = Pow2Exp(-static_cast<int>(bits(r, 4, 4)));
         }
         // Texture sizes per texmap: indirect offsets are in texels.
         for (int m = 0; m < 8; ++m) {
@@ -2228,20 +2361,30 @@ inline void PixFoldRecheck() {
 // this draw only (the next draw with the same state has other vertices): returns 2 when the blend is a no-op, else 0. (vtx: the
 // draw's decoded vertices, already in place.)
 uint8_t PixVtxRecheck(const uint8_t* vtx, uint32_t count, const VtxLayout& L) {
-    uint8_t mx[2][4] = {}, mn[2][4];
-    std::memset(mn, 255, sizeof mn);
     bool anyZero = false;
     for (int ch = 0; ch < 2; ++ch) {
         if (!(cur.pixVtx & (1u << ch))) continue;
         if (!(L.mask & (VL_COL0 << ch))) return 0; // (the attribute is a constant the back end sets: not known here)
         const uint8_t off = ch ? L.offCol1 : L.offCol0;
+        uint32_t orCh = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t w32;
+            std::memcpy(&w32, vtx + static_cast<size_t>(i) * L.stride + off, 4);
+            orCh |= w32;
+        }
+        if (((orCh - 0x01010101u) & ~orCh & 0x80808080u) != 0) anyZero = true;
+    }
+    if (!anyZero || cur.pixBase >= g_fsReg.keys.size() || cur.vsId >= g_vsReg.keys.size()) return 0;
+    uint8_t mx[2][4] = {}, mn[2][4];
+    std::memset(mn, 255, sizeof mn);
+    for (int ch = 0; ch < 2; ++ch) {
+        if (!(cur.pixVtx & (1u << ch))) continue;
+        const uint8_t off = ch ? L.offCol1 : L.offCol0;
         for (uint32_t i = 0; i < count; ++i) {
             const uint8_t* c = vtx + static_cast<size_t>(i) * L.stride + off;
             for (int k = 0; k < 4; ++k) { mx[ch][k] = std::max(mx[ch][k], c[k]); mn[ch][k] = std::min(mn[ch][k], c[k]); }
         }
-        for (int k = 0; k < 4; ++k) anyZero = anyZero || mx[ch][k] == 0;
     }
-    if (!anyZero || cur.pixBase >= g_fsReg.keys.size() || cur.vsId >= g_vsReg.keys.size()) return 0;
     const FsKey& k = g_fsReg.keys[cur.pixBase];
     const VsKey& vs = g_vsReg.keys[cur.vsId];
     FsValueIn in;
@@ -2253,8 +2396,8 @@ uint8_t PixVtxRecheck(const uint8_t* vtx, uint32_t count, const VtxLayout& L) {
             const bool fromVtx = ch >= vs.numChans || vs.chan[ch + (comp == 3 ? 2 : 0)].matSrcVtx;
             if (!fromVtx) continue; // (the material register: as PixRas made it)
             const bool lit = ch < vs.numChans && vs.chan[ch + (comp == 3 ? 2 : 0)].enable;
-            in.rasHi[ch][comp] = mx[ch][comp] / 255.0f;
-            in.rasLo[ch][comp] = lit ? 0.0f : mn[ch][comp] / 255.0f; // (lit: times a light sum clamped to 0..1)
+            in.rasHi[ch][comp] = kU8Div255[mx[ch][comp]];
+            in.rasLo[ch][comp] = lit ? 0.0f : kU8Div255[mn[ch][comp]]; // (lit: times a light sum clamped to 0..1)
             in.rasZero[ch][comp] = mx[ch][comp] == 0;
         }
     }
@@ -2676,16 +2819,23 @@ inline bool SameCurKey(uint32_t vcdMtxMask, uint8_t spo) {
     return g_curKey.valid && cur.valid && g_curKey.h == KeyHashNow() && g_curKey.mask == vcdMtxMask && g_curKey.spo == spo;
 }
 
+// SoftEligible(cur.vs), kept with the vertex key the cached path set (g_softOkVs: the id it was worked out for).
+uint16_t g_softOkVs = 0xFFFF;
+bool g_softOk = false;
+
 // The keys for the current registers into cur; fsChanged / vsChanged as ResolveStateFull has them.
 void ResolveKeysCached(uint32_t vcdMtxMask, uint8_t palCls, uint8_t spo, bool& fsChanged, bool& vsChanged) {
     const uint64_t h = KeyHashNow();
     const uint32_t ways = KeyMemoWays();
     uint32_t slot = 0;
     uint16_t fsId, vsId;
+    bool foldOk, softElig;
     if (const KeyMemo* hit = g_keyMemo.Find(h, vcdMtxMask, spo, ways, slot)) {
         const KeyMemo& m = *hit;
         fsId = m.fsId;
         vsId = m.vsId;
+        foldOk = m.foldOk != 0;
+        softElig = m.softEligible != 0;
         ++g_keyMemoHits;
     } else {
         FsKey fs;
@@ -2695,8 +2845,12 @@ void ResolveKeysCached(uint32_t vcdMtxMask, uint8_t palCls, uint8_t spo, bool& f
         PairKeys(fs, vs);
         fsId = Lookup(g_fsReg, fs, true, GenerateFragmentShader);
         vsId = Lookup(g_vsReg, vs, false, GenerateVertexShader);
+        foldOk = FoldRegsEnabled() && FoldKeysOk(g_fsReg.keys[fsId], g_vsReg.keys[vsId]);
+        softElig = SoftEligible(g_vsReg.keys[vsId]);
         KeyMemo& m = g_keyMemo.Insert(h, vcdMtxMask, spo, ways, slot);
         m.fsId = fsId; m.vsId = vsId;
+        m.foldOk = foldOk ? 1 : 0;
+        m.softEligible = softElig ? 1 : 0;
         m.valid = 1;
         ++g_keyMemoMisses;
     }
@@ -2712,7 +2866,9 @@ void ResolveKeysCached(uint32_t vcdMtxMask, uint8_t palCls, uint8_t spo, bool& f
     static_assert(sizeof(FsKey) % 4 == 0 && sizeof(VsKey) % 4 == 0, "keys are whole words");
     if (fsChanged) { CopyWords(&cur.fs, &g_fsReg.keys[fsId], sizeof(FsKey) / 4); cur.fsId = fsId; cur.fsIdFoldValid = false; }
     if (vsChanged) { CopyWords(&cur.vs, &g_vsReg.keys[vsId], sizeof(VsKey) / 4); cur.vsId = vsId; }
-    if (fsChanged || vsChanged) cur.foldOk = FoldRegsEnabled() && FoldKeysOk(cur.fs, cur.vs);
+    cur.foldOk = foldOk;
+    g_softOkVs = vsId;
+    g_softOk = softElig;
     cur.vcdMtxMask = vcdMtxMask;
     g_curKey.h = h; g_curKey.mask = vcdMtxMask; g_curKey.spo = spo; g_curKey.slot = slot; g_curKey.valid = true;
 }
@@ -2736,9 +2892,6 @@ inline void ClearResolveDirty() {
     g.tevColDirty = 0;
 }
 
-// SoftEligible(cur.vs), kept with the vertex key the cached path set (g_softOkVs: the id it was worked out for).
-uint16_t g_softOkVs = 0xFFFF;
-bool g_softOk = false;
 inline bool SoftEligibleCur() {
     if (g_softOkVs != cur.vsId) { g_softOk = SoftEligible(cur.vs); g_softOkVs = cur.vsId; }
     return g_softOk;
@@ -3468,15 +3621,9 @@ void split::NoteVariant(const DrawStateRef& st, uint32_t layoutMask) {
 // Fills a new record with the resolved state (everything except the geometry).
 static DrawRec* NewDrawRec(split::FinishCtx& c, uint8_t prim, uint32_t layoutMask, const split::DrawStateRef& st) {
     std::vector<DrawRec>& draws = *c.draws;
-    draws.emplace_back();
-    DrawRec* rec = &draws.back();
-    rec->vsId = st.vsId; rec->fsId = st.useFs;
-    rec->prim = prim;
-    rec->texMask = st.texMask;
-    rec->layoutMask = layoutMask;
-    CopyWords(rec->ublock, c.blockOff, UB_COUNT);
+    DrawRec* rec = &draws.emplace_back(DrawRecUninit{}, st.vsId, st.useFs, prim, st.texMask, layoutMask,
+                                       st.rs->scX, st.rs->scY, st.rs->scW, st.rs->scH, c.blockOff);
     rec->rs = *st.rs;
-    rec->exX = st.rs->scX; rec->exY = st.rs->scY; rec->exW = st.rs->scW; rec->exH = st.rs->scH;
     CopyWords(rec->tex, st.tex, static_cast<uint32_t>(sizeof cur.tex / 4));
     *c.lastDraw = static_cast<int>(draws.size()) - 1;
     *c.lastRecSerial = st.serial;
@@ -3798,7 +3945,7 @@ void CharaNote(const uint8_t* v, uint32_t count, uint32_t stride, uint32_t layou
         // at 0 (blended by source alpha, the pane's alpha in the vertex colours, as nw4r's layouts carry it). The Gateway
         // tutorial on the desktop build: 92 HUD draws a frame, among them full-picture and 222x280 panes of alpha 0.
         if (v && cur.rs.blend && cur.rs.blendSrc == BF_SRC_ALPHA && (layoutMask & VL_COL0)) {
-            const uint8_t* a = v + MakeLayout(layoutMask).offCol0 + 3;
+            const uint8_t* a = v + LayoutOf(layoutMask).offCol0 + 3;
             bool none = true;
             for (uint32_t i = 0; i < count && none; ++i) none = a[static_cast<size_t>(i) * stride] == 0;
             if (none) return;
@@ -3827,7 +3974,7 @@ void CharaNote(const uint8_t* v, uint32_t count, uint32_t stride, uint32_t layou
             --hudLog;
             int amin = 999, amax = -1;
             if (v && (layoutMask & VL_COL0)) {
-                const VtxLayout L = MakeLayout(layoutMask);
+                const VtxLayout& L = LayoutOf(layoutMask);
                 for (uint32_t i = 0; i < count; ++i) { const int a = v[i * stride + L.offCol0 + 3]; amin = std::min(amin, a); amax = std::max(amax, a); }
             }
             std::fprintf(stderr, "[charaa] HUD draw (%d,%d %dx%d)%s: %u vertices%s, ortho %u, viewport %.0f,%.0f %.0fx%.0f, tex %u, blend %u %u/%u, cw %u aw %u, a %d..%d\n", r.x, r.y, r.w, r.h,
@@ -4957,6 +5104,8 @@ static bool BakeTexCoords(uint8_t* v0, uint32_t count, const VtxLayout& L, uint3
             // dot(row, vec4(s, t, 1, 1)) as the vertex shader has it: summed in pairs, (x0 y0 + x2 y2) + (x1 y1 + x3 y3), the order
             // Mesa's llvmpipe uses (host test: bit for bit with arbitrary matrices; left to right differed in 1 pixel of 12,288 by 1).
             // The console's GPU may sum otherwise: then a coordinate differs in its last bit at most.
+            // (Kept scalar VFP rather than 2-lane float32x2_t NEON: ARMv7 Advanced SIMD flushes denormals to zero whereas VFPv3 preserves
+            // gradual underflow, FMA contraction can differ on FMA targets, and p only guarantees 4-byte stride alignment.)
             const float s = (a0 * st[0] + a2) + (a1 * st[1] + a3);
             const float t = (b0 * st[0] + b2) + (b1 * st[1] + b3);
             st[0] = s;
@@ -5692,35 +5841,33 @@ struct ClipNow {
 void ClipNowOfCalc(ClipNow& c);
 // GXV_FE24_CLIP: 1 = ClipNowOf is memoised on the 16 words it reads (the result is a pure function of them) and PointOutMask leaves early
 // for a point inside the volume; 2 = the same, and every memo hit is checked against a fresh computation (counted, FE24 log).
-struct ClipMemo { uint32_t key[16]; ClipNow c; bool ok; };
+struct ClipMemo { ClipNow c; bool ok = false; };
 ClipMemo g_clipMemo;
+ClipNow g_clipNowDirect;
 uint64_t g_fe24ClipHit, g_fe24ClipMiss, g_fe24ClipBad, g_fe24PtEarly, g_fe24PtFull;
 int HotprofDynCull(); // (GXV_HOTPROF_DYNCULL, below)
-void ClipNowOf(ClipNow& c) {
-    int mode = VGX_KNOB(EnvInt("GXV_FE24_CLIP", 0));
+inline int Fe24ClipMode() { return VGX_KNOB(static_cast<int>(EnvInt("GXV_FE24_CLIP", 0))); }
+inline bool Fe24ClipOn() { return Fe24ClipMode() != 0; }
+const ClipNow& ClipNowOf() {
+    int mode = Fe24ClipMode();
     if (mode == 0 && HotprofDynCull() == 1) mode = 1; // (GXV_HOTPROF_DYNCULL=1 takes fe24's memo of the clip volume: a pure function of the 16 words)
-    if (mode == 0) { ClipNowOfCalc(c); return; }
-    uint32_t k[16];
-    k[0] = g.xfReg[0x1A]; k[1] = g.xfReg[0x1B]; k[2] = g.xfReg[0x1D]; k[3] = g.xfReg[0x1E];
-    for (int i = 0; i < 7; ++i) k[4 + i] = g.xfReg[0x20 + i];
-    k[11] = g.bp[0x59]; k[12] = g.bp[0x20]; k[13] = g.bp[0x21];
-    k[14] = static_cast<uint32_t>(g.efbW); k[15] = static_cast<uint32_t>(g.efbH);
-    ClipMemo& mm = g_clipMemo;
-    if (mm.ok && std::memcmp(mm.key, k, sizeof k) == 0) {
+    if (mode == 0) { ClipNowOfCalc(g_clipNowDirect); return g_clipNowDirect; }
+    if (!g_clipDirty && g_clipMemo.ok) {
         ++g_fe24ClipHit;
-        c = mm.c;
         if (mode == 2) {
             ClipNow f;
             ClipNowOfCalc(f);
-            if (std::memcmp(f.p, c.p, sizeof f.p) != 0 || f.ortho != c.ortho || f.sides != c.sides || std::memcmp(&f.kx, &c.kx, 12) != 0) ++g_fe24ClipBad;
+            if (std::memcmp(f.p, g_clipMemo.c.p, sizeof f.p) != 0 || f.ortho != g_clipMemo.c.ortho || f.sides != g_clipMemo.c.sides ||
+                std::memcmp(&f.kx, &g_clipMemo.c.kx, 12) != 0)
+                ++g_fe24ClipBad;
         }
-        return;
+        return g_clipMemo.c;
     }
     ++g_fe24ClipMiss;
-    ClipNowOfCalc(c);
-    std::memcpy(mm.key, k, sizeof k);
-    mm.c = c;
-    mm.ok = true;
+    ClipNowOfCalc(g_clipMemo.c);
+    g_clipMemo.ok = true;
+    g_clipDirty = false;
+    return g_clipMemo.c;
 }
 void ClipNowOfCalc(ClipNow& c) {
     for (int i = 0; i < 6; ++i) c.p[i] = u2f(g.xfReg[0x20 + i]);
@@ -5776,7 +5923,7 @@ inline uint32_t PointOutMask(const ClipNow& c, const float* const m[3], float x,
     const float tx = cx - c.kx * cw, nx = -cx - c.kx * cw, ty = cy - c.ky * cw, ny = -cy - c.ky * cw;
     // GXV_FE24_CLIP: the margin is positive when finite (and the point is then reported as nothing when it is not), so a point that is
     // not beyond any plane even with a margin of 0 (a NaN compares false) has mask 0 either way: the margin need not be computed.
-    if (VGX_KNOB(EnvInt("GXV_FE24_CLIP", 0)) != 0) {
+    if (HotprofDynCull() == 1 || Fe24ClipOn()) {
         if (!((c.sides && (::fpb::Active::GtZ(tx) || ::fpb::Active::GtZ(nx) || ::fpb::Active::GtZ(ty) || ::fpb::Active::GtZ(ny))) || (!c.ortho && ::fpb::Active::GtZ(-cw)))) { ++g_fe24PtEarly; return 0; }
         ++g_fe24PtFull;
     }
@@ -5802,8 +5949,7 @@ bool StaticBoxOutside(const RowBox& b) {
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63]; // (BuildMtxC's rows)
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     return BoxOutMask(c, m, b) != 0;
 }
 // gpu960 (GXV_PIX_CENSUS): the share of the screen a model-space box covers at most: its eight corners through the position matrix and the projection,
@@ -5837,22 +5983,20 @@ void PixCoverStatic() {
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63];
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     g_pixFrac = BoxScreenFrac(c, m, g_cha.pend[0]);
 }
 // GXV_STATICCULL_PAL: every row's box (boxes 1..n) outside one and the same plane, each through its own rows.
 bool StaticPalOutside(const RowBox* pb, uint32_t pn) {
     if (pn < 2) return false;
-    ClipNow c;
-    bool have = false;
+    const ClipNow* c = nullptr;
     uint32_t all = 31u;
     for (uint32_t i = 1; i < pn && all; ++i) {
         const uint32_t row = pb[i].row;
         if (row > 61) return false; // (the shader clamps there: another matrix)
-        if (!have) { ClipNowOf(c); have = true; }
+        if (!c) c = &ClipNowOf();
         const float* m[3] = {g.xfPos[row], g.xfPos[row + 1], g.xfPos[row + 2]};
-        all &= BoxOutMask(c, m, pb[i]);
+        all &= BoxOutMask(*c, m, pb[i]);
     }
     return all != 0;
 }
@@ -5898,8 +6042,7 @@ uint32_t ClusterRanges(const RowBox* cl, uint32_t clN, uint32_t idxCount, ClRang
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63]; // (BuildMtxC's rows: StaticBoxOutside)
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     bool vis[256];
     uint32_t f = clN, l = 0, nOut = 0;
     for (uint32_t i = 0; i < clN; ++i) {
@@ -6012,8 +6155,7 @@ void Ta27Use(const ta27::RunSet* st, uint32_t layoutMask, uint32_t vtxCount, uin
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63];
-    ClipNow cn;
-    ClipNowOf(cn);
+    const ClipNow& cn = ClipNowOf();
     float E[3] = {0, 0, 0}, fs = 1.0f;
     const bool eye = !cn.ortho && cull != CULL_NONE && ta27::EyeInModel(m, cn.p[0], cn.p[2], E, fs);
     if (cn.ortho) ++c.orthoRuns;
@@ -6198,8 +6340,7 @@ bool DynDrawOutsideFast(const uint8_t* v, uint32_t count, uint32_t stride) {
         if (pi > 61) return false; // (BuildMtxC and the CPU transform read different rows there)
         m[0] = g.xfPos[pi]; m[1] = g.xfPos[pi + 1]; m[2] = g.xfPos[pi + 2];
     }
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     uint32_t all = 31u;
     if (perVtx || c.ortho) {
         // (per-vertex matrices, an orthographic projection: the loop as before)
@@ -6241,8 +6382,7 @@ bool DynDrawOutsideOld(const uint8_t* v, uint32_t count, uint32_t stride) {
         if (pi > 61) return false; // (BuildMtxC and the CPU transform read different rows there)
         m[0] = g.xfPos[pi]; m[1] = g.xfPos[pi + 1]; m[2] = g.xfPos[pi + 2];
     }
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     uint32_t all = 31u;
     for (uint32_t i = 0; i < count && all; ++i, v += stride) {
         float q[4];
@@ -6790,17 +6930,16 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     EfbRect ext{cur.rs.scX, cur.rs.scY, cur.rs.scW, cur.rs.scH};
     uint8_t cover = 0;
     uint8_t zRect = 0;  // (halo31: DrawRec::depthMark bit 1, below)
+    bool xformed = false;
     if (cur.soft && prim == PRIM_TRIANGLES && count <= 16 && (!cur.rs.depthTest || cur.rs.depthFunc == CMP_ALWAYS) && !warm) {
-        workload::FeScope feSm(fe, workload::FeSmall); // (the transformed copy's SoftTransform, timed in soft-xform too, is inside)
-        place(); // (GXV_SPLIT_COPY: the bounds are worked out from them here)
+        workload::FeScope feSm(fe, workload::FeSmall); // (the in-place SoftTransform, timed in soft-xform too, is inside)
+        place(); // (GXV_SPLIT_COPY / GXV_FE_PARALLEL: finalizes g_buf.vtx before bounds / transform)
         EfbRect box;
         bool rect = false;
-        const uint8_t* bv = g_buf.vtx.data() + g_pendingVtxStart;
-        alignas(16) uint8_t eye[16 * 112]; // (split: a transformed copy; 16 vertices of at most 108 bytes)
-        if (split) {
-            std::memcpy(eye, bv, static_cast<size_t>(count) * L.stride);
-            { workload::FeScope feX(fe, workload::FeSoft); SoftTransform(eye, count, L); }
-            bv = eye;
+        uint8_t* const bv = g_buf.vtx.data() + g_pendingVtxStart;
+        if (split && !fepar::Pending()) {
+            { workload::FeScope feX(fe, workload::FeSoft); SoftTransform(bv, count, L); }
+            xformed = true;
         }
         int face = 0;
         if (SmallDrawBounds(gxPrim, bv, count, L.stride, box, rect, &face)) {
@@ -6871,7 +7010,7 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     if (count > 0xFFFF) { drop(); return true; }
     if (copyFrom) split::Copy(g_pendingVtxStart, copyFrom, copyBytes); // (GXV_SPLIT_COPY: before the transform and the job that read them)
     if (fepar::Pending()) fepar::Send(); // (GXV_FE_PARALLEL: the decode, likewise)
-    if (cur.soft && split) { workload::FeScope feX(fe, workload::FeSoft); split::Xform(g_pendingVtxStart, count, layoutMask); }
+    if (cur.soft && split && !xformed) { workload::FeScope feX(fe, workload::FeSoft); split::Xform(g_pendingVtxStart, count, layoutMask); }
 
     split::DrawJob j;
     { workload::FeScope feB(fe, workload::FeBook); // (the job's fields)
@@ -8571,6 +8710,8 @@ static void MarkSwapCopies() {
         // (the shape the back end's EfbSwap takes: the whole EFB 1:1 into a texture of its own, from the EFB's colour)
         if (c.skip || c.fromPass || c.passMore || c.depth || c.fill || c.srcTex || c.dstTexW || c.texId == 0) continue;
         if (c.src.x != 0 || c.src.y != 0 || c.dstW != c.src.w || c.dstH != c.src.h || c.src.w < 64 || c.src.h < 64) continue;
+        // (e.g. FallOutFieldDraw GX_CTF_A8 capture with AlphaUpdate(FALSE): swapping to a recycled spare leaves dirty alpha when clear only touches colour)
+        if (c.clear.enable && c.clear.color != c.clear.alpha) continue;
         uint32_t valid = 0; // channels the conversion leaves unchanged
         for (int r = 0; r < 4; ++r) {
             bool same = c.add[r] == 0.0f;
@@ -8924,6 +9065,42 @@ struct ConstTex {
     uint16_t w, h;
 };
 std::unordered_map<uint32_t, ConstTex> g_constTex;
+// 256-entry direct-mapped L1 hot cache in front of g_constTex (reset on erase/clear).
+struct ConstTexHotSlot {
+    uint32_t texId = 0;
+    bool valid = false;
+    ConstTex val{};
+};
+constexpr size_t kConstTexHotN = 256;
+ConstTexHotSlot g_constTexHot[kConstTexHotN];
+inline ConstTexHotSlot& HotSlot(uint32_t texId) { return g_constTexHot[(texId * 0x9E3779B1u) & (kConstTexHotN - 1u)]; }
+inline const ConstTex* ConstTexHotFind(uint32_t texId) {
+    const ConstTexHotSlot& s = HotSlot(texId);
+    if (s.valid && s.texId == texId) return &s.val;
+    auto it = g_constTex.find(texId);
+    if (it == g_constTex.end()) return nullptr;
+    ConstTexHotSlot& ms = HotSlot(texId);
+    ms.texId = texId;
+    ms.valid = true;
+    ms.val = it->second;
+    return &ms.val;
+}
+inline void ConstTexSet(uint32_t texId, const ConstTex& ct) {
+    g_constTex[texId] = ct;
+    ConstTexHotSlot& s = HotSlot(texId);
+    s.texId = texId;
+    s.valid = true;
+    s.val = ct;
+}
+inline void ConstTexErase(uint32_t texId) {
+    g_constTex.erase(texId);
+    ConstTexHotSlot& s = HotSlot(texId);
+    if (s.valid && s.texId == texId) s.valid = false;
+}
+inline void ConstTexClear() {
+    g_constTex.clear();
+    for (ConstTexHotSlot& s : g_constTexHot) s.valid = false;
+}
 // GXV_SHADOWFILL_BOUNDS (ShadowFillPass, before this pass): per copy of the frame, 1 when the copy reads only the EFB's alpha and that
 // alpha is known to be 0 over its whole source (what pass isolation's history cannot know: draws that write the constant 0).
 std::vector<uint8_t> g_sfZeroCopy;
@@ -9077,6 +9254,8 @@ bool LeftoversUnseen(size_t from, const EfbRect& r, uint8_t written) {
     return false;
 }
 
+std::vector<std::pair<size_t, uint32_t>> g_isolateBegins; // (index of the run's first draw, pass index)
+
 void IsolatePasses() {
     const bool on = VGX_KNOB(EnvInt("GXV_PASSISO", 1) != 0) != 0;
     if (!on) return;
@@ -9094,7 +9273,7 @@ void IsolatePasses() {
     // rectangle is made from the same pass (the game copies one blurred picture at two sizes).
     int chainCopy = -1, chainPass = -1;
     EfbRect chainSrc{};
-    std::vector<std::pair<size_t, uint32_t>> begins; // (index of the run's first draw, pass index)
+    g_isolateBegins.clear();
     auto runToEfb = [&] {
         if (runDraws) HistDrawn(runWrites, runBox);
         runDraws = 0;
@@ -9145,7 +9324,7 @@ void IsolatePasses() {
                     --fr.passesDirect;
                 }
                 t.fromPass = true;
-                g_constTex.erase(t.texId);
+                ConstTexErase(t.texId);
                 chainCopy = static_cast<int>(c.arg);
                 if (logThis) std::fprintf(stderr, "[passlog] copy -> tex %u: a further copy of the same pass\n", t.texId);
                 break;
@@ -9191,9 +9370,9 @@ void IsolatePasses() {
                     if (t.crowd.valid() && t.crowdFormat == 5 && t.dstW == t.crowd.words[6] && t.dstH == t.crowd.words[7])
                         ps.crowd = t.crowd;
                 }
-                g_constTex.erase(t.texId);
+                ConstTexErase(t.texId);
                 g_buf.passes.push_back(ps);
-                begins.emplace_back(runFirst, static_cast<uint32_t>(g_buf.passes.size() - 1));
+                g_isolateBegins.emplace_back(runFirst, static_cast<uint32_t>(g_buf.passes.size() - 1));
                 t.fromPass = true;
                 ++fr.passes;
                 fr.passDraws += runDraws;
@@ -9227,17 +9406,17 @@ void IsolatePasses() {
                         q[k] = std::floor(cv * 255.0f + 0.5f) / 255.0f;
                     }
                     for (int r = 0; r < 4; ++r) ct.rgba[r] = t.mat[r][0] * q[0] + t.mat[r][1] * q[1] + t.mat[r][2] * q[2] + t.mat[r][3] * q[3] + t.add[r];
-                    auto it = g_constTex.find(t.texId);
-                    if (it != g_constTex.end() && it->second.w == ct.w && it->second.h == ct.h && std::memcmp(it->second.rgba, ct.rgba, sizeof ct.rgba) == 0) {
+                    const ConstTex* prev = ConstTexHotFind(t.texId);
+                    if (prev && prev->w == ct.w && prev->h == ct.h && std::memcmp(prev->rgba, ct.rgba, sizeof ct.rgba) == 0) {
                         t.skip = true; // the texture already holds exactly this
                         ++fr.fillsRedundant;
                     } else {
-                        g_constTex[t.texId] = ct;
+                        ConstTexSet(t.texId, ct);
                     }
                     if (sfZero) SfNoteFill(t.skip);
                 } else if (!t.skip) {
                     ++fr.efbReads;
-                    g_constTex.erase(t.texId);
+                    ConstTexErase(t.texId);
                 }
             }
             if (ClearIsNoOp(t.src, t.clear)) {
@@ -9264,10 +9443,10 @@ void IsolatePasses() {
         case CMD_SET_TARGET:
             runToEfb();
             for (auto& h : g_efbHist) h.clear();
-            g_constTex.clear(); // (the back end's copy textures change size with the target)
+            ConstTexClear(); // (the back end's copy textures change size with the target)
             break;
         case CMD_TEX_FREE:
-            g_constTex.erase(c.arg);
+            ConstTexErase(c.arg);
             break;
         case CMD_PRESENT:
             runToEfb();
@@ -9276,9 +9455,9 @@ void IsolatePasses() {
             break;
         }
     }
-    if (begins.empty()) return;
+    if (g_isolateBegins.empty()) return;
     // Insert the CMD_PASS_BEGIN commands (back to front, so the recorded indices stay valid).
-    for (size_t k = begins.size(); k-- > 0;) cmds.insert(cmds.begin() + static_cast<std::ptrdiff_t>(begins[k].first), Cmd{CMD_PASS_BEGIN, begins[k].second});
+    for (size_t k = g_isolateBegins.size(); k-- > 0;) cmds.insert(cmds.begin() + static_cast<std::ptrdiff_t>(g_isolateBegins[k].first), Cmd{CMD_PASS_BEGIN, g_isolateBegins[k].second});
 }
 } // namespace
 
@@ -11252,8 +11431,10 @@ void SilhGatePass() {
     const bool stencilOn = ShadowStencilMode() >= 1; // (stencil43: the destination-alpha silhouette is a placed layer too; the gate counts it as a silhouette either way)
     bool in = false, sawCopy = false;
     int vol = 0, sil = 0, unk = 0;
-    std::vector<size_t> silCmds; // (stencil43: the window's silhouette draws)
-    std::vector<uint8_t> drop;
+    static std::vector<size_t> silCmds; // (stencil43: the window's silhouette draws; persistent to avoid per-frame alloc)
+    static std::vector<uint8_t> drop;
+    silCmds.clear();
+    drop.clear();
     for (size_t i = 0; i < n; ++i) {
         const Cmd c = cmds[i];
         switch (c.type) {
@@ -11305,7 +11486,8 @@ void SilhGatePass() {
                          rect[3] >= 1.0f - 1e-4f;
             }
             bool other = false;
-            for (size_t q = 0; q < n && !other && fillOk; ++q) {
+            const bool earlyKeep = (mode == 1 && (vol > 0 || unk > 0 || (sil > 0 && t.silhHint != 1)));
+            for (size_t q = 0; q < n && !other && fillOk && !earlyKeep; ++q) {
                 if (q == j) continue;
                 const Cmd& x = cmds[q];
                 if (x.type == CMD_DRAW) {
@@ -12474,6 +12656,7 @@ void WarmScopeMarker(uint32_t kind) {
         s.armedHandle = dj::g_armedHandle;
         s.armedList = dj::g_armedList;
         g_warmUni.clear();
+        g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
         for (int b = 0; b < UB_COUNT; ++b) { g_warmBlockOff[b] = kNoBlock; g_warmBlockLen[b] = 0; }
         g_blocksStale = true; // (the scratch arena holds nothing)
         g_warmScope = true;
@@ -12486,6 +12669,7 @@ void WarmScopeMarker(uint32_t kind) {
     g = s.g;
     g.vcdGen = gen + 1;    // (a generation no format of the scope had)
     g.layoutDirty = true;  // (the plans of the scope's formats are made again from the registers put back)
+    g_clipDirty = true;
     cur = s.cur;
     g_curKey = s.curKey;
     g_blocksStale = s.blocksStale;
@@ -12872,6 +13056,7 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
     else if (direct) backend::Execute(g_buf);
     else SubmitToBackend(g_buf);
     g_buf.clear();
+    g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
     if (StaticCrowdEnabled()) ResetCrowdTags();
     g_blocksStale = true;
     for (uint32_t& o : g_blockOff) o = kNoBlock;
@@ -12906,6 +13091,7 @@ void FrontFresh(uint32_t id16) {
     g.texSlotDirty = 0xFF;
     if (g_frameSink) g_frameSink(g_buf);
     g_buf.clear();
+    g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
     g_buf.setHrwPair(keepPair);
     g_blocksStale = true;
     for (uint32_t& o : g_blockOff) o = kNoBlock;
@@ -12920,6 +13106,7 @@ void FrontFresh(uint32_t id16) {
 void QueueSetTarget() {
     J3n2Flush(); // (GXV_J3DNATIVE=4 / 5: the register file real before it is read here)
     OcclBreak(); // (GXV_OCCLCULL: another EFB)
+    g_clipDirty = true;
     SetTargetCmd t;
     t.efbW = g.efbW;
     t.efbH = g.efbH;
@@ -12950,6 +13137,7 @@ extern "C" void vgx2_b_draw_cold(uint32_t serialBase) {
     for (uint32_t& o : g_blockOff) o = kNoBlock;
     g_lastDraw = -1;
     g_softOkVs = 0xFFFF;
+    g_clipDirty = true;
     g_cha.serial = ~0u;
     g_cha.pend = nullptr;
     g_cha.pendN = 0;
@@ -12967,6 +13155,7 @@ extern "C" void vgx2_b_draw_picture(const void* cha, uint32_t chaBytes, uint64_t
     g_frame = frame;
     g_traceNow = -1;
     g_buf.clear();
+    g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 // B's command list: the placeholders' job numbers (B makes no other command: ~0u if it did).
 extern "C" uint32_t vgx2_b_draw_cmds(std::vector<uint32_t>& jobs) {
@@ -13043,6 +13232,7 @@ extern "C" uint32_t vgx2_a_draw_compare(const uint8_t* p) {
 extern "C" void vgx2_a_draw_after_adopt(uint32_t jobs) {
     dj::g_stale = false;      // (GXV_DIRECT_J3D: cur's keys are the ids' keys: B made them so)
     g_cha.serial = ~0u;       // (GXV_CHARAA: the classification is made again for the new serial)
+    g_clipDirty = true;
     if (jobs) g_lastDraw = 0; // (the last command is a placeholder of B's)
     g_jobSeq += jobs;
 }

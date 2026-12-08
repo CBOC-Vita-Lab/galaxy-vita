@@ -366,7 +366,7 @@ constexpr uint32_t kShaderGenVersion = 2;
     X("GXV_DISCARD_BLEND", "0") \
     X("GXV_NODISCARD", "0") \
     X("GXV_TEVWRAP", "0") \
-    X("GXV_TEVWRAP_ELIDE", "0") \
+    X("GXV_TEVWRAP_ELIDE", "1") \
     X("GXV_UNIPACK", "1") \
     X("GXV_PALROWS", "0") \
     X("GXV_PALIDX", "1") \

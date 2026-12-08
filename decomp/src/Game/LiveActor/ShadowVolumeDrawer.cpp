@@ -91,37 +91,39 @@ extern "C" int64_t port_host_time_ns(void);
 #endif
 
 void ShadowVolumeDrawer::draw() const {
+    if (!isDraw()) {
 #ifdef TARGET_PC
-    const bool portProf = port_draw_part_on() != 0;
-    if (portProf && !isDraw()) {
-        port_shv_note(0, 0, 0);
+        if (__builtin_expect(port_draw_part_on() != 0, 0)) {
+            port_shv_note(0, 0, 0);
+        }
+#endif
         return;
     }
+#ifdef TARGET_PC
+    const bool portProf = port_draw_part_on() != 0;
     const unsigned char* const portP0 = portProf ? __PortGXFifoPtr : nullptr;
     const int64_t portT0 = portProf ? port_host_time_ns() : 0;
 #endif
-    if (isDraw()) {
-        loadModelDrawMtx();
-        GXColor shapeColor = reinterpret_cast< GXColor& >(::sShapeColor);
-        GXSetTevColor(GX_TEVREG0, shapeColor);
-        GXSetColorUpdate(0);
-        GXSetDstAlpha(0, 0);
-        GXSetCullMode(GX_CULL_FRONT);
-        GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_COPY);
-        drawShape();
-        GXSetCullMode(GX_CULL_BACK);
-        GXSetBlendMode(GX_BM_SUBTRACT, GX_BL_ZERO, GX_BL_ZERO, GX_LO_COPY);
-        drawShape();
-        GXSetCullMode(GX_CULL_NONE);
-        GXSetColorUpdate(1);
-        GXSetDstAlpha(1, 0);
+    loadModelDrawMtx();
+    GXColor shapeColor = reinterpret_cast< GXColor& >(::sShapeColor);
+    GXSetTevColor(GX_TEVREG0, shapeColor);
+    GXSetColorUpdate(0);
+    GXSetDstAlpha(0, 0);
+    GXSetCullMode(GX_CULL_FRONT);
+    GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_COPY);
+    drawShape();
+    GXSetCullMode(GX_CULL_BACK);
+    GXSetBlendMode(GX_BM_SUBTRACT, GX_BL_ZERO, GX_BL_ZERO, GX_LO_COPY);
+    drawShape();
+    GXSetCullMode(GX_CULL_NONE);
+    GXSetColorUpdate(1);
+    GXSetDstAlpha(1, 0);
 #ifdef TARGET_PC
-        if (portProf) {
-            const unsigned char* const p1 = __PortGXFifoPtr;
-            port_shv_note(1, p1 >= portP0 && p1 - portP0 < 65536 ? static_cast< unsigned >(p1 - portP0) : 0u, static_cast< long long >(port_host_time_ns() - portT0));
-        }
-#endif
+    if (portProf) {
+        const unsigned char* const p1 = __PortGXFifoPtr;
+        port_shv_note(1, p1 >= portP0 && p1 - portP0 < 65536 ? static_cast< unsigned >(p1 - portP0) : 0u, static_cast< long long >(port_host_time_ns() - portT0));
     }
+#endif
 }
 
 ShadowVolumeDrawInit::~ShadowVolumeDrawInit() {

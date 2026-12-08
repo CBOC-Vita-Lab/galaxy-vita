@@ -7,6 +7,10 @@
 #include <memory>
 #include <vector>
 #include "port/bootio.h"
+#ifdef __vita__
+#include <chrono>
+#include <thread>
+#endif
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
@@ -26,6 +30,56 @@ public:
         std::free(bytes_); bytes_ = nullptr; size_ = count_ = 0; root_[0] = 0;
         const size_t rootSize = Length(root, sizeof root_);
         if (!filename || !rootSize || rootSize > 224 || root[rootSize - 1] == '/') return false;
+#ifdef __vita__
+        const SceUID fd = OpenVita(filename, retryMissing);
+        if (fd < 0) return false;
+        const SceOff length = sceIoLseek(fd, 0, SCE_SEEK_END);
+        if (length < static_cast<SceOff>(kHeaderBytes) || static_cast<uint64_t>(length) > kMaxBytes ||
+            sceIoLseek(fd, 0, SCE_SEEK_SET) != 0) {
+            sceIoClose(fd);
+            return false;
+        }
+        const size_t size = static_cast<size_t>(length);
+        std::unique_ptr<uint8_t, Free> bytes(static_cast<uint8_t*>(std::malloc(size)));
+        if (!bytes) { sceIoClose(fd); return false; }
+        size_t read = 0;
+        int enodevRetries = 0;
+        bool readOk = true;
+        while (read < size) {
+            const SceSSize got = sceIoRead(fd, bytes.get() + read, static_cast<SceSize>(size - read));
+            if (got > 0) {
+                if (static_cast<size_t>(got) > size - read) { readOk = false; break; }
+                read += static_cast<size_t>(got);
+                continue;
+            }
+            if (got == static_cast<SceSSize>(0x80010013) && enodevRetries < 40) {
+                ++enodevRetries;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                continue;
+            }
+            readOk = false;
+            break;
+        }
+        uint8_t extra = 0;
+        bool eofOk = false;
+        if (readOk && read == size) {
+            for (;;) {
+                const SceSSize got = sceIoRead(fd, &extra, 1);
+                if (got == 0) {
+                    eofOk = true;
+                    break;
+                }
+                if (got == static_cast<SceSSize>(0x80010013) && enodevRetries < 40) {
+                    ++enodevRetries;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    continue;
+                }
+                break;
+            }
+        }
+        const bool closed = sceIoClose(fd) == 0;
+        if (!eofOk || !closed || !Validate(bytes.get(), size, abi)) return false;
+#else
         // (bootio: the package's own pack must be there, so its "no such file" is retried too; the card's copy is normally absent: one try)
         bootio::Options patience;
         if (!retryMissing) patience.missingMs = 0;
@@ -50,6 +104,7 @@ public:
         const bool exact = read == size && std::fread(&extra, 1, 1, file) == 0 && !std::ferror(file);
         const bool closed = std::fclose(file) == 0;
         if (!exact || !closed || !Validate(bytes.get(), size, abi)) return false;
+#endif
         bytes_ = bytes.release(); size_ = size; count_ = U32(bytes_ + 12);
         std::memcpy(root_, root, rootSize + 1);
         rootSize_ = rootSize;
@@ -147,6 +202,22 @@ public:
     }
 
 private:
+#ifdef __vita__
+    static SceUID OpenVita(const char* filename, bool retryMissing) {
+        constexpr int kSceEnoent = static_cast<int>(0x80010002);
+        constexpr int kSceNotImpl = static_cast<int>(0x80020002);
+        const int64_t t0 = bootio::DefaultNowMs();
+        for (;;) {
+            const SceUID fd = sceIoOpen(filename, SCE_O_RDONLY, 0);
+            if (fd >= 0) return fd;
+            const int err = static_cast<int>(fd);
+            const bool missing = err == kSceEnoent || err == kSceNotImpl;
+            if (missing && !retryMissing) return fd;
+            if (bootio::DefaultNowMs() - t0 >= 3000) return fd;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+#endif
     struct Free { void operator()(void* p) const { std::free(p); } };
     uint8_t* bytes_ = nullptr;
     size_t size_ = 0, rootSize_ = 0;

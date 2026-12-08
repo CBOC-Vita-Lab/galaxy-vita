@@ -115,10 +115,10 @@ void GiveChunk(Chunk* c) {
 
 // ---- shared between the two threads (cache-line separated: player-written vs finisher-written)
 alignas(64) std::atomic<uint32_t> g_published{0}; // operations the player has made visible
-std::atomic<bool> g_aWaiting{false};
+alignas(64) std::atomic<bool> g_aWaiting{false};
 std::atomic<bool> g_framing{false};   // (GXV_SPLIT_POLL_US; written by the player) it is sending a frame's operations: the finishing thread polls
 alignas(64) std::atomic<uint32_t> g_done{0};      // operations the finishing thread has done
-std::atomic<bool> g_bSleeping{false};
+alignas(64) std::atomic<bool> g_bSleeping{false};
 std::atomic<bool> g_bBusyWait{false};
 std::mutex& g_mtx = *new std::mutex;
 std::condition_variable& g_cvB = *new std::condition_variable;
@@ -200,7 +200,7 @@ uint32_t g_jobs = 0; // this frame
 // the operation stream's stores and the finishing thread's reads; to be measured on the console).
 //   GXV_FXJOIN=0 (default) every job as before;  =1 runs.  Read once.
 uint32_t FxJoinMode() {
-    const uint32_t m = static_cast<uint32_t>(VGX_KNOB(static_cast<uint32_t>(EnvInt("GXV_FXJOIN", 0))));
+    const uint32_t m = static_cast<uint32_t>(VGX_KNOB(static_cast<uint32_t>(EnvInt("GXV_FXJOIN", 1))));
     return m;
 }
 constexpr uint32_t kRunMax = 32;  // jobs in one OP_JOBS at most
@@ -240,6 +240,7 @@ inline bool RunTakes(const DrawJob& j) {
     return j.kind == b.kind && j.gxPrim == b.gxPrim && j.prim == b.prim && j.copyable == b.copyable && j.layoutMask == b.layoutMask &&
            j.chunk == b.chunk && j.stride == b.stride && j.vsTwin == b.vsTwin && j.vbuf == b.vbuf && j.vtxOffset == b.vtxOffset &&
            j.idxOffset == b.idxOffset && j.vtxFirst == b.vtxFirst && j.padTwin == b.padTwin && j.pad[0] == b.pad[0] && j.owner == b.owner &&
+           j.depthMark == b.depthMark && j.playerMark == b.playerMark &&
            j.ab == 0 && b.ab == 0 && !((j.cover | b.cover) & 8u) && // (GXV_CLEARQ: a clear quad carries its colour in the job: never in a run)
             // (GXV_SHADOWFILL_BOUNDS: a job with bounds of its own is never in a run: its bounds are not a run's)
            j.vtxStart == last[1] + last[6] * j.stride && j.first == last[0] + last[6];
@@ -278,8 +279,10 @@ uint64_t g_grows = 0;
 // ---- finishing side
 struct Finisher {
     State gb; // (only what the block builders read is kept up to date)
-    FsKey fs;
-    VsKey vs;
+    FsKey fsInline;
+    VsKey vsInline;
+    const FsKey* fsPtr = &fsInline;
+    const VsKey* vsPtr = &vsInline;
     uint16_t vsId = 0, useFs = 0;
     uint8_t texMask = 0;
     uint32_t serial = 0;
@@ -554,22 +557,22 @@ inline BlockCtx FinBlocks(bool stale) { return BlockCtx{&F->uni, F->blockOff, F-
 void Run(uint32_t type, const uint32_t* p) {
     State& s = F->gb;
     switch (type) {
-    case OP_SETFS: CopyWords(&F->fs, p, sizeof(FsKey) / 4); break;
-    case OP_SETVS: CopyWords(&F->vs, p, sizeof(VsKey) / 4); break;
+    case OP_SETFS: CopyWords(&F->fsInline, p, sizeof(FsKey) / 4); F->fsPtr = &F->fsInline; break;
+    case OP_SETVS: CopyWords(&F->vsInline, p, sizeof(VsKey) / 4); F->vsPtr = &F->vsInline; break;
     case OP_SETFSK: // (GXV_FECUT_KEYID: the key, kept by its id)
         if (F->fsById.size() <= p[0]) F->fsById.resize(p[0] + 1u);
         if (!F->fsById[p[0]]) F->fsById[p[0]] = std::make_unique<FsKey>();
         CopyWords(F->fsById[p[0]].get(), p + 1, sizeof(FsKey) / 4);
-        CopyWords(&F->fs, p + 1, sizeof(FsKey) / 4);
+        F->fsPtr = F->fsById[p[0]].get();
         break;
     case OP_SETVSK:
         if (F->vsById.size() <= p[0]) F->vsById.resize(p[0] + 1u);
         if (!F->vsById[p[0]]) F->vsById[p[0]] = std::make_unique<VsKey>();
         CopyWords(F->vsById[p[0]].get(), p + 1, sizeof(VsKey) / 4);
-        CopyWords(&F->vs, p + 1, sizeof(VsKey) / 4);
+        F->vsPtr = F->vsById[p[0]].get();
         break;
-    case OP_SETFSID: CopyWords(&F->fs, F->fsById[p[0]].get(), sizeof(FsKey) / 4); break; // (kept by an earlier OP_SETFSK of the id)
-    case OP_SETVSID: CopyWords(&F->vs, F->vsById[p[0]].get(), sizeof(VsKey) / 4); break;
+    case OP_SETFSID: F->fsPtr = F->fsById[p[0]].get(); break; // (kept by an earlier OP_SETFSK of the id)
+    case OP_SETVSID: F->vsPtr = F->vsById[p[0]].get(); break;
     case OP_PROJ: {
         CopyWords(&s.xfReg[0x20], p + 1, 7);
         BlockCtx c = FinBlocks(p[0] != 0);
@@ -590,7 +593,7 @@ void Run(uint32_t type, const uint32_t* p) {
         for (; nrm; nrm &= nrm - 1, q += 3) CopyWords(s.xfNrm[__builtin_ctz(nrm)], q, 3);
         for (; post; post &= post - 1, q += 4) CopyWords(s.xfPost[__builtin_ctzll(post)], q, 4);
         BlockCtx c = FinBlocks(stale);
-        const uint64_t rows = BuildMtxC(c, s, F->vs, soft);
+        const uint64_t rows = BuildMtxC(c, s, *F->vsPtr, soft);
         if (rows != used) ++F->rowMismatches;
         break;
     }
@@ -599,7 +602,7 @@ void Run(uint32_t type, const uint32_t* p) {
         const uint32_t n = p[5];
         for (uint32_t i = 0; i < n; ++i) CopyWords(s.xfLight[i], p + 6 + i * 16, 16);
         BlockCtx c = FinBlocks(p[0] != 0);
-        BuildLightC(c, s, F->vs);
+        BuildLightC(c, s, *F->vsPtr);
         break;
     }
     case OP_TEV: {
@@ -624,7 +627,7 @@ void Run(uint32_t type, const uint32_t* p) {
                 s.bp[fixes::TexMode1Reg(m)] = p[70 + m];
             }
         BlockCtx c = FinBlocks(stale);
-        BuildTevC(c, s, F->fs, texW, texH, fold);
+        BuildTevC(c, s, *F->fsPtr, texW, texH, fold);
         break;
     }
     case OP_STATE:
@@ -723,8 +726,10 @@ void ThreadMain() {
         uint32_t pub = g_published.load(std::memory_order_acquire);
         uint32_t done = g_done.load(std::memory_order_acquire);
         if (pub == done) {
-            for (int i = 0; i < 64 && pub == done; ++i) pub = g_published.load(std::memory_order_acquire);
-            if (pub == done) {
+            for (int i = 0; i < 64 && pub == done; ++i) pub = g_published.load(std::memory_order_relaxed);
+            if (pub != done) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+            } else {
                 if (awake) { awake = false; if (port_core3_finisher) port_core3_finisher(2); }
                 if (port_thread_cpu_us) {
                     const int64_t now = NowNs();
@@ -786,7 +791,7 @@ void ThreadMain() {
         }
         // (in batches, so that the player can take over at the end of its frame without waiting long; what is published is read
         // again now that the reader is ours: the player may have run some of it meanwhile)
-        RunUpTo(g_published.load(std::memory_order_acquire), 32);
+        RunUpTo(g_published.load(std::memory_order_acquire), 96);
         Jitter();
         g_busy.store(false, std::memory_order_seq_cst);
         if (g_aWaiting.load(std::memory_order_seq_cst)) {

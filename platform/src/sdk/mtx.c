@@ -6,8 +6,12 @@
 #include <math.h>
 #include <string.h>
 #define PORT_MTX_DEFINE  // (the out-of-line definitions of the helpers mtx.h has inline for the game)
+#define PORT_MTX_IMPL 1
 #include "revolution/mtx.h"
 #include "port/mtx_profile.h"
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 void C_VECNormalize(const Vec* src, Vec* unit);
 void C_VECCrossProduct(const Vec* a, const Vec* b, Vec* axb);
@@ -25,9 +29,18 @@ void C_MTXIdentity(Mtx m) {
 void PSMTXIdentity(Mtx m) { C_MTXIdentity(m); }
 
 void C_MTXCopy(const Mtx src, Mtx dst) {
+#if defined(__ARM_NEON)
+    const float32x4_t r0 = vld1q_f32(src[0]);
+    const float32x4_t r1 = vld1q_f32(src[1]);
+    const float32x4_t r2 = vld1q_f32(src[2]);
+    vst1q_f32(dst[0], r0);
+    vst1q_f32(dst[1], r1);
+    vst1q_f32(dst[2], r2);
+#else
     if (src != (const float(*)[4])dst) {
         memmove(dst, src, sizeof(Mtx));
     }
+#endif
 }
 void PSMTXCopy(const Mtx src, Mtx dst) { C_MTXCopy(src, dst); }
 
@@ -37,7 +50,6 @@ void PSMTXCopy(const Mtx src, Mtx dst) { C_MTXCopy(src, dst); }
 // scalar VFP form is dozens of instructions on a unit that is not pipelined. Checked against the loop on
 // 2 million random matrices (zeros, negative zeros, the result aliasing either input): no bit differs.
 // Every input is read before any output is written, so the result may alias an input.
-#include <arm_neon.h>
 void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
     const float32x4_t b0 = vld1q_f32(b[0]), b1 = vld1q_f32(b[1]), b2 = vld1q_f32(b[2]);
     const float32x4_t a0 = vld1q_f32(a[0]), a1 = vld1q_f32(a[1]), a2 = vld1q_f32(a[2]);
@@ -145,32 +157,118 @@ u32 C_MTXInvXpose(const Mtx src, Mtx invX) {
 u32 PSMTXInvXpose(const Mtx src, Mtx invX) { return C_MTXInvXpose(src, invX); }
 
 void C_MTXMultVec(const Mtx m, const Vec* src, Vec* dst) {
+#if defined(__ARM_NEON)
+    const float32x4_t m0 = vld1q_f32(m[0]);
+    const float32x4_t m1 = vld1q_f32(m[1]);
+    const float32x4_t m2 = vld1q_f32(m[2]);
+    const float32x4x2_t t01 = vtrnq_f32(m0, m1);
+    const float32x2_t m2_lo = vget_low_f32(m2);
+    const float32x2_t m2_hi = vget_high_f32(m2);
+    const float32x4_t c0 = vcombine_f32(vget_low_f32(t01.val[0]), m2_lo);
+    const float32x4_t c1 = vcombine_f32(vget_low_f32(t01.val[1]), vdup_lane_f32(m2_lo, 1));
+    const float32x4_t c2 = vcombine_f32(vget_high_f32(t01.val[0]), m2_hi);
+    const float32x4_t c3 = vcombine_f32(vget_high_f32(t01.val[1]), vdup_lane_f32(m2_hi, 1));
+    const f32 vx = src->x, vy = src->y, vz = src->z;
+    float32x4_t res = vmulq_n_f32(c0, vx);
+    res = vmlaq_n_f32(res, c1, vy);
+    res = vmlaq_n_f32(res, c2, vz);
+    res = vaddq_f32(res, c3);
+    vst1_f32(&dst->x, vget_low_f32(res));
+    vst1q_lane_f32(&dst->z, res, 2);
+#else
     Vec v = *src;
     dst->x = m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z + m[0][3];
     dst->y = m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z + m[1][3];
     dst->z = m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z + m[2][3];
+#endif
 }
 void PSMTXMultVec(const Mtx m, const Vec* src, Vec* dst) { C_MTXMultVec(m, src, dst); }
 
 void C_MTXMultVecSR(const Mtx m, const Vec* src, Vec* dst) {
+#if defined(__ARM_NEON)
+    const float32x4_t m0 = vld1q_f32(m[0]);
+    const float32x4_t m1 = vld1q_f32(m[1]);
+    const float32x4_t m2 = vld1q_f32(m[2]);
+    const float32x4x2_t t01 = vtrnq_f32(m0, m1);
+    const float32x2_t m2_lo = vget_low_f32(m2);
+    const float32x2_t m2_hi = vget_high_f32(m2);
+    const float32x4_t c0 = vcombine_f32(vget_low_f32(t01.val[0]), m2_lo);
+    const float32x4_t c1 = vcombine_f32(vget_low_f32(t01.val[1]), vdup_lane_f32(m2_lo, 1));
+    const float32x4_t c2 = vcombine_f32(vget_high_f32(t01.val[0]), m2_hi);
+    const f32 vx = src->x, vy = src->y, vz = src->z;
+    float32x4_t res = vmulq_n_f32(c0, vx);
+    res = vmlaq_n_f32(res, c1, vy);
+    res = vmlaq_n_f32(res, c2, vz);
+    vst1_f32(&dst->x, vget_low_f32(res));
+    vst1q_lane_f32(&dst->z, res, 2);
+#else
     Vec v = *src;
     dst->x = m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z;
     dst->y = m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z;
     dst->z = m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z;
+#endif
 }
 void PSMTXMultVecSR(const Mtx m, const Vec* src, Vec* dst) { C_MTXMultVecSR(m, src, dst); }
 
 void C_MTXMultVecArray(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
+#if defined(__ARM_NEON)
+    if (count == 0) {
+        return;
+    }
+    const float32x4_t m0 = vld1q_f32(m[0]);
+    const float32x4_t m1 = vld1q_f32(m[1]);
+    const float32x4_t m2 = vld1q_f32(m[2]);
+    const float32x4x2_t t01 = vtrnq_f32(m0, m1);
+    const float32x2_t m2_lo = vget_low_f32(m2);
+    const float32x2_t m2_hi = vget_high_f32(m2);
+    const float32x4_t c0 = vcombine_f32(vget_low_f32(t01.val[0]), m2_lo);
+    const float32x4_t c1 = vcombine_f32(vget_low_f32(t01.val[1]), vdup_lane_f32(m2_lo, 1));
+    const float32x4_t c2 = vcombine_f32(vget_high_f32(t01.val[0]), m2_hi);
+    const float32x4_t c3 = vcombine_f32(vget_high_f32(t01.val[1]), vdup_lane_f32(m2_hi, 1));
+    for (u32 i = 0; i < count; i++) {
+        const f32 vx = srcBase[i].x, vy = srcBase[i].y, vz = srcBase[i].z;
+        float32x4_t res = vmulq_n_f32(c0, vx);
+        res = vmlaq_n_f32(res, c1, vy);
+        res = vmlaq_n_f32(res, c2, vz);
+        res = vaddq_f32(res, c3);
+        vst1_f32(&dstBase[i].x, vget_low_f32(res));
+        vst1q_lane_f32(&dstBase[i].z, res, 2);
+    }
+#else
     for (u32 i = 0; i < count; i++) {
         C_MTXMultVec(m, &srcBase[i], &dstBase[i]);
     }
+#endif
 }
 void PSMTXMultVecArray(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) { C_MTXMultVecArray(m, srcBase, dstBase, count); }
 
 void C_MTXMultVecArraySR(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) {
+#if defined(__ARM_NEON)
+    if (count == 0) {
+        return;
+    }
+    const float32x4_t m0 = vld1q_f32(m[0]);
+    const float32x4_t m1 = vld1q_f32(m[1]);
+    const float32x4_t m2 = vld1q_f32(m[2]);
+    const float32x4x2_t t01 = vtrnq_f32(m0, m1);
+    const float32x2_t m2_lo = vget_low_f32(m2);
+    const float32x2_t m2_hi = vget_high_f32(m2);
+    const float32x4_t c0 = vcombine_f32(vget_low_f32(t01.val[0]), m2_lo);
+    const float32x4_t c1 = vcombine_f32(vget_low_f32(t01.val[1]), vdup_lane_f32(m2_lo, 1));
+    const float32x4_t c2 = vcombine_f32(vget_high_f32(t01.val[0]), m2_hi);
+    for (u32 i = 0; i < count; i++) {
+        const f32 vx = srcBase[i].x, vy = srcBase[i].y, vz = srcBase[i].z;
+        float32x4_t res = vmulq_n_f32(c0, vx);
+        res = vmlaq_n_f32(res, c1, vy);
+        res = vmlaq_n_f32(res, c2, vz);
+        vst1_f32(&dstBase[i].x, vget_low_f32(res));
+        vst1q_lane_f32(&dstBase[i].z, res, 2);
+    }
+#else
     for (u32 i = 0; i < count; i++) {
         C_MTXMultVecSR(m, &srcBase[i], &dstBase[i]);
     }
+#endif
 }
 void PSMTXMultVecArraySR(const Mtx m, const Vec* srcBase, Vec* dstBase, u32 count) { C_MTXMultVecArraySR(m, srcBase, dstBase, count); }
 
@@ -442,6 +540,37 @@ void C_MTX44Copy(const Mtx44 src, Mtx44 dst) {
 void PSMTX44Copy(const Mtx44 src, Mtx44 dst) { C_MTX44Copy(src, dst); }
 
 void C_MTX44Concat(const Mtx44 a, const Mtx44 b, Mtx44 ab) {
+#if defined(__ARM_NEON)
+    const float32x4_t b0 = vld1q_f32(b[0]), b1 = vld1q_f32(b[1]);
+    const float32x4_t b2 = vld1q_f32(b[2]), b3 = vld1q_f32(b[3]);
+    const float32x4_t a0 = vld1q_f32(a[0]), a1 = vld1q_f32(a[1]);
+    const float32x4_t a2 = vld1q_f32(a[2]), a3 = vld1q_f32(a[3]);
+
+    float32x4_t r0 = vmulq_lane_f32(b0, vget_low_f32(a0), 0);
+    float32x4_t r1 = vmulq_lane_f32(b0, vget_low_f32(a1), 0);
+    float32x4_t r2 = vmulq_lane_f32(b0, vget_low_f32(a2), 0);
+    float32x4_t r3 = vmulq_lane_f32(b0, vget_low_f32(a3), 0);
+
+    r0 = vmlaq_lane_f32(r0, b1, vget_low_f32(a0), 1);
+    r1 = vmlaq_lane_f32(r1, b1, vget_low_f32(a1), 1);
+    r2 = vmlaq_lane_f32(r2, b1, vget_low_f32(a2), 1);
+    r3 = vmlaq_lane_f32(r3, b1, vget_low_f32(a3), 1);
+
+    r0 = vmlaq_lane_f32(r0, b2, vget_high_f32(a0), 0);
+    r1 = vmlaq_lane_f32(r1, b2, vget_high_f32(a1), 0);
+    r2 = vmlaq_lane_f32(r2, b2, vget_high_f32(a2), 0);
+    r3 = vmlaq_lane_f32(r3, b2, vget_high_f32(a3), 0);
+
+    r0 = vmlaq_lane_f32(r0, b3, vget_high_f32(a0), 1);
+    r1 = vmlaq_lane_f32(r1, b3, vget_high_f32(a1), 1);
+    r2 = vmlaq_lane_f32(r2, b3, vget_high_f32(a2), 1);
+    r3 = vmlaq_lane_f32(r3, b3, vget_high_f32(a3), 1);
+
+    vst1q_f32(ab[0], r0);
+    vst1q_f32(ab[1], r1);
+    vst1q_f32(ab[2], r2);
+    vst1q_f32(ab[3], r3);
+#else
     Mtx44 t;
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 4; c++) {
@@ -449,16 +578,39 @@ void C_MTX44Concat(const Mtx44 a, const Mtx44 b, Mtx44 ab) {
         }
     }
     memcpy(ab, t, sizeof(Mtx44));
+#endif
 }
 void PSMTX44Concat(const Mtx44 a, const Mtx44 b, Mtx44 ab) { C_MTX44Concat(a, b, ab); }
 
 void C_MTX44MultVec(const Mtx44 m, const Vec* src, Vec* dst) {
+#if defined(__ARM_NEON)
+    const float32x4_t r0 = vld1q_f32(m[0]);
+    const float32x4_t r1 = vld1q_f32(m[1]);
+    const float32x4_t r2 = vld1q_f32(m[2]);
+    const float32x4_t r3 = vld1q_f32(m[3]);
+    const float32x4x2_t t0 = vtrnq_f32(r0, r1);
+    const float32x4x2_t t1 = vtrnq_f32(r2, r3);
+    const float32x4_t c0 = vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0]));
+    const float32x4_t c1 = vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1]));
+    const float32x4_t c2 = vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0]));
+    const float32x4_t c3 = vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1]));
+    const f32 vx = src->x, vy = src->y, vz = src->z;
+    float32x4_t acc = vmulq_n_f32(c0, vx);
+    acc = vmlaq_n_f32(acc, c1, vy);
+    acc = vmlaq_n_f32(acc, c2, vz);
+    acc = vaddq_f32(acc, c3);
+    const f32 invW = 1.0f / vgetq_lane_f32(acc, 3);
+    const float32x4_t res = vmulq_n_f32(acc, invW);
+    vst1_f32(&dst->x, vget_low_f32(res));
+    vst1q_lane_f32(&dst->z, res, 2);
+#else
     Vec v = *src;
     f32 w = m[3][0] * v.x + m[3][1] * v.y + m[3][2] * v.z + m[3][3];
     w = 1.0f / w;
     dst->x = (m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z + m[0][3]) * w;
     dst->y = (m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z + m[1][3]) * w;
     dst->z = (m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z + m[2][3]) * w;
+#endif
 }
 void PSMTX44MultVec(const Mtx44 m, const Vec* src, Vec* dst) { C_MTX44MultVec(m, src, dst); }
 

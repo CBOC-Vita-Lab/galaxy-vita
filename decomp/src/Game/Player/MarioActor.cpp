@@ -2087,7 +2087,7 @@ void MarioActor::calcAnim() {
             MR::updateModelDiffDL(_A00);
             break;
         default:
-            if (mCurrModel != 1) {
+            if (mCurrModel == 0) {
                 MR::updateModelDiffDL(this);
             }
 

@@ -215,6 +215,10 @@ def _build_dir_identity(tree, build_dir):
                 vgl = m.group(1)
                 break
     if not vgl:
+        m = re.search(r'#define\s+GXV_VGL_ID\s+"([^"]*)"', host)
+        if m:
+            vgl = m.group(1)
+    if not vgl:
         return None
     return f"{vgl}|{abi_m.group(1)}|gen {gen}"
 

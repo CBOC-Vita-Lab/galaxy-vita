@@ -4,6 +4,12 @@
 #include <cmath>
 #include <revolution/types.h>
 
+#ifdef TARGET_PC
+#define JGEOM_TUTIL_NO_INLINE
+#else
+#define JGEOM_TUTIL_NO_INLINE NO_INLINE
+#endif
+
 namespace JGeometry {
     template < typename T >
     class TUtil {
@@ -24,7 +30,7 @@ namespace JGeometry {
             return ret;
         }
 
-        static T sqrt(T val) NO_INLINE {
+        static T sqrt(T val) JGEOM_TUTIL_NO_INLINE {
             if (val <= 0.0f) {
                 return val;
             }
@@ -42,7 +48,7 @@ namespace JGeometry {
             return (val * (0.5f * outVal * (3.0f - (val * (outVal * outVal)))));
         }
 
-        static f32 asin(f32 val) NO_INLINE {
+        static f32 asin(f32 val) JGEOM_TUTIL_NO_INLINE {
             if (val >= 1.0f) {
                 return 1.5707964f;
             }
@@ -58,7 +64,7 @@ namespace JGeometry {
             return JMath::sAsinAcosTable.mTable[(u32)(1023.5f * val)];
         }
 
-        static f32 acos(f32 val) NO_INLINE {
+        static f32 acos(f32 val) JGEOM_TUTIL_NO_INLINE {
             return JMath::sAsinAcosTable.acos_(val);
         }
 
@@ -66,7 +72,7 @@ namespace JGeometry {
             return 3.1415927f;
         }
 
-        static T clamp(T val, T min, T max) NO_INLINE {
+        static T clamp(T val, T min, T max) JGEOM_TUTIL_NO_INLINE {
             if (val < min) {
                 return min;
             }
@@ -78,7 +84,7 @@ namespace JGeometry {
             return val;
         }
 
-        static f32 inv_sqrt(f32 val) NO_INLINE {
+        static f32 inv_sqrt(f32 val) JGEOM_TUTIL_NO_INLINE {
             if (val <= 0.0f) {
                 return val;
             }
@@ -91,3 +97,5 @@ namespace JGeometry {
         }
     };
 };  // namespace JGeometry
+
+#undef JGEOM_TUTIL_NO_INLINE

@@ -153,20 +153,33 @@ bool CaptureFrame(uint8_t* rgba) {
 
 struct SinkContext {
     const char* titleId;
-    int written = 0, wanted = 0;
-    bool liveAreaMeta = false;  // bg.png / startup.png also to the shell's LiveArea copy (Targets)
+    int written = 0, wanted = 0, writableWanted = 0;
+    bool liveAreaMeta = false;      // bg.png / startup.png also to the shell's LiveArea copy (Targets)
+    bool appWritable = false;
+    bool metaWritable = false;
+    bool liveAreaWritable = false;
 };
 bool Sink(void* context, int which, const uint8_t* png, size_t length) {
     auto& c = *static_cast<SinkContext*>(context);
     char targets[2][96];
     const int count = Targets(which, c.titleId, targets, c.liveAreaMeta);
-    bool all = true;
-    for (int i = 0; i < count; ++i) {
-        ++c.wanted;
-        if (ReplaceFile(targets[i], png, length)) ++c.written;
-        else all = false;
+    // Retail Vita mounts ux0:app/<TITLE_ID>/ read-only (EACCES), while ur0:appmeta/<TITLE_ID>/ is writable.
+    // Treat ur0:appmeta/ (targets[1]) as the primary LiveArea target and only touch targets[0] when appDir is writable.
+    c.wanted += count;
+    const bool want1 = count == 2 && ((which == kPic0 || which == kIcon) ? c.metaWritable : c.liveAreaWritable);
+    const bool want0 = c.appWritable;
+    bool ok = want0 || want1;
+    if (want1) {
+        ++c.writableWanted;
+        if (ReplaceFile(targets[1], png, length)) ++c.written;
+        else ok = false;
     }
-    return all;
+    if (want0) {
+        ++c.writableWanted;
+        if (ReplaceFile(targets[0], png, length)) ++c.written;
+        else ok = false;
+    }
+    return ok;
 }
 
 // Can a file be made in `dir` (a test write, removed again)?
@@ -180,16 +193,16 @@ bool Writable(const char* dir) {
     return true;
 }
 
-// Makes the pictures from `rgba`, records the stamp. Returns true when every file was written.
+// Makes the pictures from `rgba`, records the stamp. Returns true when every writable target file was written.
 bool MakePictures(const uint8_t* rgba, const char* titleId) {
     const uint64_t t0 = NowUs();
     SinkContext context{titleId};
     int made = 0;
+    char liveArea[96];
     {
         // GXV_TITLEART_LIVEAREA (default 1; 2.3, issue 7): the LiveArea's two pictures also go to the shell's copy of the LiveArea, which
         // is what the home screen shows; only when the install made that folder (a folder made here would hold a LiveArea without its
         // template). 0: the app folder only, as 2.2.
-        char liveArea[96];
         std::snprintf(liveArea, sizeof liveArea, "ur0:appmeta/%s/livearea/contents", titleId);
         SceIoStat st{};
         context.liveAreaMeta = vgx::EnvInt("GXV_TITLEART_LIVEAREA", 1) != 0 && sceIoGetstat(liveArea, &st) >= 0 && SCE_S_ISDIR(st.st_mode);
@@ -200,20 +213,26 @@ bool MakePictures(const uint8_t* rgba, const char* titleId) {
     char appDir[96], metaDir[96];
     std::snprintf(appDir, sizeof appDir, "ux0:app/%s/sce_sys", titleId);
     std::snprintf(metaDir, sizeof metaDir, "ur0:appmeta/%s", titleId);
+    context.appWritable = Writable(appDir);
+    context.metaWritable = Writable(metaDir);
+    context.liveAreaWritable = context.liveAreaMeta && Writable(liveArea);
     bool built = false;
-    if (!Writable(appDir) && !Writable(metaDir)) {
+    if (!context.appWritable && !context.metaWritable && !context.liveAreaWritable) {
         port_log_summary("title art: the console does not let the game change its home-screen pictures (%s and %s refused a test write); "
                          "the loading screen and Settings use the capture", appDir, metaDir);
         built = true;  // (nothing to try again at the next start)
     } else {
         built = BuildPictures(rgba, Sink, &context, &made);
     }
-    char iconPath[96];
-    std::snprintf(iconPath, sizeof iconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+    char metaIconPath[96], appIconPath[96];
+    std::snprintf(metaIconPath, sizeof metaIconPath, "ur0:appmeta/%s/icon0.png", titleId);
+    std::snprintf(appIconPath, sizeof appIconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+    const long metaIconSize = FileSize(metaIconPath);
     Stamp stamp;
     stamp.capture = kCaptureVersion;
-    stamp.bubble = built ? kBubbleVersion : 0;  // a build that failed is tried again at the next start
-    stamp.icon = FileSize(iconPath);
+    const bool allWritableOk = built && context.written == context.writableWanted;
+    stamp.bubble = allWritableOk ? kBubbleVersion : 0;  // a build that failed on a writable target is tried again at the next start
+    stamp.icon = metaIconSize >= 0 ? metaIconSize : FileSize(appIconPath);
     stamp.sum = CurrentBubbleSum(titleId);  // what is on the card now (also when a folder refused the pictures: then that is not retried)
     stamp.hasSum = true;
     char text[96];
@@ -221,7 +240,7 @@ bool MakePictures(const uint8_t* rgba, const char* titleId) {
     if (length > 0) ReplaceFile(kStampPath, reinterpret_cast<const uint8_t*>(text), static_cast<size_t>(length));
     port_log_summary("title art: %d of %d picture files written (%d of 4 pictures made, ID %s) in %u ms", context.written, context.wanted, made, titleId,
                      static_cast<unsigned>((NowUs() - t0) / 1000u));
-    return built && context.written == context.wanted;
+    return allWritableOk;
 }
 
 int Main(SceSize, void*) {
@@ -245,10 +264,13 @@ int Main(SceSize, void*) {
             Stamp stamp;
             char text[96];
             if (!ReadSmall(kStampPath, text, sizeof text) || !ParseStamp(text, stamp)) stamp = Stamp{};
-            char iconPath[96];
-            std::snprintf(iconPath, sizeof iconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+            char metaIconPath[96], appIconPath[96];
+            std::snprintf(metaIconPath, sizeof metaIconPath, "ur0:appmeta/%s/icon0.png", titleId);
+            std::snprintf(appIconPath, sizeof appIconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+            const long metaIconSize = FileSize(metaIconPath);
+            const long iconSize = metaIconSize >= 0 ? metaIconSize : FileSize(appIconPath);
             const bool haveTitle = FileSize(kTitlePath) == static_cast<long>(kRgbaBytes);
-            plan = replaceShell ? Decide(static_cast<int>(mode), haveTitle, stamp, FileSize(iconPath),
+            plan = replaceShell ? Decide(static_cast<int>(mode), haveTitle, stamp, iconSize,
                                          stamp.hasSum ? CurrentBubbleSum(titleId) : 0u)
                                 : mode > 0 && (!haveTitle || mode >= 2) ? Plan::kCapture : Plan::kNone;
             if (plan == Plan::kNone) return sceKernelExitDeleteThread(0);

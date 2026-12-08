@@ -1188,22 +1188,28 @@ void MarioActor::drawModelBlur() const {
         return;
     }
 
+    const u32 jointNum = getModelData()->getDrawMtxNum();
+    if (jointNum > _B14) {
+        return;
+    }
+
     model->mFlags._13 = true;
 
     Mtx inv;
     PSMTXInverse(const_cast< TMtx34f& >(_AB0).toMtxPtr(), inv);
     MR::multMtx(inv, inv, MR::getCameraViewMtx());
+    const u32 count = jointNum <= _B14 ? jointNum : _B14;
     for (u32 i = 1; i < 8; i++) {
         const u32 idx = static_cast< u32 >(i + _B12) & 7;
         model->setDrawViewBuffer(mBlurMatrices[_B10][idx][0]);
 
         if (!_1C1) {
-            for (u32 joint = 0; joint < getModelData()->getDrawMtxNum(); joint++) {
+            for (u32 joint = 0; joint < count; joint++) {
                 MR::multMtx(mBlurMatrices[_B10][idx][joint], mBlurMatrices[1 - _B10][idx][joint], inv);
             }
         }
 
-        DCStoreRange(mBlurMatrices[_B10][idx], getModelData()->getDrawMtxNum() * sizeof(Mtx));
+        DCStoreRange(mBlurMatrices[_B10][idx], count * sizeof(Mtx));
 
         _94[idx + ((i - 1) << 3)]->addDL(model);
         model->directDraw(nullptr);

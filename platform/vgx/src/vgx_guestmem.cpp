@@ -25,6 +25,7 @@ struct Bank {
 constexpr int kMaxBanks = 16; // (Galaxy: two RAM banks and each loaded segment of the executable)
 Bank g_banks[kMaxBanks];
 int g_numBanks = 0;
+std::atomic<uint64_t> g_started{0}; // bumped before per-page counters on write notification
 std::atomic<uint64_t> g_epoch{0}; // bumped by every write notification
 
 // The last notifications, numbered by the epoch they took (a writer claims its number first and fills
@@ -38,24 +39,47 @@ struct LogRec {
 };
 LogRec g_log[kLogSize];
 
-inline const Bank* FindBank(const uint8_t* p, uint32_t n) {
+inline bool InBank(const Bank& b, const uint8_t* p, uint32_t n, uint32_t& off) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t ba = reinterpret_cast<uintptr_t>(b.base);
+    if (pa >= ba && n <= b.size) {
+        const uintptr_t d = pa - ba;
+        if (d <= b.size - n) {
+            off = static_cast<uint32_t>(d);
+            return true;
+        }
+    }
+    return false;
+}
+inline const Bank* FindBank(const uint8_t* p, uint32_t n, uint32_t* offOut = nullptr) {
+    uint32_t off = 0;
     for (int i = 0; i < g_numBanks; ++i) {
         const Bank& b = g_banks[i];
-        if (p >= b.base && static_cast<uint64_t>(p - b.base) + n <= b.size) return &b;
+        if (InBank(b, p, n, off)) {
+            if (offOut) *offOut = off;
+            return &b;
+        }
     }
     return nullptr;
 }
 // The front end's lookups (two thousand a picture: display lists, vertex arrays, textures) nearly all land in the bank the
 // last one found: that one is tried first. (Only a hint: the range is checked as in FindBank.)
 std::atomic<int> g_readerBank{0};
-inline const Bank* FindBankReader(const uint8_t* p, uint32_t n) {
+inline const Bank* FindBankReader(const uint8_t* p, uint32_t n, uint32_t* offOut = nullptr) {
+    uint32_t off = 0;
     const int h = g_readerBank.load(std::memory_order_relaxed);
     if (h < g_numBanks) {
         const Bank& b = g_banks[h];
-        if (p >= b.base && static_cast<uint64_t>(p - b.base) + n <= b.size) return &b;
+        if (InBank(b, p, n, off)) {
+            if (offOut) *offOut = off;
+            return &b;
+        }
     }
-    const Bank* b = FindBank(p, n);
-    if (b) g_readerBank.store(static_cast<int>(b - g_banks), std::memory_order_relaxed);
+    const Bank* b = FindBank(p, n, &off);
+    if (b) {
+        g_readerBank.store(static_cast<int>(b - g_banks), std::memory_order_relaxed);
+        if (offOut) *offOut = off;
+    }
     return b;
 }
 } // namespace
@@ -63,9 +87,11 @@ inline const Bank* FindBankReader(const uint8_t* p, uint32_t n) {
 uint64_t GuestWriteGeneration(const void* ptr, uint32_t n) {
     if (n == 0) return kNotGuest;
     const uint8_t* p = static_cast<const uint8_t*>(ptr);
-    const Bank* b = FindBankReader(p, n);
+    uint32_t off = 0;
+    const Bank* b = FindBankReader(p, n, &off);
     if (!b) return kNotGuest;
-    const uint32_t first = static_cast<uint32_t>(p - b->base) >> kShift, last = static_cast<uint32_t>(p - b->base + n - 1) >> kShift;
+    if (n <= 4096u - (off & 4095u)) return b->gen[off >> kShift].load(std::memory_order_acquire);
+    const uint32_t first = off >> kShift, last = (off + n - 1) >> kShift;
     uint64_t sum = 0;
     for (uint32_t i = first; i <= last; ++i) sum += b->gen[i].load(std::memory_order_relaxed);
     return sum; // counters only grow, so the sum changes whenever one of them does
@@ -81,6 +107,7 @@ void GuestWriteGenerationPrefetch(const void* ptr, uint32_t n) {
 }
 bool IsGuestRam(const void* ptr, uint32_t n) { return FindBankReader(static_cast<const uint8_t*>(ptr), n ? n : 1) != nullptr; }
 bool HaveGuestRam() { return g_numBanks != 0; }
+uint64_t GuestWriteStarted() { return g_started.load(std::memory_order_acquire); }
 uint64_t GuestWriteEpoch() { return g_epoch.load(std::memory_order_acquire); }
 
 bool GuestWritesTouch(uint64_t from, uint64_t to, const HostRange* ranges, int count) {
@@ -121,6 +148,7 @@ void NotifyGuestWrite(const void* hostPtr, uint32_t size) {
     const Bank* b = FindBank(p, size);
     if (!b) return;
     const uint32_t first = static_cast<uint32_t>(p - b->base) >> kShift, last = static_cast<uint32_t>(p - b->base + size - 1) >> kShift;
+    g_started.fetch_add(1, std::memory_order_acq_rel);
     // Pair with cache-reader acquire fences when they observe a new page generation.
     std::atomic_thread_fence(std::memory_order_release);
     for (uint32_t i = first; i <= last; ++i) b->gen[i].fetch_add(1, std::memory_order_relaxed);

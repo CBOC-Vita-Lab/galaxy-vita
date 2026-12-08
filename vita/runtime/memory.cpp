@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+extern "C" void port_vita_rend_arena_register_game(void) __attribute__((weak));
+extern "C" void port_vita_rend_arena_register_player(void) __attribute__((weak));
+extern "C" void port_vita_rend_arena_register_render(void) __attribute__((weak));
 
 #include "port/core_layout.h"
 #include "port/cores_report.h"
@@ -15,6 +20,8 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr/thread.h>
+
+extern "C" int sceKernelGetLwMutexInfoById(SceUID, void*);
 
 namespace {
 
@@ -64,36 +71,85 @@ struct SelfKernel {
     int Get() { return sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId()); }
 };
 
-// The fourth core's probe thread (port::cores::ProveSystemCore). It reports into statics, not the creator's stack: a thread that
-// outlives the 200 ms wait must not write to a frame that is gone. It reads its core and mask, then spins kProofSpinUs by the
-// process clock and compares its own CPU time with that: a core the system lends only in slices shows up as a small share.
-volatile int g_proofCpu = -1, g_proofMask = 0, g_proofDone = 0;
-volatile unsigned long long g_proofWallUs = 0, g_proofCpuUs = 0;
+// The fourth core's probe thread (port::cores::ProveSystemCore). Each attempt claims an
+// independent ProofSlot from a 4-slot ring and receives its pointer via argp so an
+// orphaned probe thread that outlives the 200 ms wait can never clobber the next retry.
+struct ProofSlot {
+    std::atomic<int> inUse{0};
+    std::atomic<int> done{0};
+    int cpu = -1;
+    int mask = 0;
+    unsigned long long wallUs = 0;
+    unsigned long long cpuUs = 0;
+};
+constexpr unsigned kProofRingSize = 4u;
+ProofSlot g_proofRing[kProofRingSize];
+unsigned g_proofRingNext = 0u;
+
 unsigned long long ThreadCpuUs() {
     SceKernelThreadInfo info{};
     info.size = sizeof(info);
     return sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0 ? 0 : static_cast<unsigned long long>(info.runClocks);
 }
-int ProofMain(SceSize, void*) {
+int ProofMain(SceSize args, void* argp) {
+    if (args < sizeof(ProofSlot*) || !argp) return 0;
+    ProofSlot* slot = *static_cast<ProofSlot* const*>(argp);
+    if (!slot) return 0;
     const int first = sceKernelGetCpuId();
-    g_proofMask = sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId());
+    const int mask = sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId());
     const unsigned long long cpu0 = ThreadCpuUs(), wall0 = sceKernelGetProcessTimeWide();
     unsigned long long wall = wall0;
     while (wall - wall0 < port::cores::kProofSpinUs) wall = sceKernelGetProcessTimeWide();  // (the clock read is the work)
-    g_proofCpuUs = ThreadCpuUs() - cpu0;
-    g_proofWallUs = wall - wall0;
+    const unsigned long long cpuUs = ThreadCpuUs() - cpu0;
+    const unsigned long long wallUs = wall - wall0;
     const int last = sceKernelGetCpuId();
-    g_proofCpu = first == last ? first : -1;
-    g_proofDone = 1;
+    slot->mask = mask;
+    slot->cpuUs = cpuUs;
+    slot->wallUs = wallUs;
+    slot->cpu = first == last ? first : -1;
+    slot->done.store(1, std::memory_order_release);
+    slot->inUse.store(0, std::memory_order_release);
     return 0;
 }
 struct ProofApi {
+    ProofSlot* slot_ = nullptr;
+    bool started_ = false;
+
     int Create(int mask) {
-        g_proofDone = 0; g_proofCpu = -1; g_proofMask = 0; g_proofWallUs = 0; g_proofCpuUs = 0;  // (a retry starts clean)
+        if (started_) {
+            slot_ = nullptr;
+            started_ = false;
+        }
+        if (!slot_) {
+            for (unsigned i = 0u; i < kProofRingSize; ++i) {
+                const unsigned idx = (g_proofRingNext + i) & (kProofRingSize - 1u);
+                if (g_proofRing[idx].inUse.load(std::memory_order_acquire) == 0) {
+                    slot_ = &g_proofRing[idx];
+                    g_proofRingNext = (idx + 1u) & (kProofRingSize - 1u);
+                    break;
+                }
+            }
+            if (!slot_) return -1;
+            slot_->done.store(0, std::memory_order_relaxed);
+            slot_->cpu = -1;
+            slot_->mask = 0;
+            slot_->wallUs = 0;
+            slot_->cpuUs = 0;
+        }
         return sceKernelCreateThread("smg_core3_proof", &ProofMain, 0x10000100, 16 * 1024, 0, mask, nullptr);
     }
     int Change(int id, int mask) { return sceKernelChangeThreadCpuAffinityMask(id, mask); }
-    int Start(int id) { return sceKernelStartThread(id, 0, nullptr); }
+    int Start(int id) {
+        if (!slot_) return -1;
+        started_ = true;
+        slot_->inUse.store(1, std::memory_order_release);
+        ProofSlot* slotPtr = slot_;
+        const int rc = sceKernelStartThread(id, sizeof(ProofSlot*), &slotPtr);
+        if (rc < 0) {
+            slot_->inUse.store(0, std::memory_order_release);
+        }
+        return rc;
+    }
     int Wait(int id, unsigned timeoutUs) {
         SceUInt timeout = timeoutUs;
         const int rc = sceKernelWaitThreadEnd(id, nullptr, &timeout);
@@ -101,11 +157,11 @@ struct ProofApi {
     }
     void Delete(int id) { sceKernelDeleteThread(id); }
     void Sleep(unsigned us) { sceKernelDelayThread(us); }
-    bool Reported() { return g_proofDone != 0; }
-    int Cpu() { return g_proofCpu; }
-    int Mask() { return g_proofMask; }
-    unsigned long long SpinWallUs() { return g_proofWallUs; }
-    unsigned long long SpinCpuUs() { return g_proofCpuUs; }
+    bool Reported() { return slot_ && slot_->done.load(std::memory_order_acquire) != 0; }
+    int Cpu() { return slot_ ? slot_->cpu : -1; }
+    int Mask() { return slot_ ? slot_->mask : 0; }
+    unsigned long long SpinWallUs() { return slot_ ? slot_->wallUs : 0; }
+    unsigned long long SpinCpuUs() { return slot_ ? slot_->cpuUs : 0; }
 };
 
 // What the basic log calls each part, for the "clocks/cores" and "threads: core 3" lines.
@@ -282,28 +338,64 @@ extern "C" int port_vita_thread_io(int kind, int index) {
 // calls it right after the Settings start-up (so the Core plan row and env.txt are in the environment), and writes no line itself.
 // Always one line in the basic log: "clocks/cores: fourth core available ..." or "... not available (why)". No probe when no part wants
 // the core (GXV_CORE3=0, or every part switch 0).
+namespace {
+std::atomic<int> sCore3Proven{-1};
+std::atomic<int> sCore3ProbeLock{0};
+}
+
 extern "C" int port_vita_core3_available(void) {
-    static const int proven = [] {
+    const int cached = sCore3Proven.load(std::memory_order_acquire);
+    if (cached >= 0) return cached;
+
+    while (sCore3ProbeLock.exchange(1, std::memory_order_acquire) != 0) {
+        sceKernelDelayThread(1000);
+    }
+    int proven = sCore3Proven.load(std::memory_order_acquire);
+    if (proven < 0) {
         const port::cores::Switches s = CoreSwitches();
         if (!port::cores::Core3Wanted(s)) {
             BasicLog("clocks/cores: fourth core not available (not probed: GXV_CORE3=0 or every GXV_CORE3_* part off)");
-            return 0;
+            proven = 0;
+        } else {
+            ProofApi api;
+            int tries = 0;
+            const port::cores::Proof r = port::cores::ProveSystemCoreRetry(api, &tries);
+            if (r.proven) {
+                BasicLog("clocks/cores: fourth core available (CPU %d, mask 0x%X, %u%% of a %u ms spin, probe %d of %d); used by:%s%s%s%s%s", r.cpu,
+                         static_cast<unsigned>(r.mask), r.sharePct, port::cores::kProofSpinUs / 1000, tries, port::cores::kProofTries, s.core3Io ? (s.core3Disc ? " disc read-ahead and movie decoder 3;" : " movie decoder 3 (disc read-ahead stays on cores 1-2: GXV_CORE3_DISC=0);") : "",
+                         s.core3Audio ? (s.core3Audio == 1 ? " audio output and DSP mixer;" : " audio output;") : "",
+                         s.core3Split ? " front-end finishing thread;" : "", s.core3Shaders ? " shader compile worker;" : "", (s.core3Io || s.core3Audio || s.core3Split || s.core3Shaders) ? "" : " nothing");
+            } else {
+                BasicLog("clocks/cores: fourth core not available (%s; create 0x%X, move 0x%X, start 0x%X, wait 0x%X, cpu %d, mask 0x%X, share %u%%, %d probe(s)): nothing moves",
+                         r.why, static_cast<unsigned>(r.createRc), static_cast<unsigned>(r.changeRc), static_cast<unsigned>(r.startRc),
+                         static_cast<unsigned>(r.waitRc), r.cpu, static_cast<unsigned>(r.mask), r.sharePct, tries);
+            }
+            proven = r.proven ? 1 : 0;
         }
+        sCore3Proven.store(proven, std::memory_order_release);
+    }
+    sCore3ProbeLock.store(0, std::memory_order_release);
+    return proven;
+}
+
+extern "C" int port_vita_core3_reprobe(void) {
+    while (sCore3ProbeLock.exchange(1, std::memory_order_acquire) != 0) {
+        sceKernelDelayThread(1000);
+    }
+    const int prev = sCore3Proven.load(std::memory_order_acquire);
+    int proven = 0;
+    const port::cores::Switches s = CoreSwitches();
+    if (port::cores::Core3Wanted(s)) {
         ProofApi api;
         int tries = 0;
         const port::cores::Proof r = port::cores::ProveSystemCoreRetry(api, &tries);
-        if (r.proven) {
-            BasicLog("clocks/cores: fourth core available (CPU %d, mask 0x%X, %u%% of a %u ms spin, probe %d of %d); used by:%s%s%s%s%s", r.cpu,
-                     static_cast<unsigned>(r.mask), r.sharePct, port::cores::kProofSpinUs / 1000, tries, port::cores::kProofTries, s.core3Io ? (s.core3Disc ? " disc read-ahead and movie decoder 3;" : " movie decoder 3 (disc read-ahead stays on cores 1-2: GXV_CORE3_DISC=0);") : "",
-                     s.core3Audio ? (s.core3Audio == 1 ? " audio output and DSP mixer;" : " audio output;") : "",
-                     s.core3Split ? " front-end finishing thread;" : "", s.core3Shaders ? " shader compile worker;" : "", (s.core3Io || s.core3Audio || s.core3Split || s.core3Shaders) ? "" : " nothing");
-        } else {
-            BasicLog("clocks/cores: fourth core not available (%s; create 0x%X, move 0x%X, start 0x%X, wait 0x%X, cpu %d, mask 0x%X, share %u%%, %d probe(s)): nothing moves",
-                     r.why, static_cast<unsigned>(r.createRc), static_cast<unsigned>(r.changeRc), static_cast<unsigned>(r.startRc),
-                     static_cast<unsigned>(r.waitRc), r.cpu, static_cast<unsigned>(r.mask), r.sharePct, tries);
-        }
-        return r.proven ? 1 : 0;
-    }();
+        proven = r.proven ? 1 : 0;
+    }
+    sCore3Proven.store(proven, std::memory_order_release);
+    sCore3ProbeLock.store(0, std::memory_order_release);
+    if (prev != proven) {
+        BasicLog("clocks/cores: post-resume fourth core %s", proven ? "available (mask 0x80000)" : "unavailable (falling back to helper cores)");
+    }
     return proven;
 }
 
@@ -485,6 +577,9 @@ void MakeProbes() {
 
 extern "C" void port_thread_register(const char* name) {
     if (!name) return;
+    if (!strcmp(name, "game-main") && port_vita_rend_arena_register_game) port_vita_rend_arena_register_game();
+    else if (!strcmp(name, "vgx-player") && port_vita_rend_arena_register_player) port_vita_rend_arena_register_player();
+    else if (!strcmp(name, "vgx-render") && port_vita_rend_arena_register_render) port_vita_rend_arena_register_render();
     const SceUID me = sceKernelGetThreadId();
     const int known = g_nameCount.load(std::memory_order_acquire);
     for (int i = 0; i < known && i < 48; ++i) {
@@ -677,6 +772,30 @@ void HangReport(const char* why, unsigned long long frames, unsigned stalledMs) 
     // Every thread, twice one second apart: its state now and the CPU it used in that second.
     struct Seen { SceUID uid; unsigned long long run; };
     static Seen first[160];
+    union HangLwMutexInfo {
+        struct WithWork {
+            SceSize size;
+            SceUID uid;
+            char name[32];
+            SceUInt32 attr;
+            void* pWork;
+            SceInt32 initCount;
+            SceInt32 currentCount;
+            SceUID currentOwnerId;
+            SceInt32 numWaitThreads;
+        } w;
+        struct NoWork {
+            SceSize size;
+            SceUID uid;
+            char name[32];
+            SceUInt32 attr;
+            SceInt32 initCount;
+            SceInt32 currentCount;
+            SceUID currentOwnerId;
+            SceInt32 numWaitThreads;
+        } nw;
+    };
+    static_assert(sizeof(HangLwMutexInfo::WithWork) == 64 && sizeof(HangLwMutexInfo::NoWork) == 60, "LwMutexInfo layout");
     int firstCount = 0;
     SceKernelThreadInfo info;
     for (int pass = 0; pass < 2; ++pass) {
@@ -694,10 +813,31 @@ void HangReport(const char* why, unsigned long long frames, unsigned stalledMs) 
             long long us = -1;
             for (int i = 0; i < firstCount; ++i)
                 if (first[i].uid == uid) { us = static_cast<long long>(static_cast<unsigned long long>(info.runClocks) - first[i].run); break; }
-            t.Put("hang-watch thread 0x%08X \"%s\": %s (0x%X), waits on type 0x%X id 0x%08X, priority 0x%X, cores 0x%X (now %d, last %d), cpu in 1 s %.1f ms, entry %p\n",
+            char lwmNote[80] = "";
+            if (info.waitType == 0x100000u && info.waitId > 0) {
+                HangLwMutexInfo lwm{};
+                const char* lwmName = nullptr;
+                SceUID lwmOwner = 0;
+                lwm.w.size = sizeof(lwm.w);
+                if (sceKernelGetLwMutexInfoById(info.waitId, &lwm) >= 0) {
+                    lwmName = lwm.w.name;
+                    lwmOwner = lwm.w.currentOwnerId;
+                } else {
+                    memset(&lwm, 0, sizeof(lwm));
+                    lwm.nw.size = sizeof(lwm.nw);
+                    if (sceKernelGetLwMutexInfoById(info.waitId, &lwm) >= 0) {
+                        lwmName = lwm.nw.name;
+                        lwmOwner = lwm.nw.currentOwnerId;
+                    }
+                }
+                if (lwmName) {
+                    snprintf(lwmNote, sizeof(lwmNote), ", lwm \"%s\" owner 0x%08X", lwmName, static_cast<unsigned>(lwmOwner));
+                }
+            }
+            t.Put("hang-watch thread 0x%08X \"%s\": %s (0x%X), waits on type 0x%X id 0x%08X, priority 0x%X, cores 0x%X (now %d, last %d), cpu in 1 s %.1f ms, entry %p%s\n",
                   static_cast<unsigned>(uid), NameOf(uid, info.name), HangStatus(info.status), static_cast<unsigned>(info.status), static_cast<unsigned>(info.waitType),
                   static_cast<unsigned>(info.waitId), static_cast<unsigned>(info.currentPriority), static_cast<unsigned>(info.currentCpuAffinityMask),
-                  static_cast<int>(info.currentCpuId), static_cast<int>(info.lastExecutedCpuId), us < 0 ? -1.0 : us / 1000.0, reinterpret_cast<void*>(info.entry));
+                  static_cast<int>(info.currentCpuId), static_cast<int>(info.lastExecutedCpuId), us < 0 ? -1.0 : us / 1000.0, reinterpret_cast<void*>(info.entry), lwmNote);
         }
         if (pass == 0) sceKernelDelayThread(1000000);
     }
@@ -708,6 +848,7 @@ void HangReport(const char* why, unsigned long long frames, unsigned stalledMs) 
     const SceUID fd = sceIoOpen("ux0:data/smg/hang.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
     if (fd >= 0) {
         sceIoWrite(fd, t.text, static_cast<SceSize>(t.len));
+        sceIoSyncByFd(fd, 0);
         sceIoClose(fd);
     }
     // 2. log.txt, only while its writer is not inside a write (a producer that finds the buffer full would wait for that writer for ever)
@@ -728,12 +869,30 @@ int HangWatchMain(SceSize, void*) {
     unsigned long long lastFrames = 0, lastMoveUs = sceKernelGetProcessTimeWide();
     unsigned lastPasses = 0;
     unsigned long long lastPassUs = lastMoveUs;
+    unsigned long long prevProcUs = lastMoveUs;
+    struct timespec prevWall{};
+    clock_gettime(CLOCK_REALTIME, &prevWall);
     int reports = 0;
     bool reported = false, armed = false;
     const unsigned long long limitUs = static_cast<unsigned long long>(g_hangSeconds) * 1000000ull;
     for (;;) {
         sceKernelDelayThread(250000);
         const unsigned long long nowUs = sceKernelGetProcessTimeWide();
+        const long long procJumpNs = static_cast<long long>(nowUs - prevProcUs) * 1000ll;
+        prevProcUs = nowUs;
+        struct timespec curWall{};
+        clock_gettime(CLOCK_REALTIME, &curWall);
+        const long long wallJumpNs =
+            (static_cast<long long>(curWall.tv_sec) - static_cast<long long>(prevWall.tv_sec)) * 1000000000ll +
+            (static_cast<long long>(curWall.tv_nsec) - static_cast<long long>(prevWall.tv_nsec));
+        prevWall = curWall;
+        if ((wallJumpNs - procJumpNs) > 1500000000ll || wallJumpNs < 0ll) {
+            // Suspend/resume wall-clock jump: reset stall timers instead of firing a false hang report.
+            lastMoveUs = nowUs;
+            lastPassUs = nowUs;
+            reported = false;
+            continue;
+        }
         const unsigned long long frames = port_game_frames ? port_game_frames() : 0;
         if (frames != lastFrames) {
             if (reported && port_log_summary) port_log_summary("hang-watch: the game queues pictures again (%llu) after a stall of %llu ms", frames, (nowUs - lastMoveUs) / 1000);
@@ -780,7 +939,7 @@ extern "C" void port_vita_hang_watch_start(void) {
     g_hangSeconds = static_cast<int>(s < 2 ? 2 : s > 600 ? 600 : s);
     const char* d = getenv("GXV_HANG_DUMP");
     g_hangDump = d && *d == '1';
-    const SceUID th = sceKernelCreateThread("hang-watch", HangWatchMain, 0x40, 0x4000, 0, 0, nullptr);
+    const SceUID th = sceKernelCreateThread("hang-watch", HangWatchMain, 0x38, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_2, nullptr);
     const int rc = th >= 0 ? sceKernelStartThread(th, 0, nullptr) : th;
     BasicLog("hang-watch: GXV_HANG_WATCH=%d: %s (rc 0x%X); a stall of that many seconds is reported in ux0:data/smg/hang.txt and here; GXV_HANG_DUMP=%d",
              g_hangSeconds, rc >= 0 ? "watching" : "THE THREAD COULD NOT BE MADE", static_cast<unsigned>(rc), g_hangDump ? 1 : 0);

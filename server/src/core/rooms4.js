@@ -11,6 +11,7 @@
 
 import { ApiError, b64encode, randomBytes, randomInt, b64decode, dottedIp, strict, isInt } from './util.js';
 import { bumpDaily, requireDaily } from './limits.js';
+import { dayStart } from './calendar.js';
 import { fmtCode } from './accounts.js';
 import {
   CODE_ALPHABET, LIVE, normalizeCode, loadRoom, newCode, closeRoom, linkState, seenAt, pairKey, pairFailures, relayOnlyPid,
@@ -906,39 +907,77 @@ export function memberAddr(c, code, pid) {
   return c.db.get(`SELECT src_ip FROM room_members WHERE code = ? AND pid = ?`, code, pid)?.src_ip || '';
 }
 
-/** Live counts for GET /v1/info: players recently active or in a live room, and open public rooms waiting for players. */
-export function liveStats(c) {
-  const activePids = new Set();
-  for (const [pid, t] of c.online) if (c.now - t < c.cfg.smg.onlineMs) activePids.add(pid);
-  const liveRooms = c.db.all(
-    `SELECT r.code, r.visibility, r.state, r.host_slot, r.max_members, r.settings_json
-       FROM rooms r
-      WHERE r.game = 'smg' AND r.state IN ('open','joined','ready','started') AND r.expires_ms >= ?`,
-    c.now,
-  );
-  let openRooms = 0;
-  if (liveRooms.length) {
-    const byCode = new Map();
-    for (const m of c.db.all(
-      `SELECT m.code, m.pid FROM room_members m JOIN rooms r ON r.code = m.code
+export const LIVE_CACHE_MS = 5_000;
+const MINUTE_MS = 60_000;
+const fallbackLiveCache = new WeakMap();
+
+/** Live counts for GET /v1/info and piggybacked lobby/room telemetry: players recently active or in a live room, open rooms, searching, in-match, and daily match stats. */
+export function liveStats(c, now = c.now) {
+  const tNow = now ?? c.now;
+  const today = dayStart(tNow);
+  let snap = c.liveCache ? c.liveCache.get() : (c.db && typeof c.db === 'object' ? fallbackLiveCache.get(c.db) : null);
+  if (!snap || tNow < snap.at || tNow - snap.at >= LIVE_CACHE_MS || snap.day !== today) {
+    const liveRooms = c.db.all(
+      `SELECT r.code, r.visibility, r.state, r.host_slot, r.max_members, r.settings_json
+         FROM rooms r
         WHERE r.game = 'smg' AND r.state IN ('open','joined','ready','started') AND r.expires_ms >= ?`,
-      c.now,
-    )) {
-      let a = byCode.get(m.code);
-      if (!a) { a = []; byCode.set(m.code, a); }
-      a.push(m.pid);
-    }
-    for (const r of liveRooms) {
-      if (linkState(c, r, r.host_slot) === 'lost') continue;
-      const pids = byCode.get(r.code) || [];
-      for (const pid of pids) activePids.add(pid);
-      if (r.visibility === 'public' && pids.length > 0 && pids.length < r.max_members
-          && (r.state !== 'started' || parseSettings(r.settings_json).dropIn !== false)) {
-        openRooms++;
+      tNow,
+    );
+    const roomPids = [];
+    let openRooms = 0;
+    let searching = 0;
+    let inMatch = 0;
+    if (liveRooms.length) {
+      const byCode = new Map();
+      for (const m of c.db.all(
+        `SELECT m.code, m.pid FROM room_members m JOIN rooms r ON r.code = m.code
+          WHERE r.game = 'smg' AND r.state IN ('open','joined','ready','started') AND r.expires_ms >= ?`,
+        tNow,
+      )) {
+        let a = byCode.get(m.code);
+        if (!a) { a = []; byCode.set(m.code, a); }
+        a.push(m.pid);
+      }
+      for (const r of liveRooms) {
+        if (linkState(c, r, r.host_slot) === 'lost') continue;
+        const pids = byCode.get(r.code) || [];
+        for (const pid of pids) roomPids.push(pid);
+        if (r.state === 'open') searching += pids.length;
+        else if (r.state === 'started') inMatch += pids.length;
+        if (r.visibility === 'public' && pids.length > 0 && pids.length < r.max_members
+            && (r.state !== 'started' || parseSettings(r.settings_json).dropIn !== false)) {
+          openRooms++;
+        }
       }
     }
+    const matchesToday = c.db.get(
+      `SELECT COUNT(*) AS n FROM rooms WHERE game = 'smg' AND started_ms > 0 AND started_ms >= ?`,
+      today,
+    )?.n || 0;
+    const rawLast = c.db.get(
+      `SELECT MAX(started_ms) AS m FROM rooms WHERE game = 'smg' AND started_ms > 0`,
+    )?.m;
+    const lastMatchMs = typeof rawLast === 'number' && rawLast > 0 ? Math.floor(rawLast / MINUTE_MS) * MINUTE_MS : 0;
+    snap = { at: tNow, day: today, roomPids, openRooms, searching, inMatch, matchesToday, lastMatchMs };
+    if (c.liveCache) c.liveCache.set(snap);
+    else if (c.db && typeof c.db === 'object') fallbackLiveCache.set(c.db, snap);
   }
-  return { online: activePids.size, openRooms };
+  const activePids = new Set(snap.roomPids);
+  const seenMap = c.seen || c.online;
+  if (seenMap) {
+    const onlineMs = c.cfg?.smg?.onlineMs ?? 60_000;
+    for (const [pid, t] of seenMap) {
+      if (tNow - t >= 0 && tNow - t < onlineMs) activePids.add(pid);
+    }
+  }
+  return {
+    online: activePids.size,
+    openRooms: snap.openRooms,
+    searching: snap.searching,
+    inMatch: snap.inMatch,
+    matchesToday: snap.matchesToday,
+    lastMatchMs: snap.lastMatchMs,
+  };
 }
 
 /** Account deletion / ban: leave every smg room (hosted ones close). */

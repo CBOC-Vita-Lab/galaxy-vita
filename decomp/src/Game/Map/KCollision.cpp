@@ -1158,11 +1158,16 @@ KC_PrismData* KCollisionServer::checkArrow(const TVec3f& rOrigin, const TVec3f& 
 }
 
 bool KCollisionServer::KCHitSphere(KC_PrismData* pPrism, Fxyz* pCenter, f32 radius, f32 param, f32* pDist, u8* pFlag) {
-    f32 radiusSq = radius * radius;
-    f32 threshold = mFile->mThickness * param;
-    *pFlag = 0;
-
-    TVec3f* v0 = &mFile->mPos[pPrism->mPositionIndex];
+    const f32 radiusSq = radius * radius;
+    const f32 threshold = mFile->mThickness * param;
+    const TVec3f* const pos = mFile->mPos;
+    const TVec3f* const norms = mFile->mNorms;
+    const u16 e0 = pPrism->mEdgeIndices[0];
+    const u16 e1 = pPrism->mEdgeIndices[1];
+    const u16 e2 = pPrism->mEdgeIndices[2];
+    const u16 fnIdx = pPrism->mNormalIndex;
+    const f32 height = pPrism->mHeight;
+    const TVec3f* const v0 = &pos[pPrism->mPositionIndex];
 
     Fxyz dir;
     f32 distances[4];
@@ -1170,32 +1175,36 @@ bool KCollisionServer::KCHitSphere(KC_PrismData* pPrism, Fxyz* pCenter, f32 radi
     dir.y = pCenter->y - v0->y;
     dir.z = pCenter->z - v0->z;
 
-    TVec3f* n0 = &mFile->mNorms[pPrism->mEdgeIndices[0]];
+    const TVec3f* const n0 = &norms[e0];
     distances[1] = dir.x * n0->x + dir.y * n0->y + dir.z * n0->z;
 
     if (distances[1] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n1 = &mFile->mNorms[pPrism->mEdgeIndices[1]];
+    const TVec3f* const n1 = &norms[e1];
     distances[2] = dir.x * n1->x + dir.y * n1->y + dir.z * n1->z;
 
     if (distances[2] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n2 = &mFile->mNorms[pPrism->mEdgeIndices[2]];
-    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - pPrism->mHeight;
+    const TVec3f* const n2 = &norms[e2];
+    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - height;
 
     if (distances[3] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* faceNormal = &mFile->mNorms[pPrism->mNormalIndex];
+    const TVec3f* const faceNormal = &norms[fnIdx];
     distances[0] = dir.x * faceNormal->x + dir.y * faceNormal->y + dir.z * faceNormal->z;
-    *pDist = radius - distances[0];
+    f32 hitDist = radius - distances[0];
 
-    if (*pDist < 0.0f) {
+    if (hitDist < 0.0f) {
+        *pFlag = 0;
         return false;
     }
 
@@ -1215,7 +1224,8 @@ bool KCollisionServer::KCHitSphere(KC_PrismData* pPrism, Fxyz* pCenter, f32 radi
 
 side0:
     if (distances[1] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1243,7 +1253,8 @@ side0:
 
 side1:
     if (distances[2] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1272,7 +1283,8 @@ side1:
 side2:
 
     if (distances[3] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1300,28 +1312,31 @@ side2:
 
 vertex2:
     if (distances[1] > distances[0]) {
+        *pFlag = 0;
         return false;
     }
 
-    *pDist = radiusSq - distances[1] * distances[1];
+    hitDist = radiusSq - distances[1] * distances[1];
     *pFlag = 2;
     goto finish;
 
 vertex3:
     if (distances[2] > distances[0]) {
+        *pFlag = 0;
         return false;
     }
 
-    *pDist = radiusSq - distances[2] * distances[2];
+    hitDist = radiusSq - distances[2] * distances[2];
     *pFlag = 3;
     goto finish;
 
 vertex4:
     if (distances[3] > distances[0]) {
+        *pFlag = 0;
         return false;
     }
 
-    *pDist = radiusSq - distances[3] * distances[3];
+    hitDist = radiusSq - distances[3] * distances[3];
     *pFlag = 4;
     goto finish;
 
@@ -1363,27 +1378,33 @@ edgeFinish: {
         return false;
     }
 
-    *pDist = radiusSq - closestSq;
+    hitDist = radiusSq - closestSq;
 }
 
 finish:
-    *pDist = MR::sqrt(*pDist) - distances[0];
+    hitDist = MR::sqrt(hitDist) - distances[0];
 
-    if (*pDist < 0.0f || threshold < *pDist) {
+    if (hitDist < 0.0f || threshold < hitDist) {
         *pFlag = 0;
         return false;
     }
 
 success:
+    *pDist = hitDist;
     return true;
 }
 
 bool KCollisionServer::KCHitSphereWithThickness(KC_PrismData* pPrism, Fxyz* pCenter, f32 radius, f32 param, f32* pDist, u8* pFlag, f32 thickness) {
-    f32 radiusSq = radius * radius;
-    f32 threshold = thickness * param;
-    *pFlag = 0;
-
-    TVec3f* v0 = &mFile->mPos[pPrism->mPositionIndex];
+    const f32 radiusSq = radius * radius;
+    const f32 threshold = thickness * param;
+    const TVec3f* const pos = mFile->mPos;
+    const TVec3f* const norms = mFile->mNorms;
+    const u16 e0 = pPrism->mEdgeIndices[0];
+    const u16 e1 = pPrism->mEdgeIndices[1];
+    const u16 e2 = pPrism->mEdgeIndices[2];
+    const u16 fnIdx = pPrism->mNormalIndex;
+    const f32 height = pPrism->mHeight;
+    const TVec3f* const v0 = &pos[pPrism->mPositionIndex];
 
     Fxyz dir;
     f32 distances[4];
@@ -1391,32 +1412,36 @@ bool KCollisionServer::KCHitSphereWithThickness(KC_PrismData* pPrism, Fxyz* pCen
     dir.y = pCenter->y - v0->y;
     dir.z = pCenter->z - v0->z;
 
-    TVec3f* n0 = &mFile->mNorms[pPrism->mEdgeIndices[0]];
+    const TVec3f* const n0 = &norms[e0];
     distances[1] = dir.x * n0->x + dir.y * n0->y + dir.z * n0->z;
 
     if (distances[1] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n1 = &mFile->mNorms[pPrism->mEdgeIndices[1]];
+    const TVec3f* const n1 = &norms[e1];
     distances[2] = dir.x * n1->x + dir.y * n1->y + dir.z * n1->z;
 
     if (distances[2] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n2 = &mFile->mNorms[pPrism->mEdgeIndices[2]];
-    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - pPrism->mHeight;
+    const TVec3f* const n2 = &norms[e2];
+    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - height;
 
     if (distances[3] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* faceNormal = &mFile->mNorms[pPrism->mNormalIndex];
+    const TVec3f* const faceNormal = &norms[fnIdx];
     distances[0] = dir.x * faceNormal->x + dir.y * faceNormal->y + dir.z * faceNormal->z;
-    *pDist = radius - distances[0];
+    f32 hitDist = radius - distances[0];
 
-    if (*pDist < 0.0f) {
+    if (hitDist < 0.0f) {
+        *pFlag = 0;
         return false;
     }
 
@@ -1436,7 +1461,8 @@ bool KCollisionServer::KCHitSphereWithThickness(KC_PrismData* pPrism, Fxyz* pCen
 
 side0:
     if (distances[1] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1464,7 +1490,8 @@ side0:
 
 side1:
     if (distances[2] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1493,7 +1520,8 @@ side1:
 side2:
 
     if (distances[3] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1520,17 +1548,17 @@ side2:
     goto vertex4;
 
 vertex2:
-    *pDist = radiusSq - distances[1] * distances[1];
+    hitDist = radiusSq - distances[1] * distances[1];
     *pFlag = 2;
     goto finish;
 
 vertex3:
-    *pDist = radiusSq - distances[2] * distances[2];
+    hitDist = radiusSq - distances[2] * distances[2];
     *pFlag = 3;
     goto finish;
 
 vertex4:
-    *pDist = radiusSq - distances[3] * distances[3];
+    hitDist = radiusSq - distances[3] * distances[3];
     *pFlag = 4;
     goto finish;
 
@@ -1572,26 +1600,27 @@ edgeFinish: {
         return false;
     }
 
-    *pDist = radiusSq - closestSq;
+    hitDist = radiusSq - closestSq;
 }
 
 finish:
     f32 distance;
-    distance = MR::sqrt(*pDist);
+    distance = MR::sqrt(hitDist);
 
     if (distances[0] + distance < 0.0f) {
         *pFlag = 0;
         return false;
     }
 
-    *pDist = distance - distances[0];
+    hitDist = distance - distances[0];
 
-    if (*pDist < 0.0f || threshold < *pDist) {
+    if (hitDist < 0.0f || threshold < hitDist) {
         *pFlag = 0;
         return false;
     }
 
 success:
+    *pDist = hitDist;
     return true;
 }
 
@@ -1610,8 +1639,13 @@ bool KCollisionServer::isNearParallelNormal(const KC_PrismData* pPrism) const {
 }
 
 bool KCollisionServer::KCHitArrow(KC_PrismData* pPrism, const TVec3f& rOrigin, const TVec3f& rDir, f32* pDist, u8* pFlag) const {
-    TVec3f* v0 = &mFile->mPos[pPrism->mPositionIndex];
-    TVec3f* faceNormal = &mFile->mNorms[pPrism->mNormalIndex];
+    const TVec3f* const norms = mFile->mNorms;
+    const TVec3f* const v0 = &mFile->mPos[pPrism->mPositionIndex];
+    const TVec3f* const faceNormal = &norms[pPrism->mNormalIndex];
+    const u16 e0Idx = pPrism->mEdgeIndices[0];
+    const u16 e1Idx = pPrism->mEdgeIndices[1];
+    const u16 e2Idx = pPrism->mEdgeIndices[2];
+    const f32 height = pPrism->mHeight;
 
     TVec3f rel;
     PSVECSubtract(rOrigin, v0, rel);
@@ -1635,42 +1669,32 @@ bool KCollisionServer::KCHitArrow(KC_PrismData* pPrism, const TVec3f& rOrigin, c
     TVec3f hit = rDir * t;
     hit += rel;
 
-    bool onEdge0 = false;
-    bool onEdge1 = false;
-    bool onEdge2 = false;
-
-    f32 e0 = PSVECDotProduct(hit, mFile->mNorms[pPrism->mEdgeIndices[0]]);
+    const f32 e0 = PSVECDotProduct(hit, &norms[e0Idx]);
 
     if (0.01f < e0) {
         *pFlag = 0;
         return false;
     }
 
-    if (0.0f <= e0 && e0 <= 0.01f) {
-        onEdge0 = true;
-    }
+    const bool onEdge0 = (e0 >= 0.0f);
 
-    f32 e1 = PSVECDotProduct(hit, mFile->mNorms[pPrism->mEdgeIndices[1]]);
+    const f32 e1 = PSVECDotProduct(hit, &norms[e1Idx]);
 
     if (0.01f < e1) {
         *pFlag = 0;
         return false;
     }
 
-    if (0.0f <= e1 && e1 <= 0.01f) {
-        onEdge1 = true;
-    }
+    const bool onEdge1 = (e1 >= 0.0f);
 
-    f32 e2 = PSVECDotProduct(hit, mFile->mNorms[pPrism->mEdgeIndices[2]]);
+    const f32 e2 = PSVECDotProduct(hit, &norms[e2Idx]);
 
-    if (0.01f + pPrism->mHeight < e2) {
+    if (0.01f + height < e2) {
         *pFlag = 0;
         return false;
     }
 
-    if (0.0f <= e2 && e2 <= 0.01f) {
-        onEdge2 = true;
-    }
+    const bool onEdge2 = (0.0f <= e2 && e2 <= 0.01f);
 
     *pDist = t;
 

@@ -118,6 +118,7 @@ struct Entry {
     uint64_t lastUse = 0;
     // validity
     uint64_t genList = 0;
+    uint64_t checkedEpoch = ~0ull;
     uint8_t vcd[24] = {};          // (21 used; whole words, to compare them as such)
     Entry* next = nullptr;         // other variants of the same list
     // content a hit emits
@@ -130,8 +131,8 @@ struct Entry {
     // ---- the rest
     uint64_t hash = 0;
     std::vector<Seg> segs;
-    std::vector<uint8_t> verts;    // decoded vertices (handed to the back end when promoted)
-    std::vector<uint16_t> idx;     // only kept for GXV_HASH=2
+    NoInitBytes verts;             // decoded vertices (handed to the back end when promoted)
+    NoInitU16 idx;                 // only kept for GXV_HASH=2
     uint32_t bufBytes = 0;
     uint32_t ticket = 0;           // (GXV_SPLIT_COPY) its last copies into the arena: split::Settle before verts change or go
     uint32_t keptBytes = 0;        // (learned copies)
@@ -662,17 +663,21 @@ void VcacheRuns(Entry& e, BufUpload& up, const std::vector<uint32_t>& raw) {
 // g30 Wave 5 (ported from Strikers 2.0 int28): 32-bit word-mix FNV-1a + finalizer, cap-sized mask (L1/L2 friendly),
 // pre-sized cursor writes (zero vector::insert), and nextSlot counter (zero ARMv7 __aeabi_uidiv).
 struct Welder {
-    std::vector<uint32_t> stamp, slot;
+    struct Bucket { uint32_t stamp, slot, tag; };
+    std::vector<Bucket> buckets;
     uint32_t mask = 0, cur = 0, nextSlot = 0;
     void Init(uint32_t maxVerts) {
         const uint32_t runMax = maxVerts > 0x10000u ? 0x10000u : maxVerts; // runs cut at 0xFFFF raw verts
         uint32_t cap = 256;
         while (cap < runMax * 2u) cap <<= 1;
-        if (stamp.size() < cap) { stamp.assign(cap, 0); slot.assign(cap, 0); cur = 0; }
+        if (buckets.size() < cap) { buckets.assign(cap, Bucket{0, 0, 0}); cur = 0; }
         mask = cap - 1u; // keep small lists inside L1/L2 instead of scattering across a huge table grown by one giant list
     }
     void NewRun() {
-        if (++cur == 0) { std::fill(stamp.begin(), stamp.end(), 0u); cur = 1; }
+        if (++cur == 0) {
+            for (Bucket& b : buckets) b.stamp = 0;
+            cur = 1;
+        }
         nextSlot = 0;
     }
     static inline uint32_t HashVert(const uint8_t* v, uint32_t stride) {
@@ -696,17 +701,21 @@ struct Welder {
     // The slot (index among the run's distinct vertices, from 0) of vertex `v` (`stride` bytes);
     // the run's block starts `block` bytes into `outData`; new vertices write at `outPos` (pre-sized buffer).
     uint32_t Find(uint8_t* outData, size_t& outPos, size_t block, const uint8_t* v, uint32_t stride) {
-        uint32_t h = HashVert(v, stride) & mask;
+        const uint32_t rawHash = HashVert(v, stride);
+        uint32_t h = rawHash & mask;
+        Bucket* const tbl = buckets.data();
         for (;;) {
-            if (stamp[h] != cur) {
+            Bucket& b = tbl[h];
+            if (b.stamp != cur) {
                 const uint32_t n = nextSlot++;
                 std::memcpy(outData + outPos, v, stride);
                 outPos += stride;
-                stamp[h] = cur;
-                slot[h] = n;
+                b.stamp = cur;
+                b.slot = n;
+                b.tag = rawHash;
                 return n;
             }
-            if (std::memcmp(outData + block + static_cast<size_t>(slot[h]) * stride, v, stride) == 0) return slot[h];
+            if (b.tag == rawHash && std::memcmp(outData + block + static_cast<size_t>(b.slot) * stride, v, stride) == 0) return b.slot;
             h = (h + 1u) & mask;
         }
     }
@@ -750,14 +759,14 @@ void ReleaseFace(Entry& e) {
     e.face = std::vector<facecull::Run>();
 }
 // Promote, step 1 (the buffer's vertices still floats: before GXV_VTXPACK): the triangles and planes of the eligible runs.
-void FacePlanes(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint16_t>& idx) {
+void FacePlanes(Entry& e, const uint8_t* vb, size_t vbSize, const std::vector<uint16_t>& idx) {
     static std::vector<uint16_t> local;
     for (size_t i = 0; i < e.runs.size(); ++i) {
         const Run& r = e.runs[i];
         if (r.primKind != PRIM_TRIANGLES || r.idxCount < FaceMinIdx() || r.idxCount % 3 != 0 || r.vtxCount < 3 || r.vtxCount > 0xFFFF) continue;
         if (static_cast<size_t>(r.idxOffset) + r.idxCount > idx.size()) continue;
         const uint32_t rs = MakeLayout(r.layoutMask).stride;
-        if ((r.layoutMask & VL_QALL) || rs < 16 || static_cast<size_t>(r.vtxByteOffset) + static_cast<size_t>(r.vtxCount) * rs > vb.size()) continue;
+        if ((r.layoutMask & VL_QALL) || rs < 16 || static_cast<size_t>(r.vtxByteOffset) + static_cast<size_t>(r.vtxCount) * rs > vbSize) continue;
         const uint64_t need = static_cast<uint64_t>(r.idxCount) * 2u + static_cast<uint64_t>(r.idxCount / 3) * sizeof(facecull::Plane) + static_cast<uint64_t>(r.vtxCount) * rs;
         if (g_face.cpuBytes + need > FaceBudgetBytes()) { ++g_face.refusedBudget; continue; }
         local.resize(r.idxCount);
@@ -770,7 +779,7 @@ void FacePlanes(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint
         if (!ok) continue;
         if (e.face.empty()) e.face.resize(e.runs.size());
         facecull::Run& f = e.face[i];
-        if (!facecull::BuildPlanes(vb.data() + r.vtxByteOffset, r.vtxCount, rs, local.data(), r.idxCount, f.planes, f.c, &f.r)) { f = facecull::Run(); continue; }
+        if (!facecull::BuildPlanes(vb + r.vtxByteOffset, r.vtxCount, rs, local.data(), r.idxCount, f.planes, f.c, &f.r)) { f = facecull::Run(); continue; }
         f.idx.assign(local.begin(), local.end());
     }
 }
@@ -957,7 +966,7 @@ bool PackVertices(const uint8_t* s, uint8_t* d, uint32_t n, const VtxLayout& fro
 void PackRuns(Entry& e, BufUpload& up) {
     static std::vector<PackPlan> plans;
     static std::vector<uint32_t> offs;
-    static std::vector<uint8_t> out;
+    static NoInitBytes out;
     plans.assign(e.runs.size(), PackPlan{});
     offs.assign(e.runs.size(), 0);
     bool any = false;
@@ -1022,7 +1031,7 @@ void MakeInstBuffer(Entry& e, const BufUpload& up);
 // triangles are inside the convex hull of the box's corners in any affine transform: vgx_draw.cpp "clusters of a static run" tests the box
 // with BoxOutMask, as the whole run's box is tested. A run with a non-finite coordinate or an index outside the buffer gets no clusters.
 // With GXV_CLUSTERCULL=3 every vertex of every triangle is looked up again and compared with its cluster's box (the counter "box bad").
-void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint16_t>& idx, bool abs) {
+void BuildClusters(Entry& e, const uint8_t* vb, size_t vbSize, const std::vector<uint16_t>& idx, bool abs) {
     const uint32_t T = ClusterTris(), minRun = ClusterMinRun();
     const bool check = ClusterMode() == 3;
     uint32_t nRuns = 0, bad = 0;
@@ -1042,9 +1051,9 @@ void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<u
             RowBox b{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, s0, {}, 0};
             for (uint32_t i = s0; i < s1 && ok; ++i) {
                 const size_t at = base + static_cast<size_t>(idx[r.idxOffset + i]) * rs;
-                if (at + 12 > vb.size()) { ok = false; break; }
+                if (at + 12 > vbSize) { ok = false; break; }
                 float q[3];
-                std::memcpy(q, vb.data() + at, sizeof q);
+                std::memcpy(q, vb + at, sizeof q);
                 if (!(std::isfinite(q[0]) && std::isfinite(q[1]) && std::isfinite(q[2]))) { ok = false; break; }
                 for (int a = 0; a < 3; ++a) { b.mn[a] = std::min(b.mn[a], q[a]); b.mx[a] = std::max(b.mx[a], q[a]); }
             }
@@ -1061,7 +1070,7 @@ void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<u
                 if (s0 % 3 != 0 || s1 <= s0 || s1 > r.idxCount || (c == 0 && s0 != 0)) ++bad;
                 for (uint32_t i = s0; i < s1 && i < r.idxCount; ++i) {
                     float q[3];
-                    std::memcpy(q, vb.data() + base + static_cast<size_t>(idx[r.idxOffset + i]) * rs, sizeof q);
+                    std::memcpy(q, vb + base + static_cast<size_t>(idx[r.idxOffset + i]) * rs, sizeof q);
                     for (int a = 0; a < 3; ++a) bad += (q[a] < b.mn[a] || q[a] > b.mx[a]) ? 1u : 0u;
                 }
             }
@@ -1073,7 +1082,7 @@ void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<u
 // GXV_TA27 (ta27, vgx_ta27.h): for each big rigid triangle run, the clusters of its triangles in the list's own order and after a Morton sort
 // of the triangles, each with its box and normal cone, for the census in vgx_draw.cpp. Same conditions and vertex addressing as BuildClusters.
 // GXV_TA27=2 also checks, per cluster, every vertex against the box and every triangle's unit normal against the cone ("box bad" / "cone bad").
-void BuildTa27(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint16_t>& idx, bool abs) {
+void BuildTa27(Entry& e, const uint8_t* vb, size_t vbSize, const std::vector<uint16_t>& idx, bool abs) {
     const uint32_t T = Ta27Tris(), minRun = Ta27MinRun();
     const bool check = Ta27Mode() == 2;
     e.t27.assign(e.runs.size(), ta27::RunSet{});
@@ -1087,13 +1096,13 @@ void BuildTa27(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint1
         const size_t base = abs ? 0 : r.vtxByteOffset;
         const uint16_t* ix = idx.data() + r.idxOffset;
         bool ok = true;
-        for (uint32_t i = 0; i < r.idxCount && ok; ++i) ok = base + static_cast<size_t>(ix[i]) * rs + 12 <= vb.size();
+        for (uint32_t i = 0; i < r.idxCount && ok; ++i) ok = base + static_cast<size_t>(ix[i]) * rs + 12 <= vbSize;
         if (!ok) continue;
         float tmp[4][3];   // (tls40: stack locals, not thread_local: the lambda lives only inside this iteration; a thread_local is a call on the console)
         unsigned rot = 0;
         auto pos = [&](uint16_t i) -> const float* {
             float* d = tmp[rot++ & 3u];
-            std::memcpy(d, vb.data() + base + static_cast<size_t>(i) * rs, 12); // (unaligned reads: memcpy)
+            std::memcpy(d, vb + base + static_cast<size_t>(i) * rs, 12); // (unaligned reads: memcpy)
             return d;
         };
         ta27::RunSet& rsw = e.t27[ri];
@@ -1226,22 +1235,23 @@ void Promote(Entry& e) {
     }
     if (weld) up.vtx.resize(outPos);
     if (weld && VcacheMode()) VcacheRuns(e, up, rawOf); // (GXV_DLVCACHE: after every run's own indices)
+    const uint8_t* const vbPtr = weld ? up.vtx.data() : e.verts.data();
+    const size_t vbSize = weld ? up.vtx.size() : e.verts.size();
     if ((OcclCullMode() || GeoPassMode()) && !e.vcd[0]) {
         // (GXV_OCCLCULL: each rigid triangle run's surface; the vertices are the buffer's: welded into up.vtx, or still e.verts)
-        const std::vector<uint8_t>& vb = weld ? up.vtx : e.verts;
         e.occ.assign(e.runs.size(), OccShape{});
         for (size_t i = 0; i < e.runs.size(); ++i) {
             Run& r = e.runs[i];
             if (r.primKind != PRIM_TRIANGLES) continue;
             const uint32_t rs = MakeLayout(r.layoutMask).stride;
-            OcclAnalyse(e.occ[i], vb.data(), vb.size(), rs, abs ? 0u : r.vtxByteOffset, up.idx.data() + r.idxOffset, r.idxCount);
+            OcclAnalyse(e.occ[i], vbPtr, vbSize, rs, abs ? 0u : r.vtxByteOffset, up.idx.data() + r.idxOffset, r.idxCount);
             r.occ = e.occ[i].analysed ? 1 : 0;
         }
     }
-    if (ClusterMode() != 0 && StaticCullEnabled() && !e.vcd[0] && !g_keepCopy) BuildClusters(e, weld ? up.vtx : e.verts, up.idx, abs); // (GXV_CLUSTERCULL)
-    if (Ta27Mode() != 0 && !e.vcd[0] && !g_keepCopy) BuildTa27(e, weld ? up.vtx : e.verts, up.idx, abs); // (GXV_TA27: census sets)
+    if (ClusterMode() != 0 && StaticCullEnabled() && !e.vcd[0] && !g_keepCopy) BuildClusters(e, vbPtr, vbSize, up.idx, abs); // (GXV_CLUSTERCULL)
+    if (Ta27Mode() != 0 && !e.vcd[0] && !g_keepCopy) BuildTa27(e, vbPtr, vbSize, up.idx, abs); // (GXV_TA27: census sets)
     const bool face = FaceCullMode() != 0 && !e.vcd[0] && !g_keepCopy && !e.copyable && e.instWant != 1; // (GXV_FACECULL: rigid runs of plain static lists)
-    if (face) FacePlanes(e, weld ? up.vtx : e.verts, up.idx);
+    if (face) FacePlanes(e, vbPtr, vbSize, up.idx);
     if (weld) {
         g_ctr.weldIn += e.totalVerts;
         g_ctr.weldOut += weldedVerts;
@@ -1254,17 +1264,17 @@ void Promote(Entry& e) {
     e.bufBytes = static_cast<uint32_t>((weld ? up.vtx.size() : e.verts.size()) + up.idx.size() * 2);
     g_ctr.liveBytes -= e.verts.capacity();
     if (g_keepCopy) {
-        up.vtx = e.verts;
-        e.idx = up.idx;
+        up.vtx.assign(e.verts.begin(), e.verts.end());
+        e.idx.assign(up.idx.begin(), up.idx.end());
         g_ctr.liveBytes += e.verts.capacity();
     } else if (e.copyable) {
-        if (!weld) up.vtx = e.verts; // (GXV_RIGIDMERGE_DLLEARN: the entry keeps its vertices too, for the copies into the arena; welded: the buffer has its own)
+        if (!weld) up.vtx.assign(e.verts.begin(), e.verts.end()); // (GXV_RIGIDMERGE_DLLEARN: the entry keeps its vertices too, for the copies into the arena; welded: the buffer has its own)
         g_ctr.liveBytes += e.verts.capacity();
     } else if (weld) {
-        e.verts = std::vector<uint8_t>(); // (the welded buffer is up.vtx; this entry is not copied from)
+        e.verts = NoInitBytes(); // (the welded buffer is up.vtx; this entry is not copied from)
     } else {
-        up.vtx = std::move(e.verts);
-        e.verts = std::vector<uint8_t>();
+        up.vtx.assign(e.verts.begin(), e.verts.end());
+        e.verts = NoInitBytes();
     }
     // (GXV_VTXPACK: the runs' vertices in their compact form where that is exact; not for a buffer whose bytes are kept or copied as floats)
     if (PackSwitch() && !g_keepCopy && !e.copyable && e.instWant != 1) {
@@ -1368,6 +1378,7 @@ bool Build(Entry& e, const uint8_t* p, uint32_t nbytes) {
     e.promotable = true;
     e.fmtMask = 0;
     e.idxMask = 0;
+    e.checkedEpoch = ~0ull;
     e.genList = GuestWriteGeneration(list, nbytes);
     if (e.genList == kNotGuest) { g_buildWhy = BrNotGuestList; return false; }
     // If a new generation was observed, its source write must precede the hash and decode.
@@ -1578,6 +1589,7 @@ void InstNote(Entry& e) {
     // draw replay and of the retained records move, so that both take the normal path to the rebuild)
     e.instWant = 1;
     e.raced = true;
+    e.checkedEpoch = ~0ull;
     ++e.rpStamp;
     ++g_ic.rebuilds;
 }
@@ -2213,14 +2225,20 @@ bool RpReplay(const RpRec& r, uint32_t nbytes, workload::FeScope& cls) {
     }
     SyncVertexArrays(); // (as CallListBody before its lookup: SameState reads g.arrays)
     if (!SameState(e)) return false;
-    uint64_t gl, ga[12] = {};
-    if (!ReadGenerations(e, gl, ga)) return false;
-    // (no acquire fence here with GXV_FE_KNOBS=1: a replayed hit reads no guest bytes after the generations, only the entry's own
-    // decode; a miss goes the normal way, which reads the generations again and fences before it hashes or decodes guest memory)
-    knob::HitFence();
-    if (gl != e.genList) return false;
-    for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1)
-        if (ga[__builtin_ctz(m)] != e.arr[__builtin_ctz(m)].gen) return false;
+    const uint64_t epoch = GuestWriteEpoch();
+    if (e.checkedEpoch != epoch) {
+        uint64_t gl, ga[12] = {};
+        if (!ReadGenerations(e, gl, ga)) return false;
+        // (no acquire fence here with GXV_FE_KNOBS=1: a replayed hit reads no guest bytes after the generations, only the entry's own
+        // decode; a miss goes the normal way, which reads the generations again and fences before it hashes or decodes guest memory)
+        knob::HitFence();
+        if (gl != e.genList) return false;
+        for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1)
+            if (ga[__builtin_ctz(m)] != e.arr[__builtin_ctz(m)].gen) return false;
+        e.checkedEpoch = epoch;
+    } else {
+        knob::HitFence();
+    }
     const uint64_t frame = CurrentFrame();
     const uint64_t age = AgeAndSweep(frame);
     if (r.epoch != g_rpEpoch) return false; // (the sweep freed something: the normal path decides)
@@ -2644,18 +2662,26 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
     if (e && e->raced) {
         // Built while the game thread was flushing something: not trusted, build again.
     } else if (e) {
-        uint64_t gl, ga[12] = {};
-        bool tracked = ReadGenerations(*e, gl, ga);
-        bool same = tracked && gl == e->genList;
-        for (uint32_t m = (e->idxMask >> 9) & 0xFFFu; m && same; m &= m - 1) same = ga[__builtin_ctz(m)] == e->arr[__builtin_ctz(m)].gen;
-        // The generations are read before any guest byte the hash (or a rebuild) reads: an acquire fence between them. A hit reads
-        // none (it emits the entry's own decode), so with GXV_FE_KNOBS=1 it has no fence (a barrier on the console's processor).
-        if (!same || g_mode == 2) std::atomic_thread_fence(std::memory_order_acquire);
-        else knob::HitFence();
-        if (same && g_mode == 2 && ContentHash(*e) != e->hash) {
-            ++g_ctr.staleNoNotify;
-            VGX_LOG_N(32, "dl cache: list %p (%u bytes, %u verts) changed without a write notification\n", (const void*)list, nbytes, e->totalVerts);
-            same = false;
+        const uint64_t epoch = GuestWriteEpoch();
+        bool same = (e->checkedEpoch == epoch && g_mode != 2);
+        uint64_t gl = 0, ga[12] = {};
+        bool tracked = false;
+        if (!same) {
+            tracked = ReadGenerations(*e, gl, ga);
+            same = tracked && gl == e->genList;
+            for (uint32_t m = (e->idxMask >> 9) & 0xFFFu; m && same; m &= m - 1) same = ga[__builtin_ctz(m)] == e->arr[__builtin_ctz(m)].gen;
+            // The generations are read before any guest byte the hash (or a rebuild) reads: an acquire fence between them. A hit reads
+            // none (it emits the entry's own decode), so with GXV_FE_KNOBS=1 it has no fence (a barrier on the console's processor).
+            if (!same || g_mode == 2) std::atomic_thread_fence(std::memory_order_acquire);
+            else knob::HitFence();
+            if (same && g_mode == 2 && ContentHash(*e) != e->hash) {
+                ++g_ctr.staleNoNotify;
+                VGX_LOG_N(32, "dl cache: list %p (%u bytes, %u verts) changed without a write notification\n", (const void*)list, nbytes, e->totalVerts);
+                same = false;
+            }
+            if (same && g_mode != 2) e->checkedEpoch = epoch;
+        } else {
+            knob::HitFence();
         }
         if (same) {
             const bool afterChange = e->fails != 0;
@@ -2680,6 +2706,7 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
             const bool afterChange = e->fails != 0;
             e->genList = gl;
             for (uint32_t m = (e->idxMask >> 9) & 0xFFFu; m; m &= m - 1) e->arr[__builtin_ctz(m)].gen = ga[__builtin_ctz(m)];
+            e->checkedEpoch = (g_mode != 2) ? epoch : ~0ull;
             e->lastUse = age;
             e->fails = 0;
             ++g_ctr.rehashOk;
@@ -3191,8 +3218,8 @@ void CallListRetained(const uint8_t* list, uint32_t nbytes, uint32_t handle) {
         const bool ok = sameState && out == before && before->rpStamp == stampBefore;
         if (out && before && out != before) { // (another entry: the bytes its decode holds, and the primitives' index structure, compared)
             ++g_rtDiffEntries;
-            const std::vector<uint8_t>& a = before->verts;
-            const std::vector<uint8_t>& b = out->verts;
+            const NoInitBytes& a = before->verts;
+            const NoInitBytes& b = out->verts;
             const size_t n = std::min(a.size(), b.size());
             for (size_t i = 0; i < n; ++i) g_rtDiffBytes += a[i] != b[i];
             g_rtDiffBytes += (a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());

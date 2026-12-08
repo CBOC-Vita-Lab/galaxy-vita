@@ -22,6 +22,9 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 namespace vgx {
 namespace automip {
@@ -72,8 +75,19 @@ inline int Mode() { return Config().mode; }
 // ---- pure functions of the front end (here so that a test can call them without the cache)
 // Is every texel of this RGBA8 level opaque?
 inline bool Opaque(const std::vector<uint8_t>& lv) {
-    for (size_t i = 3; i < lv.size(); i += 4)
-        if (lv[i] != 255) return false;
+    const size_t n = lv.size();
+    size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    uint8x16_t mn = vdupq_n_u8(255u);
+    for (; i + 64u <= n; i += 64u) {
+        const uint8x16x4_t px = vld4q_u8(lv.data() + i);
+        mn = vminq_u8(mn, px.val[3]);
+    }
+    const uint8x8_t mn8 = vmin_u8(vget_low_u8(mn), vget_high_u8(mn));
+    if (vget_lane_u64(vreinterpret_u64_u8(mn8), 0) != ~0ull) return false;
+#endif
+    for (size_t j = i + 3u; j < n; j += 4u)
+        if (lv[j] != 255) return false;
     return true;
 }
 // Alpha that keeps a cut-out's coverage (Castano, "Computing alpha mipmaps"): the share of texels at or over the alpha test's reference
@@ -103,7 +117,12 @@ inline void Coverage(std::vector<std::vector<uint8_t>>& lv) {
         }
         if (t <= 0) continue;
         const double s = 128.0 / static_cast<double>(t);
-        for (size_t i = 3; i < l.size(); i += 4) l[i] = static_cast<uint8_t>(s * l[i] + 0.5 > 255.0 ? 255.0 : s * l[i] + 0.5);
+        uint8_t lut[256];
+        for (int a = 0; a < 256; ++a) {
+            const double v = s * static_cast<double>(a) + 0.5;
+            lut[a] = static_cast<uint8_t>(v > 255.0 ? 255.0 : v);
+        }
+        for (size_t i = 3; i < l.size(); i += 4) l[i] = lut[l[i]];
     }
 }
 

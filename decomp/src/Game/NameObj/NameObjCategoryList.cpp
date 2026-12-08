@@ -50,11 +50,16 @@ static inline void PortListPrefetch2(NameObj* const* pNext, NameObj* const* pEnd
         __builtin_prefetch(a->mShadowControllerList);
     }
 }
-static inline void PortListPrefetch(NameObj* const* pNext, NameObj* const* pEnd) {
+static inline void PortListPrefetch(NameObj* const* pNext, NameObj* const* pEnd, bool fullActor) {
     if (pNext < pEnd) {
         const char* p = reinterpret_cast< const char* >(*pNext);
-        for (int off = 0; off < 256; off += 32) {
-            __builtin_prefetch(p + off);
+        if (fullActor) {
+            for (int off = 0; off < 256; off += 32) {
+                __builtin_prefetch(p + off);
+            }
+        } else {
+            __builtin_prefetch(p);
+            __builtin_prefetch(p + 32);
         }
     }
 }
@@ -123,6 +128,67 @@ extern "C" void port_anim_prof_end(const char* objName);
 #endif
 #endif
 
+namespace {
+    enum {
+        kDirectFallback = 0,
+        kDirectMovement = 1,
+        kDirectCalcAnim = 2,
+        kDirectDraw = 3,
+    };
+
+    static inline void PortCallDirect(u8 directKind, NameObjRealDelegator< NameObjMethod >* pDelegator, NameObj* pObj) {
+        switch (directKind) {
+        case kDirectMovement:
+            pObj->executeMovement();
+            break;
+        case kDirectCalcAnim:
+            pObj->calcAnim();
+            break;
+        case kDirectDraw:
+            pObj->draw();
+            break;
+        default:
+            (*pDelegator)(pObj);
+            break;
+        }
+    }
+
+#ifdef TARGET_PC
+    template < int Kind >
+    static inline void PortCallDirectKind(NameObjRealDelegator< NameObjMethod >* pDelegator, NameObj* pObj) {
+        if (Kind == kDirectMovement) {
+            pObj->executeMovement();
+        } else if (Kind == kDirectCalcAnim) {
+            pObj->calcAnim();
+        } else if (Kind == kDirectDraw) {
+            pObj->draw();
+        } else {
+            (*pDelegator)(pObj);
+        }
+    }
+
+    template < int Kind >
+    static inline void PortExecFastLoop(NameObj** pNameObj, NameObj* const* pEnd, NameObjRealDelegator< NameObjMethod >* pDelegator, bool prefetch,
+                                        bool prefetch2, bool isActorList) {
+        if (!prefetch) {
+            for (; pNameObj != pEnd; ++pNameObj) {
+                PortCallDirectKind< Kind >(pDelegator, *pNameObj);
+            }
+            return;
+        }
+        for (; pNameObj != pEnd; ++pNameObj) {
+            if (pEnd - pNameObj > 2) {
+                PortListPrefetch(pNameObj + 2, pEnd, isActorList);
+            }
+            if (prefetch2 && pEnd - pNameObj > 1) {
+                PortListPrefetch2(pNameObj + 1, pEnd);
+            }
+            PortCallDirectKind< Kind >(pDelegator, *pNameObj);
+        }
+    }
+#endif
+}  // namespace
+
 NameObjCategoryList::NameObjCategoryList(u32 count, const CategoryListInitialTable* pTable, NameObjMethod pMethod, bool allocateByCheck,
                                          const char*) {
     NameObjMethod method;
@@ -130,6 +196,13 @@ NameObjCategoryList::NameObjCategoryList(u32 count, const CategoryListInitialTab
     mDelegator = new NameObjRealDelegator< NameObjMethod >(method);
     mAllocateByCheck = allocateByCheck;
     mBufferAllocated = false;
+    if (method == &NameObj::executeMovement) {
+        mDirectKind = kDirectMovement;
+    } else if (method == &NameObj::calcAnim) {
+        mDirectKind = kDirectCalcAnim;
+    } else {
+        mDirectKind = kDirectFallback;
+    }
     initTable(count, pTable);
 }
 
@@ -140,6 +213,11 @@ NameObjCategoryList::NameObjCategoryList(u32 count, const CategoryListInitialTab
     mDelegatorConst = new NameObjRealDelegator< NameObjMethodConst >(method);
     mAllocateByCheck = allocateByCheck;
     mBufferAllocated = false;
+    if (method == &NameObj::draw) {
+        mDirectKind = kDirectDraw;
+    } else {
+        mDirectKind = kDirectFallback;
+    }
     initTable(count, pTable);
 }
 
@@ -158,21 +236,44 @@ void NameObjCategoryList::execute(int idx) {
         (*pCategoryInfo->mExecuteBeforeFunction)();
     }
 
+    NameObj** pNameObj = pCategoryInfo->mNameObjArr.begin();
+    NameObj* const* const pEnd = pCategoryInfo->mNameObjArr.end();
+
 #ifdef TARGET_PC
     const bool prefetch = port_upd_prefetch_on() != 0;
-    const bool prefetch2 = prefetch && port_upd_prefetch2_on() != 0 && PortListIsLiveActors(port_anim_lod_raw_category());
+    const int rawCat = prefetch ? port_anim_lod_raw_category() : -1;
+    const bool isActorList = prefetch && PortListIsActorList(rawCat);
+    const bool prefetch2 = prefetch && port_upd_prefetch2_on() != 0 && PortListIsLiveActors(rawCat);
     const bool prefetch3 = prefetch && port_upd_prefetch3_on() != 0;  // (update26: three stages; the lists of LiveActors, movement or calcAnim)
-    const bool actorList = prefetch3 && PortListIsActorList(port_anim_lod_raw_category());
-#endif
-#if defined(TARGET_PC) && PORT_LOGGING
+    const bool actorList = prefetch3 && isActorList;
+#if PORT_LOGGING
     const bool animProfOn = ::port::gt71::AnimProfOn();  // (gt71 PROF: asked once a list, not by a call an object; the switch does not change inside a list)
+    const bool anyProf = __builtin_expect((port_cc_flag & 1) != 0, 0) || ::port::LogicProfOn() || animProfOn;
+#else
+    const bool anyProf = __builtin_expect((port_cc_flag & 1) != 0, 0) || ::port::LogicProfOn();
 #endif
-    for (NameObj** pNameObj = pCategoryInfo->mNameObjArr.begin(); pNameObj != pCategoryInfo->mNameObjArr.end(); pNameObj++) {
-#ifdef TARGET_PC
+
+    if (__builtin_expect(!anyProf && !prefetch3, 1)) {
+        switch (mDirectKind) {
+        case kDirectMovement:
+            PortExecFastLoop< kDirectMovement >(pNameObj, pEnd, mDelegator, prefetch, prefetch2, isActorList);
+            return;
+        case kDirectCalcAnim:
+            PortExecFastLoop< kDirectCalcAnim >(pNameObj, pEnd, mDelegator, prefetch, prefetch2, isActorList);
+            return;
+        case kDirectDraw:
+            PortExecFastLoop< kDirectDraw >(pNameObj, pEnd, mDelegator, prefetch, prefetch2, isActorList);
+            return;
+        default:
+            PortExecFastLoop< kDirectFallback >(pNameObj, pEnd, mDelegator, prefetch, prefetch2, isActorList);
+            return;
+        }
+    }
+
+    for (; pNameObj != pEnd; pNameObj++) {
         if (prefetch3) {
-            NameObj* const* const pEnd = pCategoryInfo->mNameObjArr.end();
             if (NameObj* const* pAhead = ::port::upd26::Ahead(pNameObj, ::port::upd26::kStageLines, pEnd)) {
-                PortListPrefetch(pAhead, pEnd);  // (GXV_UPD_PREFETCH3: the object's own lines, one step earlier than PREFETCH's)
+                PortListPrefetch(pAhead, pEnd, actorList);  // (GXV_UPD_PREFETCH3: the object's own lines, one step earlier than PREFETCH's)
             }
             if (actorList) {
                 if (NameObj* const* pAhead = ::port::upd26::Ahead(pNameObj, ::port::upd26::kStageParts, pEnd)) {
@@ -183,32 +284,43 @@ void NameObjCategoryList::execute(int idx) {
                 }
             }
         } else if (prefetch) {
-            PortListPrefetch(pNameObj + 2, pCategoryInfo->mNameObjArr.end());  // (GXV_UPD_PREFETCH; the end read as the loop does)
-            if (prefetch2) {
-                PortListPrefetch2(pNameObj + 1, pCategoryInfo->mNameObjArr.end());  // (GXV_UPD_PREFETCH2: the parts of the next actor)
+            if (pEnd - pNameObj > 2) {
+                PortListPrefetch(pNameObj + 2, pEnd, isActorList);
+            }
+            if (prefetch2 && pEnd - pNameObj > 1) {
+                PortListPrefetch2(pNameObj + 1, pEnd);  // (GXV_UPD_PREFETCH2: the parts of the next actor)
             }
         }
+        NameObj* pObj = *pNameObj;
         if (__builtin_expect((port_cc_flag & 1) != 0, 0)) {  // (GXV_CLIPCENSUS; do not combine with GXV_LOGIC_PROF: its rows would skip these objects)
-            NameObj* pObj = *pNameObj;
             const int64_t ccT0 = port_cc_obj_begin(pObj);
-            (*mDelegator)(pObj);
+            PortCallDirect(mDirectKind, mDelegator, pObj);
             port_cc_obj_end(ccT0);
             continue;
         }
         if (::port::LogicProfOn()) {  // (GXV_LOGIC_PROF: the same call, timed under the object's class)
-            NameObj* pObj = *pNameObj;
             port_logic_prof_obj_begin(pObj, pObj->mName);
-            (*mDelegator)(pObj);
+            PortCallDirect(mDirectKind, mDelegator, pObj);
             port_logic_prof_obj_end();
             continue;
         }
-#endif
-#if defined(TARGET_PC) && PORT_LOGGING
-        PORT_ANIM_PROF_CALL((*mDelegator), *pNameObj);
+#if PORT_LOGGING
+        if (animProfOn) {
+            port_anim_prof_begin();
+            PortCallDirect(mDirectKind, mDelegator, pObj);
+            port_anim_prof_end(pObj->mName);
+        } else {
+            PortCallDirect(mDirectKind, mDelegator, pObj);
+        }
 #else
-        (*mDelegator)(*pNameObj);
+        PortCallDirect(mDirectKind, mDelegator, pObj);
 #endif
     }
+#else
+    for (; pNameObj != pEnd; pNameObj++) {
+        PortCallDirect(mDirectKind, mDelegator, *pNameObj);
+    }
+#endif
 }
 
 void NameObjCategoryList::incrementCheck(NameObj*, int index) {

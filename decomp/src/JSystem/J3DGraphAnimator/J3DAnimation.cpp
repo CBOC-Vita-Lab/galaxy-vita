@@ -592,10 +592,11 @@ namespace {
 
 // The original search and interpolation below; false (nothing written) when the integer search gives up.
 template < typename T >
-static bool lcKeyFrameInterpolation(f32 frame, J3DAnmKeyTableBase* pKeyTable, T* pData, f32* pOut) {
+static inline bool lcKeyFrameInterpolationPrepared(f32 frame, const typename port::keysearch::KeyOf< T >::Type& kf, J3DAnmKeyTableBase* pKeyTable,
+                                                   T* pData, f32* pOut) {
     const u32 stride = pKeyTable->mType == 0 ? 3 : 4;
     const T* pKey = nullptr;
-    switch (port::keysearch::Find< T >(frame, pKeyTable->mMaxFrame, stride, pData, &pKey)) {
+    switch (port::keysearch::FindPrepared< T >(kf, pKeyTable->mMaxFrame, stride, pData, &pKey)) {
     case port::keysearch::kBeforeFirst:
         *pOut = pData[1];
         return true;
@@ -616,15 +617,7 @@ static bool lcKeyFrameInterpolation(f32 frame, J3DAnmKeyTableBase* pKeyTable, T*
 #endif
 
 template < typename T >
-f32 J3DGetKeyFrameInterpolation(f32 frame, J3DAnmKeyTableBase* pKeyTable, T* pData) {
-#ifdef TARGET_PC
-    if (lcKeySearch()) {
-        f32 out;
-        if (lcKeyFrameInterpolation(frame, pKeyTable, pData, &out)) {
-            return out;
-        }
-    }
-#endif
+static inline f32 J3DGetKeyFrameInterpolationRaw(f32 frame, J3DAnmKeyTableBase* pKeyTable, T* pData) {
     if (frame < pData[0]) {
         return pData[1];
     }
@@ -672,11 +665,49 @@ f32 J3DGetKeyFrameInterpolation(f32 frame, J3DAnmKeyTableBase* pKeyTable, T* pDa
     }
 }
 
+template < typename T >
+f32 J3DGetKeyFrameInterpolation(f32 frame, J3DAnmKeyTableBase* pKeyTable, T* pData) {
+#ifdef TARGET_PC
+    if (lcKeySearch()) {
+        typename port::keysearch::KeyOf< T >::Type kf;
+        f32 out;
+        if (kf.Init(frame) && lcKeyFrameInterpolationPrepared(frame, kf, pKeyTable, pData, &out)) {
+            return out;
+        }
+    }
+#endif
+    return J3DGetKeyFrameInterpolationRaw(frame, pKeyTable, pData);
+}
+
+#ifdef TARGET_PC
+template < typename T >
+static inline f32 J3DGetKeyFrameInterpolationWithKey(f32 frame, J3DAnmKeyTableBase* pKeyTable, T* pData, bool useLc,
+                                                     const typename port::keysearch::KeyOf< T >::Type& kf, bool kfOk) {
+    if (useLc && kfOk) {
+        f32 out;
+        if (lcKeyFrameInterpolationPrepared(frame, kf, pKeyTable, pData, &out)) {
+            return out;
+        }
+    }
+    return J3DGetKeyFrameInterpolationRaw(frame, pKeyTable, pData);
+}
+#endif
+
 void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo* pTransform) const {
 #ifdef TARGET_PC
     if (__builtin_expect(port_logic_prof_flag >= 2, 0)) {
         port_logic_prof_bck(this, frame, jointNo);
     }
+    const bool useLc = lcKeySearch();
+    port::keysearch::KeyF32 kfF32;
+    port::keysearch::KeyS16 kfS16;
+    const bool hasF32 = useLc && kfF32.Init(frame);
+    const bool hasS16 = useLc && kfS16.Init(frame);
+#define J3D_INTERP_F32(tbl, arr) J3DGetKeyFrameInterpolationWithKey(frame, (tbl), (arr), useLc, kfF32, hasF32)
+#define J3D_INTERP_S16(tbl, arr) J3DGetKeyFrameInterpolationWithKey(frame, (tbl), (arr), useLc, kfS16, hasS16)
+#else
+#define J3D_INTERP_F32(tbl, arr) J3DGetKeyFrameInterpolation(frame, (tbl), (arr))
+#define J3D_INTERP_S16(tbl, arr) J3DGetKeyFrameInterpolation(frame, (tbl), (arr))
 #endif
     u16 idx = jointNo * 3;
     J3DAnmTransformKeyTable* entryX = &mAnmTable[idx];
@@ -691,7 +722,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mScale.x = mScaleData[entryX->mScaleInfo.mOffset];
         break;
     default:
-        pTransform->mScale.x = J3DGetKeyFrameInterpolation(frame, &entryX->mScaleInfo, &mScaleData[entryX->mScaleInfo.mOffset]);
+        pTransform->mScale.x = J3D_INTERP_F32(&entryX->mScaleInfo, &mScaleData[entryX->mScaleInfo.mOffset]);
     }
 
     switch (entryY->mScaleInfo.mMaxFrame) {
@@ -702,7 +733,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mScale.y = mScaleData[entryY->mScaleInfo.mOffset];
         break;
     default:
-        pTransform->mScale.y = J3DGetKeyFrameInterpolation(frame, &entryY->mScaleInfo, &mScaleData[entryY->mScaleInfo.mOffset]);
+        pTransform->mScale.y = J3D_INTERP_F32(&entryY->mScaleInfo, &mScaleData[entryY->mScaleInfo.mOffset]);
     }
 
     switch (entryZ->mScaleInfo.mMaxFrame) {
@@ -713,7 +744,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mScale.z = mScaleData[entryZ->mScaleInfo.mOffset];
         break;
     default:
-        pTransform->mScale.z = J3DGetKeyFrameInterpolation(frame, &entryZ->mScaleInfo, &mScaleData[entryZ->mScaleInfo.mOffset]);
+        pTransform->mScale.z = J3D_INTERP_F32(&entryZ->mScaleInfo, &mScaleData[entryZ->mScaleInfo.mOffset]);
     }
 
     switch (entryX->mRotationInfo.mMaxFrame) {
@@ -724,8 +755,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mRotation.x = mRotData[entryX->mRotationInfo.mOffset] << mDecShift;
         break;
     default:
-        pTransform->mRotation.x = (int)J3DGetKeyFrameInterpolation(frame, &entryX->mRotationInfo, &mRotData[entryX->mRotationInfo.mOffset])
-                                  << mDecShift;
+        pTransform->mRotation.x = (int)J3D_INTERP_S16(&entryX->mRotationInfo, &mRotData[entryX->mRotationInfo.mOffset]) << mDecShift;
     }
 
     switch (entryY->mRotationInfo.mMaxFrame) {
@@ -736,8 +766,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mRotation.y = mRotData[entryY->mRotationInfo.mOffset] << mDecShift;
         break;
     default:
-        pTransform->mRotation.y = (int)J3DGetKeyFrameInterpolation(frame, &entryY->mRotationInfo, &mRotData[entryY->mRotationInfo.mOffset])
-                                  << mDecShift;
+        pTransform->mRotation.y = (int)J3D_INTERP_S16(&entryY->mRotationInfo, &mRotData[entryY->mRotationInfo.mOffset]) << mDecShift;
     }
 
     switch (entryZ->mRotationInfo.mMaxFrame) {
@@ -748,8 +777,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mRotation.z = mRotData[entryZ->mRotationInfo.mOffset] << mDecShift;
         break;
     default:
-        pTransform->mRotation.z = (int)J3DGetKeyFrameInterpolation(frame, &entryZ->mRotationInfo, &mRotData[entryZ->mRotationInfo.mOffset])
-                                  << mDecShift;
+        pTransform->mRotation.z = (int)J3D_INTERP_S16(&entryZ->mRotationInfo, &mRotData[entryZ->mRotationInfo.mOffset]) << mDecShift;
     }
 
     switch (entryX->mTranslateInfo.mMaxFrame) {
@@ -760,7 +788,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mTranslate.x = mTransData[entryX->mTranslateInfo.mOffset];
         break;
     default:
-        pTransform->mTranslate.x = J3DGetKeyFrameInterpolation(frame, &entryX->mTranslateInfo, &mTransData[entryX->mTranslateInfo.mOffset]);
+        pTransform->mTranslate.x = J3D_INTERP_F32(&entryX->mTranslateInfo, &mTransData[entryX->mTranslateInfo.mOffset]);
     }
 
     switch (entryY->mTranslateInfo.mMaxFrame) {
@@ -771,7 +799,7 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mTranslate.y = mTransData[entryY->mTranslateInfo.mOffset];
         break;
     default:
-        pTransform->mTranslate.y = J3DGetKeyFrameInterpolation(frame, &entryY->mTranslateInfo, &mTransData[entryY->mTranslateInfo.mOffset]);
+        pTransform->mTranslate.y = J3D_INTERP_F32(&entryY->mTranslateInfo, &mTransData[entryY->mTranslateInfo.mOffset]);
     }
 
     switch (entryZ->mTranslateInfo.mMaxFrame) {
@@ -782,8 +810,10 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
         pTransform->mTranslate.z = mTransData[entryZ->mTranslateInfo.mOffset];
         break;
     default:
-        pTransform->mTranslate.z = J3DGetKeyFrameInterpolation(frame, &entryZ->mTranslateInfo, &mTransData[entryZ->mTranslateInfo.mOffset]);
+        pTransform->mTranslate.z = J3D_INTERP_F32(&entryZ->mTranslateInfo, &mTransData[entryZ->mTranslateInfo.mOffset]);
     }
+#undef J3D_INTERP_F32
+#undef J3D_INTERP_S16
 }
 
 J3DAnmTextureSRTKey::J3DAnmTextureSRTKey() {

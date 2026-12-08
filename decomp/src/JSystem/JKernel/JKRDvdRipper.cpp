@@ -20,6 +20,19 @@ static inline int decompSZS_subroutine(u8*, u8*);
 static u8* firstSrcData();
 static u8* nextSrcData(u8*);
 
+static OSMutex decompMutex;
+static bool data_80451458;
+alignas(32) static u8 sDvdStage[256 * 1024];
+
+static void ensureDecompMutex() {
+    BOOL interrupts = OSDisableInterrupts();
+    if (data_80451458 == false) {
+        OSInitMutex(&decompMutex);
+        data_80451458 = true;
+    }
+    OSRestoreInterrupts(interrupts);
+}
+
 void* JKRDvdRipper::loadToMainRAM(char const* name, u8* dst, JKRExpandSwitch expandSwitch, u32 dstLength, JKRHeap* heap,
                                   JKRDvdRipper::EAllocDirection allocDirection, u32 offset, int* pCompression, u32* param_8) {
     JKRDvdFile file;
@@ -48,10 +61,80 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch 
     s32 fileSizeAligned;
     bool hasAllocated = false;
     JKRCompression compression = COMPRESSION_NONE;
-    u32 expandSize;
+    u32 expandSize = 0;
     u8* mem = nullptr;
+    alignas(32) u8 first32[0x20];
+    bool haveFirst32 = false;
 
     fileSizeAligned = ALIGN_NEXT(dvdFile->getFileSize(), 32);
+    if (expandSwitch == EXPAND_SWITCH_UNKNOWN1 && offset == 0 && fileSizeAligned > 0 &&
+        fileSizeAligned <= static_cast< s32 >(sizeof(sDvdStage))) {
+        ensureDecompMutex();
+        OSLockMutex(&decompMutex);
+        while (true) {
+            int readBytes = DVDReadPrio(dvdFile->getFileInfo(), sDvdStage, fileSizeAligned, 0, 2);
+            if (readBytes >= 0)
+                break;
+
+            if (readBytes == -3 || errorRetry == false) {
+                OSUnlockMutex(&decompMutex);
+                return nullptr;
+            }
+
+            VIWaitForRetrace();
+        }
+        DCInvalidateRange(sDvdStage, fileSizeAligned);
+
+        compression = JKRCheckCompressed_noASR(sDvdStage);
+        expandSize = JKRDecompExpandSize(sDvdStage);
+        if (pCompression)
+            *pCompression = static_cast< int >(compression);
+
+        if (compression == COMPRESSION_NONE) {
+            u32 copySize = static_cast< u32 >(fileSizeAligned);
+            if (dstLength != 0 && copySize > dstLength) {
+                copySize = dstLength;
+            }
+            if (dst == nullptr) {
+                dst = reinterpret_cast< u8* >(
+                    JKRAllocFromHeap(heap, copySize, allocDirection == ALLOC_DIRECTION_FORWARD ? 32 : -32));
+                if (dst == nullptr) {
+                    OSUnlockMutex(&decompMutex);
+                    return nullptr;
+                }
+            }
+            std::memcpy(dst, sDvdStage, copySize);
+            DCStoreRangeNoSync(dst, copySize);
+            if (param_8) {
+                *param_8 = copySize;
+            }
+            OSUnlockMutex(&decompMutex);
+            return dst;
+        }
+        if (compression == COMPRESSION_YAZ0 || compression == COMPRESSION_YAY0) {
+            if (dstLength != 0 && expandSize > dstLength) {
+                expandSize = dstLength;
+            }
+            if (dst == nullptr) {
+                dst = reinterpret_cast< u8* >(
+                    JKRAllocFromHeap(heap, expandSize, allocDirection == ALLOC_DIRECTION_FORWARD ? 32 : -32));
+                if (dst == nullptr) {
+                    OSUnlockMutex(&decompMutex);
+                    return nullptr;
+                }
+            }
+            JKRDecomp::decode(sDvdStage, dst, expandSize, 0);
+            DCStoreRangeNoSync(dst, expandSize);
+            if (param_8) {
+                *param_8 = expandSize;
+            }
+            OSUnlockMutex(&decompMutex);
+            return dst;
+        }
+        OSUnlockMutex(&decompMutex);
+        return nullptr;
+    }
+
     if (expandSwitch == EXPAND_SWITCH_UNKNOWN1) {
         u8 buffer[0x3F];
         u8* bufPtr = reinterpret_cast< u8* >(ALIGN_NEXT(reinterpret_cast< uintptr_t >(buffer), 32));
@@ -69,6 +152,10 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch 
 
         compression = JKRCheckCompressed_noASR(bufPtr);
         expandSize = JKRDecompExpandSize(bufPtr);
+        if (offset == 0) {
+            std::memcpy(first32, bufPtr, 0x20);
+            haveFirst32 = true;
+        }
     }
 
     if (pCompression)
@@ -94,21 +181,10 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch 
             }
         }
     } else {
-        if (dst == nullptr) {
-            u32 size = fileSizeAligned - offset;
-            if ((dstLength != 0) && (size > dstLength))
-                size = dstLength;
-
-            dst = reinterpret_cast< u8* >(JKRAllocFromHeap(heap, size, allocDirection == ALLOC_DIRECTION_FORWARD ? 32 : -32));
-            hasAllocated = true;
-        }
-        if (dst == nullptr)
+        if (offset > static_cast< u32 >(fileSizeAligned))
             return nullptr;
-    }
-    if (compression == COMPRESSION_NONE) {
         JKRCompression compression2 = COMPRESSION_NONE;
-
-        if (offset != 0) {
+        if (compression == COMPRESSION_NONE && offset != 0) {
             u8 buffer[0x3F];
             u8* bufPtr = reinterpret_cast< u8* >(ALIGN_NEXT(reinterpret_cast< uintptr_t >(buffer), 32));
             while (true) {
@@ -117,9 +193,6 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch 
                     break;
 
                 if (readBytes == -3 || !errorRetry) {
-                    if (hasAllocated == true) {
-                        JKRFree(dst);
-                    }
                     return nullptr;
                 }
                 VIWaitForRetrace();
@@ -127,35 +200,86 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch 
             DCInvalidateRange(bufPtr, 32);
 
             compression2 = JKRCheckCompressed_noASR(bufPtr);
-            JKRDecompExpandSize(bufPtr);
+            std::memcpy(first32, bufPtr, 0x20);
+            haveFirst32 = true;
         }
-        if ((compression2 == COMPRESSION_NONE || expandSwitch == EXPAND_SWITCH_UNKNOWN2) || expandSwitch == EXPAND_SWITCH_UNKNOWN0) {
-            readSize = fileSizeAligned - offset;
-            if (dstLength != 0 && dstLength < readSize)
-                readSize = dstLength;
-            while (true) {
-                int readBytes = DVDReadPrio(dvdFile->getFileInfo(), dst, readSize, static_cast< s32 >(offset), 2);
-                if (readBytes >= 0)
-                    break;
+        if (dst == nullptr) {
+            u32 size = fileSizeAligned - offset;
+            if (compression == COMPRESSION_NONE && compression2 == COMPRESSION_YAZ0 && expandSwitch == EXPAND_SWITCH_UNKNOWN1) {
+                size = JKRDecompExpandSize(first32);
+            }
+            if ((dstLength != 0) && (size > dstLength))
+                size = dstLength;
 
-                if (readBytes == -3 || !errorRetry) {
-                    if (hasAllocated == true)
+            dst = reinterpret_cast< u8* >(JKRAllocFromHeap(heap, size, allocDirection == ALLOC_DIRECTION_FORWARD ? 32 : -32));
+            hasAllocated = true;
+        }
+        if (dst == nullptr)
+            return nullptr;
+
+        if (compression == COMPRESSION_NONE) {
+            if ((compression2 == COMPRESSION_NONE || expandSwitch == EXPAND_SWITCH_UNKNOWN2) || expandSwitch == EXPAND_SWITCH_UNKNOWN0) {
+                readSize = fileSizeAligned - offset;
+                if (dstLength != 0 && dstLength < readSize)
+                    readSize = dstLength;
+                if (haveFirst32) {
+                    if (readSize <= 0x20) {
+                        if (readSize > 0) {
+                            std::memcpy(dst, first32, readSize);
+                        }
+                        if (param_8) {
+                            *param_8 = readSize;
+                        }
+                        return dst;
+                    }
+                    std::memcpy(dst, first32, 0x20);
+                    while (true) {
+                        int readBytes = DVDReadPrio(dvdFile->getFileInfo(), dst + 0x20, readSize - 0x20, static_cast< s32 >(offset + 0x20), 2);
+                        if (readBytes >= 0)
+                            break;
+
+                        if (readBytes == -3 || !errorRetry) {
+                            if (hasAllocated == true)
+                                JKRFree(dst);
+                            return nullptr;
+                        }
+                        VIWaitForRetrace();
+                    }
+                    if (param_8) {
+                        *param_8 = readSize;
+                    }
+                    return dst;
+                }
+                while (readSize > 0) {
+                    int readBytes = DVDReadPrio(dvdFile->getFileInfo(), dst, readSize, static_cast< s32 >(offset), 2);
+                    if (readBytes >= 0)
+                        break;
+
+                    if (readBytes == -3 || !errorRetry) {
+                        if (hasAllocated == true)
+                            JKRFree(dst);
+                        return nullptr;
+                    }
+                    VIWaitForRetrace();
+                }
+                if (param_8) {
+                    *param_8 = readSize;
+                }
+                return dst;
+            } else if (compression2 == COMPRESSION_YAZ0) {
+                const u32 maxOut = dstLength ? dstLength : JKRDecompExpandSize(first32);
+                if (JKRDecompressFromDVD(dvdFile, dst, fileSizeAligned, maxOut, 0, offset, param_8) != 0u) {
+                    if (hasAllocated)
                         JKRFree(dst);
                     return nullptr;
                 }
-                VIWaitForRetrace();
-            }
-            if (param_8) {
-                *param_8 = readSize;
+            } else {
+                JUTException::panic(__FILE__, 0x143, "Sorry, not applied for SZP archive.");
             }
             return dst;
-        } else if (compression2 == COMPRESSION_YAZ0) {
-            JKRDecompressFromDVD(dvdFile, dst, fileSizeAligned, dstLength, 0, offset, param_8);
-        } else {
-            JUTException::panic(__FILE__, 0x143, "Sorry, not applied for SZP archive.");
         }
-        return dst;
-    } else if (compression == COMPRESSION_YAY0) {
+    }
+    if (compression == COMPRESSION_YAY0) {
         if (offset != 0) {
             JUTException::panic(__FILE__, 0x14d, "Not support SZP with offset read");
         }
@@ -201,8 +325,7 @@ void* JKRDvdRipper::loadToMainRAM(JKRDvdFile* dvdFile, u8* dst, JKRExpandSwitch 
 
 
 static u8 lit_491[12];
-static OSMutex decompMutex;
-u32 JKRDvdRipper::sSZSBufferSize = 0x00000400;
+u32 JKRDvdRipper::sSZSBufferSize = 0x00020000;
 static u8* szpBuf;
 static u8* szpEnd;
 static u8* refBuf;
@@ -215,7 +338,6 @@ static JKRDvdFile* srcFile;
 static u32 fileOffset;
 static u32 readCount;
 static u32 maxDest;
-static bool data_80451458;
 static u32* tsPtr;
 static u32 tsArea;
 
@@ -239,7 +361,7 @@ static inline u8* nextSrcData(u8* src) {
         if (result >= 0)
             break;
 
-        if (result == -3 || !JKRDvdRipper::isErrorRetry)
+        if (result == -3 || !JKRDvdRipper::isErrorRetry())
             return nullptr;
 
         VIWaitForRetrace();
@@ -274,24 +396,33 @@ static inline u8* firstSrcData() {
     DCInvalidateRange(buffer, length);
     srcOffset += length;
     transLeft -= length;
+    if (transLeft == 0)
+        srcLimit = buffer + length;
     return buffer;
 }
 
 static inline int decompSZS_subroutine(u8* src, u8* dest) {
-    u8* endPtr;
     s32 validBitCount = 0;
     s32 currCodeByte = 0;
     u32 ts = 0;
+
+    if (transLeft == 0 && (srcLimit < src || static_cast< size_t >(srcLimit - src) < 0x10)) {
+        return -1;
+    }
 
     if (src[0] != 'Y' || src[1] != 'a' || src[2] != 'z' || src[3] != '0') {
         return -1;
     }
 
-    SYaz0Header* header = reinterpret_cast< SYaz0Header* >(src);
-    endPtr = dest + (JKRDecompExpandSize(src) - fileOffset);
-    if (endPtr > dest + maxDest) {
-        endPtr = dest + maxDest;
+    const u32 expandSize = JKRDecompExpandSize(src);
+    if (fileOffset >= expandSize || maxDest == 0) {
+        *tsPtr = 0;
+        return 0;
     }
+    const u64 rem = static_cast< u64 >(expandSize) - fileOffset;
+    const u64 outBytes = rem < maxDest ? rem : maxDest;
+    u8* const origDest = dest;
+    u8* const endPtr = dest + outBytes;
 
     src += 0x10;
     s32 b1;
@@ -301,13 +432,16 @@ static inline int decompSZS_subroutine(u8* src, u8* dest) {
 #ifdef TARGET_PC
     u32 pollCount = 0;
 #endif
-    do {
+    while (dest < endPtr) {
         if (validBitCount == 0) {
             if ((src > srcLimit) && transLeft) {
                 src = nextSrcData(src);
                 if (!src) {
                     return -1;
                 }
+            }
+            if (transLeft == 0 && src >= srcLimit) {
+                return -1;
             }
             currCodeByte = *src++;
             validBitCount = 8;
@@ -319,8 +453,24 @@ static inline int decompSZS_subroutine(u8* src, u8* dest) {
                 port_irq_poll();
             }
 #endif
+            if (fileOffset == 0 && currCodeByte == 0xFF && static_cast< size_t >(endPtr - dest) >= 8 &&
+                (transLeft > 0 || (srcLimit >= src && static_cast< size_t >(srcLimit - src) >= 8))) {
+                std::memcpy(dest, src, 8);
+                src += 8;
+                dest += 8;
+                ts += 8;
+                readCount += 8;
+                validBitCount = 0;
+                if (dest == endPtr) {
+                    break;
+                }
+                continue;
+            }
         }
         if (currCodeByte & 0x80) {
+            if (transLeft == 0 && src >= srcLimit) {
+                return -1;
+            }
             if (fileOffset != 0) {
                 if (readCount >= fileOffset) {
                     *dest = *src;
@@ -344,19 +494,31 @@ static inline int decompSZS_subroutine(u8* src, u8* dest) {
             }
             readCount++;
         } else {
+            if (transLeft == 0 && (src >= srcLimit || static_cast< size_t >(srcLimit - src) < 2)) {
+                return -1;
+            }
             b1 = src[0];
             dist = src[1] | ((b1 & 0x0f) << 8);
             numBytes = b1 >> 4;
             src += 2;
             if (fileOffset != 0) {
+                if (dist >= readCount) {
+                    return -1;
+                }
                 copySource = refCurrent - dist - 1;
                 if (copySource < refBuf) {
                     copySource += refEnd - refBuf;
                 }
             } else {
+                if (dist >= static_cast< u32 >(dest - origDest)) {
+                    return -1;
+                }
                 copySource = dest - dist - 1;
             }
             if (numBytes == 0) {
+                if (transLeft == 0 && src >= srcLimit) {
+                    return -1;
+                }
                 numBytes = (*src++) + 0x12;
             } else {
                 numBytes += 2;
@@ -383,41 +545,71 @@ static inline int decompSZS_subroutine(u8* src, u8* dest) {
                     numBytes--;
                 } while (numBytes != 0);
             } else {
-                do {
-                    *dest = *copySource;
-                    dest++;
-                    ts++;
-                    if (dest == endPtr) {
-                        break;
+                const u32 remOut = static_cast< u32 >(endPtr - dest);
+                const u32 copyLen = (static_cast< u32 >(numBytes) < remOut) ? static_cast< u32 >(numBytes) : remOut;
+                const u32 actualDist = dist + 1;
+                if (dist == 0) {
+                    std::memset(dest, *copySource, copyLen);
+                } else if (actualDist >= copyLen) {
+                    std::memcpy(dest, copySource, copyLen);
+                } else {
+                    for (u32 i = 0; i < copyLen; ++i) {
+                        dest[i] = copySource[i];
                     }
-                    copySource++;
-                    readCount++;
-                    numBytes--;
-                } while (numBytes != 0);
+                }
+                dest += copyLen;
+                ts += copyLen;
+                readCount += copyLen;
+                if (dest == endPtr) {
+                    break;
+                }
             }
         }
         currCodeByte <<= 1;
         validBitCount--;
-    } while (dest < endPtr);
+    }
     *tsPtr = ts;
     return 0;
 }
 
 static int JKRDecompressFromDVD(JKRDvdFile* dvdFile, void* dst, u32 fileSize, u32 inMaxDest, u32 inFileOffset, u32 inSrcOffset, u32* inTsPtr) {
-    BOOL interrupts = OSDisableInterrupts();
-    if (data_80451458 == false) {
-        OSInitMutex(&decompMutex);
-        data_80451458 = true;
-    }
-    OSRestoreInterrupts(interrupts);
+    ensureDecompMutex();
     OSLockMutex(&decompMutex);
+    if (inSrcOffset > fileSize) {
+        OSUnlockMutex(&decompMutex);
+        return -1;
+    }
     u32 result = 0;
     u32 szsBufferSize = JKRDvdRipper::getSZSBufferSize();
+    if (fileSize > inSrcOffset) {
+        const u32 needed = ALIGN_NEXT(fileSize - inSrcOffset, 32);
+        if (needed < szsBufferSize) {
+            szsBufferSize = needed < 0x400u ? 0x400u : needed;
+        }
+    }
     szpBuf = reinterpret_cast< u8* >(JKRAllocFromSysHeap(szsBufferSize, -0x20));
+    if (szpBuf == nullptr && szsBufferSize > 0x4000u) {
+        szsBufferSize = 0x4000u;
+        szpBuf = reinterpret_cast< u8* >(JKRAllocFromSysHeap(szsBufferSize, -0x20));
+    }
+    if (szpBuf == nullptr && szsBufferSize > 0x400u) {
+        szsBufferSize = 0x400u;
+        szpBuf = reinterpret_cast< u8* >(JKRAllocFromSysHeap(szsBufferSize, -0x20));
+    }
+    if (szpBuf == nullptr) {
+        OSUnlockMutex(&decompMutex);
+        return -1;
+    }
 
     szpEnd = szpBuf + szsBufferSize;
     if (inFileOffset != 0) {
         refBuf = reinterpret_cast< u8* >(JKRAllocFromSysHeap(0x1120, -4));
+        if (refBuf == nullptr) {
+            JKRFree(szpBuf);
+            szpBuf = nullptr;
+            OSUnlockMutex(&decompMutex);
+            return -1;
+        }
         refEnd = refBuf + 0x1120;
         refCurrent = refBuf;
     } else {

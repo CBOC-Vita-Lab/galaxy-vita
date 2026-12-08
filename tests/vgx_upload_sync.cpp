@@ -120,7 +120,8 @@ const unsigned char* glGetString(unsigned name) {
 }
 size_t vglMemFree(int) { return 64u << 20; }
 size_t vglMemTotal(int) { return 128u << 20; }
-const void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<const void*>(1); }
+void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<void*>(1); }
+void sceGxmFinish(SceGxmContext*) {}
 void vglSetNextSceneDepthModes(unsigned char, unsigned char) {}
 void vglUseLowPrecisionFragmentOnly(unsigned char) {}
 int vglFramebufferDepthTexture(unsigned) { return 0; }

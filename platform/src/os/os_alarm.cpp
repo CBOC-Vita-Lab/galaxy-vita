@@ -15,6 +15,7 @@
 #if defined(__vita__)
 #include <pthread.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #endif
 
 #include "port/port.h"
@@ -72,8 +73,66 @@ extern "C" void port_host_sleep_ns(int64_t ns) {
     nanosleep(&ts, nullptr);
 }
 
-static inline int64_t nsToTicks(int64_t ns) { return (ns / 4000) * 243 + ((ns % 4000) * 243) / 4000; }
-static inline int64_t ticksToNs(int64_t ticks) { return (ticks / 243) * 4000 + ((ticks % 243) * 4000) / 243; }
+static inline int64_t nsToTicks(int64_t ns) {
+    const bool neg = ns < 0;
+    const uint64_t u = neg ? (0ULL - static_cast<uint64_t>(ns)) : static_cast<uint64_t>(ns);
+    const uint32_t hi = static_cast<uint32_t>(u >> 32);
+    const uint32_t lo = static_cast<uint32_t>(u);
+    uint64_t q;
+    uint32_t r;
+    if (hi == 0) {
+        q = lo / 4000u;
+        r = lo - static_cast<uint32_t>(q) * 4000u;
+    } else {
+        // 2^32 == 1073741 * 4000 + 3296; splits 64-bit / 4000 into 32-bit mul-shifts (avoids __aeabi_ldivmod).
+        const uint32_t q1 = hi / 4000u;
+        const uint32_t r1 = hi - q1 * 4000u;
+        uint64_t qBase = (static_cast<uint64_t>(q1) << 32) + static_cast<uint64_t>(r1) * 1073741ULL;
+        uint64_t s = static_cast<uint64_t>(r1) * 3296ULL + lo;
+        if (s >= 4294964000ULL) {
+            s -= 4294964000ULL;
+            qBase += 1073741ULL;
+        }
+        const uint32_t s32 = static_cast<uint32_t>(s);
+        const uint32_t q2 = s32 / 4000u;
+        r = s32 - q2 * 4000u;
+        q = qBase + q2;
+    }
+    const uint64_t ticks = q * 243ULL + (r * 243u) / 4000u;
+    return neg ? -static_cast<int64_t>(ticks) : static_cast<int64_t>(ticks);
+}
+static inline int64_t ticksToNs(int64_t ticks) {
+    constexpr uint64_t kMaxTicksBeforeNsOverflow = 560319851238927630ULL;  // floor(INT64_MAX * 243 / 4000)
+    const bool neg = ticks < 0;
+    const uint64_t u = neg ? (0ULL - static_cast<uint64_t>(ticks)) : static_cast<uint64_t>(ticks);
+    if (u >= kMaxTicksBeforeNsOverflow) {
+        return neg ? INT64_MIN : INT64_MAX;
+    }
+    const uint32_t hi = static_cast<uint32_t>(u >> 32);
+    const uint32_t lo = static_cast<uint32_t>(u);
+    uint64_t q;
+    uint32_t r;
+    if (hi == 0) {
+        q = lo / 243u;
+        r = lo - static_cast<uint32_t>(q) * 243u;
+    } else {
+        // 2^32 == 17674762 * 243 + 130; splits 64-bit / 243 into 32-bit mul-shifts (avoids __aeabi_ldivmod).
+        const uint32_t q1 = hi / 243u;
+        const uint32_t r1 = hi - q1 * 243u;
+        uint64_t qBase = (static_cast<uint64_t>(q1) << 32) + static_cast<uint64_t>(r1) * 17674762ULL;
+        uint64_t s = static_cast<uint64_t>(r1) * 130ULL + lo;
+        if (s >= 4294967166ULL) {
+            s -= 4294967166ULL;
+            qBase += 17674762ULL;
+        }
+        const uint32_t s32 = static_cast<uint32_t>(s);
+        const uint32_t q2 = s32 / 243u;
+        r = s32 - q2 * 243u;
+        q = qBase + q2;
+    }
+    const uint64_t ns = q * 4000ULL + (r * 4000u) / 243u;
+    return neg ? -static_cast<int64_t>(ns) : static_cast<int64_t>(ns);
+}
 
 static void initTimeBase() {
     sBootNs = port_host_time_ns();
@@ -107,20 +166,22 @@ static inline OSTime unpausedTime() {
 
 // Never activated on the default path. Atomic snapshot fields avoid a mutex in
 // guest time reads after the first settings visit, including alarm-thread reads.
-static std::atomic<bool> sSettingsClockUsed{false}, sSettingsClockFrozen{false};
-static std::atomic<unsigned> sSettingsClockVersion{0};
+alignas(64) static std::atomic<bool> sSettingsClockUsed{false};
+alignas(64) static std::atomic<unsigned> sSettingsClockVersion{0};
+static std::atomic<bool> sSettingsClockFrozen{false};
 static std::atomic<int64_t> sSettingsClockOffset{0}, sSettingsClockAt{0};
-static std::mutex sSettingsClockMutex;
+alignas(64) static std::mutex sSettingsClockMutex;
 static inline OSTime rawTime() {
     if (!sSettingsClockUsed.load(std::memory_order_acquire)) return unpausedTime();
     for (;;) {
-        const unsigned before = sSettingsClockVersion.load();
+        const unsigned before = sSettingsClockVersion.load(std::memory_order_acquire);
         if (before & 1) continue;
-        const bool frozen = sSettingsClockFrozen.load();
-        const auto at = sSettingsClockAt.load();
-        const auto offset = sSettingsClockOffset.load();
+        const bool frozen = sSettingsClockFrozen.load(std::memory_order_relaxed);
+        const auto at = sSettingsClockAt.load(std::memory_order_relaxed);
+        const auto offset = sSettingsClockOffset.load(std::memory_order_relaxed);
         const auto now = frozen ? at : unpausedTime();
-        if (before == sSettingsClockVersion.load()) return now - offset;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (before == sSettingsClockVersion.load(std::memory_order_relaxed)) return now - offset;
     }
 }
 
@@ -171,6 +232,13 @@ void OSTicksToCalendarTime(OSTime ticks, OSCalendarTime* td) {
 static OSAlarm* sAlarmHead;
 static std::mutex sTimerMutex;
 static std::condition_variable sTimerCv;
+#if defined(__vita__)
+// The timer thread's timed sleep. libstdc++'s condition_variable::wait_for costs ~500 us on the console whatever the time asked, so an
+// alarm fired up to half a millisecond late; a native semaphore wait with a timeout (microseconds) does not. rearmTimer() signals it (max
+// count 1: a signal that finds the thread awake is only an extra look at the deadline, never a missed one: the deadline is re-read under
+// sTimerMutex after the wait).
+static std::atomic<SceUID> sTimerSema{-1};
+#endif
 static int64_t sTimerDeadline = INT64_MAX;  // in OSTime ticks, guarded by sTimerMutex
 
 static std::atomic<void*> sTimerSleeper{nullptr};  // virtual clock: the timer thread's sleeper
@@ -203,6 +271,12 @@ static void rearmTimer() {
         sTimerDeadline = sAlarmHead ? sAlarmHead->fire : INT64_MAX;
         sTimerCv.notify_all();
     }
+#if defined(__vita__)
+    {
+        const SceUID sema = sTimerSema.load(std::memory_order_acquire);
+        if (sema >= 0) sceKernelSignalSema(sema, 1);
+    }
+#endif
     if (void* s = sTimerSleeper.load()) port_vclock_poke(s);
 }
 
@@ -237,6 +311,9 @@ static void timerThread() {
     PORT_QEMU_THREAD("os-timer");
     port_thread_class(1);
     if (port_vclock_enabled()) timerThreadVirtual();
+#if defined(__vita__)
+    sTimerSema.store(sceKernelCreateSema("smg_timer", 0, 0, 1, nullptr), std::memory_order_release);
+#endif
     std::unique_lock<std::mutex> lk(sTimerMutex);
     for (;;) {
         if (sTimerDeadline == INT64_MAX || sSettingsClockFrozen.load()) {
@@ -251,7 +328,25 @@ static void timerThread() {
             lk.lock();
             continue;
         }
-        int64_t waitNs = ticksToNs(sTimerDeadline - now);
+        const uint64_t deltaTicks = static_cast<uint64_t>(sTimerDeadline) - static_cast<uint64_t>(now);
+        int64_t waitNs;
+        if (deltaTicks >= 250000000ULL) {
+            waitNs = 1000000000LL;
+        } else {
+            waitNs = ticksToNs(static_cast<int64_t>(deltaTicks));
+        }
+#if defined(__vita__)
+        if (const SceUID sema = sTimerSema.load(std::memory_order_acquire); sema >= 0) {
+            int64_t us = (waitNs + 999) / 1000;
+            if (us < 1) us = 1;
+            if (us > 1000000) us = 1000000;  // (a long wait is cut: the loop looks again)
+            SceUInt timeout = static_cast<SceUInt>(us);
+            lk.unlock();
+            sceKernelWaitSema(sema, 1, &timeout);
+            lk.lock();
+            continue;
+        }
+#endif
         sTimerCv.wait_for(lk, std::chrono::nanoseconds(waitNs));
     }
 }

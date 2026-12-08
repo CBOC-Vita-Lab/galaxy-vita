@@ -7,6 +7,7 @@
 // Never consulted for EFB copies (the cache answers those before), and never per frame.
 // The guest-visible dimensions (TEV texel sizes, texture matrices) stay the original ones: only
 // the back-end texture is larger.
+#include "port/vita_fastclock.h" // (port::SteadyNow)
 #include "port/bootio.h"
 #include "vgx_hdtex.h"
 #include "vgx_state.h"
@@ -22,9 +23,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+#include <psp2/kernel/threadmgr.h>
+#endif
+
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2))); // the basic log (log.txt of a player's build), when the platform layer has one
+extern "C" const char* port_vita_asset_root(void) __attribute__((weak));
 
 namespace vgx::hdtex {
 
@@ -59,14 +68,19 @@ static_assert(sizeof(PackHeader) == 32 && sizeof(PackEntry) == 32, "pack layout"
 
 void (*g_log)(const char*, ...) = nullptr;
 int g_mode = 0; // 0 off, 1 replace, 2 dry run, 3 identification only (GXV_HDTEX=0 with GXV_CHARAA on)
+#ifdef __vita__
+SceUID g_fd = -1;
+#else
 FILE* g_file = nullptr;
+#endif
 std::string g_path;
 unsigned g_resumeSeen = 0;
 extern "C" unsigned port_resume_generation(void) __attribute__((weak));
 std::vector<PackEntry> g_index;
 std::vector<uint64_t> g_shapes; // sorted ShapeKey()s of the originals: the filter in front of the hash
 std::vector<char> g_names;
-std::vector<uint8_t> g_preload; // the pack's first bytes (all of it when GXV_HDTEX_PRELOAD allows): what is read from memory, not from the card
+std::unique_ptr<uint8_t[]> g_preload; // the pack's first bytes (all of it when GXV_HDTEX_PRELOAD allows): what is read from memory, not from the card
+uint32_t g_preloadSize = 0;
 uint32_t g_fileSize = 0;
 uint64_t g_totalAll = 0, g_totalClamped = 0; // bytes of all the records' levels / down to the last level of at least 4x4 (what the console holds when all are alive)
 uint64_t g_budget = 16ull << 20;
@@ -86,7 +100,7 @@ inline uint64_t HdKey(const uint8_t* level0, uint32_t bytes, uint32_t fmt, uint3
 }
 
 inline uint64_t NowNs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(port::SteadyNow().time_since_epoch()).count());
 }
 
 inline uint32_t BlockBytes(uint8_t format) { return format == kPackDxt5 ? 16u : 8u; }
@@ -136,8 +150,76 @@ __attribute__((format(printf, 1, 2))) void Basic(const char* fmt, ...) {
 }
 
 // [off, off + n) lies in the preloaded prefix of the pack
-inline bool InMemory(uint32_t off, uint32_t n) { return static_cast<uint64_t>(off) + n <= g_preload.size(); }
+inline bool InMemory(uint32_t off, uint32_t n) { return g_preload && static_cast<uint64_t>(off) + n <= g_preloadSize; }
 
+#ifdef __vita__
+constexpr int kSceEnoent = static_cast<int>(0x80010002);
+constexpr int kSceNotImpl = static_cast<int>(0x80020002);
+constexpr int kSceEnodev = static_cast<int>(0x80010013);
+
+SceUID OpenPackVita(const char* path, int missingBudgetMs, int transientBudgetMs, int enodevBudgetMs) {
+    if (!path || !*path) return -1;
+    const uint64_t t0 = NowNs();
+    for (;;) {
+        const SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+        if (fd >= 0) return fd;
+        const int err = static_cast<int>(fd);
+        const int limitMs = (err == kSceEnodev) ? enodevBudgetMs
+                          : (err == kSceEnoent || err == kSceNotImpl) ? missingBudgetMs
+                          : transientBudgetMs;
+        if (limitMs <= 0) return fd;
+        const int elapsedMs = static_cast<int>((NowNs() - t0) / 1000000ull);
+        if (elapsedMs >= limitMs) return fd;
+        sceKernelDelayThread(25 * 1000);
+    }
+}
+
+bool PreadExactVita(SceUID fd, uint64_t off, void* dst, size_t n) {
+    if (fd < 0) return false;
+    size_t done = 0;
+    int enodevRetries = 0;
+    while (done < n) {
+        const int r = sceIoPread(fd, static_cast<uint8_t*>(dst) + done, static_cast<SceSize>(n - done), static_cast<SceOff>(off + done));
+        if (r > 0) {
+            done += static_cast<size_t>(r);
+            continue;
+        }
+        if (r == kSceEnodev && enodevRetries < 40) {
+            ++enodevRetries;
+            sceKernelDelayThread(25 * 1000);
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool ReopenPackFile() {
+    if (g_path.empty()) return false;
+    if (g_fd >= 0) { sceIoClose(g_fd); g_fd = -1; }
+    const SceUID fd = OpenPackVita(g_path.c_str(), 500, 500, 3000);
+    if (fd < 0) return false;
+    g_fd = fd;
+    if (port_resume_generation) g_resumeSeen = port_resume_generation();
+    return true;
+}
+
+bool ReadAt(uint32_t off, void* dst, uint32_t n) {
+    if (InMemory(off, n)) {
+        std::memcpy(dst, g_preload.get() + off, n);
+        return true;
+    }
+    if (port_resume_generation) {
+        const unsigned cur = port_resume_generation();
+        if (cur != g_resumeSeen) ReopenPackFile();
+    }
+    bool ok = PreadExactVita(g_fd, off, dst, n);
+    if (!ok && ReopenPackFile()) ok = PreadExactVita(g_fd, off, dst, n);
+    g_cardReads.fetch_add(1, std::memory_order_relaxed);
+    g_cardBytes.fetch_add(n, std::memory_order_relaxed);
+    return ok;
+}
+#else
 bool ReopenPackFile() {
     if (g_path.empty()) return false;
     if (g_file) { std::fclose(g_file); g_file = nullptr; }
@@ -155,7 +237,7 @@ bool ReopenPackFile() {
 
 bool ReadAt(uint32_t off, void* dst, uint32_t n) {
     if (InMemory(off, n)) {
-        std::memcpy(dst, g_preload.data() + off, n);
+        std::memcpy(dst, g_preload.get() + off, n);
         return true;
     }
     if (port_resume_generation) {
@@ -172,6 +254,7 @@ bool ReadAt(uint32_t off, void* dst, uint32_t n) {
     g_cardBytes.fetch_add(n, std::memory_order_relaxed);
     return ok;
 }
+#endif
 
 // The record's `levels` levels (level 0 first) into `out`, one vector each, as the texture cache wants them: one copy from memory when the
 // record lies in the preloaded prefix, else one read of the whole of it from the card (and one copy into the levels).
@@ -179,14 +262,14 @@ bool ReadLevels(const PackEntry& e, uint32_t levels, uint32_t bytes, std::vector
     out.clear();
     out.reserve(levels);
     const bool mem = InMemory(e.off, bytes);
-    std::vector<uint8_t> blob;
+    std::unique_ptr<uint8_t[]> blob;
     const uint8_t* src = nullptr;
     if (mem) {
-        src = g_preload.data() + e.off;
+        src = g_preload.get() + e.off;
     } else {
-        blob.resize(bytes);
-        if (!ReadAt(e.off, blob.data(), bytes)) return false;
-        src = blob.data();
+        blob.reset(new (std::nothrow) uint8_t[bytes]);
+        if (!blob || !ReadAt(e.off, blob.get(), bytes)) return false;
+        src = blob.get();
     }
     for (uint32_t l = 0, lw = e.w, lh = e.h; l < levels; ++l) {
         const uint32_t n = LevelBytes(e.format, lw, lh);
@@ -285,13 +368,54 @@ void Install(void (*log)(const char* fmt, ...)) {
     } else if (g_mode != 2) {
         g_mode = 1;
     }
-    const char* path = std::getenv("GXV_HDTEX_PATH");
-#if defined(__vita__) || defined(__VGX_VITA__)
+    const char* envPath = std::getenv("GXV_HDTEX_PATH");
+    const uint64_t t0 = NowNs();
+#ifdef __vita__
+    std::string chosenPath;
+    SceUID fd = -1;
+    if (envPath && *envPath) {
+        chosenPath = envPath;
+        fd = OpenPackVita(chosenPath.c_str(), 0, 100, 3000);
+    } else {
+        std::vector<std::string> candidates;
+        if (port_vita_asset_root) {
+            if (const char* root = port_vita_asset_root(); root && *root) {
+                std::string p(root);
+                if (p.back() != '/' && p.back() != ':') p += '/';
+                p += "hdtex.pack";
+                candidates.push_back(std::move(p));
+            }
+        }
+        auto addUnique = [&](const char* c) {
+            for (const auto& e : candidates) if (e == c) return;
+            candidates.emplace_back(c);
+        };
+        addUnique("ux0:data/smg/hdtex.pack");
+        addUnique("uma0:data/smg/hdtex.pack");
+        for (const std::string& cand : candidates) {
+            chosenPath = cand;
+            fd = OpenPackVita(cand.c_str(), 0, 100, 3000);
+            if (fd >= 0) break;
+        }
+    }
+    if (fd < 0) {
+        Basic("hdtex: no pack at %s: the game's own textures (the pack is optional: tools/hdtex/README.md)", chosenPath.c_str());
+        g_mode = 0;
+        return;
+    }
+    const char* path = chosenPath.c_str();
+    PackHeader h{};
+    const SceOff actual = sceIoLseek(fd, 0, SCE_SEEK_END);
+    auto readRange = [&](uint32_t off, void* dst, size_t n) -> bool { return PreadExactVita(fd, off, dst, n); };
+    auto closeHandle = [&]() { sceIoClose(fd); };
+    bool ok = actual >= static_cast<SceOff>(sizeof h) && readRange(0, &h, sizeof h);
+#else
+    const char* path = envPath;
+#if defined(__VGX_VITA__)
     if (!path || !*path) path = "ux0:data/smg/hdtex.pack";
 #else
     if (!path || !*path) path = "hdtex.pack";
 #endif
-    const uint64_t t0 = NowNs();
     // (bootio: a failed open is repeated for 100 ms, so a card that answers wrongly for a moment does not take the pack away for the whole session)
     bootio::Options patience;
     patience.missingMs = 100;
@@ -307,15 +431,59 @@ void Install(void (*log)(const char* fmt, ...)) {
     // (a pack copied to the card in part: the header's size must be the file's, else a record near the end would fail on its first use)
     long actual = -1;
     if (std::fseek(f, 0, SEEK_END) == 0) actual = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    bool ok = std::fread(&h, sizeof h, 1, f) == 1 && !std::memcmp(h.magic, "HDTX", 4) && h.version == 1 && h.count < 65536 &&
-              h.indexOff >= sizeof h && h.namesOff >= h.indexOff + h.count * sizeof(PackEntry) && h.dataOff >= h.namesOff && actual >= 0 &&
-              static_cast<uint64_t>(actual) >= h.fileSize;
+    auto readRange = [&](uint32_t off, void* dst, size_t n) -> bool {
+        return std::fseek(f, static_cast<long>(off), SEEK_SET) == 0 && std::fread(dst, 1, n, f) == n;
+    };
+    auto closeHandle = [&]() { std::fclose(f); };
+    bool ok = actual >= static_cast<long>(sizeof h) && readRange(0, &h, sizeof h);
+#endif
+    ok = ok && !std::memcmp(h.magic, "HDTX", 4) && h.version == 1 && h.count < 65536 &&
+         h.indexOff >= sizeof h &&
+         static_cast<uint64_t>(h.namesOff) >= static_cast<uint64_t>(h.indexOff) + static_cast<uint64_t>(h.count) * sizeof(PackEntry) &&
+         h.dataOff >= h.namesOff && h.dataOff <= h.fileSize &&
+         static_cast<uint64_t>(actual) >= h.fileSize;
+    // (default: the whole pack, 4.5 MiB today, is read here, so that no texture's first use
+    // during play waits on the memory card: a first Bee Mushroom would otherwise read 100 KiB.
+    // A pack larger than the limit: its first bytes up to the limit are kept (the builder writes the player's textures first), the rest is read
+    // from the card when a texture of it is first uploaded, and again after the cache freed it. GXV_HDTEX_PRELOAD_KB, when set, replaces the MiB.)
+    uint64_t preload = g_mode == 3 ? 0 : static_cast<uint64_t>(std::max<long>(0, EnvInt("GXV_HDTEX_PRELOAD", 8))) << 20;
+    if (g_mode != 3 && EnvInt("GXV_HDTEX_PRELOAD_KB", -1) >= 0) preload = static_cast<uint64_t>(std::max<long>(0, EnvInt("GXV_HDTEX_PRELOAD_KB", 0))) << 10;
+    auto clearPreload = [&]() {
+        g_preload.reset();
+        g_preloadSize = 0;
+    };
+    clearPreload();
     if (ok) {
+        if (preload > h.fileSize) preload = h.fileSize;
         g_index.resize(h.count);
         g_names.resize(h.dataOff - h.namesOff + 1, 0);
-        ok = std::fseek(f, static_cast<long>(h.indexOff), SEEK_SET) == 0 && std::fread(g_index.data(), sizeof(PackEntry), h.count, f) == h.count &&
-             std::fseek(f, static_cast<long>(h.namesOff), SEEK_SET) == 0 && std::fread(g_names.data(), 1, h.dataOff - h.namesOff, f) == h.dataOff - h.namesOff;
+        bool preloaded = false;
+        if (preload >= h.dataOff && preload > 0 && preload <= 0xFFFFFFFFull) {
+            // Read [0..preload) once into g_preload and parse index/names straight out of RAM (zero double-read of [0..dataOff)).
+            const size_t preloadBytes = static_cast<size_t>(preload);
+            g_preload.reset(new (std::nothrow) uint8_t[preloadBytes]);
+            if (g_preload && readRange(0, g_preload.get(), preloadBytes)) {
+                g_preloadSize = static_cast<uint32_t>(preloadBytes);
+                if (h.count) std::memcpy(g_index.data(), g_preload.get() + h.indexOff, static_cast<size_t>(h.count) * sizeof(PackEntry));
+                if (h.dataOff > h.namesOff) std::memcpy(g_names.data(), g_preload.get() + h.namesOff, h.dataOff - h.namesOff);
+                preloaded = true;
+            } else {
+                clearPreload();
+            }
+        }
+        if (!preloaded) {
+            ok = (h.count == 0 || readRange(h.indexOff, g_index.data(), static_cast<size_t>(h.count) * sizeof(PackEntry))) &&
+                 (h.dataOff == h.namesOff || readRange(h.namesOff, g_names.data(), h.dataOff - h.namesOff));
+            if (ok && preload > 0 && preload < h.dataOff) {
+                const size_t preloadBytes = static_cast<size_t>(preload);
+                g_preload.reset(new (std::nothrow) uint8_t[preloadBytes]);
+                if (g_preload && readRange(0, g_preload.get(), preloadBytes)) {
+                    g_preloadSize = static_cast<uint32_t>(preloadBytes);
+                } else {
+                    clearPreload();
+                }
+            }
+        }
         for (size_t i = 0; ok && i < g_index.size(); ++i) {
             const PackEntry& e = g_index[i];
             ok = (i == 0 || g_index[i - 1].key < e.key) && (e.format == kPackDxt1 || e.format == kPackDxt5) && e.levels >= 1 && e.w && e.h &&
@@ -324,7 +492,9 @@ void Install(void (*log)(const char* fmt, ...)) {
     }
     if (!ok) {
         Basic("hdtex: %s is not a usable pack (version 1 expected, index sorted, formats DXT1/DXT5, data inside the file): the game's own textures", path);
-        std::fclose(f);
+        closeHandle();
+        clearPreload();
+        g_names.clear();
         g_index.clear();
         g_mode = 0;
         return;
@@ -351,26 +521,20 @@ void Install(void (*log)(const char* fmt, ...)) {
     g_logLeft = EnvInt("GXV_HDTEX_LOG", 48);
     g_keepEyes = EnvInt("GXV_HDTEX_EYES", 0) == 0;
     g_fileSize = h.fileSize;
-    // (default: the whole pack, 4.5 MiB today, is read here, so that no texture's first use
-    // during play waits on the memory card: a first Bee Mushroom would otherwise read 100 KiB.
-    // A pack larger than the limit: its first bytes up to the limit are kept (the builder writes the player's textures first), the rest is read
-    // from the card when a texture of it is first uploaded, and again after the cache freed it. GXV_HDTEX_PRELOAD_KB, when set, replaces the MiB.)
-    uint64_t preload = g_mode == 3 ? 0 : static_cast<uint64_t>(EnvInt("GXV_HDTEX_PRELOAD", 8)) << 20;
-    if (g_mode != 3 && EnvInt("GXV_HDTEX_PRELOAD_KB", -1) >= 0) preload = static_cast<uint64_t>(EnvInt("GXV_HDTEX_PRELOAD_KB", 0)) << 10;
-    if (preload > h.fileSize) preload = h.fileSize;
-    if (preload) {
-        g_preload.resize(preload);
-        if (std::fseek(f, 0, SEEK_SET) != 0 || std::fread(g_preload.data(), 1, preload, f) != preload) g_preload.clear();
-    }
     g_path = path;
     if (port_resume_generation) g_resumeSeen = port_resume_generation();
-    if (g_preload.size() == h.fileSize) std::fclose(f); // (all of it in memory: the file is not needed again)
+#ifdef __vita__
+    if (g_preloadSize == h.fileSize) sceIoClose(fd);
+    else g_fd = fd;
+#else
+    if (g_preloadSize == h.fileSize) std::fclose(f); // (all of it in memory: the file is not needed again)
     else g_file = f;
+#endif
     SetTextureReplaceHook(&Replace, g_mipFilter);
     Basic("hdtex: pack %s found: %u records of %u shapes, %u KiB, %s (opened in %.1f ms); %u KiB of GPU memory if every record were alive "
           "(budget %llu KiB); eye textures %s, mip filter %s%s",
           path, h.count, static_cast<unsigned>(g_shapes.size()), h.fileSize >> 10,
-          g_preload.size() == h.fileSize ? "all in memory" : (g_preload.empty() ? "read from the card on first use" : "the first part in memory, the rest read from the card"),
+          g_preloadSize == h.fileSize ? "all in memory" : (g_preloadSize == 0 ? "read from the card on first use" : "the first part in memory, the rest read from the card"),
           (NowNs() - t0) / 1e6, static_cast<unsigned>(g_totalClamped >> 10), static_cast<unsigned long long>(g_budget >> 10),
           g_keepEyes ? "the game's own (GXV_HDTEX_EYES=0)" : "from the pack", g_mipFilter == FILT_LIN_MIP_LIN ? "trilinear" : "bilinear, nearest level",
           g_mode == 2 ? "; DRY RUN (GXV_HDTEX=2): originals uploaded" : (g_mode == 3 ? "; IDENTIFICATION ONLY (GXV_HDTEX=0, GXV_CHARAA on): originals uploaded" : ""));
@@ -426,7 +590,7 @@ void GetCounters(Counters& c) {
     c.entries = static_cast<uint32_t>(g_index.size());
     c.cardReads = g_cardReads.load(std::memory_order_relaxed);
     c.cardBytes = g_cardBytes.load(std::memory_order_relaxed);
-    c.preloaded = static_cast<uint32_t>(g_preload.size());
+    c.preloaded = g_preloadSize;
     c.fileSize = g_fileSize;
     c.gpuAllAlive = g_totalClamped;
 }

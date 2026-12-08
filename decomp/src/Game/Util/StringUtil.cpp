@@ -240,7 +240,21 @@ namespace MR {
     }
 
     bool isEqualStringCase(const char* pStr1, const char* pStr2) {
-        return strcasecmp(pStr1, pStr2) == 0;
+        if (pStr1 == pStr2) {
+            return true;
+        }
+        const u8* s1 = reinterpret_cast< const u8* >(pStr1);
+        const u8* s2 = reinterpret_cast< const u8* >(pStr2);
+        for (;;) {
+            const u8 a = *s1++;
+            const u8 b = *s2++;
+            if (a != b && !((a ^ b) == 0x20u && static_cast< u8 >((a | 0x20u) - 'a') < 26u)) {
+                return false;
+            }
+            if (a == 0) {
+                return true;
+            }
+        }
     }
 
     bool isEqualSubString(const char* pStr, const char* pSubStr) {

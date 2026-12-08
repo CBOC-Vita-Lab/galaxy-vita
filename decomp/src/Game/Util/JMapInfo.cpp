@@ -2,7 +2,34 @@
 #include "Game/Util/StringUtil.hpp"
 #include <JSystem/JGadget/hashcode.hpp>
 #ifdef TARGET_PC
+#include <atomic>
+#include <cstdint>
 extern "C" void port_irq_poll(void);
+#if defined(__vita__)
+extern "C" int port_on_frame_thread(void);
+#else
+extern "C" __attribute__((weak)) int port_on_frame_thread(void) {
+    return 0;
+}
+#endif
+namespace {
+    std::atomic< u32 > sJMapGen{1};
+
+    struct JMapSearchSlot {
+        const JMapData* data;
+        s32 nFields;
+        u32 hash;
+        u32 gen;
+        s32 idx;
+    };
+    enum { kJMapSearchSlots = 512 };
+    JMapSearchSlot sJMapSearchMemo[kJMapSearchSlots];
+
+    inline u32 jmapSearchSlot(const JMapData* data, u32 hash) {
+        const u32 a = static_cast< u32 >(reinterpret_cast< uintptr_t >(data) >> 3) * 0x9E3779B1u;
+        return ((a ^ (hash * 0x85EBCA6Bu)) * 0xC2B2AE35u) >> 23;  // 9 bits
+    }
+}  // namespace
 #endif
 
 JMapInfo::JMapInfo() {
@@ -11,6 +38,11 @@ JMapInfo::JMapInfo() {
 }
 
 JMapInfo::~JMapInfo() {
+#ifdef TARGET_PC
+    if (mData != nullptr) {
+        sJMapGen.fetch_add(1, std::memory_order_seq_cst);
+    }
+#endif
 }
 
 bool JMapInfo::attach(const void* pData) {
@@ -18,6 +50,9 @@ bool JMapInfo::attach(const void* pData) {
         return false;
     }
     mData = static_cast< const JMapData* >(pData);
+#ifdef TARGET_PC
+    sJMapGen.fetch_add(1, std::memory_order_seq_cst);
+#endif
     return true;
 }
 
@@ -36,6 +71,31 @@ s32 JMapInfo::searchItemInfo(const char* pKey) const {
 
     s32 nFields = getNumFields();
     u32 hash = JGadget::getHashCode(pKey);
+
+#ifdef TARGET_PC
+    if (nFields > 0 && port_on_frame_thread()) {
+        const JMapData* const data = mData;
+        const u32 gen = sJMapGen.load(std::memory_order_acquire);
+        JMapSearchSlot& slot = sJMapSearchMemo[jmapSearchSlot(data, hash)];
+        if (slot.gen == gen && slot.data == data && slot.nFields == nFields && slot.hash == hash &&
+            (slot.idx < 0 || (slot.idx < nFields && data->mItems[slot.idx].mHash == hash))) {
+            return slot.idx;
+        }
+        s32 found = -1;
+        for (int i = 0; i < nFields; ++i) {
+            if (data->mItems[i].mHash == hash) {
+                found = i;
+                break;
+            }
+        }
+        slot.data = data;
+        slot.nFields = nFields;
+        slot.hash = hash;
+        slot.gen = gen;
+        slot.idx = found;
+        return found;
+    }
+#endif
 
     for (int i = 0; i < nFields; ++i) {
         if (mData->mItems[i].mHash == hash) {

@@ -43,7 +43,11 @@ PGO_PREFIXES = ("platform/vgx/src/", "platform/src/gx/")
 HOT_O3_UNITS = {
     "platform/src/audio/aaudio_out.cpp",
     "platform/src/audio/ai_dsp.cpp",
+    "platform/src/audio/dsp_mixer.cpp",
     "platform/src/dvd/dvd.cpp",
+    "platform/src/gx/gx_fifo.cpp",
+    "platform/src/gx/vgx_galaxy.cpp",
+    "platform/src/sdk/mtx.c",
     "vita/runtime/audio.cpp",
     "vita/runtime/input.cpp",
 }
@@ -57,8 +61,8 @@ def base_command(entry):
         if argument in ("-o", "-c", "-MF", "-MT", "-MQ"):
             index += 2
             continue
-        if argument in ("-MD", "-MMD") or argument.startswith(("-fprofile-use", "-fprofile-instr-use", "-fprofile-generate")):
-            # (a game-unit profile does not describe the runtime's files; nor does the game units' instrumentation apply to them)
+        if argument in ("-MD", "-MMD", "-fno-threadsafe-statics") or argument.startswith(("-fprofile-use", "-fprofile-instr-use", "-fprofile-generate")):
+            # (a game-unit profile does not describe the runtime's files; and -fno-threadsafe-statics is strictly for single-threaded decomp/)
             index += 1
             continue
         command.append(argument)

@@ -13,7 +13,10 @@
 #include <psp2/motion.h>
 #include <psp2/touch.h>
 #ifdef __vita__
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
+#else
+#include <chrono>
 #endif
 
 extern "C" int port_rear_aim_enabled(void);  // platform/src/port/perf.cpp: the option, kept in settings.ini
@@ -100,10 +103,43 @@ bool zoomArmed, rearToggleArmed, stickToggleArmed, reachToggleArmed;
 int zoomHeldDir;
 float zoomRepeat;
 unsigned blockedButtons;
-bool blockLeftStick, blockRightStick, blockFront, blockRear;
+struct StickBlock {
+    bool blocked = false;
+    bool latched = false;
+    unsigned char x0 = 128;
+    unsigned char y0 = 128;
+    unsigned polls = 0;
+
+    void arm() {
+        blocked = true;
+        latched = false;
+        x0 = y0 = 128;
+        polls = 0;
+    }
+    bool update(unsigned char& x, unsigned char& y, float gateX, float gateY) {
+        if (!blocked) return false;
+        if (!latched) {
+            x0 = x;
+            y0 = y;
+            latched = true;
+        }
+        const int dx = static_cast<int>(x) - static_cast<int>(x0);
+        const int dy = static_cast<int>(y) - static_cast<int>(y0);
+        // Clear when inside deadzone, moved deliberately >= 28 raw counts, or ~650 ms (40 polls) elapsed.
+        if ((gateX == 0.0f && gateY == 0.0f) || (dx * dx + dy * dy) >= (28 * 28) || polls >= 40u) {
+            blocked = false;
+            return false;
+        }
+        ++polls;
+        x = y = 128;
+        return true;
+    }
+};
+StickBlock blockLeftStick, blockRightStick;
+bool blockFront, blockRear;
 int gameSource = -1;
 unsigned gameType;
-int extMirrorPort = -1;      // 3.0.4: handheld + ds34vita paired DS3/DS4 on port[1..4] (mirrors L2/R2 + drives rumble)
+std::atomic<int> extMirrorPort{-1};      // 3.0.4: handheld + ds34vita paired DS3/DS4 on port[1..4] (mirrors L2/R2 + drives rumble)
 unsigned extMirrorType = 0;
 int rumblePort = -1;
 bool rumbleActive = false;
@@ -127,8 +163,9 @@ void stopRumbleIfActive() {
 void updateRumble(int activeSource, unsigned activeType) {
 #ifdef __vita__
     int target = -1;
+    const int mirror = extMirrorPort.load(std::memory_order_relaxed);
     if (activeSource >= 0 && supportsRumbleType(activeType)) target = activeSource;
-    else if (extMirrorPort >= 0 && supportsRumbleType(extMirrorType)) target = extMirrorPort;
+    else if (mirror >= 0 && supportsRumbleType(extMirrorType)) target = mirror;
     if (target < 0) { stopRumbleIfActive(); return; }
     if (rumblePort >= 0 && rumblePort != target && rumbleActive) stopRumbleIfActive();
     const bool want = port_input_rumble && port_input_rumble(0) != 0;
@@ -256,12 +293,13 @@ bool selectRaw(SceCtrlData& data, PortVitaRawInput& out, bool poll = false, bool
             }
         }
     }
-    if (nextExtPort != extMirrorPort) stopRumbleIfActive();
-    extMirrorPort = nextExtPort;
+    const int prevMirror = extMirrorPort.load(std::memory_order_relaxed);
+    if (nextExtPort != prevMirror) stopRumbleIfActive();
+    extMirrorPort.store(nextExtPort, std::memory_order_relaxed);
     extMirrorType = nextExtType;
-    if (extMirrorPort >= 0) {
+    if (nextExtPort >= 0) {
         SceCtrlData extData{};
-        if (sceCtrlPeekBufferPositive2(extMirrorPort, &extData, 1) > 0) {
+        if (sceCtrlPeekBufferPositive2(nextExtPort, &extData, 1) > 0) {
             out.caps.availableButtons |= (L2 | R2);
             if (extData.buttons & SCE_CTRL_L2) out.held |= L2;
             if (extData.buttons & SCE_CTRL_R2) out.held |= R2;
@@ -376,7 +414,9 @@ void resetTransient() {
     zoomArmed = rearToggleArmed = stickToggleArmed = reachToggleArmed = false;
     zoomHeldDir = 0; zoomRepeat = 0;
     blockedButtons = ~0u;
-    blockLeftStick = blockRightStick = blockFront = blockRear = true;
+    blockLeftStick.arm();
+    blockRightStick.arm();
+    blockFront = blockRear = true;
 }
 
 void rearAim(bool frontDown, float dt) {
@@ -594,7 +634,10 @@ extern "C" int port_vita_input_init(void) {
         if (const char* e = getenv("PETARI_REAR_ACCUM")) p.accumulate = atoi(e) != 0;
         rearAimState.Configure(p);
     }
-    if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) return 0;
+    if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE) < 0) return 0;
+#ifdef __vita__
+    sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+#endif
     autoStickLimitSeconds = port::tilt::ParseFrozenSeconds(getenv("GXV_TILT_AUTOSTICK_S"));
     autoStick.Reset();
     autoStick.SetFrozenSeconds(autoStickLimitSeconds);
@@ -631,7 +674,11 @@ extern "C" int port_vita_input_init(void) {
 extern "C" int port_vita_input_raw_init(void) {
     (void)settingsEnabled();
     (void)port::controls::RemapEnabled();
-    return sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) >= 0;
+    if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE) < 0) return 0;
+#ifdef __vita__
+    sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+#endif
+    return 1;
 }
 
 // bugs26 / 3.0.1: GXV_PAD_RAWFALLBACK (default 1). Used by BOTH Settings (port_vita_input_raw_poll) and
@@ -774,7 +821,10 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         holdPulsed = false;
         autoStick.Reset();
         stopRumbleIfActive();
-        sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+        sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+#ifdef __vita__
+        sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+#endif
         if (touchStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
         if (rearStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
         if (motionStarted) sceMotionStartSampling();
@@ -793,22 +843,38 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     PortVitaRawInput sampled{};
     const bool remap = port::controls::RemapEnabled();
     bool usedPositive2 = true;
-    bool ok = remap ? selectRaw(control, sampled, true, &usedPositive2) : (usedPositive2 = false, sceCtrlPeekBufferPositive(0, &control, 1) > 0);
-    if (!ok && remap && portCache.age == kPortCachePolls && (padLean() & 1)) ok = selectRaw(control, sampled, true, &usedPositive2);   // (thr24: a cached port failed: once more with a fresh query)
-    if (!ok && remap) ok = rawFallback(control, sampled, &usedPositive2);
-    if (!ok) { stopRumbleIfActive(); extMirrorPort = -1; extMirrorType = 0; heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); return; }
-    if (remap && (sampled.source != gameSource || sampled.controllerType != gameType)) { stopRumbleIfActive(); resetTransient(); }
-    gameSource = remap ? sampled.source : 0; gameType = remap ? sampled.controllerType : SCE_CTRL_TYPE_PHY;
+    bool usedSelect = remap;
+    bool ok = false;
+    if (remap || isVitaTvModel()) {
+        ok = selectRaw(control, sampled, true, &usedPositive2);
+        if (!ok && portCache.age == kPortCachePolls && (padLean() & 1)) ok = selectRaw(control, sampled, true, &usedPositive2);   // (thr24: a cached port failed: once more with a fresh query)
+        if (!ok) ok = rawFallback(control, sampled, &usedPositive2);
+        usedSelect = true;
+    } else {
+        usedPositive2 = false;
+        ok = sceCtrlPeekBufferPositive(0, &control, 1) > 0;
+        if (!ok) {
+            ok = selectRaw(control, sampled, true, &usedPositive2);
+            if (!ok && portCache.age == kPortCachePolls && (padLean() & 1)) ok = selectRaw(control, sampled, true, &usedPositive2);
+            if (!ok) ok = rawFallback(control, sampled, &usedPositive2);
+            usedSelect = true;
+        }
+    }
+    if (!ok) { stopRumbleIfActive(); extMirrorPort.store(-1, std::memory_order_relaxed); extMirrorType = 0; heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); return; }
+    if (usedSelect && (sampled.source != gameSource || sampled.controllerType != gameType)) { stopRumbleIfActive(); resetTransient(); }
+    gameSource = usedSelect ? sampled.source : 0; gameType = usedSelect ? sampled.controllerType : SCE_CTRL_TYPE_PHY;
     updateRumble(gameSource, gameType);
+    if (!remap && usedPositive2) {
+        if (control.buttons & SCE_CTRL_L1) control.buttons |= SCE_CTRL_LTRIGGER;
+        if (control.buttons & SCE_CTRL_R1) control.buttons |= SCE_CTRL_RTRIGGER;
+    }
     blockedButtons &= control.buttons;
     control.buttons &= ~blockedButtons;
     float gateX, gateY;
     stick(control.lx, control.ly, gateX, gateY);
-    if (blockLeftStick && gateX == 0 && gateY == 0) blockLeftStick = false;
-    if (blockLeftStick) control.lx = control.ly = 128;
+    blockLeftStick.update(control.lx, control.ly, gateX, gateY);
     stick(control.rx, control.ry, gateX, gateY);
-    if (blockRightStick && gateX == 0 && gateY == 0) blockRightStick = false;
-    if (blockRightStick) control.rx = control.ry = 128;
+    blockRightStick.update(control.rx, control.ry, gateX, gateY);
     unsigned commandButtons = control.buttons;
     bool mappedSpin = false;
     bool padPointer = false;  // an external pad on the PlayStation profile: the right stick is the pointer
@@ -1090,11 +1156,13 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
             else port_log_summary("tilt: the motion sensor answered again: the sensor steers");
         }
     }
-    if (!remap || (sensorSource && !autoStickNow)) {
+    const bool hasMotion = usedSelect ? sampled.caps.motion : motionStarted;
+    const bool hasTiltFallback = usedSelect ? sampled.caps.tiltFallback : !motionStarted;
+    if ((!remap && hasMotion) || (sensorSource && !autoStickNow)) {
         if ((padLean() & 4) && !port_input_tilt_active()) ++leanMotionSkips;   // (thr24 GXV_PAD_LEAN bit 4: nothing reads the tilt outside a tilt level, see padLean)
         else motion(pad);
     }
-    else if ((sampled.caps.tiltFallback || sampled.caps.motion) && port_input_tilt_active()) {
+    else if ((hasTiltFallback || hasMotion) && port_input_tilt_active()) {
         // Same gravity interface as motion; WPAD retains the level's neutral pitch.
         const float x = pad->stickX * 0.65f, z = pad->stickY * 0.65f;
         pad->tilted = 1; pad->downX = x; pad->downZ = z;
@@ -1104,9 +1172,152 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     }
 }
 
+namespace {
+constexpr unsigned kMultipadRefreshPolls = 60u;
+struct MultipadSlots {
+    int ports[4] = {-1, -1, -1, -1};
+    unsigned types[4] = {0, 0, 0, 0};
+    unsigned polls = kMultipadRefreshPolls;
+    bool valid = false;
+    int cachedMirrorPort = -1;
+    float ptrX[4] = {0.f, 0.f, 0.f, 0.f};
+    float ptrY[4] = {0.f, 0.f, 0.f, 0.f};
+    float ptrLife[4] = {0.f, 0.f, 0.f, 0.f};
+    uint64_t lastPollUs[4] = {0, 0, 0, 0};
+    int lastPort[4] = {-1, -1, -1, -1};
+};
+MultipadSlots sMultipad;
+
+void RefreshSlots(bool force) {
+    const int mirrorPort = extMirrorPort.load(std::memory_order_relaxed);
+    if (!force && sMultipad.valid && sMultipad.cachedMirrorPort == mirrorPort &&
+        sMultipad.polls < kMultipadRefreshPolls) {
+        ++sMultipad.polls;
+        return;
+    }
+    SceCtrlPortInfo info{};
+    if (sceCtrlGetControllerPortInfo(&info) < 0) {
+        sMultipad.valid = false;
+        sMultipad.polls = kMultipadRefreshPolls;
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        sMultipad.ports[i] = -1;
+        sMultipad.types[i] = 0;
+    }
+    int used[5] = {};
+    int slot = 0;
+    auto takePort = [&](int portIdx) {
+        if (portIdx < 0 || portIdx >= 5 || used[portIdx] || slot >= 4) return;
+        // Never bind P1's handheld DS3/DS4 mirror port to a 2P/multiplayer slot.
+        if (slot > 0 && portIdx == mirrorPort) return;
+        used[portIdx] = 1;
+        sMultipad.ports[slot] = portIdx;
+        sMultipad.types[slot] = info.port[portIdx];
+        ++slot;
+    };
+    if (info.port[0] == SCE_CTRL_TYPE_PHY) takePort(0);
+    for (int i = 1; i < 5; ++i) {
+        if (info.port[i] == SCE_CTRL_TYPE_DS3 || info.port[i] == SCE_CTRL_TYPE_DS4) takePort(i);
+    }
+    for (int i = 1; i < 5; ++i) {
+        if (info.port[i] == SCE_CTRL_TYPE_PHY) takePort(i);
+    }
+    if (info.port[0] == SCE_CTRL_TYPE_DS3 || info.port[0] == SCE_CTRL_TYPE_DS4) takePort(0);
+    for (int i = 1; i < 5; ++i) {
+        if (info.port[i] != SCE_CTRL_TYPE_UNPAIRED && info.port[i] != SCE_CTRL_TYPE_VIRT) takePort(i);
+    }
+    sMultipad.cachedMirrorPort = mirrorPort;
+    sMultipad.polls = 0;
+    sMultipad.valid = true;
+}
+}  // namespace
+
+extern "C" int port_vita_input_poll_slot(int slot, PortPadState* out) {
+    if (!out || slot < 0 || slot >= 4) return 0;
+    *out = {};
+    if (slot == 0) {
+        port_vita_input_poll(0.0f, out);
+        return out->connected;
+    }
+    RefreshSlots(false);
+    int port = sMultipad.ports[slot];
+    if (port < 0) {
+        sMultipad.ptrLife[slot] = 0.0f;
+        sMultipad.lastPollUs[slot] = 0;
+        sMultipad.lastPort[slot] = -1;
+        return 0;
+    }
+    SceCtrlData ctrl{};
+    if (sceCtrlPeekBufferPositive2(port, &ctrl, 1) <= 0) {
+        RefreshSlots(true);
+        port = sMultipad.ports[slot];
+        if (port < 0 || sceCtrlPeekBufferPositive2(port, &ctrl, 1) <= 0) {
+            sMultipad.ptrLife[slot] = 0.0f;
+            sMultipad.lastPollUs[slot] = 0;
+            sMultipad.lastPort[slot] = -1;
+            return 0;
+        }
+    }
+    if (sMultipad.lastPort[slot] != port) {
+        sMultipad.lastPort[slot] = port;
+        sMultipad.ptrLife[slot] = 0.0f;
+        sMultipad.lastPollUs[slot] = 0;
+    }
+#ifdef __vita__
+    const uint64_t nowUs = sceKernelGetProcessTimeWide();
+#else
+    const uint64_t nowUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+    float slotDt = 1.0f / 60.0f;
+    if (sMultipad.lastPollUs[slot] != 0 && nowUs >= sMultipad.lastPollUs[slot]) {
+        slotDt = clamp(static_cast<float>(nowUs - sMultipad.lastPollUs[slot]) * 1e-6f, 0.0f, 0.05f);
+    }
+    sMultipad.lastPollUs[slot] = nowUs;
+
+    out->connected = 1;
+    const struct { unsigned vita, wii; } buttons[] = {
+        {SCE_CTRL_CROSS, 0x0800}, {SCE_CTRL_CIRCLE, 0x0400}, {SCE_CTRL_R2, 0x0400},
+        {SCE_CTRL_LTRIGGER, 0x2000}, {SCE_CTRL_L1, 0x2000}, {SCE_CTRL_L2, 0x2000},
+        {SCE_CTRL_TRIANGLE, 0x4000}, {SCE_CTRL_START, 0x0010},
+        {SCE_CTRL_SELECT, 0x1000}, {SCE_CTRL_LEFT, 0x0001},
+        {SCE_CTRL_RIGHT, 0x0002}, {SCE_CTRL_DOWN, 0x0004}, {SCE_CTRL_UP, 0x0008}
+    };
+    for (const auto& b : buttons) {
+        if (ctrl.buttons & b.vita) out->buttons |= b.wii;
+    }
+    float lx = 0.0f, ly = 0.0f;
+    stick(ctrl.lx, ctrl.ly, lx, ly);
+    float rx = 0.0f, ry = 0.0f;
+    stick(ctrl.rx, ctrl.ry, rx, ry);
+    out->stickX = lx;
+    out->stickY = ly;
+    const float aimX = (fabsf(rx) >= fabsf(lx)) ? rx : lx;
+    const float aimY = (fabsf(ry) >= fabsf(ly)) ? ry : ly;
+    sMultipad.ptrX[slot] = clamp(sMultipad.ptrX[slot] + aimX * slotDt * 1.5f, -1.0f, 1.0f);
+    sMultipad.ptrY[slot] = clamp(sMultipad.ptrY[slot] - aimY * slotDt * 1.5f, -1.0f, 1.0f);
+    const bool shakeActive = (ctrl.buttons & (SCE_CTRL_SQUARE | SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) != 0;
+    if (aimX != 0.0f || aimY != 0.0f || out->buttons != 0 || shakeActive) {
+        sMultipad.ptrLife[slot] = kPointerSeconds;
+    } else if (sMultipad.ptrLife[slot] > 0.0f) {
+        sMultipad.ptrLife[slot] = fmaxf(0.0f, sMultipad.ptrLife[slot] - slotDt);
+    }
+    out->pointerValid = (sMultipad.ptrLife[slot] > 0.0f) ? 1 : 0;
+    out->pointerX = sMultipad.ptrX[slot];
+    out->pointerY = sMultipad.ptrY[slot];
+    out->pointerDist = 1.0f;
+    if (shakeActive) {
+        const float shake = ((ctrl.timeStamp / 16000u) & 1u) ? 2.5f : -2.5f;
+        out->accX = out->accY = shake;
+    }
+    return 1;
+}
+
 extern "C" void port_vita_input_shutdown(void) {
     stopRumbleIfActive();
-    extMirrorPort = -1;
+    extMirrorPort.store(-1, std::memory_order_relaxed);
     extMirrorType = 0;
     if (motionStarted) sceMotionStopSampling();
     if (touchStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_STOP);

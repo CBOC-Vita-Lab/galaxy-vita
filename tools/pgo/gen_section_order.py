@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Generate a GNU ld --section-ordering-file fragment from a Clang IR PGO profile.
+"""Generate a GNU ld --section-ordering-file fragment from Clang IR PGO and/or GXVSAMP1 sampler profiles.
 
-Reads `llvm-profdata show --all-functions --counts` on a .profdata or .profdata.gz file,
-ranks functions by total basic-block execution count, and emits a linker-script fragment
-mapping Vita crt0 entry sections first followed by the hottest .text.<sym> sections so
-the hot working set packs tightly at the front of .text (Cortex-A9 L1I 32 KiB / L2 512 KiB).
+Reads `llvm-profdata show --all-functions --counts` on a .profdata or .profdata.gz file
+and/or GXVSAMP1 binary sampler dumps (`--sampler-bin`) resolved against an ELF or `nm -nS`
+listing (`--elf` / `--nm-text`), ranks functions by hotness, and emits a linker-script
+fragment mapping Vita crt0 entry sections first followed by `*(.text.hot.<sym> .text.<sym>)`
+so the hot working set packs tightly at the front of .text (Cortex-A9 L1I 32 KiB / L2 512 KiB).
 """
 import argparse
+import bisect
 import gzip
 import os
 import re
 import shutil
+import struct
 import subprocess
-import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -24,6 +26,11 @@ CRT0_SECTIONS = (
     ".text._free_vita_newlib",
     ".text.main",
 )
+
+SAMPLER_MAXSLOTS = 12
+SAMPLER_HDR = struct.Struct("<8s15I48s32s")
+SAMPLER_SLOT = struct.Struct("<6I24s")
+SAMPLER_ENTRY = struct.Struct("<4I")
 
 
 def parse_profdata(profdata_path: Path, llvm_profdata: str) -> Counter:
@@ -70,22 +77,140 @@ def parse_profdata(profdata_path: Path, llvm_profdata: str) -> Counter:
     return counts
 
 
+def load_nm_symbols(nm_text: str) -> tuple[list[int], list[tuple[int, int, str]], dict[str, int]]:
+    rows = []
+    by_name = {}
+    for ln in nm_text.splitlines():
+        parts = ln.split(None, 3)
+        if len(parts) == 4 and re.fullmatch(r"[0-9a-fA-F]+", parts[0]) and re.fullmatch(r"[0-9a-fA-F]+", parts[1]) and len(parts[2]) == 1:
+            addr, size, typ, name = int(parts[0], 16) & ~1, int(parts[1], 16), parts[2], parts[3].strip()
+        elif len(parts) >= 3 and re.fullmatch(r"[0-9a-fA-F]+", parts[0]) and len(parts[1]) == 1:
+            addr, size, typ, name = int(parts[0], 16) & ~1, 0, parts[1], " ".join(parts[2:]).strip()
+        else:
+            continue
+        if typ in "TtWwVvIi" and SAFE_SYM.match(name):
+            rows.append((addr, size, name))
+            by_name.setdefault(name, addr)
+    rows.sort(key=lambda r: r[0])
+    addrs = [r[0] for r in rows]
+    return addrs, rows, by_name
+
+
+def lookup_symbol(addrs: list[int], rows: list[tuple[int, int, str]], addr: int) -> str | None:
+    a = addr & ~1
+    idx = bisect.bisect_right(addrs, a) - 1
+    if idx < 0:
+        return None
+    sym_addr, size, name = rows[idx]
+    if size and a >= sym_addr + size and (a - (sym_addr + size)) > 64:
+        return None
+    return name
+
+
+def parse_sampler_bins(bin_paths: list[Path], nm_text: str) -> Counter:
+    addrs, rows, by_name = load_nm_symbols(nm_text)
+    if not rows:
+        raise SystemExit("gen_section_order: no symbols found in nm input")
+    elf_base = addrs[0]
+    counts = Counter()
+
+    for path in bin_paths:
+        data = path.read_bytes()
+        need = SAMPLER_HDR.size + SAMPLER_MAXSLOTS * SAMPLER_SLOT.size
+        if len(data) < need or data[:8] != b"GXVSAMP1":
+            raise SystemExit(f"{path}: not a GXVSAMP1 sampler dump")
+        fields = SAMPLER_HDR.unpack_from(data, 0)
+        (_magic, version, _index, _period, _interval, _window, tbase, _tsize,
+         anchor, nent, _dropped, _runs, _waits, _failed, _pcw, _lrw, _stage, aname) = fields
+        if version != 1:
+            raise SystemExit(f"{path}: unknown GXVSAMP1 version {version}")
+
+        anchor_name = aname.split(b"\0", 1)[0].decode("ascii", "replace")
+        load_off = 0
+        if anchor and anchor_name in by_name:
+            load_off = (anchor & ~1) - by_name[anchor_name]
+        elif tbase:
+            load_off = (tbase & ~1) - elf_base
+
+        avail = min(nent, (len(data) - need) // SAMPLER_ENTRY.size)
+        for i in range(avail):
+            pc, lr, tag, cnt = SAMPLER_ENTRY.unpack_from(data, need + i * SAMPLER_ENTRY.size)
+            kind = (tag >> 8) & 0xFF
+            if kind != 0 or cnt == 0:
+                continue
+            sym_pc = lookup_symbol(addrs, rows, pc - load_off)
+            if sym_pc:
+                counts[sym_pc] += cnt
+            if lr:
+                sym_lr = lookup_symbol(addrs, rows, lr - load_off)
+                if sym_lr and sym_lr != sym_pc:
+                    # Half-weight caller credit for inclusive hotness without overriding self samples.
+                    counts[sym_lr] += max(1, cnt // 2)
+    return counts
+
+
+def read_nm_text(args: argparse.Namespace) -> str:
+    if args.nm_text is not None:
+        return args.nm_text.read_text(encoding="utf-8", errors="replace")
+    if args.elf is None:
+        raise SystemExit("gen_section_order: --sampler-bin requires --elf or --nm-text")
+    nm_tool = (
+        args.nm
+        or shutil.which("arm-vita-eabi-nm")
+        or shutil.which("llvm-nm")
+        or shutil.which("nm")
+    )
+    if not nm_tool:
+        raise SystemExit("gen_section_order: no nm tool found for --elf (pass --nm or --nm-text)")
+    proc = subprocess.run(
+        [nm_tool, "-nS", str(args.elf)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("profdata", type=Path, help="Input .profdata or .profdata.gz file")
+    ap.add_argument("profdata", nargs="?", type=Path, help="Input .profdata or .profdata.gz file")
     ap.add_argument("-o", "--out", type=Path, required=True, help="Output order.ld path")
     ap.add_argument("--llvm-profdata", default="", help="Path to llvm-profdata (auto-discovers llvm-profdata / llvm-profdata-18)")
+    ap.add_argument("--sampler-bin", action="extend", nargs="+", type=Path, default=[], help="One or more GXVSAMP1 sampler-*.bin dumps")
+    ap.add_argument("--elf", type=Path, default=None, help="Unstripped ELF for resolving GXVSAMP1 addresses")
+    ap.add_argument("--nm", default="", help="Path to nm tool (defaults to arm-vita-eabi-nm / llvm-nm / nm)")
+    ap.add_argument("--nm-text", type=Path, default=None, help="Pre-generated `nm -nS` output file for resolving GXVSAMP1 addresses")
     ap.add_argument("--max-funcs", type=int, default=1000, help="Max hot functions to order")
     ap.add_argument("--coverage", type=float, default=0.96, help="Stop once cumulative weight reaches this share")
     args = ap.parse_args()
 
-    prof_tool = args.llvm_profdata or shutil.which("llvm-profdata") or shutil.which("llvm-profdata-18")
-    if not prof_tool:
-        raise SystemExit("gen_section_order: llvm-profdata (or llvm-profdata-18) not found in PATH")
+    if args.profdata is None and not args.sampler_bin:
+        raise SystemExit("gen_section_order: provide profdata and/or --sampler-bin")
 
-    counts = parse_profdata(args.profdata, prof_tool)
+    counts = Counter()
+    if args.profdata is not None:
+        prof_tool = args.llvm_profdata or shutil.which("llvm-profdata") or shutil.which("llvm-profdata-18")
+        if not prof_tool:
+            raise SystemExit("gen_section_order: llvm-profdata (or llvm-profdata-18) not found in PATH")
+        counts = parse_profdata(args.profdata, prof_tool)
+        if not counts and not args.sampler_bin:
+            raise SystemExit(f"gen_section_order: no function counts parsed from {args.profdata}")
+
+    if args.sampler_bin:
+        nm_text = read_nm_text(args)
+        samp_counts = parse_sampler_bins(args.sampler_bin, nm_text)
+        if counts and samp_counts:
+            # Blend sampler weights into PGO scale so neither source drowns out the other.
+            prof_sum = sum(counts.values())
+            samp_sum = sum(samp_counts.values())
+            scale = max(1, prof_sum // samp_sum) if samp_sum > 0 else 1
+            for sym, w in samp_counts.items():
+                counts[sym] += w * scale
+        else:
+            counts.update(samp_counts)
+
     if not counts:
-        raise SystemExit(f"gen_section_order: no function counts parsed from {args.profdata}")
+        raise SystemExit("gen_section_order: no function counts parsed from inputs")
 
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     grand = sum(counts.values())
@@ -102,16 +227,16 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8") as f:
         pct = (100.0 * cum / grand) if grand else 0.0
-        f.write(f"/* gen_section_order.py: {len(selected)} hot functions ({pct:.1f}% of {len(ranked)} PGO functions) */\n")
+        f.write(f"/* gen_section_order.py: {len(selected)} hot functions ({pct:.1f}% of {len(ranked)} functions) */\n")
         f.write(".text : {\n")
         f.write("  /* Vita crt0 & entry pinned first */\n")
         for sec in CRT0_SECTIONS:
             f.write(f"  *({sec})\n")
         for sym in selected:
-            f.write(f"  *(.text.{sym}) *(.text.hot.{sym})\n")
+            f.write(f"  *(.text.hot.{sym} .text.{sym})\n")
         f.write("}\n")
 
-    print(f"gen_section_order: wrote {args.out} ({len(selected)} hot functions, {pct:.1f}% of PGO weight)")
+    print(f"gen_section_order: wrote {args.out} ({len(selected)} hot functions, {pct:.1f}% of profile weight)")
 
 
 if __name__ == "__main__":

@@ -347,10 +347,12 @@ void SampleOne(int slot, SceUID uid) {
     info.size = sizeof info;
     if (sceKernelGetThreadInfo(uid, &info) < 0) { ++g_hdr.slots[slot].fails; ++g_consecutiveFails; return; }
     if (info.status & (SCE_THREAD_DORMANT | SCE_THREAD_DEAD | SCE_THREAD_DELETED | SCE_THREAD_STANDBY)) return;   // (not started yet, or gone)
-    if (info.status & ~(SCE_THREAD_RUNNING | SCE_THREAD_READY)) {
-        const uint32_t tag = MakeTag(static_cast<uint32_t>(slot), kWait, info.waitType);
-        g_ring.Push(static_cast<uint32_t>(info.waitId), 0, tag);
-        g_hist.Add(static_cast<uint32_t>(info.waitId), 0, tag);
+    if (!(info.status & SCE_THREAD_RUNNING)) {
+        const uint32_t waitKind = (info.status & SCE_THREAD_READY) ? 0xFFFFu : info.waitType;
+        const uint32_t waitKey = (info.status & SCE_THREAD_READY) ? 0u : static_cast<uint32_t>(info.waitId);
+        const uint32_t tag = MakeTag(static_cast<uint32_t>(slot), kWait, waitKind);
+        g_ring.Push(waitKey, 0, tag);
+        g_hist.Add(waitKey, 0, tag);
         ++g_waitSamples;
         return;
     }

@@ -69,19 +69,27 @@ def tour_env(title, stops, hold_s, route=False, quality=False, tag=None, bee=Fal
 def run_secs(stops, hold_s, last_s):
     return BOOT_S + LOAD_S * len(stops) + hold_s * (len(stops) - 1) + last_s + END_S
 
+def _sleep30(secs):
+    """sleeps of at most 30 s, the screen turned off after each (OLED)"""
+    out = []
+    while secs > 0.5:
+        d = min(30.0, secs); out += [{"sleep": round(d, 1)}, vc("screen off", 0.2)]; secs -= d
+    return out
+
 def steps_unattended(env, inp, total_s, shots=0, extra_put=()):
     st = START + [{"action": "put", "src": env, "path": "ux0:data/smg/env.txt"}]
     for src, dst in extra_put: st.append({"action": "put", "src": src, "path": dst})
     if inp: st.append({"action": "put", "src": inp, "path": "ux0:data/smg/input.txt"})
     st.append({"action": "launch"})
-    wait = total_s - END_S
+    st += [{"sleep": 6.5}, vc("screen off", 0.2)]   # OLED-safe: wait >= 6.5 s after launch (no screen off before t = 6 s), then every 30 s
+    wait = max(0.0, total_s - END_S - 6.7)
     if shots:
         gap = wait / (shots + 1)
-        for k in range(shots): st += [{"sleep": round(gap, 1)}, {"action": "shot", "name": f"s{k + 1:02d}"}]
-        st.append({"sleep": round(gap, 1)})
+        for k in range(shots):
+            st += _sleep30(gap) + [vc("screen on", 1.5), {"action": "shot", "name": f"s{k + 1:02d}"}, vc("screen off", 0.5)]   # (a capture of a dark screen is stale: on for the shot only)
+        st += _sleep30(gap)
     else:
-        while wait > 0.5:
-            d = min(90.0, wait); st.append({"sleep": round(d, 1)}); wait -= d
+        st += _sleep30(wait)
     return st + list(END_SCREEN)
 
 def add_U(o, tag_id, what, stops, hold_s, last_s, extra=(), route=True, quality=False, tag=None, bee=False, shots=0, extra_put=(), eyes="no"):
@@ -409,6 +417,8 @@ def main():
     for n in a.names:
         src = jd / f"{n}.json"
         if not src.exists(): raise SystemExit(f"no job {src}")
+        lock = Path(os.environ.get("VITA_LOCK_DIR", str(REPO.parent / ".vita-lock")))   # docs: VITA-SHARED-LOCK.md; tools/hw/vita_lock.sh acquire <name>
+        if lock.exists() and not os.environ.get("VITA_LOCK_HELD"): raise SystemExit(f"the shared Vita lock {lock} is held by another tool ({(lock / 'owner').read_text(errors='replace').strip() if (lock / 'owner').exists() else 'owner unknown'}): wait, or acquire it yourself with vita_lock.sh and set VITA_LOCK_HELD=1")
         if (relay / "inbox" / src.name).exists() or (relay / "done" / src.name).exists(): raise SystemExit(f"{n} is in the inbox or has run (relay/done): make a new name")
         shutil.copyfile(src, relay / "inbox" / f".{src.name}.part"); os.replace(relay / "inbox" / f".{src.name}.part", relay / "inbox" / src.name); print("queued", n)
 

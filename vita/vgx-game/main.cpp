@@ -9,12 +9,14 @@
 //
 // 56 MiB was not enough on the console: the opening demo's scene change took the heap from 11 to
 // 40 MiB in use (53.8 MiB of arena) within seconds, and the next allocation failed (the game's
-// `new` used to return null there, now it reports and aborts). The console reports 205 MiB of
-// free main memory before vitaGL starts and 84 MiB at the end of start-up, so 96 MiB still
-// leaves 44 MiB. -DVITA_CHEAP_MIB=<n> sets it for a build; the heap's growth is logged
-// ("host heap: arena ...") to tune it.
+// `new` used to return null there, now it reports and aborts). With the 10 MiB gxv_rend_arena
+// carved inside newlib's own memblock (so vitaGL's VGL_MEM_EXTERNAL range and sceGxmMapMemory
+// cover every arena pointer automatically), 94 MiB keeps total heap capacity equivalent while
+// remaining below 3.0.4's 96 MiB footprint.
+// -DVITA_CHEAP_MIB=<n> sets it for a build; the heap's growth is logged ("host heap: arena ...")
+// to tune it.
 #ifndef VITA_CHEAP_MIB
-#define VITA_CHEAP_MIB 96
+#define VITA_CHEAP_MIB 94
 #endif
 extern "C" unsigned int _newlib_heap_size_user = static_cast<unsigned int>(VITA_CHEAP_MIB) * 1024u * 1024u;
 

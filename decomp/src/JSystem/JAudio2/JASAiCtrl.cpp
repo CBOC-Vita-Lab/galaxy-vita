@@ -124,10 +124,12 @@ void JASDriver::updateDac() {
     if (extMixCallback) {
         sMixFuncs[sMixMode](sDmaDacBuffer[dacp], frameSamples, extMixCallback);
     }
+#ifndef TARGET_PC
     {
         JASCriticalSection cs;
         DCStoreRange(sDmaDacBuffer[dacp], getDacSize() * 2);
     }
+#endif
     lastRspMadep = sDmaDacBuffer[dacp];
     dacp++;
     if (dacp >= 3) {

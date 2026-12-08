@@ -12,7 +12,7 @@ BACKEND = ROOT / "platform/vgx/src/vgx_backend_gl.cpp"
 VGX_SRC = ROOT / "platform/vgx/src"
 PLAYER_MORPH = ROOT / "decomp/src/Game/Player/MarioActorMorph.cpp"
 PLAYER_DRAW = ROOT / "decomp/src/Game/Player/MarioActorDraw.cpp"
-CLOCK_CALL = re.compile(r"\b(NowMs|DNow|Now|NowUs|NowNs|sceKernelGetProcessTime\w*|sceKernelGetSystemTime\w*|sceKernelGetThreadInfo|"
+CLOCK_CALL = re.compile(r"\b(NowMs|DNow|Now|NowUs|NowNs|SteadyNow|sceKernelGetProcessTime\w*|sceKernelGetSystemTime\w*|sceKernelGetThreadInfo|"
                         r"port_host_time_ns|port_thread_cpu_us|clock_gettime|gettimeofday)\s*\(|steady_clock")
 
 
@@ -67,9 +67,9 @@ class PlayerAuditTests(unittest.TestCase):
                    ("vgx_state.cpp", "const int64_t t0 = census && port_host_time_ns ? port_host_time_ns() : 0;"),
                    ("vgx_dlcache.cpp", "const int64_t ewT0 = ewOn ? port_host_time_ns() : 0;"),
                    ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_popinLastTime;"),
-                   ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_amLogT = std::chrono::steady_clock::now();"),
-                   ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_t0 = std::chrono::steady_clock::now();"),
-                   ("vgx_texcache.cpp", "double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }"))   # the helper itself; its callers are the gated bodies above
+                   ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_amLogT = port::SteadyNow();"),
+                   ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_t0 = port::SteadyNow();"),
+                   ("vgx_texcache.cpp", "double NowMs() { return std::chrono::duration<double, std::milli>(port::SteadyNow().time_since_epoch()).count(); }"))   # the helper itself; its callers are the gated bodies above
 
     def strip_switch_gated_clocks(self, name, text):
         for file, anchor, gate in self.GATED_BODIES + self.PER_PICTURE_BODIES:

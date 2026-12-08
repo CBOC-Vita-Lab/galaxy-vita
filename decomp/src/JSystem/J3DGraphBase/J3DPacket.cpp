@@ -27,9 +27,7 @@ bool J3DDisplayListObj::portKeepIfSame(u32 prevSize) {
         memcmp(mpDisplayList[0], mpDisplayList[1], mSize) != 0) {
         return false;
     }
-    void* pTmp = mpDisplayList[0];
-    mpDisplayList[0] = mpDisplayList[1];
-    mpDisplayList[1] = pTmp;
+    swapBuffer();
     return true;
 }
 extern "C" int __PortGXJ3nMode(void);  // gx_fifo.cpp
@@ -59,10 +57,12 @@ int J3DPortNativeMode() { return __PortGXJ3nMode(); }
 #endif
 
 J3DError J3DDisplayListObj::newDisplayList(u32 maxSize) {
+    freeOwnedDL();
     mMaxSize = ALIGN_NEXT(maxSize, 0x20);
     mpDisplayList[0] = new (0x20) char[mMaxSize];
     mpDisplayList[1] = new (0x20) char[mMaxSize];
     mSize = 0;
+    mOwnMask = 3;
 #ifdef TARGET_PC
     portBump();
     J3DPortCensusAdd(J3DPortCen_OtherBumps);
@@ -72,10 +72,12 @@ J3DError J3DDisplayListObj::newDisplayList(u32 maxSize) {
 }
 
 J3DError J3DDisplayListObj::newSingleDisplayList(u32 maxSize) {
+    freeOwnedDL();
     mMaxSize = ALIGN_NEXT(maxSize, 0x20);
     mpDisplayList[0] = new (0x20) char[mMaxSize];
     mpDisplayList[1] = mpDisplayList[0];
     mSize = 0;
+    mOwnMask = 1;
 #ifdef TARGET_PC
     portBump();
     J3DPortCensusAdd(J3DPortCen_OtherBumps);
@@ -87,6 +89,7 @@ J3DError J3DDisplayListObj::newSingleDisplayList(u32 maxSize) {
 int J3DDisplayListObj::single_To_Double() {
     if (mpDisplayList[0] == mpDisplayList[1]) {
         mpDisplayList[1] = new (0x20) char[mMaxSize];
+        mOwnMask |= 2;
 
         memcpy(mpDisplayList[1], mpDisplayList[0], mMaxSize);
         DCStoreRange(mpDisplayList[1], mMaxSize);
@@ -100,10 +103,12 @@ int J3DDisplayListObj::single_To_Double() {
 }
 
 void J3DDisplayListObj::setSingleDisplayList(void* pDLData, u32 size) {
+    freeOwnedDL();
     mMaxSize = ALIGN_NEXT(size, 0x20);
     mpDisplayList[0] = pDLData;
     mpDisplayList[1] = mpDisplayList[0];
     mSize = size;
+    mOwnMask = 0;
 #ifdef TARGET_PC
     portBump();
     J3DPortCensusAdd(J3DPortCen_OtherBumps);
@@ -114,6 +119,9 @@ void J3DDisplayListObj::swapBuffer() {
     void* pTmp = mpDisplayList[0];
     mpDisplayList[0] = mpDisplayList[1];
     mpDisplayList[1] = pTmp;
+    if (mpDisplayList[0] != mpDisplayList[1]) {
+        mOwnMask = static_cast< u8 >(((mOwnMask & 1u) << 1) | ((mOwnMask & 2u) >> 1));
+    }
     // (TARGET_PC, GXV_J3DNATIVE: no bump here: a swap alone changes no bytes; the write that follows it (endDL, endPatch, endDiffDL) bumps
     // when the bytes it leaves differ)
 }

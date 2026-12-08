@@ -75,6 +75,20 @@ std::atomic<u32> sRingWrite{0}, sRingRead{0};
 std::atomic<int> sUnderruns{0};
 bool sPlaying = false;  // callback thread only: the ring had audio last time
 
+constexpr u32 kFadeFrames = 96;          // ~2 ms linear fade at 48 kHz
+constexpr u32 kFadeStep = 683;           // (65536u + kFadeFrames - 1u) / kFadeFrames in Q16
+constexpr u32 kMinResumeMargin = 3;      // minimum recovery periods buffered before resuming
+constexpr u32 kMaxResumeMargin = 7;      // maximum adaptive recovery periods
+constexpr u32 kCleanDecayPeriods = 937;  // ~10 s of clean periods at 48 kHz / 512 frames
+
+std::atomic<bool> sFadeReset{true};
+u32 sFadeQ16 = 0;                       // callback thread only: Q16 gain [0..65536]
+s16 sLastL = 0, sLastR = 0;             // callback thread only: last emitted sample
+bool sWasPaused = false;                // callback thread only
+bool sRecovering = false;               // callback thread only: waiting for resumeMargin periods
+u32 sResumeMargin = kMinResumeMargin;   // callback thread only
+u32 sCleanPeriods = 0;                  // callback thread only
+
 FILE* sWav = nullptr;
 u32 sWavFrames = 0;
 u32 sWavRate = 0;
@@ -237,28 +251,134 @@ void writeWavHeader(FILE* f, u32 frames, u32 rate) {
     fseek(f, 0, SEEK_END);
 }
 
-// AAudio's real-time thread: copies queued frames out, silence when there
-// are none.
+void applyFadeIn(s16* out, u32 frames) {
+    for (u32 i = 0; i < frames && sFadeQ16 < 65536u; ++i) {
+        const int32_t gain = static_cast<int32_t>(sFadeQ16);
+        out[i * 2] = static_cast<s16>((static_cast<int32_t>(out[i * 2]) * gain) >> 16);
+        out[i * 2 + 1] = static_cast<s16>((static_cast<int32_t>(out[i * 2 + 1]) * gain) >> 16);
+        sFadeQ16 += kFadeStep;
+        if (sFadeQ16 > 65536u) sFadeQ16 = 65536u;
+    }
+}
+
+void fadeOutTail(s16* out, u32 frames, s16 l, s16 r) {
+    if (l == 0 && r == 0) return;
+    const u32 n = frames < kFadeFrames ? frames : kFadeFrames;
+    int32_t gain = 65536;
+    for (u32 i = 0; i < n && gain > 0; ++i) {
+        out[i * 2] = static_cast<s16>((static_cast<int32_t>(l) * gain) >> 16);
+        out[i * 2 + 1] = static_cast<s16>((static_cast<int32_t>(r) * gain) >> 16);
+        gain -= static_cast<int32_t>(kFadeStep);
+    }
+}
+
+// AAudio's real-time thread: copies queued frames out, smoothly fading across
+// hold/pause, underrun, and resume transitions.
 void drainAudio(void* audioData, int32_t numFrames) {
+    if (numFrames <= 0) return;
     s16* out = (s16*)audioData;
-    u32 r = sRingRead.load(std::memory_order_relaxed);
-    u32 avail = sRingWrite.load(std::memory_order_acquire) - r;
-    u32 n = avail < (u32)numFrames ? avail : (u32)numFrames;
-    for (u32 i = 0; i < n; i++) {
-        u32 idx = (r + i) & (kRingFrames - 1);
+    const u32 needFrames = (u32)numFrames;
+
+    if (sFadeReset.exchange(false, std::memory_order_acquire)) {
+        sFadeQ16 = 0;
+        sLastL = sLastR = 0;
+        sWasPaused = false;
+        sRecovering = false;
+        sResumeMargin = kMinResumeMargin;
+        sCleanPeriods = 0;
+        sPlaying = false;
+    }
+
+    if (port_is_paused()) {
+        memset(out, 0, (size_t)needFrames * 4);
+        if (!sWasPaused) {
+            fadeOutTail(out, needFrames, sLastL, sLastR);
+        }
+        sWasPaused = true;
+        sPlaying = false;
+        sFadeQ16 = 0;
+        sLastL = sLastR = 0;
+        sCleanPeriods = 0;
+        return;
+    }
+    sWasPaused = false;
+
+    const u32 r = sRingRead.load(std::memory_order_relaxed);
+    const u32 avail = sRingWrite.load(std::memory_order_acquire) - r;
+
+    if (sRecovering) {
+        u32 targetFrames = sResumeMargin * needFrames;
+        const u32 capFrames = kRingFrames > needFrames ? (kRingFrames - needFrames) : needFrames;
+        if (targetFrames > capFrames) targetFrames = capFrames;
+        if (avail < targetFrames) {
+            memset(out, 0, (size_t)needFrames * 4);
+            fadeOutTail(out, needFrames, sLastL, sLastR);
+            if (needFrames >= kFadeFrames) {
+                sLastL = sLastR = 0;
+            } else {
+                sLastL = out[(needFrames - 1) * 2];
+                sLastR = out[(needFrames - 1) * 2 + 1];
+            }
+            sPlaying = false;
+            sFadeQ16 = 0;
+            return;
+        }
+        sRecovering = false;
+        sFadeQ16 = 0;
+    }
+
+    if (avail >= needFrames) {
+        for (u32 i = 0; i < needFrames; ++i) {
+            const u32 idx = (r + i) & (kRingFrames - 1);
+            out[i * 2] = sRing[idx * 2];
+            out[i * 2 + 1] = sRing[idx * 2 + 1];
+        }
+        if (sFadeQ16 < 65536u) {
+            applyFadeIn(out, needFrames);
+        }
+        sLastL = out[(needFrames - 1) * 2];
+        sLastR = out[(needFrames - 1) * 2 + 1];
+        sPlaying = true;
+        sRingRead.store(r + needFrames, std::memory_order_release);
+        if (sResumeMargin > kMinResumeMargin) {
+            if (++sCleanPeriods >= kCleanDecayPeriods) {
+                --sResumeMargin;
+                sCleanPeriods = 0;
+            }
+        }
+        return;
+    }
+
+    for (u32 i = 0; i < avail; ++i) {
+        const u32 idx = (r + i) & (kRingFrames - 1);
         out[i * 2] = sRing[idx * 2];
         out[i * 2 + 1] = sRing[idx * 2 + 1];
     }
-    if (n < (u32)numFrames) {
-        memset(out + n * 2, 0, (size_t)(numFrames - n) * 4);
-        if (sPlaying && !port_is_paused()) {
-            sUnderruns++;
-        }
-        sPlaying = false;
-    } else {
-        sPlaying = true;
+    if (avail > 0 && sFadeQ16 < 65536u) {
+        applyFadeIn(out, avail);
     }
-    sRingRead.store(r + n, std::memory_order_release);
+    const u32 missing = needFrames - avail;
+    memset(out + avail * 2, 0, (size_t)missing * 4);
+    const s16 tailL = avail > 0 ? out[(avail - 1) * 2] : sLastL;
+    const s16 tailR = avail > 0 ? out[(avail - 1) * 2 + 1] : sLastR;
+    fadeOutTail(out + avail * 2, missing, tailL, tailR);
+    if (missing >= kFadeFrames) {
+        sLastL = sLastR = 0;
+    } else {
+        sLastL = out[(needFrames - 1) * 2];
+        sLastR = out[(needFrames - 1) * 2 + 1];
+    }
+    sFadeQ16 = 0;
+    sRingRead.store(r + avail, std::memory_order_release);
+    if (sPlaying) {
+        sUnderruns++;
+        sRecovering = true;
+        sCleanPeriods = 0;
+        if (sResumeMargin < kMaxResumeMargin) {
+            ++sResumeMargin;
+        }
+    }
+    sPlaying = false;
 }
 
 #ifdef __ANDROID__
@@ -308,12 +428,14 @@ bool openStream(u32 rate) {
     }
     sRingRead.store(sRingWrite.load());
     sResampler = Resampler();
+    sFadeReset.store(true, std::memory_order_release);
     AAudioStream_requestStart(sStream);
     port_log("audio: AAudio %d Hz (source %u Hz), burst %d frames, buffer %d frames", sDeviceRate, rate, burst, AAudioStream_getBufferSizeInFrames(sStream));
 #elif defined(__vita__) || defined(PORT_VITA_LIKE_AUDIO)
     sDeviceRate = 48000;
     sRingRead.store(sRingWrite.load());
     sResampler = Resampler();
+    sFadeReset.store(true, std::memory_order_release);
     sStream = port_vita_audio_open(drainAudio) != 0;
     if (!sStream) {
         port_log("audio: Vita output open failed");
@@ -339,6 +461,7 @@ bool openStream(u32 rate) {
     sDeviceRate = actual.freq;
     sRingRead.store(sRingWrite.load());
     sResampler = Resampler();
+    sFadeReset.store(true, std::memory_order_release);
     SDL_PauseAudioDevice(sStream, 0);
     port_log("audio: SDL driver=%s %d Hz (source %u Hz), burst %u frames",
              SDL_GetCurrentAudioDriver(), sDeviceRate, rate, actual.samples);
@@ -380,10 +503,19 @@ extern "C" void port_audio_submit(const s16* rightLeft, u32 frames, u32 rate) {
         const unsigned generation = port::ResumeGeneration();
         if (generation != sResumeSeen) {
             sResumeSeen = generation;
+            sFadeReset.store(true, std::memory_order_release);
+#if defined(__vita__)
+            // vita/runtime/audio.cpp probes sceAudioOutGetRestSample and reopens inline on resume;
+            // only tear down and recreate the audio thread if port_vita_audio_failed() is true.
+            if (sStream) {
+                port_log("audio: system resume %u, resetting fade for inline port check", generation);
+            }
+#else
             if (sStream) {
                 port_log("audio: system resume %u, opening the output port afresh", generation);
                 sDisconnected.store(true);
             }
+#endif
         }
     }
 #endif

@@ -1999,14 +1999,27 @@ void ClippingActorHolder::movement() {
             // GXV_CLIPSCALE (cliprange25): pure decoration far from the player and the camera is clipped earlier than the game does
             const bool wasCr = pInfo->mCrClip != 0;
             bool crHeld = false;
+            bool haveCamD2 = false, haveCamD = false, havePlD2 = false, havePlD = false;
+            float cachedCamD2 = 0.0f, cachedCamD = 0.0f, cachedPlD2 = 0.0f, cachedPlD = 0.0f;
             if (crClipOn && !clip) {
                 const TVec3f& cc = *pInfo->_4;
-                const float cd2 = D2(cc, cr.cam);
+                cachedCamD2 = D2(cc, cr.cam);
+                haveCamD2 = true;
                 const float reach = cr.nearD * cr.zoom + pInfo->_8;
-                if (cd2 > reach * reach && CrKindOf(pInfo, cr.playerActor) == kDecor) {
+                if (cachedCamD2 > reach * reach && CrKindOf(pInfo, cr.playerActor) == kDecor) {
                     ++sCrDecor;
-                    const float camD = sqrtf(cd2), plD = sqrtf(D2(cc, cr.player));
-                    crHeld = Beyond(camD - pInfo->_8, CrClipLimitOf(cr, pInfo, CrLevel(pInfo)), wasCr, cr.hyst) && CrPlayerFar(cr, plD, pInfo->_8, wasCr);
+                    cachedCamD = sqrtf(cachedCamD2);
+                    haveCamD = true;
+                    if (Beyond(cachedCamD - pInfo->_8, CrClipLimitOf(cr, pInfo, CrLevel(pInfo)), wasCr, cr.hyst)) {
+                        cachedPlD2 = D2(cc, cr.player);
+                        havePlD2 = true;
+                        const float plThresh = cr.nearD * cr.zoom * (wasCr ? 1.0f : 1.0f + cr.hyst) + pInfo->_8;
+                        if (plThresh < 0.0f || cachedPlD2 > plThresh * plThresh) {
+                            cachedPlD = sqrtf(cachedPlD2);
+                            havePlD = true;
+                            crHeld = CrPlayerFar(cr, cachedPlD, pInfo->_8, wasCr);
+                        }
+                    }
                 }
                 pInfo->mCrClip = crHeld ? 1 : 0;
                 if (crHeld) {
@@ -2056,9 +2069,15 @@ void ClippingActorHolder::movement() {
             if ((censusStamp || tiny) && !clip) {
                 J3DModel* pScModel = MR::getJ3DModel(pActor);  // (the model the picture draws: alodfix23)
                 if (pScModel != nullptr) {
-                    const TVec3f& c = *pInfo->_4;
-                    const float dx = c.x - scCam.x, dy = c.y - scCam.y, dz = c.z - scCam.z;
-                    const float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (!haveCamD2) {
+                        cachedCamD2 = D2(*pInfo->_4, scCam);
+                        haveCamD2 = true;
+                    }
+                    if (!haveCamD) {
+                        cachedCamD = sqrtf(cachedCamD2);
+                        haveCamD = true;
+                    }
+                    const float dist = cachedCamD;
                     if (censusStamp) {
                         pScModel->mPortCensusStamp = port_stream_census_stamp(pInfo->_8, dist, scTan);
                     }
@@ -2080,7 +2099,15 @@ void ClippingActorHolder::movement() {
                 const bool pieceCand = (pieceOn || (fadeLive && cr.lever)) && pInfo->mActor != nullptr && pInfo->mActor->mFlFam == 1;
                 if (!clip && pieceCand) {
                     const TVec3f& cc = *pInfo->_4;
-                    const float cd2 = D2(cc, cr.cam), pd2 = D2(cc, cr.player);
+                    if (!haveCamD2) {
+                        cachedCamD2 = D2(cc, cr.cam);
+                        haveCamD2 = true;
+                    }
+                    if (!havePlD2) {
+                        cachedPlD2 = D2(cc, cr.player);
+                        havePlD2 = true;
+                    }
+                    const float cd2 = cachedCamD2, pd2 = cachedPlD2;
                     const bool was = pInfo->mCrDraw != 0 || (fadeLive && sThinFade.Wants(reinterpret_cast< uintptr_t >(pInfo->mActor)));  // (a fading item is still "in": no 6 % hysteresis flip)
                     const float lim = port::cpulod::HystDist(pieceDist, was, cr.hyst) * cr.zoom + pInfo->_8;
                     if (cd2 > lim * lim && pd2 > lim * lim && pInfo->mActor != cr.playerActor && port_idle25_starpiece_nerve(pInfo->mActor) == 1) {
@@ -2098,61 +2125,85 @@ void ClippingActorHolder::movement() {
                     }
                 } else if (!clip && (crDrawOn || (fadeLive && cr.lever))) {
                     const TVec3f& cc = *pInfo->_4;
-                    const float cd2 = D2(cc, cr.cam);
+                    if (!haveCamD2) {
+                        cachedCamD2 = D2(cc, cr.cam);
+                        haveCamD2 = true;
+                    }
+                    const float cd2 = cachedCamD2;
                     const float reach = cr.nearD * cr.zoom + pInfo->_8;
                     const bool kindOk = CrDrawAllowed(pInfo, cr.playerActor, crDrawKinds);
                     const bool ffOk = ffH > 0.0f && port::cpucuts::Allowed(pInfo->mCrCls, port::cpucuts::kCbDecor | port::cpucuts::kCbDecorFx);   // (far30: decoration and props only)
                     if (cd2 > reach * reach && (kindOk || ffOk)) {
                         pCrModel = MR::getJ3DModel(pInfo->mActor);
                         if (pCrModel != nullptr) {
-                            const float camD = sqrtf(cd2), plD = sqrtf(D2(cc, cr.player));
                             const bool was = pInfo->mCrDraw != 0 || (fadeLive && sThinFade.Wants(reinterpret_cast< uintptr_t >(pInfo->mActor)));
-                            const bool playerFar = CrPlayerFar(cr, plD, pInfo->_8, was);
-                            cull = playerFar &&
-                                   DrawCulled(ProjLines(pInfo->_8, camD, cr.tanHalf),
-                                              DrawThreshold(crDrawLines, cr.drawRamp, Jitter01(reinterpret_cast< uintptr_t >(pInfo->mActor))), was, cr.hyst);
-                            if (!cull && playerFar && port::cpucuts::HoldKeeps(pInfo->mCrDraw, crDrawHold)) {
-                                cull = true;  // (cpucuts25, GXV_FARDRAW_HOLD: a stamp is kept for its minimum age while the actor is still far)
-                                ++sCrDrawHeldOn;
+                            if (!havePlD2) {
+                                cachedPlD2 = D2(cc, cr.player);
+                                havePlD2 = true;
                             }
-                            if (ffOk && playerFar) {
-                                // far30 (GXV_FARFIELD tier 4, Quality step 3k): REMOVAL IS THE LAST RESORT, so it takes only what is already tiny on the picture: an object whose whole height is under
-                                // GXV_FARFIELD_PX (12) pixels of 544 (the census: nothing under 8 px is drawn at all, 8..32 px is where the far decoration lives; 12 is where a shape is a dot that a
-                                // 20 m fade hides), beyond the draw horizon (its edge spread over the fade band by the object's own hash) and, as MayCut says, never inside 25 m of the camera or
-                                // the player and never a protected class. It goes through THINFADE's shrink-fade (a few tenths of a second). Hysteresis: it returns 6 % nearer or 30 % bigger, and,
-                                // having returned, stays for 4 s whatever its distance (no flicker at an edge). In a flight the distances are the PLAYER's (the camera races past; the player is where
-                                // play will be): the set of removed objects is then the one play will start with, and does not change while the camera moves.
-                                const float dView = fly ? plD : camD;
-                                const float lines = ProjLines(pInfo->_8, dView, cr.tanHalf);
-                                const float hPx = 2.0f * lines * (0.5f * 544.0f / 456.0f);
-                                const float pxLimit = ffPx * (was ? 1.3f : 1.0f);
-                                if (!was && pInfo->mFfDwell > 0) {
-                                    --pInfo->mFfDwell;
-                                } else if (hPx < pxLimit) {
-                                    port::farfield::Subject fs;
-                                    fs.camD = fly ? plD : camD;
-                                    fs.plD = plD;
-                                    fs.radius = pInfo->_8;
-                                    fs.radiusPx = 0.5f * hPx;
-                                    const float hi = ffH * cr.zoom + port::farfield::kFadeBand * Jitter01(reinterpret_cast< uintptr_t >(pInfo->mActor));
-                                    const bool ffCull = port::farfield::MayCut(fs, hi, was, port_ff_draw_last() != 0);
-                                    if (ffCull) {
-                                        cull = true;
-                                        ++sFfFaded;
+                            const float pd2 = cachedPlD2;
+                            const float plThresh = cr.nearD * cr.zoom * (was ? 1.0f : 1.0f + cr.hyst) + pInfo->_8;
+                            bool playerFar = false;
+                            float plD = 0.0f;
+                            if (plThresh < 0.0f || pd2 > plThresh * plThresh) {
+                                if (!havePlD) {
+                                    cachedPlD = sqrtf(pd2);
+                                    havePlD = true;
+                                }
+                                plD = cachedPlD;
+                                playerFar = CrPlayerFar(cr, plD, pInfo->_8, was);
+                            }
+                            if (playerFar) {
+                                if (!haveCamD) {
+                                    cachedCamD = sqrtf(cd2);
+                                    haveCamD = true;
+                                }
+                                const float camD = cachedCamD;
+                                cull = DrawCulled(ProjLines(pInfo->_8, camD, cr.tanHalf),
+                                                  DrawThreshold(crDrawLines, cr.drawRamp, Jitter01(reinterpret_cast< uintptr_t >(pInfo->mActor))), was, cr.hyst);
+                                if (!cull && port::cpucuts::HoldKeeps(pInfo->mCrDraw, crDrawHold)) {
+                                    cull = true;  // (cpucuts25, GXV_FARDRAW_HOLD: a stamp is kept for its minimum age while the actor is still far)
+                                    ++sCrDrawHeldOn;
+                                }
+                                if (ffOk) {
+                                    // far30 (GXV_FARFIELD tier 4, Quality step 3k): REMOVAL IS THE LAST RESORT, so it takes only what is already tiny on the picture: an object whose whole height is under
+                                    // GXV_FARFIELD_PX (12) pixels of 544 (the census: nothing under 8 px is drawn at all, 8..32 px is where the far decoration lives; 12 is where a shape is a dot that a
+                                    // 20 m fade hides), beyond the draw horizon (its edge spread over the fade band by the object's own hash) and, as MayCut says, never inside 25 m of the camera or
+                                    // the player and never a protected class. It goes through THINFADE's shrink-fade (a few tenths of a second). Hysteresis: it returns 6 % nearer or 30 % bigger, and,
+                                    // having returned, stays for 4 s whatever its distance (no flicker at an edge). In a flight the distances are the PLAYER's (the camera races past; the player is where
+                                    // play will be): the set of removed objects is then the one play will start with, and does not change while the camera moves.
+                                    const float dView = fly ? plD : camD;
+                                    const float lines = ProjLines(pInfo->_8, dView, cr.tanHalf);
+                                    const float hPx = 2.0f * lines * (0.5f * 544.0f / 456.0f);
+                                    const float pxLimit = ffPx * (was ? 1.3f : 1.0f);
+                                    if (!was && pInfo->mFfDwell > 0) {
+                                        --pInfo->mFfDwell;
+                                    } else if (hPx < pxLimit) {
+                                        port::farfield::Subject fs;
+                                        fs.camD = fly ? plD : camD;
+                                        fs.plD = plD;
+                                        fs.radius = pInfo->_8;
+                                        fs.radiusPx = 0.5f * hPx;
+                                        const float hi = ffH * cr.zoom + port::farfield::kFadeBand * Jitter01(reinterpret_cast< uintptr_t >(pInfo->mActor));
+                                        const bool ffCull = port::farfield::MayCut(fs, hi, was, port_ff_draw_last() != 0);
+                                        if (ffCull) {
+                                            cull = true;
+                                            ++sFfFaded;
+                                        }
+                                    }
+                                    if (cull != was) {   // (the pop census: an object that changed between drawn and not drawn, and the biggest one's height)
+                                        ++sFfPop;
+                                        if (hPx > sFfPopPx) {
+                                            sFfPopPx = hPx;
+                                        }
+                                        if (was && !cull) {
+                                            pInfo->mFfDwell = 240;
+                                        }
                                     }
                                 }
-                                if (cull != was) {   // (the pop census: an object that changed between drawn and not drawn, and the biggest one's height)
-                                    ++sFfPop;
-                                    if (hPx > sFfPopPx) {
-                                        sFfPopPx = hPx;
-                                    }
-                                    if (was && !cull) {
-                                        pInfo->mFfDwell = 240;
-                                    }
+                                if (cull) {
+                                    ++sClCnt[7];
                                 }
-                            }
-                            if (cull) {
-                                ++sClCnt[7];
                             }
                         }
                     }

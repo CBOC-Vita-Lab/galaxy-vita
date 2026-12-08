@@ -22,17 +22,21 @@
 #include "Game/Util/MapUtil.hpp"
 #include "Game/Util/TriangleFilter.hpp"
 #include "port/bright_occlude.h"
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 
 extern "C" int __PortGXPeekConst(void) __attribute__((weak));
 
 bool portBrightOccludeEnabled() {
-    static const bool sEnvOn = [] {
+    static std::atomic< int > sEnvOn{-1};
+    int v = sEnvOn.load(std::memory_order_relaxed);
+    if (v < 0) {
         const char* e = std::getenv("GXV_BRIGHT_OCCLUDE");
-        return !(e && *e && std::atoi(e) == 0);
-    }();
-    return sEnvOn && __PortGXPeekConst && __PortGXPeekConst() != 0;
+        v = (e && *e && std::atoi(e) == 0) ? 0 : 1;
+        sEnvOn.store(v, std::memory_order_relaxed);
+    }
+    return v != 0 && __PortGXPeekConst && __PortGXPeekConst() != 0;
 }
 
 namespace {

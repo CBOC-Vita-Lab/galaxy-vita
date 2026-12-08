@@ -29,8 +29,18 @@ extern "C" void vgxvita_packNoteCompile_v1(uint64_t us) __attribute__((weak));
 // (3.0.4) entry.cpp: Boot-to-Title Launch Guard frame tick & summary logging
 extern "C" void port_launch_guard_frame(void) __attribute__((weak));
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+extern "C" void port_vita_arena_bypass_push(void) __attribute__((weak));
+extern "C" void port_vita_arena_bypass_pop(void) __attribute__((weak));
 
 namespace {
+struct SharkArenaBypass {
+    SharkArenaBypass() noexcept {
+        if (port_vita_arena_bypass_push) port_vita_arena_bypass_push();
+    }
+    ~SharkArenaBypass() {
+        if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop();
+    }
+};
 port::shadersentinel::Sentinel g_sentinel;
 enum : unsigned {
     kCompiles, kCompileUs, kFinishes, kFinishUs, kSceneUs, kSlowScenes, kFenceUs, kFences, // (v1: out[8])
@@ -73,7 +83,8 @@ void port_shader_sentinel_init(const char* cacheDir) {
         const size_t bad = g_sentinel.BadCount();
         const unsigned promoted = g_sentinel.PromotedOnBoot();
         if (bad || promoted)
-            port_log_summary("sentinel: active (%zu blacklisted shader(s), %u newly promoted from previous crash)", bad, promoted);
+            port_log_summary("sentinel: active (%u blacklisted shader(s), %u newly promoted from previous crash)",
+                             static_cast<unsigned>(bad), promoted);
     }
 }
 void vgxvita_waitStatsStart_v1(int on) {
@@ -184,12 +195,19 @@ int __wrap_sceKernelDelayThread(SceUInt usec) {
 }
 
 decltype(shark_compile_shader_extended) __real_shark_compile_shader_extended;
+decltype(shark_compile_shader) __real_shark_compile_shader;
 decltype(sceGxmFinish) __real_sceGxmFinish;
 decltype(sceGxmBeginScene) __real_sceGxmBeginScene;
 decltype(sceGxmNotificationWait) __real_sceGxmNotificationWait;
 
+SceGxmProgram* __wrap_shark_compile_shader(const char* src, uint32_t* size, shark_type type) {
+    SharkArenaBypass arenaBypass;
+    return __real_shark_compile_shader(src, size, type);
+}
+
 SceGxmProgram* __wrap_shark_compile_shader_extended(const char* src, uint32_t* size, shark_type type, shark_opt opt, int32_t fastmath, int32_t fastprecision,
                                                     int32_t fastint) {
+    SharkArenaBypass arenaBypass;
     bool sentinelArmed = false;
     if (g_sentinel.Enabled() && src) {
         const uint32_t srcLen = (size && *size) ? *size : static_cast<uint32_t>(std::strlen(src));
@@ -253,6 +271,7 @@ int __wrap_sceGxmNotificationWait(const SceGxmNotification* notification) {
 }
 
 static_assert(std::is_same_v<decltype(&__wrap_shark_compile_shader_extended), decltype(&shark_compile_shader_extended)>);
+static_assert(std::is_same_v<decltype(&__wrap_shark_compile_shader), decltype(&shark_compile_shader)>);
 static_assert(std::is_same_v<decltype(&__wrap_sceGxmFinish), decltype(&sceGxmFinish)>);
 static_assert(std::is_same_v<decltype(&__wrap_sceGxmBeginScene), decltype(&sceGxmBeginScene)>);
 static_assert(std::is_same_v<decltype(&__wrap_sceGxmNotificationWait), decltype(&sceGxmNotificationWait)>);

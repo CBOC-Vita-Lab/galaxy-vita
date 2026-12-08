@@ -158,6 +158,17 @@ extern "C" void vglSetWriteCopy(int mode) __attribute__((weak));
 extern "C" void vglSetWriteCopyFallback(int on) __attribute__((weak));
 extern "C" void vglSetTextureCopyDma(int mode) __attribute__((weak));
 extern "C" void vglSetRenderTargetPool(uint32_t count, uint32_t kib) __attribute__((weak));
+// vitaGL wave7 (patches 0044, 0047): weak so older libvitaGL.a archives link and run unchanged.
+extern "C" void vgx_vglSetupRuntimeShaderCompilerFrag(int opt_level, int32_t use_fastmath, int32_t frag_fastprecision, int32_t frag_fastint)
+    __asm__("vglSetupRuntimeShaderCompilerFrag") __attribute__((weak));
+extern "C" void vglSetTiledTargets(int mode) __attribute__((weak));
+extern "C" void vglSetTiledOffscreenDepth(GLboolean enable) __attribute__((weak));
+extern "C" void vglReserveCompressedMips(GLboolean enable) __attribute__((weak));
+extern "C" void vglSetupCachedStream(uint32_t slice_bytes, void (*flush)(void*, uint32_t)) __attribute__((weak));
+extern "C" void vglSetStreamFlushAtScene(GLboolean on) __attribute__((weak));
+extern "C" void vglPrecompDirectDraws(int enable, uint32_t max_records) __attribute__((weak));
+extern "C" void kuKernelFlushCaches(const void* ptr, SceSize len) __attribute__((weak));
+extern "C" int kuPowerGetSysClockFrequency(void) __attribute__((weak));
 // Start-up watchdog inputs: platform/src/dvd/dvd.cpp
 extern "C" uint64_t port_dvd_bytes_read(void) __attribute__((weak));
 extern "C" unsigned port_dvd_failures(void) __attribute__((weak));
@@ -166,6 +177,8 @@ extern "C" const char* port_boot_title_audio_problem(void) __attribute__((weak))
 // The shader compiler's loader (vitaShaRK, inside vitaGL) and vitaGL's own flag for its outcome at start-up.
 extern "C" int shark_init(const char* path) __attribute__((weak));
 extern "C" unsigned char is_shark_online __attribute__((weak));
+extern "C" void port_vita_arena_bypass_push(void) __attribute__((weak));
+extern "C" void port_vita_arena_bypass_pop(void) __attribute__((weak));
 // The title's data folder (also named in vita/vgx-game/entry.cpp and the notes).
 #ifndef GXV_VITA_DATA_DEVICE
 #define GXV_VITA_DATA_DEVICE "ux0:data/smg"
@@ -179,7 +192,7 @@ extern "C" unsigned char is_shark_online __attribute__((weak));
 // new package compile its shaders again once, which is safe. Bump kHostShaderAbi when the
 // semantic bindings in StartGl change.
 #ifndef GXV_VGL_ID
-#define GXV_VGL_ID "vitaGL cdbba42 SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE ring8MiB"
+#define GXV_VGL_ID "vitaGL wave7-a226645 FP16FS SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE ring8MiB"
 #endif
 
 // (cook24) whether the game is loading a scene (the card is the game's then): the user pack's writer waits for it. Weak: absent in a host build.
@@ -348,6 +361,43 @@ inline void NoteSwap(uint32_t stamp) {
 
 uint64_t NowUs() { return sceKernelGetProcessTimeWide(); }
 unsigned NowMs() { return static_cast<unsigned>(NowUs() / 1000u); }
+
+uint64_t VblankCount64() {
+    // Lock-free 32-bit / Vita3K 16-bit -> 64-bit monotonic wrap extension.
+    // Bit 63 marks initialization; bit 62 latches once any raw32 > 0xFFFFu has been observed (real 32-bit hardware);
+    // bits 0..61 hold the extended monotonic refresh count.
+    static std::atomic<uint64_t> state{0};
+    constexpr uint64_t kInitBit = 1ull << 63;
+    constexpr uint64_t kSeen32Bit = 1ull << 62;
+    constexpr uint64_t kValMask = ~(kInitBit | kSeen32Bit);
+    const uint32_t raw32 = static_cast<uint32_t>(sceDisplayGetVcount());
+    uint64_t cur = state.load(std::memory_order_relaxed);
+    for (;;) {
+        uint64_t next = 0;
+        if ((cur & kInitBit) == 0) {
+            const uint64_t seen32 = raw32 > 0xFFFFu ? kSeen32Bit : 0ull;
+            next = kInitBit | seen32 | static_cast<uint64_t>(raw32);
+        } else {
+            const uint64_t prevVal = cur & kValMask;
+            const bool seen32 = (cur & kSeen32Bit) != 0 || raw32 > 0xFFFFu;
+            uint64_t nextVal = prevVal;
+            if (seen32) {
+                const uint32_t delta32 = raw32 - static_cast<uint32_t>(prevVal);
+                if (delta32 == 0u || delta32 >= 0xFFFFFF00u) return prevVal;
+                nextVal = prevVal + delta32;
+            } else {
+                const uint32_t prevLow = static_cast<uint32_t>(prevVal & 0xFFFFu);
+                const uint32_t delta16 = (raw32 - prevLow) & 0xFFFFu;
+                if (delta16 == 0u || delta16 >= 0xFF00u) return prevVal;
+                nextVal = prevVal + delta16;
+            }
+            next = kInitBit | (seen32 ? kSeen32Bit : 0ull) | (nextVal & kValMask);
+        }
+        if (state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return next & kValMask;
+        }
+    }
+}
 
 // GXV_WAITLOG=1 (default 0): where the render thread blocks, per 5 s window ("waits:" line next to "pace:"): the display swap (the
 // scene end and the wait for a free display buffer) and the hidden frame's GPU finish.
@@ -953,7 +1003,7 @@ int TickerMain(SceSize, void*) {
     // GXV_BOOT_TITLE_FALLBACK=<s> (default 0 = off): this long in the last stage with the game thread running pictures, and the
     // title is taken as seen without its logo (the screen fades out; the game's own picture, whatever it shows, is then visible).
     static const long titleFallback = ReadSeconds("GXV_BOOT_TITLE_FALLBACK", 0);
-    vgx::bootwatch::StallWatch watch(static_cast<double>(stallLimit));
+    vgx::bootwatch::StallWatch watch(static_cast<double>(stallLimit), 2000000ull);
     unsigned long long framesSample = 0;
     uint64_t framesSampleUs = t0;
     double advancingSeconds = 0.0;
@@ -978,7 +1028,7 @@ int TickerMain(SceSize, void*) {
         if (curStage != prevStageForTimer) {
             prevStageForTimer = curStage;
             nonCompileStageSec = 0.0;
-        } else if (!compileRecent && f0 > prevTickUs) {
+        } else if (!compileRecent && f0 > prevTickUs && (f0 - prevTickUs) <= 2000000u) {
             nonCompileStageSec += static_cast<double>(f0 - prevTickUs) / 1e6;
         }
         prevTickUs = f0;
@@ -1312,6 +1362,12 @@ void Service(uint64_t minGapUs = 0) {
 
 } // namespace splash
 
+void FormatShaderCacheIdentity(char* out, size_t size) {
+    const bool fsFastPrec = vgx::EnvInt("GXV_FS_FASTPREC", 1) != 0;
+    std::snprintf(out, size, fsFastPrec ? "%s|%s|gen %u" : "%s|%s|gen %u|fp32", GXV_VGL_ID, kHostShaderAbi,
+                  static_cast<unsigned>(vgx::kShaderGenVersion));
+}
+
 // ux0:data/smg/shadercache/<8 hex digits>: the folder vitaGL keeps compiled shaders in. A
 // package whose key differs starts with an empty folder (the old one is left behind).
 char g_shaderCacheKey[16] = "";
@@ -1319,7 +1375,7 @@ const char* ShaderCacheFolder() {
     static char path[160] = "";
     if (path[0]) return path;
     char id[512];
-    std::snprintf(id, sizeof(id), "%s|%s|gen %u", GXV_VGL_ID, kHostShaderAbi, static_cast<unsigned>(vgx::kShaderGenVersion));
+    FormatShaderCacheIdentity(id, sizeof(id));
     uint32_t h = 2166136261u; // FNV-1a
     for (const char* c = id; *c; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 16777619u;
     std::snprintf(g_shaderCacheKey, sizeof(g_shaderCacheKey), "/%08x", static_cast<unsigned>(h));
@@ -1355,7 +1411,7 @@ vgx::vita::ShaderPack& g_shaderPack = *::new (g_shaderPackStorage) vgx::vita::Sh
 alignas(vgx::vita::CompactSeed) unsigned char g_compactStorage[sizeof(vgx::vita::CompactSeed)];
 vgx::vita::CompactSeed& g_compact = *::new (g_compactStorage) vgx::vita::CompactSeed;
 void ShaderPackIdentity(char* out, size_t size) {
-    std::snprintf(out, size, "%s|%s|gen %u", GXV_VGL_ID, kHostShaderAbi, static_cast<unsigned>(vgx::kShaderGenVersion));
+    FormatShaderCacheIdentity(out, size);
 }
 uint64_t ShaderPackAbi() {
     char identity[512];
@@ -2139,8 +2195,7 @@ struct PinScan {
     int missesInRow = 0, moved = 0, seen = 0, sweptOff = 0, pinnedCore0 = 0;
     bool log = false, census = false;
 };
-// (review: the scan stops 500 misses after the last thread, so a whole scan is only ~500-1,000 ids: ~10 ms means ~10-20 us an id. 32 ids a
-// present keep a slice under ~1 ms; a scan takes ~20-40 presents.)
+// (review: the scan stops 500 misses after the last thread so late SceGxm/SceShacc threads are always seen.)
 constexpr int kPinSliceIds = 32;
 int g_pinSweepLines = 0;
 
@@ -2368,8 +2423,8 @@ void PrepareFrontEnd() {
 bool StartGl(char* error, size_t errorSize) {
     // The shader compiler module is the user's own copy of a system file; all of the renderer's
     // shaders are compiled with it on first use.
-    // Both calls are made and both results logged (the basic log too): a status call that fails is not proof that the file is
-    // missing, and the codes say which of the two was refused and why. Only when neither call reaches either file is it "missing".
+    // Under diagnostics, probe both paths eagerly; in release builds, probe only if vitaGL's load fails.
+#if PORT_RUNTIME_DIAGNOSTICS
     const vgx::bootwatch::FileProbe compilerA = ProbeFile("ur0:data/libshacccg.suprx"), compilerB = ProbeFile("ur0:data/external/libshacccg.suprx");
     GXV_BASIC_LOG("[vgx-vita] shader compiler module: ur0:data/libshacccg.suprx stat 0x%08X open 0x%08X, ur0:data/external/libshacccg.suprx stat 0x%08X open 0x%08X",
                   static_cast<unsigned>(compilerA.stat), static_cast<unsigned>(compilerA.open), static_cast<unsigned>(compilerB.stat),
@@ -2380,6 +2435,7 @@ bool StartGl(char* error, size_t errorSize) {
     }
     if ((compilerA.stat >= 0) != (compilerA.open >= 0) || (compilerB.stat >= 0) != (compilerB.open >= 0))
         GXV_BASIC_LOG("[vgx-vita] the status call and the open disagree about a shader compiler module: going on (the load decides)");
+#endif
 
     LogMemory("before vitaGL (game arenas allocated)");
     SceKernelFreeMemorySizeInfo free;
@@ -2608,10 +2664,28 @@ bool StartGl(char* error, size_t errorSize) {
     // GXV_VITA_SCRATCH=1 (default 0): the stream buffers come from that pool. Each is given its data again in every back-end
     // frame before its draws, and the pool of a picture is written again only after the display queue has released the
     // picture three swaps before (tools/vitagl/README.md); the gain is two heap allocations and two collector frees per frame.
-    long scratchStream = 0;
+    long streamCached = 1, streamCachedKib = 1024;
+    EnvLong("GXV_VGL_STREAM_CACHED", streamCached, 0, 1);
+    EnvLong("GXV_VGL_STREAM_CACHED_KIB", streamCachedKib, 256, 8192);
+    // Weak stub archives resolve kuKernel* to a non-null fallback stub returning -1 when kubridge.skprx is absent;
+    // probe kuPowerGetSysClockFrequency() (> 0 only when kubridge.skprx is loaded) before enabling cached writes.
+    const bool kubridgeReady = (kuKernelFlushCaches != nullptr) &&
+                               (kuPowerGetSysClockFrequency != nullptr) &&
+                               (kuPowerGetSysClockFrequency() > 0);
+    const bool useCachedStream = streamCached && vglSetupCachedStream && kubridgeReady;
+    long scratchStream = useCachedStream ? 1 : 0;
     EnvLong("GXV_VITA_SCRATCH", scratchStream, 0, 1);
     vglSetupScratchMemory(GL_FALSE, scratchStream ? GL_TRUE : GL_FALSE);
-    port_log("[vgx-vita] stream buffers: %s", scratchStream ? "in vitaGL's per-picture pool (library built with HAVE_SCRATCH_MEMORY only)" : "ordinary allocations");
+    if (useCachedStream && scratchStream) {
+        auto flushStream = +[](void* addr, uint32_t size) {
+            if (kuKernelFlushCaches) kuKernelFlushCaches(addr, static_cast<SceSize>(size));
+        };
+        vglSetupCachedStream(static_cast<uint32_t>(streamCachedKib) * 1024u, flushStream);
+        if (vglSetStreamFlushAtScene) vglSetStreamFlushAtScene(GL_TRUE);
+    }
+    port_log("[vgx-vita] stream buffers: %s",
+             (useCachedStream && scratchStream) ? "cached stream arena (kuKernelFlushCaches)" :
+             (scratchStream ? "in vitaGL's per-picture pool (library built with HAVE_SCRATCH_MEMORY only)" : "ordinary allocations"));
     // (vitaGL's own default is three display buffers; GXV_VITA_TRIPLE=0 leaves that alone, it does not make two)
     port_log("[vgx-vita] sceGxm buffers: %s, parameter buffer %ld KiB, VDM ring %ld KiB (0 = vitaGL's default)",
              tripleBuffering ? "triple buffering asked for" : "vitaGL's default display buffers", paramKib, vdmKib);
@@ -2669,6 +2743,10 @@ bool StartGl(char* error, size_t errorSize) {
                 if (prev >= 0) sceKernelChangeThreadPriority(0, prev);
             }
         } prioBoost(0x4E);
+        struct ScopedArenaBypass {
+            ScopedArenaBypass() noexcept { if (port_vita_arena_bypass_push) port_vita_arena_bypass_push(); }
+            ~ScopedArenaBypass() { if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop(); }
+        } arenaBypass;
         fellBack = vglInitWithCustomSizes(0, kScreenW, kScreenH, static_cast<int>(ram), static_cast<int>(cdram), static_cast<int>(phycont), 0,
                                           msaaMode);
     }
@@ -2732,6 +2810,27 @@ bool StartGl(char* error, size_t errorSize) {
                      wrCopy, wrCopyFb, vglSetWriteCopy ? (wrCopy ? "on" : "off") : "absent",
                      texCopyDma, vglSetTextureCopyDma ? (texCopyDma ? "on" : "off") : "absent");
         }
+
+        // vitaGL wave7 (patches 0044/0047): fragment-only fastprecision/fastint, tiled FBO RTs, tiled non-sampled offscreen depth,
+        // reserved compressed mips, and opt-in precomputed static direct draws.
+        long fsFastPrec = 1, tiledRt = 1, tiledDepth = 1, resCompMips = 1, precomp = 0;
+        EnvLong("GXV_FS_FASTPREC", fsFastPrec, 0, 1);
+        EnvLong("GXV_VGL_TILED_RT", tiledRt, 0, 2);
+        EnvLong("GXV_VGL_TILED_DEPTH", tiledDepth, 0, 1);
+        EnvLong("GXV_VGL_RES_COMPMIPS", resCompMips, 0, 1);
+        EnvLong("GXV_VGL_PRECOMP", precomp, 0, 1);
+        if (vgx_vglSetupRuntimeShaderCompilerFrag)
+            vgx_vglSetupRuntimeShaderCompilerFrag(3 /* SHARK_OPT_FAST */, 1, static_cast<int32_t>(fsFastPrec), static_cast<int32_t>(fsFastPrec));
+        if (vglSetTiledTargets) vglSetTiledTargets(static_cast<int>(tiledRt));
+        if (vglSetTiledOffscreenDepth) vglSetTiledOffscreenDepth(tiledDepth ? GL_TRUE : GL_FALSE);
+        if (vglReserveCompressedMips) vglReserveCompressedMips(resCompMips ? GL_TRUE : GL_FALSE);
+        if (vglPrecompDirectDraws) vglPrecompDirectDraws(static_cast<int>(precomp), 1024u);
+        port_log("[vgx-vita] wave7 vitaGL: fsFastPrec=%ld(%s) tiledRt=%ld(%s) tiledDepth=%ld(%s) compMips=%ld(%s) precomp=%ld(%s)",
+                 fsFastPrec, vgx_vglSetupRuntimeShaderCompilerFrag ? "on" : "absent",
+                 tiledRt, vglSetTiledTargets ? "on" : "absent",
+                 tiledDepth, vglSetTiledOffscreenDepth ? "on" : "absent",
+                 resCompMips, vglReserveCompressedMips ? "on" : "absent",
+                 precomp, vglPrecompDirectDraws ? "on" : "absent");
     }
     if (vglMemTotal(VGL_MEM_VRAM) == 0 && vglMemTotal(VGL_MEM_RAM) == 0) {
         std::snprintf(error, errorSize, "vitaGL started without any memory pool (vglInit gave none).\nRestart the Vita. If this repeats, send log.txt (the [vitaGL] lines).");
@@ -2827,34 +2926,53 @@ bool StartGl(char* error, size_t errorSize) {
     // result code): ask again here, name both results, and stop with a message that names the step. A load that works now (the first
     // had failed) is kept: vitaGL asks vitaShaRK again at its first compile and finds it ready.
     if (&is_shark_online != nullptr && !is_shark_online && shark_init) {
+        struct ScopedArenaBypass {
+            ScopedArenaBypass() noexcept { if (port_vita_arena_bypass_push) port_vita_arena_bypass_push(); }
+            ~ScopedArenaBypass() { if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop(); }
+        } arenaBypass;
         const int viaData = shark_init(nullptr);  // vitaGL's own first path: ur0:/data/libshacccg.suprx
         const int viaExternal = viaData >= 0 ? 0 : shark_init("ur0:data/external/libshacccg.suprx");
         GXV_BASIC_LOG("[vgx-vita] shader compiler load (vitaGL's attempt during its start-up had not worked): ur0:/data/libshacccg.suprx 0x%08X, "
                       "ur0:data/external/libshacccg.suprx 0x%08X (0 = loaded)", static_cast<unsigned>(viaData), static_cast<unsigned>(viaExternal));
         if (viaData < 0 && viaExternal < 0) {
+#if !PORT_RUNTIME_DIAGNOSTICS
+            const vgx::bootwatch::FileProbe compilerA = ProbeFile("ur0:data/libshacccg.suprx"), compilerB = ProbeFile("ur0:data/external/libshacccg.suprx");
+            GXV_BASIC_LOG("[vgx-vita] shader compiler module: ur0:data/libshacccg.suprx stat 0x%08X open 0x%08X, ur0:data/external/libshacccg.suprx stat 0x%08X open 0x%08X",
+                          static_cast<unsigned>(compilerA.stat), static_cast<unsigned>(compilerA.open), static_cast<unsigned>(compilerB.stat),
+                          static_cast<unsigned>(compilerB.open));
+            if (vgx::bootwatch::CompilerMissing(compilerA, compilerB)) {
+                vgx::bootwatch::FormatCompilerMissing(error, errorSize, compilerA, compilerB);
+                return false;
+            }
+#endif
             vgx::bootwatch::FormatCompilerLoadFailure(error, errorSize, viaData, viaExternal);
             return false;
         }
     }
     // Ensure overlapped stages.pack / user.pack loading has completed before the first shader compile/lookup.
     EnsureShaderPackLoaded();
-    char testError[400] = "";
-    bool testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
-    if (!testOk) {
-        GXV_BASIC_LOG("[vgx-vita] shader compiler self-test failed: %s", testError);
-        // GXV_SELFTEST_RETRY=0 stops at the first failure. Failure path only: a start that passes the test never gets here.
-        if (vgx::EnvInt("GXV_SELFTEST_RETRY", 1) != 0) {
-            const unsigned removed = RemoveSelfTestCacheFiles();
-            testError[0] = 0;
-            testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
-            GXV_BASIC_LOG("[vgx-vita] shader compiler self-test again after removing %u cached file(s): %s", removed, testOk ? "passed" : testError);
+    const bool skipSelfTest = vgx::EnvInt("GXV_SELFTEST", 1) == 0;
+    if (skipSelfTest) {
+        port_log("[vgx-vita] shader compiler self-test skipped (GXV_SELFTEST=0)");
+    } else {
+        char testError[400] = "";
+        bool testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
+        if (!testOk) {
+            GXV_BASIC_LOG("[vgx-vita] shader compiler self-test failed: %s", testError);
+            // GXV_SELFTEST_RETRY=0 stops at the first failure. Failure path only: a start that passes the test never gets here.
+            if (vgx::EnvInt("GXV_SELFTEST_RETRY", 1) != 0) {
+                const unsigned removed = RemoveSelfTestCacheFiles();
+                testError[0] = 0;
+                testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
+                GXV_BASIC_LOG("[vgx-vita] shader compiler self-test again after removing %u cached file(s): %s", removed, testOk ? "passed" : testError);
+            }
         }
-    }
-    if (!testOk) {
-        char reason[120];
-        vgx::bootwatch::FirstLine(reason, sizeof(reason), testError, 56);
-        std::snprintf(error, errorSize, "Shader compile test failed: %.56s\nDelete ux0:data/smg/shadercache and restart; if it repeats, send log.txt.", reason);
-        return false;
+        if (!testOk) {
+            char reason[120];
+            vgx::bootwatch::FirstLine(reason, sizeof(reason), testError, 56);
+            std::snprintf(error, errorSize, "Shader compile test failed: %.56s\nDelete ux0:data/smg/shadercache and restart; if it repeats, send log.txt.", reason);
+            return false;
+        }
     }
     FogSemanticSelfTest();
     GxmProbe(); // (GXV_GXM_PROBE=1, diagnostic: what GXM's colour load really reads)
@@ -3008,7 +3126,7 @@ void PaceDisplay(void*) {
     static const bool countWaits = vgx::EnvInt("GXV_PACE_VBLANK_COUNT", 0) != 0;
     static uint64_t lastWaitUs = 0;   // (q30cush31: the time the last vblank wait returned = that vblank's start, to a wake-up's latency)
     struct VitaDisplay {
-        uint32_t Count() const { return static_cast<uint32_t>(sceDisplayGetVcount()); }
+        uint32_t Count() const { return static_cast<uint32_t>(VblankCount64()); }
         int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); lastWaitUs = NowUs(); return r; }
     } display;
     const uint64_t readyUs = NowUs();   // (q30cush31: the moment the picture is ready: this callback runs after its GPU fence)
@@ -3396,7 +3514,7 @@ void SyncDisplay(void*) {
     }
     static uint64_t vblankAtUs = 0;   // (pace33: when a vblank last began, as this callback's own waits saw it)
     struct VitaDisplay {
-        uint32_t Count() const { return static_cast<uint32_t>(sceDisplayGetVcount()); }
+        uint32_t Count() const { return static_cast<uint32_t>(VblankCount64()); }
         int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); vblankAtUs = NowUs(); return r; }
     } display;
     const uint32_t earliest = display.Count() + 1;
@@ -3751,6 +3869,31 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
     g_fifJobSwapped = true;    // (PATCH3: GXV_FIF: this job's picture is retired by its display callback)
     const uint64_t seam63Swap0 = NowUs();
     vglSwapBuffers(mpDialog);  // MP3: GL_TRUE while a multiplayer system dialog is up (the step ran above, once for this present); GL_FALSE otherwise, as c181
+    if (PORT_RUNTIME_DIAGNOSTICS) {
+        const uint32_t vc = static_cast<uint32_t>(VblankCount64());
+        static bool haveVc = false;
+        static uint32_t prevVc = 0;
+        static uint32_t bins[4] = {};
+        static uint64_t paceWindowUs = 0;
+        if (haveVc) {
+            const uint32_t d = vc - prevVc;
+            const unsigned idx = d <= 1u ? 0u : (d >= 4u ? 3u : d - 1u);
+            ++bins[idx];
+        }
+        prevVc = vc;
+        haveVc = true;
+        const uint64_t tNow = NowUs();
+        if (!paceWindowUs) paceWindowUs = tNow;
+        if (tNow - paceWindowUs >= 10000000u) {
+            const unsigned total = static_cast<unsigned>(bins[0] + bins[1] + bins[2] + bins[3]);
+            if (total)
+                port_log("[pace] vblank-gap presents (10s): 1vb=%u 2vb=%u 3vb=%u 4+vb=%u total=%u",
+                         static_cast<unsigned>(bins[0]), static_cast<unsigned>(bins[1]),
+                         static_cast<unsigned>(bins[2]), static_cast<unsigned>(bins[3]), total);
+            bins[0] = bins[1] = bins[2] = bins[3] = 0;
+            paceWindowUs = tNow;
+        }
+    }
     {   // seam63: a swap that takes long (vitaGL's collector frees, the display queue's wait) is named in the log with the picture: the owner's 200 ms present after the first ladder step
         const uint64_t swapUs = NowUs() - seam63Swap0;
         vgx::backend::NoteSwapUs(static_cast<unsigned>(std::min<uint64_t>(swapUs, 4000000u))); // (seam68: tied to the present's frees in the back end's log)
@@ -3785,7 +3928,7 @@ extern "C" void port_vgx_vita_reset_present_slots(void) {
 extern "C" int port_vgx_vita_fixed_cap_supported(void) { return vglSubmitWithoutSwap != nullptr; }
 // GXV_PRESENT_SYNC: the display's vblank counter (game thread, vgx_galaxy.cpp port_vgx_present_turn) and the stamp of the job the
 // render thread executes next (vgx_galaxy.cpp ExecuteJob; PresentDisplayCopy hands it to the display callback with the swap).
-extern "C" uint32_t port_vgx_vita_vcount(void) { return static_cast<uint32_t>(sceDisplayGetVcount()); }
+extern "C" uint32_t port_vgx_vita_vcount(void) { return static_cast<uint32_t>(VblankCount64()); }
 extern "C" void port_vgx_vita_set_present_stamp(uint32_t stamp) {
     g_presentStamp = stamp;
     if (g_drain33StartLine.load(std::memory_order_relaxed) || g_drain33Snap.ready.load(std::memory_order_relaxed)) Drain33LogPump();   // (PATCH2: the render thread, once per job: the drain's lines)

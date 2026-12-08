@@ -19,6 +19,7 @@
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>  // (ram33: GXV_IO_PREFETCH_OUT)
+#include <psp2/kernel/threadmgr.h>
 #include <unordered_map>
 #endif
 #include <algorithm>
@@ -56,15 +57,33 @@ enum {
     kStateFatal = -1,
 };
 
+struct AtomicSize {
+    std::atomic<s64> val{-1};
+    AtomicSize() noexcept = default;
+    explicit AtomicSize(s64 v) noexcept : val(v) {}
+    AtomicSize(const AtomicSize& other) noexcept : val(other.val.load(std::memory_order_relaxed)) {}
+    AtomicSize& operator=(const AtomicSize& other) noexcept {
+        val.store(other.val.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    AtomicSize& operator=(s64 v) noexcept {
+        val.store(v, std::memory_order_release);
+        return *this;
+    }
+    operator s64() const noexcept { return val.load(std::memory_order_acquire); }
+    s64 load(std::memory_order order = std::memory_order_acquire) const noexcept { return val.load(order); }
+    void store(s64 v, std::memory_order order = std::memory_order_release) noexcept { val.store(v, order); }
+};
+
 struct FstEntry {
     bool isDir;
     std::string name;
     u32 parent;  // dirs: parent entry
     u32 next;    // dirs: index after the last child
     std::string hostPath;
-    s64 size = -1;
+    AtomicSize size;
     bool cached = false;   // size came from the sizes cache (checked against the file at its first open)
-    bool checked = false;
+    bool checked = false;  // dvd-worker thread only
     uint8_t cls = PORT_DISC_OTHER;  // (cook24) which disc folder: the load-split census's class (port/load_split.h)
     uint8_t sub = 0;                // (disc26) inside AudioRes: 1 = Stream (music), 2 = Waves (sound banks); the "io:" census splits them
 };
@@ -95,7 +114,8 @@ static uint8_t subOf(const std::string& path) {  // (disc26)
 
 static std::vector<FstEntry> sFst;
 static std::string sDataRoot;
-static u32 sCurrentDir = 0;
+static std::atomic<u32> sCurrentDir{0};
+static std::atomic<bool> sDvdInited{false};
 
 // GXV_DVDERRORS=1 opts into basic-log file errors (read once; default off). Error paths only:
 // no repair, altered DVD result or successful-read observer. Each failure reports cumulative attempts
@@ -205,6 +225,38 @@ extern "C" size_t port_dvd_cached_fst_copy(const char* root, uint8_t* out, size_
     return sFstCacheData.size();
 }
 
+static size_t readAllRetry(int fd, void* dst, size_t want) {
+    size_t got = 0;
+    unsigned transientMs = 0;
+    while (got < want) {
+        errno = 0;
+        const ssize_t n = read(fd, static_cast<u8*>(dst) + got, want - got);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) {
+            break;
+        }
+        const int err = errno;
+#if defined(__vita__)
+        const bool rawEnodev = (n == static_cast<ssize_t>(0x80010013)) || (err == static_cast<int>(0x80010013));
+#else
+        const bool rawEnodev = false;
+#endif
+        if (err == EINTR) {
+            continue;
+        }
+        if ((err == EAGAIN || err == ENODEV || rawEnodev) && transientMs < 3000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            transientMs += 25;
+            continue;
+        }
+        break;
+    }
+    return got;
+}
+
 // The disc's file table (sys/fst.bin under `root`): 12-byte entries, the
 // root's holding their count, then the names.  Empty when missing or cut.
 static std::vector<u8> readFst(const std::string& root, bool patient = false) {
@@ -226,13 +278,9 @@ static std::vector<u8> readFst(const std::string& root, bool patient = false) {
     const off_t len = lseek(fd, 0, SEEK_END);
     if (len >= 12 && lseek(fd, 0, SEEK_SET) == 0) {
         data.resize((size_t)len);
-        size_t got = 0;
-        while (got < data.size()) {
-            const ssize_t n = read(fd, data.data() + got, data.size() - got);
-            if (n <= 0) break;
-            got += (size_t)n;
-        }
-        if (got != data.size() || (uint64_t)be32(&data[8]) * 12 >= data.size()) {
+        const size_t got = readAllRetry(fd, data.data(), data.size());
+        const u32 count = got == data.size() ? be32(&data[8]) : 0;
+        if (got != data.size() || count < 1 || (uint64_t)count * 12 >= data.size()) {
             data.clear();
         }
     }
@@ -247,7 +295,9 @@ static std::vector<u8> readFst(const std::string& root, bool patient = false) {
 
 // Whether the disc's root directory has a folder `name`.
 static bool fstHasRootDir(const std::vector<u8>& fst, const char* name) {
+    if (fst.size() < 12) return false;
     u32 count = be32(&fst[8]);
+    if (count < 1 || (uint64_t)count * 12 >= fst.size()) return false;
     const char* strings = (const char*)&fst[count * 12];
     size_t stringsSize = fst.size() - count * 12;
     size_t len = strlen(name);
@@ -255,7 +305,8 @@ static bool fstHasRootDir(const std::vector<u8>& fst, const char* name) {
         const u8* e = &fst[i * 12];
         bool isDir = e[0] != 0;
         u32 nameOff = be32(e) & 0x00FFFFFF;
-        if (isDir && nameOff + len < stringsSize && strncasecmp(strings + nameOff, name, len + 1) == 0) {
+        if (isDir && nameOff < stringsSize && memchr(strings + nameOff, '\0', stringsSize - nameOff) != nullptr &&
+            nameOff + len < stringsSize && strncasecmp(strings + nameOff, name, len + 1) == 0) {
             return true;
         }
         u32 next = be32(e + 8);
@@ -331,15 +382,36 @@ extern "C" const PortDisc* port_dvd_identify(const char* root) { return identify
 
 extern "C" const PortDisc* port_dvd_disc(void) { return sDisc; }
 
+static std::string normalizeRootPath(const char* root) {
+    std::string norm = root ? root : "";
+    while (norm.size() > 1 && norm.back() == '/') {
+        norm.pop_back();
+    }
+    return norm;
+}
+
 extern "C" void port_dvd_set_root(const char* root) {
     PortHostAllocScope scope;
-    sDataRoot = root;
-    sDisc = identifyDisc(root, true);
+    if (sDvdInited.load(std::memory_order_acquire)) {
+        if (const char* name = getenv("PETARI_LANGUAGE")) {
+            port_language_set(name);
+        }
+        return;
+    }
+    const std::string normRoot = normalizeRootPath(root);
+    if (!normRoot.empty() && sDisc != nullptr && sLanguageCount > 0 && sDataRoot == normRoot) {
+        if (const char* name = getenv("PETARI_LANGUAGE")) {
+            port_language_set(name);
+        }
+        return;
+    }
+    sDataRoot = normRoot;
+    sDisc = identifyDisc(sDataRoot.c_str(), true);
     sLanguageCount = 0;
     if (sDisc) {
-        std::vector<u8> fst = readFst(root, true);
+        std::vector<u8> fst = readFst(sDataRoot, true);
         for (int i = 0; i < sDisc->languageCount; i++) {
-            if (i == 0 || hasTexts(root, fst, sDisc->languages[i])) {
+            if (i == 0 || hasTexts(sDataRoot, fst, sDisc->languages[i])) {
                 sLanguages[sLanguageCount++] = &sDisc->languages[i];
             }
         }
@@ -624,10 +696,27 @@ static bool sizeCacheEnabled() {
 // contents and stat(size, mtime) of fst.bin / Message.arc / Font.arc so dropping a patched or translated
 // ISO (e.g. PT-BR) over an existing game folder immediately invalidates sizes.cache before DVDFastOpen.
 static u32 sizeCacheSignature() {
-    u32 h = 2166136261u;
-    auto mix = [&h](unsigned char c) { h = (h ^ c) * 16777619u; };
-    auto mix64 = [&](uint64_t v) {
-        for (int b = 0; b < 8; ++b) mix(static_cast<unsigned char>((v >> (b * 8)) & 0xFFu));
+    uint64_t h = 14695981039346656037ULL;
+    auto mix64 = [&h](uint64_t v) {
+        h ^= v;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 31;
+    };
+    auto mixBytes = [&](const void* data, size_t len) {
+        mix64(static_cast<uint64_t>(len));
+        const u8* p = static_cast<const u8*>(data);
+        while (len >= 8) {
+            uint64_t w;
+            memcpy(&w, p, 8);
+            mix64(w);
+            p += 8;
+            len -= 8;
+        }
+        if (len > 0) {
+            uint64_t tail = 0;
+            memcpy(&tail, p, len);
+            mix64(tail);
+        }
     };
     auto mixStat = [&](const std::string& path) {
         struct stat st;
@@ -635,32 +724,25 @@ static u32 sizeCacheSignature() {
             mix64(static_cast<uint64_t>(st.st_size));
             mix64(static_cast<uint64_t>(st.st_mtime));
         } else {
-            mix(0xFFu);
+            mix64(0xFFULL);
         }
     };
     {
         std::lock_guard<std::mutex> lk(sFstCacheMu);
         if (sFstCacheRoot == sDataRoot) {
-            mix64(static_cast<uint64_t>(sFstCacheData.size()));
-            for (u8 b : sFstCacheData) mix(b);
+            mixBytes(sFstCacheData.data(), sFstCacheData.size());
         }
     }
     mixStat(sDataRoot + "/sys/fst.bin");
     for (const FstEntry& fe : sFst) {
-        mix(fe.isDir ? 1 : 0);
-        for (char c : fe.name) {
-            mix((unsigned char)c);
-        }
-        mix(0);
-        for (char c : fe.hostPath) {
-            mix((unsigned char)c);
-        }
-        mix(0);
+        mix64(fe.isDir ? 1ULL : 0ULL);
+        mixBytes(fe.name.data(), fe.name.size());
+        mixBytes(fe.hostPath.data(), fe.hostPath.size());
         if (!fe.isDir && (strcasecmp(fe.name.c_str(), "Message.arc") == 0 || strcasecmp(fe.name.c_str(), "Font.arc") == 0)) {
             mixStat(fe.hostPath);
         }
     }
-    return h;
+    return static_cast<u32>(h ^ (h >> 32));
 }
 
 static bool loadSizeCache() {
@@ -668,38 +750,51 @@ static bool loadSizeCache() {
         return false;
     }
     const int64_t t0 = port_host_time_ns();
-    FILE* f = fopen(sizeCachePath().c_str(), "rb");
-    if (!f) {
+    const std::string path = sizeCachePath();
+    bootio::Options opt;
+    opt.missingMs = 0;
+    opt.budgetMs = 3000;
+    const int fd = bootio::OpenRetry(path.c_str(), O_RDONLY | O_CLOEXEC, "sizes.cache", opt);
+    if (fd < 0) {
         return false;
     }
     u32 files = 0;
     for (const FstEntry& fe : sFst) {
         files += fe.isDir ? 0 : 1;
     }
-    SizeCacheHead h;
-    std::vector<SizeCacheRec> recs;
-    bool ok = fread(&h, sizeof h, 1, f) == 1 && memcmp(h.magic, "SMGSIZE1", 8) == 0 && h.entries == sFst.size() && h.files == files &&
-              h.signature == sizeCacheSignature();
-    if (ok) {
-        recs.resize(h.files);
-        ok = fread(recs.data(), sizeof(SizeCacheRec), h.files, f) == h.files;
+    const size_t expectedBytes = sizeof(SizeCacheHead) + static_cast<size_t>(files) * sizeof(SizeCacheRec);
+    std::vector<u8> raw(expectedBytes);
+    const size_t got = readAllRetry(fd, raw.data(), expectedBytes);
+    close(fd);
+    if (got != expectedBytes) {
+        port_log("dvd: short read on sizes cache (%u of %u bytes): listing the folders instead",
+                 (unsigned)got, (unsigned)expectedBytes);
+        return false;
     }
-    fclose(f);
-    for (size_t i = 0; ok && i < recs.size(); ++i) {
-        ok = recs[i].index < sFst.size() && !sFst[recs[i].index].isDir && recs[i].size >= -1;
+    SizeCacheHead h;
+    memcpy(&h, raw.data(), sizeof h);
+    bool ok = memcmp(h.magic, "SMGSIZE1", 8) == 0 && h.entries == sFst.size() && h.files == files &&
+              h.signature == sizeCacheSignature();
+    const u8* recPtr = raw.data() + sizeof(SizeCacheHead);
+    for (u32 i = 0; ok && i < files; ++i) {
+        SizeCacheRec r;
+        memcpy(&r, recPtr + static_cast<size_t>(i) * sizeof(SizeCacheRec), sizeof r);
+        ok = r.index < sFst.size() && !sFst[r.index].isDir && r.size >= -1;
     }
     if (!ok) {
         port_log("dvd: the sizes cache does not fit this game folder (or is damaged): listing the folders instead");
-        remove(sizeCachePath().c_str());
+        remove(path.c_str());
         return false;
     }
-    for (const SizeCacheRec& r : recs) {
+    for (u32 i = 0; i < files; ++i) {
+        SizeCacheRec r;
+        memcpy(&r, recPtr + static_cast<size_t>(i) * sizeof(SizeCacheRec), sizeof r);
         if (r.size >= 0) {
             sFst[r.index].size = r.size;
             sFst[r.index].cached = true;
         }
     }
-    port_log("dvd: sizes of %u files from the sizes cache in %.0f ms", (unsigned)recs.size(), (port_host_time_ns() - t0) / 1e6);
+    port_log("dvd: sizes of %u files from the sizes cache in %.0f ms", (unsigned)files, (port_host_time_ns() - t0) / 1e6);
     return true;
 }
 
@@ -725,6 +820,8 @@ static void saveSizeCache() {
     if (!f) {
         return;
     }
+    char vbuf[16384];
+    setvbuf(f, vbuf, _IOFBF, sizeof(vbuf));
     const bool ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(recs.data(), sizeof(SizeCacheRec), recs.size(), f) == recs.size();
     const bool closed = fclose(f) == 0;
     if (ok && closed && rename(tmp.c_str(), sizeCachePath().c_str()) == 0) {
@@ -820,19 +917,132 @@ static void presetSizesFromListings(const std::vector<std::string>& dirPath) {
 }
 #endif
 
+struct FstHashSlot {
+    uint64_t hash;
+    u32 off;
+    u32 entry;  // ~0u = empty
+    u16 len;
+};
+static std::vector<FstHashSlot> sFstHashSlots;
+static std::string sFstPathArena;
+static std::vector<std::string> sFstDirLower;
+static size_t sFstHashMask = 0;
+static std::atomic<bool> sFstHashReady{false};
+
+static inline unsigned char fstAsciiLower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+static inline uint64_t fstHashStep(uint64_t h, unsigned char c) {
+    h ^= c;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static void buildFstPathHash() {
+    sFstHashReady.store(false, std::memory_order_release);
+    sFstHashSlots.clear();
+    sFstPathArena.clear();
+    sFstDirLower.clear();
+
+    const u32 count = static_cast<u32>(sFst.size());
+    if (count == 0) {
+        return;
+    }
+
+    size_t cap = 64;
+    const size_t minCap = static_cast<size_t>(count) * 2;
+    while (cap < minCap) {
+        cap <<= 1;
+    }
+    sFstHashSlots.assign(cap, FstHashSlot{0ULL, 0u, ~0u, 0u});
+    sFstHashMask = cap - 1;
+    sFstDirLower.resize(count);
+    sFstPathArena.reserve(static_cast<size_t>(count) * 32);
+
+    std::vector<u32> stack;
+    stack.push_back(0);
+    for (u32 i = 1; i < count; ++i) {
+        while (stack.size() > 1 && i >= sFst[stack.back()].next) {
+            stack.pop_back();
+        }
+        const FstEntry& fe = sFst[i];
+        const u32 parentDir = stack.back();
+        const std::string& parentPath = sFstDirLower[parentDir];
+
+        const u32 off = static_cast<u32>(sFstPathArena.size());
+        const size_t segLen = fe.name.size();
+        const size_t fullLen = parentPath.empty() ? segLen : (parentPath.size() + 1 + segLen);
+        if (!parentPath.empty()) {
+            sFstPathArena.append(parentPath);
+            sFstPathArena.push_back('/');
+        }
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t k = 0; k < parentPath.size(); ++k) {
+            h = fstHashStep(h, static_cast<unsigned char>(parentPath[k]));
+        }
+        if (!parentPath.empty()) {
+            h = fstHashStep(h, '/');
+        }
+        for (size_t k = 0; k < segLen; ++k) {
+            const unsigned char lc = fstAsciiLower(static_cast<unsigned char>(fe.name[k]));
+            sFstPathArena.push_back(static_cast<char>(lc));
+            h = fstHashStep(h, lc);
+        }
+
+        if (fe.isDir) {
+            sFstDirLower[i].assign(sFstPathArena.data() + off, fullLen);
+            stack.push_back(i);
+        }
+
+        if (fullLen <= 0xFFFFu) {
+            size_t idx = static_cast<size_t>(h) & sFstHashMask;
+            while (sFstHashSlots[idx].entry != ~0u) {
+                const FstHashSlot& slot = sFstHashSlots[idx];
+                if (slot.hash == h && slot.len == fullLen &&
+                    memcmp(sFstPathArena.data() + slot.off, sFstPathArena.data() + off, fullLen) == 0) {
+                    break;  // Keep first entry in FST order to match findChild().
+                }
+                idx = (idx + 1) & sFstHashMask;
+            }
+            if (sFstHashSlots[idx].entry == ~0u) {
+                sFstHashSlots[idx] = FstHashSlot{h, off, i, static_cast<u16>(fullLen)};
+            }
+        }
+    }
+    sFstHashReady.store(true, std::memory_order_release);
+}
+
 static bool loadFst() {
     PortHostAllocScope scope;
-    std::vector<u8> data = readFst(sDataRoot, true);
-    if (data.empty()) {
-        port_log("dvd: cannot read %s/sys/fst.bin", sDataRoot.c_str());
+    sFstHashReady.store(false, std::memory_order_release);
+    auto failFst = [&]() -> bool {
+        sFst.clear();
+        sFstHashSlots.clear();
+        sFstPathArena.clear();
+        sFstDirLower.clear();
+        sFstHashMask = 0;
+        sBootTitleEntry = ~0u;
+        sBootTitleBytes = 0;
+        sFstHashReady.store(false, std::memory_order_release);
         return false;
+    };
+    std::vector<u8> data = readFst(sDataRoot, true);
+    if (data.size() < 12) {
+        port_log("dvd: cannot read %s/sys/fst.bin", sDataRoot.c_str());
+        return failFst();
     }
 
     u32 count = be32(&data[8]);
+    if (count < 1 || (uint64_t)count * 12 >= data.size()) {
+        port_log("dvd: malformed %s/sys/fst.bin (count=%u, size=%u)", sDataRoot.c_str(), count, (unsigned)data.size());
+        return failFst();
+    }
     sBootTitleEntry = ~0u;
     sBootTitleBytes = 0;
     const u8* strings = &data[count * 12];
-    sFst.resize(count);
+    const size_t stringsSize = data.size() - static_cast<size_t>(count) * 12;
+    sFst.assign(count, FstEntry{});
     // Directory path of each directory entry, built as we walk.
     std::vector<std::string> dirPath(count);
     dirPath[0] = "";
@@ -849,12 +1059,20 @@ static bool loadFst() {
         FstEntry& fe = sFst[i];
         fe.isDir = e[0] != 0;
         u32 nameOff = be32(e) & 0x00FFFFFF;
+        if (nameOff >= stringsSize || memchr(strings + nameOff, '\0', stringsSize - nameOff) == nullptr) {
+            port_log("dvd: malformed fst entry %u name offset %u", i, nameOff);
+            return failFst();
+        }
         fe.name = (const char*)(strings + nameOff);
         u32 parentDir = stack.back();
         std::string full = dirPath[parentDir].empty() ? fe.name : dirPath[parentDir] + "/" + fe.name;
         if (fe.isDir) {
             fe.parent = be32(e + 4);
             fe.next = be32(e + 8);
+            if (fe.parent >= count || fe.next <= i || fe.next > count) {
+                port_log("dvd: malformed fst dir %u (parent=%u, next=%u, count=%u)", i, fe.parent, fe.next, count);
+                return failFst();
+            }
             dirPath[i] = full;
             stack.push_back(i);
         } else {
@@ -899,6 +1117,7 @@ static bool loadFst() {
         }
         if (!swapped) port_log_summary("dvd: PETARI_MOVIE_DIR=%s holds no movie of the game's names (PrologueB.thp, ...): the card's movies play", movieDir);
     }
+    buildFstPathHash();
     sFstReady.store(true, std::memory_order_release);  // (host paths are final: the stall report may read them)
     return true;
 }
@@ -953,7 +1172,8 @@ static bool retriableOpenErrno(int e);
 
 static s64 entrySize(u32 entry) {
     FstEntry& fe = sFst[entry];
-    if (fe.size < 0) {
+    s64 size = fe.size.load(std::memory_order_acquire);
+    if (size < 0) {
         struct stat st;
         const int64_t statStart = port_host_time_ns();
         const bool found = stat(fe.hostPath.c_str(), &st) == 0;
@@ -962,9 +1182,9 @@ static s64 entrySize(u32 entry) {
         const int64_t statNs = port_host_time_ns() - statStart;
         loadsplit::g.stats.fetch_add(1, std::memory_order_relaxed);
         loadsplit::g.statNs.fetch_add(static_cast<uint64_t>(statNs), std::memory_order_relaxed);
-        static unsigned sSlowStats;
-        if (statNs >= 5000000 && sSlowStats < 100) {  // 5 ms
-            ++sSlowStats;
+        static std::atomic<unsigned> sSlowStats{0};
+        if (statNs >= 5000000 && sSlowStats.load(std::memory_order_relaxed) < 100 &&
+            sSlowStats.fetch_add(1, std::memory_order_relaxed) < 100) {  // 5 ms
             port_log("dvd: stat took %.0f ms: %s", statNs / 1e6, fe.hostPath.c_str());
         }
         if (!found && retriableOpenErrno(statErr)) {
@@ -972,15 +1192,16 @@ static s64 entrySize(u32 entry) {
             port_log("dvd: transient stat failure (errno=%d) for %s", statErr, fe.hostPath.c_str());
             return 0;
         }
-        fe.size = found ? (s64)st.st_size : 0;
+        size = found ? (s64)st.st_size : 0;
+        fe.size.store(size, std::memory_order_release);
         if (!found) {
             port_log("dvd: missing file %s", fe.hostPath.c_str());
-        } else if (fe.size == 0) {
+        } else if (size == 0) {
             // (the disc itself has one empty file, AudioRes/Waves/B109take_0.aw: the original game opens it and reads nothing)
             port_log("dvd: empty file %s (as on the disc)", fe.hostPath.c_str());
         }
     }
-    return fe.size;
+    return size;
 }
 
 // Case-insensitive lookup of `name` among the children of directory `dir`.
@@ -995,8 +1216,8 @@ static s32 findChild(u32 dir, const char* name, size_t len) {
     return -1;
 }
 
-extern "C" s32 DVDConvertPathToEntrynum(const char* path) {
-    u32 dir = (path[0] == '/') ? 0 : sCurrentDir;
+static s32 convertPathLinear(const char* path, u32 curDir) {
+    u32 dir = (path[0] == '/') ? 0 : curDir;
     const char* p = path;
     while (*p == '/') {
         p++;
@@ -1031,6 +1252,94 @@ extern "C" s32 DVDConvertPathToEntrynum(const char* path) {
         }
     }
     return (s32)dir;
+}
+
+extern "C" s32 DVDConvertPathToEntrynum(const char* path) {
+    if (!path) {
+        return -1;
+    }
+    const u32 curDir = sCurrentDir.load(std::memory_order_relaxed);
+    if (!sFstHashReady.load(std::memory_order_acquire) || sFstHashSlots.empty()) {
+        return convertPathLinear(path, curDir);
+    }
+
+    char norm[512];
+    size_t normLen = 0;
+    uint64_t h = 14695981039346656037ULL;
+
+    const bool isAbs = (path[0] == '/');
+    if (!isAbs && curDir != 0) {
+        if (curDir >= sFstDirLower.size() || !sFst[curDir].isDir) {
+            return convertPathLinear(path, curDir);
+        }
+        const std::string& prefix = sFstDirLower[curDir];
+        if (prefix.size() >= sizeof(norm)) {
+            return convertPathLinear(path, curDir);
+        }
+        for (size_t k = 0; k < prefix.size(); ++k) {
+            const unsigned char c = static_cast<unsigned char>(prefix[k]);
+            norm[normLen++] = static_cast<char>(c);
+            h = fstHashStep(h, c);
+        }
+    }
+
+    const char* p = path;
+    while (*p == '/') {
+        ++p;
+    }
+    bool hadTrailingSlash = false;
+    while (*p) {
+        const char* end = p;
+        while (*end && *end != '/') {
+            ++end;
+        }
+        const size_t segLen = static_cast<size_t>(end - p);
+        if ((segLen == 1 && p[0] == '.') || (segLen == 2 && p[0] == '.' && p[1] == '.')) {
+            return convertPathLinear(path, curDir);
+        }
+        if (normLen > 0) {
+            if (normLen + 1 + segLen > sizeof(norm)) {
+                return convertPathLinear(path, curDir);
+            }
+            norm[normLen++] = '/';
+            h = fstHashStep(h, '/');
+        } else if (segLen > sizeof(norm)) {
+            return convertPathLinear(path, curDir);
+        }
+        for (size_t k = 0; k < segLen; ++k) {
+            const unsigned char lc = fstAsciiLower(static_cast<unsigned char>(p[k]));
+            norm[normLen++] = static_cast<char>(lc);
+            h = fstHashStep(h, lc);
+        }
+        p = end;
+        if (*p == '/') {
+            while (*p == '/') {
+                ++p;
+            }
+            if (*p == '\0') {
+                hadTrailingSlash = true;
+            }
+        }
+    }
+
+    if (normLen == 0) {
+        return isAbs ? 0 : static_cast<s32>(curDir);
+    }
+
+    size_t idx = static_cast<size_t>(h) & sFstHashMask;
+    const char* arena = sFstPathArena.data();
+    while (sFstHashSlots[idx].entry != ~0u) {
+        const FstHashSlot& slot = sFstHashSlots[idx];
+        if (slot.hash == h && slot.len == normLen && memcmp(arena + slot.off, norm, normLen) == 0) {
+            const u32 found = slot.entry;
+            if (hadTrailingSlash && !sFst[found].isDir) {
+                return -1;
+            }
+            return static_cast<s32>(found);
+        }
+        idx = (idx + 1) & sFstHashMask;
+    }
+    return -1;
 }
 
 extern "C" int port_disc_file_present(const char* path) {
@@ -1094,24 +1403,41 @@ static int openEntry(u32 entry) {
     if (slot->fd >= 0) {
         const int fd = slot->fd;
         slot->fd = -1;
-        if (close(fd) != 0) {
-            sLastOpenErrno = errno;
-            port_log("dvd: close cached entry %u failed: %s (errno=%d)", slot->entry, strerror(errno), errno);
-            return -1;
+#if defined(__vita__)
+        const int closeRc = sceIoClose(fd);
+        if (closeRc < 0) {
+            port_log("dvd: close cached entry %u failed: 0x%08x", slot->entry, (unsigned)closeRc);
         }
+#else
+        if (close(fd) != 0) {
+            const int closeErr = errno;
+            port_log("dvd: close cached entry %u failed: %s (errno=%d)", slot->entry, strerror(closeErr), closeErr);
+        }
+#endif
     }
     const auto& path = sFst[entry].hostPath;
     const int64_t openStart = port_host_time_ns();
+#if defined(__vita__)
+    const int fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+#else
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
     loadsplit::g.opens.fetch_add(1, std::memory_order_relaxed);
     loadsplit::g.openNs.fetch_add(static_cast<uint64_t>(port_host_time_ns() - openStart), std::memory_order_relaxed);
     if (fd < 0) {
+#if defined(__vita__)
+        sLastOpenErrno = fd;
+        reportDvdError(DvdError::Open, entry, fd, sLastOpenErrno);
+        noteDvdFailure("open", path.c_str(), sLastOpenErrno);
+        port_log("dvd: open %s failed: 0x%08x", path.c_str(), (unsigned)sLastOpenErrno);
+#else
         sLastOpenErrno = errno;
         reportDvdError(DvdError::Open, entry, fd, sLastOpenErrno);
         noteDvdFailure("open", path.c_str(), sLastOpenErrno);
         errno = sLastOpenErrno;
         port_log("dvd: open %s failed: %s (errno=%d)", path.c_str(), strerror(errno), errno);
         errno = sLastOpenErrno;
+#endif
         return -1;
     }
     slot->fd = fd;
@@ -1140,7 +1466,13 @@ static bool resumeResetOn() {
 // kResumeWindowNs of a reported resume (the card can take seconds to come back; elsewhere a failing card must not stall the worker).
 static unsigned sReopenDelayMs[] = {0, 40, 120, 300, 700, 1500, 3000};
 constexpr unsigned kReopenShortSteps = 4;
+#if defined(__vita__)
+constexpr int64_t kResumeWindowNs = 25000000000ll;   // 25 s resume window for SD2Vita remount
+constexpr int64_t kVitaRetryBudgetNs = 20000000000ll;  // 20 s backoff budget inside the 25 s window
+static int sLastReadError = 0;  // raw Vita SceError from sceIoPread (worker thread only)
+#else
 constexpr int64_t kResumeWindowNs = 20000000000ll;
+#endif
 static std::atomic<int64_t> sResumeNs{0};  // when noteResume() last saw a resume (written on worker thread, read by entrySize() too)
 static bool sLazyDropPending;   // fix33 (A2): a PS-button return was seen; the descriptors are dropped when the first failure comes
 static bool recentResume() {
@@ -1151,6 +1483,12 @@ static unsigned sReopenRecovered, sReopenGaveUp;
 
 // Errors that a retry cannot change: the file is not there, is not a file, may not be read, or the request is wrong.
 static bool retriableErrno(int e) {
+#if defined(__vita__)
+    if (e == static_cast<int>(0x80010013)) return true;  // SD2Vita ENODEV on wake: always retry
+    if (e < 0 && (static_cast<unsigned>(e) & 0xFFFF0000u) == 0x80010000u) {
+        e = static_cast<int>(static_cast<unsigned>(e) & 0xFFFFu);
+    }
+#endif
     switch (e) {
     case ENOENT: case ENOTDIR: case EISDIR: case EACCES: case EINVAL: case ENAMETOOLONG: case EFBIG: case EROFS: case ELOOP:
         return false;
@@ -1163,7 +1501,15 @@ static bool retriableErrno(int e) {
 // a known FST entry can transiently fail with ENOENT / ENOTDIR / EACCES / EINVAL until the storage device settles.
 // Outside the resume window a vanished file still fails immediately without waiting.
 static bool retriableOpenErrno(int e) {
+#if defined(__vita__)
+    if (e == static_cast<int>(0x80010013)) return true;  // SD2Vita ENODEV on wake: always retry
+#endif
     if (retriableErrno(e)) return true;
+#if defined(__vita__)
+    if (e < 0 && (static_cast<unsigned>(e) & 0xFFFF0000u) == 0x80010000u) {
+        e = static_cast<int>(static_cast<unsigned>(e) & 0xFFFFu);
+    }
+#endif
     if (recentResume() && (e == ENOENT || e == ENOTDIR || e == EACCES || e == EINVAL)) return true;
     return false;
 }
@@ -1172,11 +1518,19 @@ static bool retriableOpenErrno(int e) {
 static ssize_t preadFull(int fd, u8* dst, size_t want, u64 offset) {
     size_t done = 0;
     while (done < want) {
+#if defined(__vita__)
+        const int r = sceIoPread(fd, dst + done, static_cast<SceSize>(want - done), static_cast<SceOff>(offset + done));
+        if (r < 0) {
+            sLastReadError = r;
+            return -1;
+        }
+#else
         const ssize_t r = pread(fd, dst + done, want - done, (off_t)(offset + done));
         if (r < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
+#endif
         if (r == 0) break;
         done += (size_t)r;
     }
@@ -1186,7 +1540,11 @@ static ssize_t preadFull(int fd, u8* dst, size_t want, u64 offset) {
 static void dropOpenFile(u32 entry) {
     for (auto& slot : sOpenFiles) {
         if (slot.fd >= 0 && slot.entry == entry) {
+#if defined(__vita__)
+            sceIoClose(slot.fd);
+#else
             close(slot.fd);
+#endif
             slot.fd = -1;
         }
     }
@@ -1197,7 +1555,11 @@ static void dropReadCaches();
 static void dropAllOpenFiles() {
     for (auto& slot : sOpenFiles) {
         if (slot.fd >= 0) {
+#if defined(__vita__)
+            sceIoClose(slot.fd);
+#else
             close(slot.fd);
+#endif
             slot.fd = -1;
         }
     }
@@ -1205,7 +1567,12 @@ static void dropAllOpenFiles() {
 }
 
 static void waitMs(unsigned ms) {
-    if (ms) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    if (!ms) return;
+#if defined(__vita__)
+    sceKernelDelayThread(ms * 1000u);
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
 }
 
 // openEntry, repeated after a failure that may pass.  (errno is the last failure's when it gives up.)
@@ -1215,6 +1582,32 @@ static int openEntryRetry(u32 entry) {
     if (fd >= 0 || !reopenOn() || !retriableOpenErrno(sLastOpenErrno)) return fd;
     lazyResumeDrop();
     unsigned attempt = 0;
+#if defined(__vita__)
+    const int64_t startNs = port_host_time_ns();
+    bool allowLongBackoff = recentResume() || sLastOpenErrno == static_cast<int>(0x80010013);
+    unsigned delayMs = 0;
+    for (;;) {
+        if (allowLongBackoff) {
+            if (attempt > 0 && (port_host_time_ns() - startNs) >= kVitaRetryBudgetNs) break;
+        } else {
+            if (attempt >= kReopenShortSteps) break;
+            delayMs = sReopenDelayMs[attempt];
+        }
+        ++attempt;
+        waitMs(delayMs);
+        fd = openEntry(entry);
+        if (fd >= 0) {
+            ++sReopenRecovered;
+            port_log("dvd: entry %u opened again after %u tries", entry, attempt);
+            return fd;
+        }
+        if (sLastOpenErrno == static_cast<int>(0x80010013)) allowLongBackoff = true;
+        if (!retriableOpenErrno(sLastOpenErrno)) break;
+        if (allowLongBackoff) {
+            delayMs = delayMs == 0 ? 50u : (delayMs < 1000u ? std::min<unsigned>(delayMs * 2u, 1000u) : 1000u);
+        }
+    }
+#else
     for (unsigned ms : sReopenDelayMs) {
         if (attempt >= kReopenShortSteps && !recentResume()) break;
         ++attempt;
@@ -1227,6 +1620,7 @@ static int openEntryRetry(u32 entry) {
         }
         if (!retriableOpenErrno(sLastOpenErrno)) break;
     }
+#endif
     ++sReopenGaveUp;
     errno = sLastOpenErrno;
     return -1;
@@ -1246,6 +1640,59 @@ static ssize_t rereadAfterFailure(u32 entry, int error, int& fd, void* dst, size
                                 : 0;
     unsigned attempt = 0;
     int last = retriableOpenErrno(error) ? error : EBADF;
+#if defined(__vita__)
+    const int64_t startNs = port_host_time_ns();
+    bool allowLongBackoff = recentResume() || error == static_cast<int>(0x80010013);
+    unsigned delayMs = 0;
+    for (;;) {
+        if (allowLongBackoff) {
+            if (attempt > 0 && (port_host_time_ns() - startNs) >= kVitaRetryBudgetNs) break;
+        } else {
+            if (attempt >= kReopenShortSteps) break;
+            delayMs = sReopenDelayMs[attempt];
+        }
+        ++attempt;
+        dropOpenFile(entry);
+        fd = -1;
+        waitMs(delayMs);
+        const int fresh = openEntry(entry);
+        if (fresh < 0) {
+            last = sLastOpenErrno;
+            if (last == static_cast<int>(0x80010013)) allowLongBackoff = true;
+            if (!retriableOpenErrno(last)) break;
+            if (allowLongBackoff) {
+                delayMs = delayMs == 0 ? 50u : (delayMs < 1000u ? std::min<unsigned>(delayMs * 2u, 1000u) : 1000u);
+            }
+            continue;
+        }
+        fd = fresh;
+        const ssize_t got = preadFull(fd, (u8*)dst, want, offset);
+        if (got >= 0) {
+            if ((size_t)got < expected) {
+                // Still returning short before known EOF while storage settles: keep retrying along the backoff ladder.
+                last = EIO;
+                if (allowLongBackoff) {
+                    delayMs = delayMs == 0 ? 50u : (delayMs < 1000u ? std::min<unsigned>(delayMs * 2u, 1000u) : 1000u);
+                }
+                continue;
+            }
+            ++sReopenRecovered;
+            port_log("dvd: read of entry %u failed (0x%08x), worked after reopening (try %u)", entry, (unsigned)error, attempt);
+            return got;
+        }
+        last = sLastReadError;
+        if (last == static_cast<int>(0x80010013)) allowLongBackoff = true;
+        if (!retriableOpenErrno(last)) break;
+        if (allowLongBackoff) {
+            delayMs = delayMs == 0 ? 50u : (delayMs < 1000u ? std::min<unsigned>(delayMs * 2u, 1000u) : 1000u);
+        }
+    }
+    ++sReopenGaveUp;
+    port_log("dvd: read of entry %u failed (0x%08x) and again after %u reopen tries (0x%08x)", entry, (unsigned)error, attempt, (unsigned)last);
+    sLastReadError = last;
+    errno = last;
+    return -1;
+#else
     for (unsigned ms : sReopenDelayMs) {
         if (attempt >= kReopenShortSteps && !recentResume()) break;
         ++attempt;
@@ -1277,6 +1724,7 @@ static ssize_t rereadAfterFailure(u32 entry, int error, int& fd, void* dst, size
     port_log("dvd: read of entry %u failed (errno=%d) and again after %u reopen tries (errno=%d)", entry, error, attempt, last);
     errno = last;
     return -1;
+#endif
 }
 
 // What the drive worker spent reading (handhelds log it: a long read stalls the thread that waits for it).
@@ -1361,7 +1809,7 @@ static void noteRead(u32 entry, size_t bytes, u32 offset, int64_t t0, int64_t t1
 // one asked for a couple of milliseconds after the last one arrived (419 reads, each waited for).  When a read continues the one
 // before it in the same file, the worker reads the piece after it too while the game handles the one it has (the card is idle then)
 // and answers the game's next request from memory when it is for exactly that piece.  Nothing but the worker touches this.
-constexpr size_t kReadAheadMax = 65536;
+constexpr size_t kReadAheadMax = 262144;
 // (disc26) four windows, one per recently read file (GXV_DVD_RA_SLOTS, 1..4, default 4; 1 = the old single window): the music stream and a
 // wave bank used to evict each other's window and both read every piece from the card. A window is filled for a file only when its
 // previous read ended exactly where this one began.
@@ -1414,7 +1862,7 @@ static void movieTopUp(u32 entry, u64 end, int fdHint) {
     if (keep >= kMovieLow) {
         return;
     }
-    const int fd = fdHint >= 0 ? fdHint : openEntry(entry);
+    int fd = fdHint >= 0 ? fdHint : openEntryRetry(entry);
     if (fd < 0) {
         return;
     }
@@ -1429,7 +1877,34 @@ static void movieTopUp(u32 entry, u64 end, int fdHint) {
     } else if ((u64)size - from < room) {
         room = (size_t)((u64)size - from);
     }
-    ssize_t got = room ? pread(fd, w.data + keep, room, (off_t)from) : 0;
+    ssize_t got = 0;
+    if (room) {
+#if defined(__vita__)
+        got = sceIoPread(fd, w.data + keep, static_cast<SceSize>(room), static_cast<SceOff>(from));
+        if (got < 0 && reopenOn()) {
+            const int err = static_cast<int>(got);
+            if (retriableErrno(err) || recentResume()) {
+                dropOpenFile(entry);
+                fd = openEntryRetry(entry);
+                if (fd >= 0) {
+                    got = sceIoPread(fd, w.data + keep, static_cast<SceSize>(room), static_cast<SceOff>(from));
+                }
+            }
+        }
+#else
+        got = pread(fd, w.data + keep, room, (off_t)from);
+        if (got < 0 && reopenOn()) {
+            const int err = errno;
+            if (retriableErrno(err) || recentResume()) {
+                dropOpenFile(entry);
+                fd = openEntryRetry(entry);
+                if (fd >= 0) {
+                    got = pread(fd, w.data + keep, room, (off_t)from);
+                }
+            }
+        }
+#endif
+    }
     if (got < 0) {
         got = 0;
     }
@@ -1718,7 +2193,11 @@ static void prefetchStep() {
             if (!sPending.empty()) { sPfQueue.push_front(entry); pfFreeBuf(buf, pb.uid); return; }  // a request: the card is not idle
         }
         const size_t n = port::iopol::NextPiece((size_t)size - done, 256 * 1024);
+#if defined(__vita__)
+        const ssize_t got = sceIoPread(fd, buf + done, static_cast<SceSize>(n), static_cast<SceOff>(done));
+#else
         const ssize_t got = pread(fd, buf + done, n, (off_t)done);
+#endif
         if (got <= 0) { pfFreeBuf(buf, pb.uid); return; }
         done += (size_t)got;
     }
@@ -1797,11 +2276,11 @@ static void serveRequest(const ReadRequest& req, bool nested) {
         // A size from the sizes cache is compared with the real one at the file's first open (a cheap call on an open file).
         FstEntry& fe = sFst[req.entry];
         fe.checked = true;
-        struct stat st;
-        if (fstat(fd, &st) == 0 && (s64)st.st_size != fe.size) {
+        const SceOff sz = sceIoLseek(fd, 0, SCE_SEEK_END);
+        if (sz >= 0 && (s64)sz != fe.size) {
             port_log("dvd: %s is %lld bytes, the sizes cache said %lld: deleting the cache (the next start lists the folders again)", fe.hostPath.c_str(),
-                     (long long)st.st_size, (long long)fe.size);
-            fe.size = (s64)st.st_size;
+                     (long long)sz, (long long)fe.size);
+            fe.size = (s64)sz;
             remove(sizeCachePath().c_str());
         }
     }
@@ -1844,7 +2323,11 @@ static void serveRequest(const ReadRequest& req, bool nested) {
                 while (done < want) {
                     const size_t n = port::iopol::NextPiece(want - done, chunk);
                     ssize_t g = preadFull(fd, dst + done, n, offset + done);
+#if defined(__vita__)
+                    if (g < 0) g = rereadAfterFailure(req.entry, sLastReadError, fd, dst + done, n, offset + done, knownSize);
+#else
                     if (g < 0) g = rereadAfterFailure(req.entry, errno, fd, dst + done, n, offset + done, knownSize);
+#endif
                     else if (reopenOn() && (size_t)g < n && knownSize >= 0 && offset + done + (size_t)g < (u64)knownSize) {
                         // Unexpected short read before known EOF (e.g. stale fd after sleep/resume): reopen and reread instead of zero-filling.
                         g = rereadAfterFailure(req.entry, EIO, fd, dst + done, n, offset + done, knownSize);
@@ -1870,7 +2353,11 @@ static void serveRequest(const ReadRequest& req, bool nested) {
                 readStart += nestedNs;
             } else {
                 got = preadFull(fd, dst, want, offset);
+#if defined(__vita__)
+                if (got < 0) got = rereadAfterFailure(req.entry, sLastReadError, fd, dst, want, offset, knownSize);
+#else
                 if (got < 0) got = rereadAfterFailure(req.entry, errno, fd, dst, want, offset, knownSize);
+#endif
                 else if (reopenOn() && (size_t)got < want && knownSize >= 0 && offset + (size_t)got < (u64)knownSize) {
                     // Unexpected short read before known EOF: reopen and reread instead of silently zero-filling BGM/archive data.
                     got = rereadAfterFailure(req.entry, EIO, fd, dst, want, offset, knownSize);
@@ -1882,7 +2369,11 @@ static void serveRequest(const ReadRequest& req, bool nested) {
         }
         int64_t readEnd;
         if (got < 0) {
+#if defined(__vita__)
+            const int error = sLastReadError;
+#else
             const int error = errno;
+#endif
             readEnd = port_host_time_ns();
             result = -1;
             reportDvdError(DvdError::Read, req.entry, result, error);
@@ -2437,6 +2928,7 @@ void DVDInit(void) {
         return;
     }
     inited = true;
+    sDvdInited.store(true, std::memory_order_release);
     OSInitThreadQueue(&sSyncQueue);
     if (!loadFst()) {
         // (bootio: readFst has already tried for 3 s and logged the SCE code. The message goes on the loading screen whether or not GXV_BOOTDATA is on.)
@@ -2649,7 +3141,7 @@ BOOL DVDChangeDir(const char* dirName) {
     if (entry < 0 || !sFst[entry].isDir) {
         return FALSE;
     }
-    sCurrentDir = (u32)entry;
+    sCurrentDir.store((u32)entry, std::memory_order_relaxed);
     return TRUE;
 }
 

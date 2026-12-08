@@ -271,10 +271,8 @@ namespace {
         {"SunkenShip", 0, 0, "SE_OJ_SUNKEN_SHIP_BREAK", -1, 2}};
 
 #ifdef TARGET_PC
-    // The three lookups below are called for many objects every frame (moving-sound names, camera shakes) and compared the
-    // name with every entry of a table with strcmp. Each table's names are hashed once; a lookup hashes the name and compares
-    // strings only where the hash matches, in table order, so the first equal entry is still the one returned and a name not in
-    // the table is still not found (equal strings always have equal hashes).
+    // Each table's names are hashed into a one-time static open-addressed FNV-1a table (preserving first-index tie semantics)
+    // so every lookup is O(1) and checks full string equality (safe for stack-allocated buffers).
     u32 stageEffectNameHash(const char* p) {
         u32 h = 2166136261u;
         for (; *p; ++p) {
@@ -282,21 +280,50 @@ namespace {
         }
         return h;
     }
+
+    template < u32 N >
+    struct StageEffectMapCap {
+        enum { kVal = (N <= 32) ? 64u : (N <= 128) ? 256u : 512u };
+    };
+
     template < typename T, u32 N >
     const T* stageEffectFind(const T (&table)[N], const char* pName) {
-        static u32 sHashes[N];
+        enum { kCap = StageEffectMapCap< N >::kVal, kMask = kCap - 1u };
+        struct Slot {
+            u32 hash;
+            u16 idx;
+            u8 used;
+        };
+        static Slot sSlots[kCap];
         static bool sReady = false;
         if (!sReady) {
             for (u32 i = 0; i < N; i++) {
-                sHashes[i] = stageEffectNameHash(table[i].mObjectName);
+                const u32 h = stageEffectNameHash(table[i].mObjectName);
+                u32 pos = h & kMask;
+                while (sSlots[pos].used) {
+                    if (sSlots[pos].hash == h && MR::isEqualString(table[sSlots[pos].idx].mObjectName, table[i].mObjectName)) {
+                        break;  // keep first-index tie semantics
+                    }
+                    pos = (pos + 1u) & kMask;
+                }
+                if (!sSlots[pos].used) {
+                    sSlots[pos].hash = h;
+                    sSlots[pos].idx = static_cast< u16 >(i);
+                    sSlots[pos].used = 1u;
+                }
             }
             sReady = true;
         }
+        if (pName == nullptr) {
+            return nullptr;
+        }
         const u32 h = stageEffectNameHash(pName);
-        for (u32 i = 0; i < N; i++) {
-            if (sHashes[i] == h && MR::isEqualString(pName, table[i].mObjectName)) {
-                return &table[i];
+        u32 pos = h & kMask;
+        while (sSlots[pos].used) {
+            if (sSlots[pos].hash == h && MR::isEqualString(pName, table[sSlots[pos].idx].mObjectName)) {
+                return &table[sSlots[pos].idx];
             }
+            pos = (pos + 1u) & kMask;
         }
         return nullptr;
     }
@@ -369,74 +396,63 @@ namespace {
         }
     }
 
-    bool isDistanceValidShake(LiveActor* pActor, const char* pObjectName) {
-        f32 shakeDistance;
-
-        if (getStageEffectCameraParam(pObjectName) != nullptr) {
-            shakeDistance = getStageEffectCameraParam(pObjectName)->mShakeDistance;
-        } else {
-            shakeDistance = 0.0f;
-        }
+    bool isDistanceValidShakeFromParam(LiveActor* pActor, const StageEffectCameraData* pCamera) {
+        const f32 shakeDistance = pCamera != nullptr ? pCamera->mShakeDistance : 0.0f;
 
         if (-1.0f == shakeDistance) {
             return MR::isOnPlayer(pActor);
         }
 
-        f32 playerDistance = MR::calcDistanceToPlayer(pActor);
-        bool isValidShake = false;
+        const f32 playerDistance = MR::calcDistanceToPlayer(pActor);
+        return 0.0f < playerDistance && playerDistance < shakeDistance;
+    }
 
-        if (0.0f < playerDistance) {
-            if (getStageEffectCameraParam(pObjectName) != nullptr) {
-                shakeDistance = getStageEffectCameraParam(pObjectName)->mShakeDistance;
-            } else {
-                shakeDistance = 0.0f;
-            }
-
-            if (playerDistance < shakeDistance) {
-                isValidShake = true;
-            }
-        }
-
-        return isValidShake;
+    bool isDistanceValidShake(LiveActor* pActor, const char* pObjectName) {
+        return isDistanceValidShakeFromParam(pActor, getStageEffectCameraParam(pObjectName));
     }
 };  // namespace
 
 namespace MR {
     const char* StageEffect::getStartSe(const char* pObjectName) {
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            return ::getStageEffectSeParam(pObjectName)->mStartSoundEffect;
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
+        if (pSe != nullptr) {
+            return pSe->mStartSoundEffect;
         }
 
         return nullptr;
     }
 
     const char* StageEffect::getMovingSe(const char* pObjectName) {
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            return ::getStageEffectSeParam(pObjectName)->mMovingSoundEffect;
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
+        if (pSe != nullptr) {
+            return pSe->mMovingSoundEffect;
         }
 
         return nullptr;
     }
 
     const char* StageEffect::getStopSe(const char* pObjectName) {
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            return ::getStageEffectSeParam(pObjectName)->mStopSoundEffect;
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
+        if (pSe != nullptr) {
+            return pSe->mStopSoundEffect;
         }
 
         return nullptr;
     }
 
     s32 StageEffect::getStopSeSteps(const char* pObjectName) {
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            return ::getStageEffectSeParam(pObjectName)->mStopSoundEffectSteps;
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
+        if (pSe != nullptr) {
+            return pSe->mStopSoundEffectSteps;
         }
 
         return -1;
     }
 
     bool StageEffect::isRiddleSeTypeStop(const char* pObjectName) {
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            return ::getStageEffectSeParam(pObjectName)->mSoundEffectType == 2;
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
+        if (pSe != nullptr) {
+            return pSe->mSoundEffectType == 2;
         }
 
         return false;
@@ -452,65 +468,36 @@ namespace MR {
     }
 
     void StageEffect::shakeStartCamera(LiveActor* pActor, const char* pObjectName) {
-        if (::isDistanceValidShake(pActor, pObjectName)) {
-            CameraShakeType type;
-
-            if (::getStageEffectCameraParam(pObjectName) != nullptr) {
-                type = ::getStageEffectCameraParam(pObjectName)->mStartShakeType;
-            } else {
-                type = CameraShakeType_None;
-            }
-
+        const StageEffectCameraData* pCamera = ::getStageEffectCameraParam(pObjectName);
+        if (::isDistanceValidShakeFromParam(pActor, pCamera)) {
+            const CameraShakeType type = pCamera != nullptr ? pCamera->mStartShakeType : CameraShakeType_None;
             ::shakeCamera(type);
         }
     }
 
     void StageEffect::shakeStopCamera(LiveActor* pActor, const char* pObjectName) {
-        if (::isDistanceValidShake(pActor, pObjectName)) {
-            CameraShakeType type;
-
-            if (::getStageEffectCameraParam(pObjectName) != nullptr) {
-                type = ::getStageEffectCameraParam(pObjectName)->mStopShakeType;
-            } else {
-                type = CameraShakeType_None;
-            }
-
+        const StageEffectCameraData* pCamera = ::getStageEffectCameraParam(pObjectName);
+        if (::isDistanceValidShakeFromParam(pActor, pCamera)) {
+            const CameraShakeType type = pCamera != nullptr ? pCamera->mStopShakeType : CameraShakeType_None;
             ::shakeCamera(type);
         }
     }
 
     void StageEffect::shakeCameraMoving(NameObj* pActor, const char* pObjectName) {
-        f32 intensity;
-
-        if (::getStageEffectCameraParam(pObjectName) != nullptr) {
-            intensity = ::getStageEffectCameraParam(pObjectName)->mMovingShakeIntensity;
-        } else {
-            intensity = 0.0f;
-        }
+        const StageEffectCameraData* pCamera = ::getStageEffectCameraParam(pObjectName);
+        const f32 intensity = pCamera != nullptr ? pCamera->mMovingShakeIntensity : 0.0f;
 
         if (intensity <= 0.0f) {
             return;
         }
 
-        f32 speed;
-
-        if (::getStageEffectCameraParam(pObjectName) != nullptr) {
-            speed = ::getStageEffectCameraParam(pObjectName)->mMovingShakeSpeed;
-        } else {
-            speed = 0.0f;
-        }
-
+        const f32 speed = pCamera != nullptr ? pCamera->mMovingShakeSpeed : 0.0f;
         MR::shakeCameraInfinity(pActor, intensity, speed);
     }
 
     void StageEffect::stopShakingCameraMoving(NameObj* pActor, const char* pObjectName) {
-        f32 intensity;
-
-        if (::getStageEffectCameraParam(pObjectName) != nullptr) {
-            intensity = ::getStageEffectCameraParam(pObjectName)->mMovingShakeIntensity;
-        } else {
-            intensity = 0.0f;
-        }
+        const StageEffectCameraData* pCamera = ::getStageEffectCameraParam(pObjectName);
+        const f32 intensity = pCamera != nullptr ? pCamera->mMovingShakeIntensity : 0.0f;
 
         if (intensity <= 0.0f) {
             return;
@@ -521,13 +508,8 @@ namespace MR {
 
     void StageEffect::rumblePadStart(LiveActor* pActor, const char* pObjectName) {
         if (::isDistanceValidShake(pActor, pObjectName)) {
-            const char* pRumblePattern;
-
-            if (::getStageEffectPadParam(pObjectName) != nullptr) {
-                pRumblePattern = ::getStageEffectPadParam(pObjectName)->mStartRumblePattern;
-            } else {
-                pRumblePattern = nullptr;
-            }
+            const StageEffectPadData* pPad = ::getStageEffectPadParam(pObjectName);
+            const char* pRumblePattern = pPad != nullptr ? pPad->mStartRumblePattern : nullptr;
 
             if (pRumblePattern != nullptr) {
                 MR::tryRumblePad(pActor, pRumblePattern, 0);
@@ -537,13 +519,8 @@ namespace MR {
 
     void StageEffect::rumblePadStop(LiveActor* pActor, const char* pObjectName) {
         if (::isDistanceValidShake(pActor, pObjectName)) {
-            const char* pRumblePattern;
-
-            if (::getStageEffectPadParam(pObjectName) != nullptr) {
-                pRumblePattern = ::getStageEffectPadParam(pObjectName)->mStopRumblePattern;
-            } else {
-                pRumblePattern = nullptr;
-            }
+            const StageEffectPadData* pPad = ::getStageEffectPadParam(pObjectName);
+            const char* pRumblePattern = pPad != nullptr ? pPad->mStopRumblePattern : nullptr;
 
             if (pRumblePattern != nullptr) {
                 MR::tryRumblePad(pActor, pRumblePattern, 0);
@@ -552,13 +529,8 @@ namespace MR {
     }
 
     void StageEffect::rumblePadMoving(LiveActor* pActor, const char* pObjectName) {
-        const char* pRumblePattern;
-
-        if (::getStageEffectPadParam(pObjectName) != nullptr) {
-            pRumblePattern = ::getStageEffectPadParam(pObjectName)->mMovingRumblePattern;
-        } else {
-            pRumblePattern = nullptr;
-        }
+        const StageEffectPadData* pPad = ::getStageEffectPadParam(pObjectName);
+        const char* pRumblePattern = pPad != nullptr ? pPad->mMovingRumblePattern : nullptr;
 
         if (pRumblePattern != nullptr) {
             MR::tryRumblePad(pActor, pRumblePattern, 0);
@@ -566,14 +538,11 @@ namespace MR {
     }
 
     bool StageEffect::tryStageEffectStart(LiveActor* pActor, const char* pObjectName) {
-        bool isExistStageEffectData = false;
+        const StageEffectCameraData* pCamera = ::getStageEffectCameraParam(pObjectName);
+        const StageEffectPadData* pPad = ::getStageEffectPadParam(pObjectName);
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
 
-        if (::getStageEffectCameraParam(pObjectName) != nullptr || ::getStageEffectPadParam(pObjectName) != nullptr ||
-            ::getStageEffectSeParam(pObjectName) != nullptr) {
-            isExistStageEffectData = true;
-        }
-
-        if (!isExistStageEffectData) {
+        if (pCamera == nullptr && pPad == nullptr && pSe == nullptr) {
             return false;
         }
 
@@ -581,72 +550,51 @@ namespace MR {
             MR::emitEffect(pActor, "Start");
         }
 
-        const char* pStartSoundEffect;
-
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            pStartSoundEffect = ::getStageEffectSeParam(pObjectName)->mStartSoundEffect;
-        } else {
-            pStartSoundEffect = nullptr;
+        if (pSe != nullptr) {
+            if (pSe->mStartSoundEffect != nullptr) {
+                MR::startSound(pActor, pSe->mStartSoundEffect);
+            }
+            if (pSe->mSoundEffectType == 1) {
+                MR::startSystemSE("SE_SY_READ_RIDDLE_S");
+            }
         }
 
-        if (pStartSoundEffect) {
-            MR::startSound(pActor, pStartSoundEffect);
+        const bool validShake = ::isDistanceValidShakeFromParam(pActor, pCamera);
+        if (validShake) {
+            if (pPad != nullptr && pPad->mStartRumblePattern != nullptr) {
+                MR::tryRumblePad(pActor, pPad->mStartRumblePattern, 0);
+            }
+            const CameraShakeType type = pCamera != nullptr ? pCamera->mStartShakeType : CameraShakeType_None;
+            ::shakeCamera(type);
         }
-
-        bool isPlayRiddleSound;
-
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            isPlayRiddleSound = ::getStageEffectSeParam(pObjectName)->mSoundEffectType == 1;
-        } else {
-            isPlayRiddleSound = false;
-        }
-
-        if (isPlayRiddleSound) {
-            MR::startSystemSE("SE_SY_READ_RIDDLE_S");
-        }
-
-        rumblePadStart(pActor, pObjectName);
-        shakeStartCamera(pActor, pObjectName);
         return true;
     }
 
     bool StageEffect::tryStageEffectMoving(LiveActor* pActor, const char* pObjectName) {
-        bool isExistStageEffectData = false;
+        const StageEffectCameraData* pCamera = ::getStageEffectCameraParam(pObjectName);
+        const StageEffectPadData* pPad = ::getStageEffectPadParam(pObjectName);
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
 
-        if (::getStageEffectCameraParam(pObjectName) != nullptr || ::getStageEffectPadParam(pObjectName) != nullptr ||
-            ::getStageEffectSeParam(pObjectName) != nullptr) {
-            isExistStageEffectData = true;
-        }
-
-        if (!isExistStageEffectData) {
+        if (pCamera == nullptr && pPad == nullptr && pSe == nullptr) {
             return false;
         }
 
-        const char* pMovingSoundEffect;
-
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            pMovingSoundEffect = ::getStageEffectSeParam(pObjectName)->mMovingSoundEffect;
-        } else {
-            pMovingSoundEffect = nullptr;
+        if (pSe != nullptr && pSe->mMovingSoundEffect != nullptr) {
+            MR::startLevelSound(pActor, pSe->mMovingSoundEffect);
         }
 
-        if (pMovingSoundEffect) {
-            MR::startLevelSound(pActor, pMovingSoundEffect);
+        if (pPad != nullptr && pPad->mMovingRumblePattern != nullptr) {
+            MR::tryRumblePad(pActor, pPad->mMovingRumblePattern, 0);
         }
-
-        rumblePadMoving(pActor, pObjectName);
         return true;
     }
 
     bool StageEffect::tryStageEffectStop(LiveActor* pActor, const char* pObjectName) {
-        bool isExistStageEffectData = false;
+        const StageEffectCameraData* pCamera = ::getStageEffectCameraParam(pObjectName);
+        const StageEffectPadData* pPad = ::getStageEffectPadParam(pObjectName);
+        const StageEffectSoundData* pSe = ::getStageEffectSeParam(pObjectName);
 
-        if (::getStageEffectCameraParam(pObjectName) != nullptr || ::getStageEffectPadParam(pObjectName) != nullptr ||
-            ::getStageEffectSeParam(pObjectName) != nullptr) {
-            isExistStageEffectData = true;
-        }
-
-        if (!isExistStageEffectData) {
+        if (pCamera == nullptr && pPad == nullptr && pSe == nullptr) {
             return false;
         }
 
@@ -654,32 +602,23 @@ namespace MR {
             MR::emitEffect(pActor, "Stop");
         }
 
-        const char* pStopSoundEffect;
-
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            pStopSoundEffect = ::getStageEffectSeParam(pObjectName)->mStopSoundEffect;
-        } else {
-            pStopSoundEffect = nullptr;
+        if (pSe != nullptr) {
+            if (pSe->mStopSoundEffect != nullptr) {
+                MR::startSound(pActor, pSe->mStopSoundEffect);
+            }
+            if (pSe->mSoundEffectType == 2) {
+                MR::startSystemSE("SE_SY_READ_RIDDLE_S");
+            }
         }
 
-        if (pStopSoundEffect) {
-            MR::startSound(pActor, pStopSoundEffect);
+        const bool validShake = ::isDistanceValidShakeFromParam(pActor, pCamera);
+        if (validShake) {
+            if (pPad != nullptr && pPad->mStopRumblePattern != nullptr) {
+                MR::tryRumblePad(pActor, pPad->mStopRumblePattern, 0);
+            }
+            const CameraShakeType type = pCamera != nullptr ? pCamera->mStopShakeType : CameraShakeType_None;
+            ::shakeCamera(type);
         }
-
-        bool isPlayRiddleSound;
-
-        if (::getStageEffectSeParam(pObjectName) != nullptr) {
-            isPlayRiddleSound = ::getStageEffectSeParam(pObjectName)->mSoundEffectType == 2;
-        } else {
-            isPlayRiddleSound = false;
-        }
-
-        if (isPlayRiddleSound) {
-            MR::startSystemSE("SE_SY_READ_RIDDLE_S");
-        }
-
-        rumblePadStop(pActor, pObjectName);
-        shakeStopCamera(pActor, pObjectName);
         return true;
     }
 };  // namespace MR

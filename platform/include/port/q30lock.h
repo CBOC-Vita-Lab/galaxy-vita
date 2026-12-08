@@ -164,11 +164,12 @@ struct Config {
     StepMask allowed = 0x7FFF;    // steps the build/env permits (bit s); a step without an actuator is cleared by the glue
 };
 
-constexpr int kRing = 48;
+constexpr int kRing = 64;
+static_assert((kRing & (kRing - 1)) == 0, "kRing must be a power of two");
 class Ring {
 public:
     void Clear() { n_ = 0; head_ = 0; }
-    void Push(float v) { v_[head_] = v; head_ = (head_ + 1) % kRing; if (n_ < kRing) ++n_; }
+    void Push(float v) { v_[head_] = v; head_ = (head_ + 1) & (kRing - 1); if (n_ < kRing) ++n_; }
     int Count() const { return n_; }
     float Mean() const { if (!n_) return 0.0f; double s = 0; for (int i = 0; i < n_; ++i) s += v_[i]; return static_cast<float>(s / n_); }
     float P95() const {
@@ -643,8 +644,9 @@ private:
     void PeakNote(uint64_t now, const View& v) {
         if (trans_.on || v.n < static_cast<int>(c_.minSamples)) return;
         const int64_t bin = static_cast<int64_t>(now / 500000u);
-        float* b = peakV_[bin % kPeakBins];
-        if (peakBin_[bin % kPeakBins] != bin) { peakBin_[bin % kPeakBins] = bin; b[0] = b[1] = b[2] = 0; }
+        const size_t slot = static_cast<size_t>(bin) & (kPeakBins - 1);
+        float* b = peakV_[slot];
+        if (peakBin_[slot] != bin) { peakBin_[slot] = bin; b[0] = b[1] = b[2] = 0; }
         if (!peakFirst_) peakFirst_ = now;
         for (uint8_t r : {kGame, kFront, kGpu}) b[ResIndex(r)] = std::max(b[ResIndex(r)], P95Of(r, v) + GainsOf(mask_, r));
     }
@@ -654,8 +656,10 @@ private:
         if (!c_.recover || !peakFirst_ || now - peakFirst_ < static_cast<uint64_t>(c_.peakMinSec * 1e6)) return false;
         const int64_t nb = static_cast<int64_t>(now / 500000u), span = static_cast<int64_t>(c_.peakSec * 2.0f);
         for (int64_t k = nb - span; k <= nb; ++k) {
-            if (k < 0 || peakBin_[k % kPeakBins] != k) continue;
-            for (int i = 0; i < 3; ++i) out[i] = std::max(out[i], peakV_[k % kPeakBins][i]);
+            if (k < 0) continue;
+            const size_t slot = static_cast<size_t>(k) & (kPeakBins - 1);
+            if (peakBin_[slot] != k) continue;
+            for (int i = 0; i < 3; ++i) out[i] = std::max(out[i], peakV_[slot][i]);
         }
         return true;
     }
@@ -1104,8 +1108,9 @@ private:
     float margin_ = 0, speedPct_ = 100.0f;
     double spdA_ = 0, spdB_ = 0;
     uint64_t slipSince_ = 0, lastSlipAt_ = 0;
-    // recover30: the load WITHOUT the ladder's steps (p95 + the learned gains of the steps in force), the largest in each half second, for the last 24 s
-    static constexpr int kPeakBins = 48;
+    // recover30: the load WITHOUT the ladder's steps (p95 + the learned gains of the steps in force), the largest in each half second, for the last 32 s
+    static constexpr int kPeakBins = 64;
+    static_assert((kPeakBins & (kPeakBins - 1)) == 0, "kPeakBins must be a power of two");
     float peakV_[kPeakBins][3] = {};
     int64_t peakBin_[kPeakBins];
     uint64_t peakFirst_ = 0;
