@@ -1,14 +1,14 @@
-# Super Mario Galaxy for PS Vita — Version 3.1
+# Super Mario Galaxy for PS Vita — Version 3.0.4
 
-**The full Nintendo Wii classic running natively on PlayStation Vita — now with Wave 7 FP16 shaders, real-hardware PGO, full-resolution 60 FPS across even heavier galaxies (including Beach Bowl and Freezeflame), live auto-mipmapping, smooth analog right-stick Free Camera, and Super Mario Galaxy multiplayer for local and online play.**
+**The full Nintendo Wii classic running natively on PlayStation Vita — now with smooth analog right-stick Free Camera, full-resolution 60 FPS across most of the game, and the first-ever Super Mario Galaxy multiplayer for local and online play.**
 
 No emulator, no PC streaming, no compromises on portability: Super Mario Galaxy's own code runs directly on the PS Vita's ARM CPU and GPU, rebuilt from the ground up for handheld controls — smooth right-stick Free Camera, touch screen Wii pointer, optional rear-touch Star Bit aiming, motion-sensor (or stick) tilt steering, and instant button spin.
 
 ![Super Mario Galaxy on the PS Vita](store/screenshots/3.0/hero.png)
 
-**[Download Version 3.1](https://github.com/CBOC-Vita-Lab/galaxy-vita/releases/latest)** · [3.0 Showcase & Release Notes](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
+**[Download Version 3.0.4](https://github.com/CBOC-Vita-Lab/galaxy-vita/releases/latest)** · [3.0 Showcase & Release Notes](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
 
-> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or 3.0–3.0.4?** Just install the new VPK over your existing install — your saves and settings stay intact, the new 5,506-shader Wave 7 FP16 cache is pre-packaged inside the VPK (`0` cold compiles), and 3.1 stays fully cross-compatible with 3.0–3.0.4 multiplayer.
+> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or 3.0–3.0.3?** Just install the new VPK over your existing install — your saves, settings, and shader cache stay intact, and 3.0.4 stays fully cross-compatible with 3.0, 3.0.1, 3.0.2, and 3.0.3 multiplayer.
 
 ---
 
@@ -31,8 +31,8 @@ Version 3.0 is a generational leap over 2.0 — faster, sharper, rock-solid, and
 * **New Quality Mode (`30 FPS` + Hardware `2× MSAA`):** Want the sharpest possible image on the Vita's OLED/LCD screen? Switch to **Full Detail (Quality)** for a rock-solid **30 FPS** at native **`960×544`** with **hardware `2× MSAA` anti-aliasing** and crisp anisotropic filtering.
 
 ### 3. Instant First-Boot Shader Loading (Zero Mid-Game Stutter)
-* **5,506 Native PS Vita Wave 7 FP16 Shaders Precompiled Ahead of Time:** Harvested directly on real PS Vita hardware across all 46 tour galaxies, midpoints, boss fights, underwater/shell levels, final stages, all 7 power-ups, multiplayer menus/puppets, and Settings (`0` missing shaders, `0` open stage records).
-* **~0.4-Second RAM Preload:** All 5,506 shaders load straight into memory in **0.41 seconds** at startup with **zero mid-game shader compiles** across tested galaxies.
+* **5,401 Native PS Vita Shaders Precompiled Ahead of Time:** Harvested directly on real PS Vita hardware across every galaxy, midpoint, boss fight, all 7 power-ups, multiplayer menus/puppets, and Settings.
+* **~0.4-Second RAM Preload:** All 5,401 shaders load straight into memory in **0.4 seconds** at startup. In cold first-boot tests from an empty cache, Title, Comet Observatory, Good Egg, Honeyhive, Beach Bowl, Melty Molten, and Dreadnought all ran with **zero shader-compile freezes**.
 
 ### 4. Over 30 Major Crash, Visual, Audio, Control & Multiplayer Fixes Since 2.0
 Every single pain point from earlier releases has been hunted down and squashed across versions 2.1 through 3.0:
@@ -82,13 +82,13 @@ Measured on a real PS Vita overclocked to **500 MHz CPU / 222 MHz GPU / 222 MHz 
 
 | Mode / Galaxy | Frame Rate & Resolution |
 |---|---|
-| **Good Egg, Gusty Garden, Freezeflame, Battlerock, Space Junk, Toy Time, Sea Slide, Bowser Jr.** | **58–60 FPS** at native `960×544` (Freezeflame **58.5–59.9 FPS** at full background detail) |
-| **Honeyhive Galaxy** | **59–60 FPS native** at `960×544` (full quality, warm load **1.14 s**) |
-| **Beach Bowl & Melty Molten Galaxy** | **Plain 60 FPS** held at `960×544` (Beach Bowl up to **58.1 FPS**, `0` drops to 30) |
+| **Good Egg, Gusty Garden, Freezeflame, Battlerock, Space Junk, Toy Time, Sea Slide, Bowser Jr.** | **58–60 FPS** at native `960×544` |
+| **Honeyhive Galaxy** | **59.9 FPS native** at `960×544` (`100%` frame pacing) |
+| **Beach Bowl & Melty Molten Galaxy** | **55–60 FPS** at `960×544` |
 | **Dreadnought & Final Bowser Fight** | **55–60 FPS** in normal play; clean **locked 30 FPS** on the heaviest overlooks |
 | **Multiplayer (2P Wi-Fi)** | **60.0 FPS** on compact galaxies (Flipswitch); clean **locked 30 FPS** on heavy open planets (Good Egg) |
 | **Quality Mode (Full Detail)** | **Locked 30.0 FPS** at native **`960×544` with hardware `2× MSAA`** (Dreadnought, Melty Molten, etc.) |
-| **First-Boot Shader Load** | **5,506 Wave 7 FP16 shaders preloaded in ~0.41 s** (`0` cold compiles, `0` missing) |
+| **First-Boot Shader Load** | **5,401 shaders preloaded in ~0.4 s** (`0` cold compiles across tested galaxies) |
 | **Download / Install Size** | **~13.6 MB** VPK (~2.5 GB on memory card with your prepared game files) |
 
 > **Recommended for Best 60 FPS Performance:** While Galaxy runs out of the box with zero extra plug-ins, we strongly recommend installing two standard Vita plug-ins:

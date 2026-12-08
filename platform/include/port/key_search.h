@@ -78,17 +78,15 @@ enum Result { kGaveUp = 0, kBeforeFirst, kAfterLast, kBetween };
 // The original's search (maxFrame >= 2 keys of `stride` values: 3 for type 0, else 4). kBeforeFirst: the answer is pData[1];
 // kAfterLast: pData[(maxFrame - 1) * stride + 1]; kBetween: the Hermite of the interval starting at *ppKey.
 template <typename T>
-inline Result FindPrepared(const typename KeyOf<T>::Type& kf, uint32_t maxFrame, uint32_t stride, const T* pData, const T** ppKey) {
+inline Result Find(float frame, uint32_t maxFrame, uint32_t stride, const T* pData, const T** ppKey) {
+    typename KeyOf<T>::Type kf;
+    if (!kf.Init(frame)) return kGaveUp;
     int32_t k;
     if (!kf.Key(&pData[0], &k)) return kGaveUp;
     if (kf.f < k) return kBeforeFirst;  // frame < pData[0]
     const uint32_t last = (maxFrame - 1) * stride;
     if (!kf.Key(&pData[last], &k)) return kGaveUp;
     if (k <= kf.f) return kAfterLast;  // pData[last] <= frame
-    if (maxFrame == 2) {
-        *ppKey = pData;
-        return kBetween;
-    }
     uint32_t n = maxFrame;
     while (n > 1) {
         const uint32_t half = n >> 1;
@@ -103,13 +101,6 @@ inline Result FindPrepared(const typename KeyOf<T>::Type& kf, uint32_t maxFrame,
     }
     *ppKey = pData;
     return kBetween;
-}
-
-template <typename T>
-inline Result Find(float frame, uint32_t maxFrame, uint32_t stride, const T* pData, const T** ppKey) {
-    typename KeyOf<T>::Type kf;
-    if (!kf.Init(frame)) return kGaveUp;
-    return FindPrepared<T>(kf, maxFrame, stride, pData, ppKey);
 }
 
 }  // namespace keysearch

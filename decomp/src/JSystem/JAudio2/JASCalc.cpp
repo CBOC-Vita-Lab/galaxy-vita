@@ -1,9 +1,5 @@
 #include "JSystem/JAudio2/JASCalc.hpp"
 #include <cmath>
-#include <cstdint>
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#endif
 
 const s16 sIIRCutoff[128][4] = {
     {0x0F5C, 0x0A3D, 0x4665, 0x1E73}, {0x0F5E, 0x0A3D, 0x4664, 0x1E73}, {0x0F63, 0x0A3C, 0x4661, 0x1E71}, {0x0F6C, 0x0A3C, 0x465B, 0x1E6F},
@@ -41,28 +37,6 @@ const s16 sIIRCutoff[128][4] = {
 };
 
 void JASCalc::imixcopy(const s16* s1, const s16* s2, s16* dst, u32 n) {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    if (n >= 8) {
-        const uintptr_t dStart = reinterpret_cast< uintptr_t >(dst);
-        const uintptr_t dEnd = dStart + static_cast< uintptr_t >(n) * 2u * sizeof(s16);
-        const uintptr_t s1Start = reinterpret_cast< uintptr_t >(s1);
-        const uintptr_t s1End = s1Start + static_cast< uintptr_t >(n) * sizeof(s16);
-        const uintptr_t s2Start = reinterpret_cast< uintptr_t >(s2);
-        const uintptr_t s2End = s2Start + static_cast< uintptr_t >(n) * sizeof(s16);
-        if ((dEnd <= s1Start || s1End <= dStart) && (dEnd <= s2Start || s2End <= dStart)) {
-            while (n >= 8) {
-                int16x8x2_t v;
-                v.val[0] = vld1q_s16(s1);
-                v.val[1] = vld1q_s16(s2);
-                vst2q_s16(dst, v);
-                s1 += 8;
-                s2 += 8;
-                dst += 16;
-                n -= 8;
-            }
-        }
-    }
-#endif
     for (; n != 0; n--) {
         *dst++ = *(s1)++;
         *dst++ = *(s2)++;

@@ -14,8 +14,6 @@
 #ifdef TARGET_PC
 // (platform/src/sdk/thp_video.cpp: the decoder copies the compressed picture for its worker threads and needs its length)
 extern "C" void port_thp_frame_size(u32 size);
-extern "C" void port_thp_held_skip_hint(int allow);
-extern "C" int port_thp_last_decode_held(void);
 extern "C" void port_thp_movie_closed(void);  // (the decoder writes the movie's summary line to the log)
 extern "C" void port_thp_no_frame(void);      // (that line's count of the turns that found no frame read from the card)
 extern "C" void port_thp_ring_note(int valid, int have, int soundOnly);  // (movie47: frames read ahead / none read, for the second summary line)
@@ -376,9 +374,7 @@ s32 THPSimplePlayerWrapper::decode(s32 audio) {
                         if (sAudioOnly) {
                             // (PETARI_MOVIE_INHAND: the frame's picture is left out; the picture last decoded stays on screen under
                             // this frame's number, so the end of the movie is still seen)
-                            const u32 validSlot = (!movieHoldOn() || sPictureSinceDraw || mTextureSet[_310 ^ 1].frameNumber < 0)
-                                                      ? _310 : (_310 ^ 1);
-                            mTextureSet[validSlot].frameNumber = mReadBuffer[mNextDecodeIndex].frameNumber;
+                            mTextureSet[_310].frameNumber = mReadBuffer[mNextDecodeIndex].frameNumber;
                             break;
                         }
 #endif
@@ -511,23 +507,14 @@ s32 THPSimplePlayerWrapper::getTotalFrame() const {
 }
 
 bool THPSimplePlayerWrapper::videoDecode(u8* pFile) {
-#ifdef TARGET_PC
-    const bool canSkipHeld = movieHoldOn() && !sPictureSinceDraw && mTextureSet[_310 ^ 1].frameNumber >= 0;
-    port_thp_held_skip_hint(canSkipHeld ? 1 : 0);
-#endif
     if (THPVideoDecode(pFile, mTextureSet[_310].ytexture, mTextureSet[_310].utexture, mTextureSet[_310].vtexture, mTHPWork)) {
         return false;
     }
 
+    mTextureSet[_310].frameNumber = mReadBuffer[mNextDecodeIndex].frameNumber;
 #ifdef TARGET_PC
-    if (port_thp_last_decode_held()) {
-        const u32 validSlot = sPictureSinceDraw ? _310 : (_310 ^ 1);
-        mTextureSet[validSlot].frameNumber = mReadBuffer[mNextDecodeIndex].frameNumber;
-        return true;
-    }
     sPictureSinceDraw = true;
 #endif
-    mTextureSet[_310].frameNumber = mReadBuffer[mNextDecodeIndex].frameNumber;
     return true;
 }
 

@@ -457,13 +457,13 @@ void UnitFinal(const FsKey& k, bool verify, bool& color, bool& alpha) {
 // Read once: shader code and its source-hashed compiled cache stay stable per process.
 // GXV_TEVWRAP=2 wraps only the final alpha (enough for the eye repair: its biased alpha decides the
 // alpha test) and leaves RGB clamped as in 1.0, at a quarter of the extra per-pixel work.
-// GXV_TEVWRAP_ELIDE is read once: 0 keeps the original source; 1/default elides only
+// GXV_TEVWRAP_ELIDE is read once: 0/default keeps the original source; 1 elides only
 // proven unit-range copies; 2 independently verifies the proof with fallback.
 void FinalWrapPlan(const FsKey& k, bool& wrapColor, bool& wrapAlpha) {
     static const long wrapMode = EnvInt("GXV_TEVWRAP", 0);
     static const bool wrapFinal = wrapMode == 1 || wrapMode == 2;
     static const bool wrapRgb = wrapMode == 1;
-    static const long elide = EnvInt("GXV_TEVWRAP_ELIDE", 1);
+    static const long elide = EnvInt("GXV_TEVWRAP_ELIDE", 0);
     bool unitColor = false, unitAlpha = false;
     if (wrapFinal && (elide == 1 || elide == 2)) UnitFinal(k, elide == 2, unitColor, unitAlpha);
     const FsKey::Stage& last = k.stage[k.numStages - 1];
@@ -1084,19 +1084,19 @@ inline unsigned TrimParts(bool trim) { return trim ? static_cast<unsigned>(FsTri
 // mechanism the host models (Mesa, IEEE float) do not show. Hence GXV_FS_TRIM_PARTS (vgx_shadergen.h) to bisect, defaulting to colour clamps only.
 void GenerateFragmentShader(const FsKey& k, ShaderSource& src) {
     const bool hf = FsHalfEligible(k);
-    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : TrimParts(FsTrimMode() != 0));
+    GenerateFragmentShaderAs(k, src, hf, TrimParts(FsTrimMode() != 0 && !hf));
 }
 void GenerateFragmentShaderPrecision(const FsKey& k, ShaderSource& src, bool half) {
     const bool hf = half && AnalyseHalfAs(k, false).eligibleShape;
-    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : TrimParts(FsTrimMode() != 0));
+    GenerateFragmentShaderAs(k, src, hf, TrimParts(FsTrimMode() != 0 && !hf));
 }
 void GenerateFragmentShaderForm(const FsKey& k, ShaderSource& src, bool half, bool trim) {
     const bool hf = half && AnalyseHalfAs(k, false).eligibleShape;
-    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : TrimParts(trim));
+    GenerateFragmentShaderAs(k, src, hf, TrimParts(trim && !hf));
 }
 void GenerateFragmentShaderParts(const FsKey& k, ShaderSource& src, bool half, long parts) {
     const bool hf = half && AnalyseHalfAs(k, false).eligibleShape;
-    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : (static_cast<unsigned>(parts) & static_cast<unsigned>(kFsTrimAll)));
+    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : static_cast<unsigned>(parts) & static_cast<unsigned>(kFsTrimAll));
 }
 // asyncsh31 (GXV_UBERSHADER, vgx_ubershader.h): the per-key decisions GenerateFragmentShaderAs makes, taken by the same code paths it takes, so that the ubershader's
 // configuration cannot drift from the specialised text. The untrimmed form: every trim GXV_FS_TRIM makes is proven inert (a clamp side that cannot act, a wrap of
@@ -1491,16 +1491,6 @@ void BuildFsRegPlan(const FsKey& k, FsRegPlan& p) {
     p.layout.count = cnt;
 }
 
-uint8_t FsTexCoordReadMask(const FsKey& k) {
-    uint32_t texRead = 0;
-    for (int s = 0; s < k.numStages && s < 16; ++s) {
-        const FsKey::Stage& st = k.stage[s];
-        if (st.texEnable || st.ind) texRead |= 1u << (st.texCoord & 7);
-    }
-    for (int i = 0; i < k.numIndStages && i < 4; ++i) texRead |= 1u << (k.ind[i].texCoord & 7);
-    return static_cast<uint8_t>(texRead);
-}
-
 // GXV_FS_REGS=1 fragment shader generator (Fix B): exact arithmetic and precision as the default path,
 // with compacted u_tev[] rows (gathered from canonical UB_TEV in the back end via ShaderSource::tevSrc[]),
 // elided read-only/unwritten register temporaries, and sunk uv / ind / tex / ras / kc / ka expressions.
@@ -1580,10 +1570,7 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
     if (usesCol[0] || (k.regFromVtx & 1)) o("varying %s v_col0;\n", T4);
     if (usesCol[1] || (k.regFromVtx & 2)) o("varying %s v_col1;\n", T4);
     auto texV2 = [&](int i) { return (k.texVec2() && !(k.texProjMask & (1u << i))) || ((p.indVsTg >> i) & 1u); };
-    const uint8_t texUsed = FsTexCoordReadMask(k);
-    auto texOn = [&](int i) { return !VsOutMode() || ((texUsed >> i) & 1u) != 0; };
-    for (int i = 0; i < k.numTexGens; ++i)
-        if (texOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    for (int i = 0; i < k.numTexGens; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fog & kFogVtxBit) {
         o("varying float %s;\n", FogVaryingName());
         NoteFogSlotCollision(false, k.numTexGens, usesCol[0] || (k.regFromVtx & 1), usesCol[1] || (k.regFromVtx & 2));
@@ -2309,10 +2296,7 @@ bool GenerateFragmentShaderAtEarly(const FsKey& k, ShaderSource& src, bool hf, u
     o("uniform %s u_tev[%d];\n", T4, useRegs ? static_cast<int>(p.layout.count) : FsTevCount(k));
     if (usesCol[0] || (k.regFromVtx & 1)) o("varying %s v_col0;\n", T4);
     if (usesCol[1] || (k.regFromVtx & 2)) o("varying %s v_col1;\n", T4);
-    const uint8_t texUsed = FsTexCoordReadMask(k);
-    auto texOn = [&](int i) { return !VsOutMode() || ((texUsed >> i) & 1u) != 0; };
-    for (int i = 0; i < nTg; ++i)
-        if (texOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    for (int i = 0; i < nTg; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fog & kFogVtxBit) {
         o("varying float %s;\n", FogVaryingName());
         NoteFogSlotCollision(false, k.numTexGens, usesCol[0] || (k.regFromVtx & 1), usesCol[1] || (k.regFromVtx & 2));
@@ -2825,7 +2809,6 @@ bool GenerateFragmentShaderAtEarly(const FsKey& k, ShaderSource& src, bool hf, u
 }
 // parts (GXV_FS_TRIM, kFsTrim* bits): which of the trims FsTrimAnalyse proves inert are made. 0: the text as always.
 void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsigned parts) {
-    if (hf) parts = 0;
     if (FsAtEarlyMode()) {
         if (FsAtEarlySplitEligible(k)) {
             if (FsRegsMode() && GenerateFragmentShaderAtEarly(k, src, hf, parts, true)) return;
@@ -2937,10 +2920,7 @@ void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsign
         if (k.indVs(i) && k.ind[i].texCoord < k.numTexGens) indVsTg |= static_cast<uint8_t>(1u << k.ind[i].texCoord);
     // (GXV_TEXVEC2, FsKey::texVec2: a non-projective texgen's varying is a vec2, read as it is)
     auto texV2 = [&](int i) { return (k.texVec2() && !(k.texProjMask & (1u << i))) || ((indVsTg >> i) & 1u); };
-    const uint8_t texUsed = FsTexCoordReadMask(k);
-    auto texOn = [&](int i) { return !VsOutMode() || ((texUsed >> i) & 1u) != 0; };
-    for (int i = 0; i < k.numTexGens; ++i)
-        if (texOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    for (int i = 0; i < k.numTexGens; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fog & kFogVtxBit) {
         o("varying float %s;\n", FogVaryingName()); // (GXV_FOG_BIND: see vgx_shadergen.h)
         NoteFogSlotCollision(false, k.numTexGens, usesCol[0] || (k.regFromVtx & 1), usesCol[1] || (k.regFromVtx & 2));
@@ -2970,7 +2950,7 @@ void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsign
         for (int i = 0; i < k.numIndStages; ++i) projOnly &= static_cast<uint8_t>(~(1u << (k.ind[i].texCoord & 7)));
     }
     for (int i = 0; i < k.numTexGens; ++i) {
-        if (!texOn(i) || ((projOnly >> i) & 1u)) continue;
+        if ((projOnly >> i) & 1u) continue;
         if (k.texProjMask & (1u << i)) o("  vec2 uv%d = v_tex%d.xy / (v_tex%d.z == 0.0 ? 1.0 : v_tex%d.z);\n", i, i, i, i);
         else if (texV2(i)) o("  vec2 uv%d = v_tex%d;\n", i, i);
         else o("  vec2 uv%d = v_tex%d.xy;\n", i, i);
@@ -3437,6 +3417,7 @@ long VsOutMode() {
 void VsOutPrune(VsKey& vs, const FsKey& fs, bool keepColours) {
     uint8_t comp[2] = {0, 0}; // bit c: component c (x y z w) of v_colN read
     bool declared[2] = {false, false};
+    uint32_t texRead = 0;
     for (int s = 0; s < fs.numStages && s < 16; ++s) {
         const FsKey::Stage& st = fs.stage[s];
         if (st.rasChan < 2) {
@@ -3452,8 +3433,9 @@ void VsOutPrune(VsKey& vs, const FsKey& fs, bool keepColours) {
             if (rgb) comp[st.rasChan] |= static_cast<uint8_t>((1u << (sw & 3)) | (1u << ((sw >> 2) & 3)) | (1u << ((sw >> 4) & 3)));
             if (a) comp[st.rasChan] |= static_cast<uint8_t>(1u << ((sw >> 6) & 3));
         }
+        if (st.texEnable || st.ind) texRead |= 1u << (st.texCoord & 7);
     }
-    const uint32_t texRead = FsTexCoordReadMask(fs);
+    for (int i = 0; i < fs.numIndStages && i < 4; ++i) texRead |= 1u << (fs.ind[i].texCoord & 7);
     for (int ch = 0; ch < 2; ++ch)
         if ((fs.regFromVtx & (1u << ch)) || keepColours) { declared[ch] = true; comp[ch] = 0xF; }
     uint8_t code[2] = {0, 0};
@@ -3698,8 +3680,7 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
         if (!k.indScaled(i) || (k.indScaleS(i) == 0 && k.indScaleT(i) == 0)) return "";
         return " * vec2(" + ExactLit(std::ldexp(1.0, -k.indScaleS(i))) + ", " + ExactLit(std::ldexp(1.0, -k.indScaleT(i))) + ")";
     };
-    for (int i = 0; i < k.numTexGens; ++i)
-        if (tgOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    for (int i = 0; i < k.numTexGens; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fogVtx & 1) {
         o("varying float %s;\n", FogVaryingName()); // (GXV_FOG_BIND: see vgx_shadergen.h)
         NoteFogSlotCollision(true, k.numTexGens, !outGone[0], !outGone[1]);
@@ -3822,10 +3803,8 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
                     else if (c.diffuse == 2) o("      at *= max(0.0, dot(ld, n));\n");
                     o("      %s += at * u_lt[%d].%s;\n    }\n", nm, b + 2, sw);
                 }
-                if (c.lightMask != 0) {
-                    if (LightSumNonNegative(k, c)) { o("    %s = min(%s, %s(1.0));\n", nm, nm, ty); ++trimOps; } // (GXV_VS_TRIM)
-                    else o("    %s = clamp(%s, 0.0, 1.0);\n", nm, nm);
-                }
+                if (LightSumNonNegative(k, c)) { o("    %s = min(%s, %s(1.0));\n", nm, nm, ty); ++trimOps; } // (GXV_VS_TRIM)
+                else o("    %s = clamp(%s, 0.0, 1.0);\n", nm, nm);
             } else {
                 o("    %s %s = %s(1.0);\n", ty, nm, ty);
             }
@@ -3853,7 +3832,10 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
     // Texture coordinate generation.
     for (int i = 0; i < k.numTexGens; ++i) {
         const VsKey::TexGen& t = k.tg[i];
-        if (!tgOn(i)) continue; // (GXV_VSOUT: not declared by either VS or FS)
+        if (!tgOn(i)) {
+            o(texV2(i) ? "  v_tex%d = vec2(0.0);\n" : "  v_tex%d = vec3(0.0);\n", i); // (GXV_VSOUT: declared by the fragment shader, never read)
+            continue;
+        }
         if (t.type >= 2) {
             if (texV2(i)) o("  v_tex%d = col%d.rg%s;\n", i, t.type - 2, indMul(i).c_str());
             else o("  v_tex%d = vec3(col%d.rg, 1.0);\n", i, t.type - 2);
@@ -3895,7 +3877,7 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
         static const char* const kAmt[6] = {"0.0", "0.0625", "0.125", "0.25", "0.5", "1.0"};
         const char* a = kAmt[k.lpAmount()];
         for (int i = 0; i < k.numTexGens; ++i) {
-            if (!tgOn(i) || !(k.lpTexMask() & (1u << i))) continue;
+            if (!(k.lpTexMask() & (1u << i))) continue;
             if (k.indScaled(i)) {
                 // (GXV_IND_VS: the offset in the scaled coordinate, amount * 2^-s: (x + a) * 2^-s and x * 2^-s + a * 2^-s are the same float)
                 const double amt = std::strtod(a, nullptr);

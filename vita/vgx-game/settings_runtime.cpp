@@ -43,7 +43,6 @@ extern "C" void port_input_settings_rearm(void);
 extern "C" void port_log_summary(const char*, ...) __attribute__((format(printf, 1, 2)));
 extern "C" int sceAppMgrReceiveEvent(SceAppMgrEvent*);  // (in the SceAppMgr stub; the SDK header only declares the underscore form)
 extern "C" const char* port_dvd_root(void);
-extern "C" const char* port_vita_asset_root(void) __attribute__((weak));
 extern "C" int native_apputil_init(void* init, void* boot) __asm__("sceAppUtilInit") __attribute__((weak));
 extern "C" int native_sys_param_int(int id, int* value) __asm__("sceAppUtilSystemParamGetInt") __attribute__((weak));
 // MP3: the multiplayer toast (ui module, decomp/src/Game/MP; game thread). 0x0306 = MP_TXT_NO_SETTINGS (Game/MP/MpFlow.hpp).
@@ -630,7 +629,7 @@ extern "C" int port_settings_startup(int argc, char** argv) {
     }
     if (request == LaunchRequest::Settings && port_settings_native_request && port_settings_native_request(1)) return 0;  // settingsnative: a stale tile opens the native Settings at the entry screen
     if (request != LaunchRequest::Settings) return 0;
-    port_dvd_set_root(port_vita_asset_root ? port_vita_asset_root() : "ux0:data/smg/game");
+    port_dvd_set_root("ux0:data/smg/game");
     if (!port_vita_input_raw_init()) return 1;
     for (;;) {
         Screen screen;

@@ -38,22 +38,19 @@ extern "C" void port_ptcl_lookpar_note(unsigned checked, unsigned bad);
 // their look functions in the calc as before, and the draw runs them again and compares (the "ptcl-lookpar:" line, PortLookVerify).
 extern "C" int port_jpa_look_pure_mode(void);
 extern "C" void port_logic_count(int what, unsigned n);
-#include "port/diagnostics.h"
 // (GXV_PAR_PTCL: the two flags below are fields of the work area, work->mPortLookSkipP / C, so that threads with work areas of their own
 // do not share them.)
 
-static inline void PortLookRunList(JPAResource::ParticleFunc const* funcs, int count, JPAEmitterWorkData* work, JPABaseParticle* ptcl) {
-    for (int i = count - 1; i >= 0; i--) {
-        (*funcs[i])(work, ptcl);
+static inline void PortLookRunP(JPAResource* pRes, JPAEmitterWorkData* work, JPABaseParticle* ptcl) {
+    for (int i = pRes->mpCalcParticleFuncListNum - 1; i >= 0; i--) {
+        (*pRes->mpCalcParticleFuncList[i])(work, ptcl);
     }
 }
 
-static inline void PortLookRunP(JPAResource* pRes, JPAEmitterWorkData* work, JPABaseParticle* ptcl) {
-    PortLookRunList(pRes->mpCalcParticleFuncList, pRes->mpCalcParticleFuncListNum, work, ptcl);
-}
-
 static inline void PortLookRunC(JPAResource* pRes, JPAEmitterWorkData* work, JPABaseParticle* ptcl) {
-    PortLookRunList(pRes->mpCalcParticleChildFuncList, pRes->mpCalcParticleChildFuncListNum, work, ptcl);
+    for (int i = pRes->mpCalcParticleChildFuncListNum - 1; i >= 0; i--) {
+        (*pRes->mpCalcParticleChildFuncList[i])(work, ptcl);
+    }
 }
 
 // GXV_FXMERGE (default 0; port/gx_fifo.h): an emitter's particle loop gathered into port-private commands for the vgx front end by the
@@ -458,36 +455,26 @@ static bool PortFxListOk(JPAResource::ParticleFunc const* list, int n, const JPA
 // The start of a draw of this emitter: the look functions its calcs left out, for every particle calculated at least once.
 static void PortLookFlush(JPAResource* pRes, JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
     emtr->mPortLookStale = 0;
-#if PORT_LOGGING
     unsigned n = 0;
-#endif
-    if (JPAResource::ParticleFunc const* const funcs = pRes->mpCalcParticleFuncList) {
-        const int nFuncs = pRes->mpCalcParticleFuncListNum;
+    if (pRes->mpCalcParticleFuncList != NULL) {
         for (JPANode< JPABaseParticle >* node = emtr->mAlivePtclBase.getFirst(); node != emtr->mAlivePtclBase.getEnd(); node = node->getNext()) {
             JPABaseParticle* ptcl = node->getObject();
             if (ptcl->mAge >= 0) {
-                PortLookRunList(funcs, nFuncs, work, ptcl);
-#if PORT_LOGGING
+                PortLookRunP(pRes, work, ptcl);
                 n++;
-#endif
             }
         }
     }
-    if (JPAResource::ParticleFunc const* const funcs = pRes->mpCalcParticleChildFuncList) {
-        const int nFuncs = pRes->mpCalcParticleChildFuncListNum;
+    if (pRes->mpCalcParticleChildFuncList != NULL) {
         for (JPANode< JPABaseParticle >* node = emtr->mAlivePtclChld.getFirst(); node != emtr->mAlivePtclChld.getEnd(); node = node->getNext()) {
             JPABaseParticle* ptcl = node->getObject();
             if (ptcl->mAge >= 0) {
-                PortLookRunList(funcs, nFuncs, work, ptcl);
-#if PORT_LOGGING
+                PortLookRunC(pRes, work, ptcl);
                 n++;
-#endif
             }
         }
     }
-#if PORT_LOGGING
     port_logic_count(1, n);
-#endif
 }
 #endif
 
@@ -499,11 +486,9 @@ static void PortLookFlush(JPAResource* pRes, JPAEmitterWorkData* work, JPABaseEm
 static void PortLookVerify(JPAResource* pRes, JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
     unsigned checked = 0, bad = 0;
     for (int pass = 0; pass < 2; pass++) {
-        JPAResource::ParticleFunc const* const funcs = pass == 0 ? pRes->mpCalcParticleFuncList : pRes->mpCalcParticleChildFuncList;
-        if (funcs == NULL) {
+        if ((pass == 0 ? pRes->mpCalcParticleFuncList : pRes->mpCalcParticleChildFuncList) == NULL) {
             continue;
         }
-        const int nFuncs = pass == 0 ? pRes->mpCalcParticleFuncListNum : pRes->mpCalcParticleChildFuncListNum;
         JPAList< JPABaseParticle >& L = pass == 0 ? emtr->mAlivePtclBase : emtr->mAlivePtclChld;
         for (JPANode< JPABaseParticle >* node = L.getFirst(); node != L.getEnd(); node = node->getNext()) {
             JPABaseParticle* ptcl = node->getObject();
@@ -512,7 +497,11 @@ static void PortLookVerify(JPAResource* pRes, JPAEmitterWorkData* work, JPABaseE
             }
             unsigned char before[sizeof(JPABaseParticle)];
             memcpy(before, static_cast< const void* >(ptcl), sizeof(before));
-            PortLookRunList(funcs, nFuncs, work, ptcl);
+            if (pass == 0) {
+                PortLookRunP(pRes, work, ptcl);
+            } else {
+                PortLookRunC(pRes, work, ptcl);
+            }
             ++checked;
             if (memcmp(before, static_cast< const void* >(ptcl), sizeof(before)) != 0) {
                 ++bad;
@@ -1289,10 +1278,8 @@ bool JPAResource::calc(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
         }
         // (a calc that runs them all leaves every particle as the draw needs it)
         emtr->mPortLookStale = (work->mPortLookSkipP || work->mPortLookSkipC) ? 1 : 0;
-#if PORT_LOGGING
         port_logic_count(0, emtr->mAlivePtclBase.getNum() + emtr->mAlivePtclChld.getNum());
         port_logic_count(2, 1);
-#endif
 #endif
         JPANode< JPABaseParticle >* node = emtr->mAlivePtclBase.getFirst();
         JPANode< JPABaseParticle >* next;

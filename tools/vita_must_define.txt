@@ -102,14 +102,3 @@ mp_service_live_stats            # platform/src/mp/mp_service.cpp: cached GET /v
 port_shader_sentinel_init        # vita/vgx-game/wait_wrap.cpp: two-strike SceShaccCg crash sentinel
 port_launch_guard_frame          # vita/vgx-game/entry.cpp: Boot-to-Title Launch Guard frame counter
 port_fast_tls_emutls_on          # vita/vgx-game/fast_tls.c: __emutls_get_address fast-path status
-
-# --- 3.1 Vita runtime bridges (weak-referenced or runtime-dispatched) ---
-port_vita_core3_reprobe          # vita/runtime/memory.cpp: post-resume Core 3 reprobe & Core 2 fallback
-port_vita_rend_arena_register_game   # vita/vgx-game/vita_rend_arena.cpp: game thread slab owner
-port_vita_rend_arena_register_player # vita/vgx-game/vita_rend_arena.cpp: player thread slab owner
-port_vita_rend_arena_register_render # vita/vgx-game/vita_rend_arena.cpp: render thread slab owner
-port_vita_arena_bypass_push      # vita/vgx-game/vita_rend_arena.cpp: FILE* bypass guard enter
-port_vita_arena_bypass_pop       # vita/vgx-game/vita_rend_arena.cpp: FILE* bypass guard leave
-port_vita_asset_root             # vita/vgx-game/entry.cpp: ux0/uma0 disc root resolver
-port_vita_input_poll_slot        # vita/runtime/input.cpp: 2P Co-Star Luma multipad slot poller
-port_os_mem_bounds               # platform/src/os/os_mem.cpp: guest MEM1/MEM2 bounds for crash handler

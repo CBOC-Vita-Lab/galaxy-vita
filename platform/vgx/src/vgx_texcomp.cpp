@@ -57,7 +57,6 @@
 //   W MiB written; waiting for a 3D use w; left as they were: 2D u, indirect i, stale s, range g; not offered: I/IA .., small .., ...".
 #include "vgx_automip.h"
 #include "vgx_texcomp.h"
-#include "port/vita_fastclock.h" // (port::SteadyNow)
 #include "vgx_cmd.h"
 #include "vgx_common.h"
 #include "vgx_texdecode.h"
@@ -66,11 +65,7 @@
 #include <xxhash.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#endif
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -175,31 +170,8 @@ inline void WriteColour(uint8_t out[8], uint32_t c0, uint32_t c1, const uint8_t 
 
 void EncodeColorBlock(const uint8_t rgba[64], uint8_t out[8]) {
     // Solid colour: the best mix from the tables (exact for most values).
-    int mn[3] = {255, 255, 255}, mx[3] = {0, 0, 0};
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    {
-        const uint8x16x4_t px4 = vld4q_u8(rgba);
-        auto minmaxCh = [](uint8x16_t v, int& outLo, int& outHi) {
-            uint8x8_t lo8 = vmin_u8(vget_low_u8(v), vget_high_u8(v));
-            uint8x8_t hi8 = vmax_u8(vget_low_u8(v), vget_high_u8(v));
-            lo8 = vpmin_u8(lo8, lo8);
-            lo8 = vpmin_u8(lo8, lo8);
-            lo8 = vpmin_u8(lo8, lo8);
-            hi8 = vpmax_u8(hi8, hi8);
-            hi8 = vpmax_u8(hi8, hi8);
-            hi8 = vpmax_u8(hi8, hi8);
-            outLo = static_cast<int>(vget_lane_u8(lo8, 0));
-            outHi = static_cast<int>(vget_lane_u8(hi8, 0));
-        };
-        minmaxCh(px4.val[0], mn[0], mx[0]);
-        minmaxCh(px4.val[1], mn[1], mx[1]);
-        minmaxCh(px4.val[2], mn[2], mx[2]);
-    }
-    const bool solid = (mn[0] == mx[0] && mn[1] == mx[1] && mn[2] == mx[2]);
-#else
     bool solid = true;
     for (int i = 1; i < 16 && solid; ++i) solid = rgba[i * 4] == rgba[0] && rgba[i * 4 + 1] == rgba[1] && rgba[i * 4 + 2] == rgba[2];
-#endif
     if (solid) {
         const OneColourTables& t = Tables();
         const OneColour r = t.t5[rgba[0]], g = t.t6[rgba[1]], b = t.t5[rgba[2]];
@@ -255,9 +227,8 @@ void EncodeColorBlock(const uint8_t rgba[64], uint8_t out[8]) {
     uint32_t err = Assign(rgba, c0, c1, idx);
     // Candidate 2: the bounding box's corners, ordered along the axis.
     {
-#if !defined(__ARM_NEON) && !defined(__ARM_NEON__)
+        int mn[3] = {255, 255, 255}, mx[3] = {0, 0, 0};
         for (int i = 0; i < 16; ++i) for (int k = 0; k < 3; ++k) { mn[k] = std::min<int>(mn[k], rgba[i * 4 + k]); mx[k] = std::max<int>(mx[k], rgba[i * 4 + k]); }
-#endif
         float a[3], b[3];
         for (int k = 0; k < 3; ++k) { a[k] = ax[k] >= 0 ? mx[k] : mn[k]; b[k] = ax[k] >= 0 ? mn[k] : mx[k]; }
         const uint32_t d0 = Pack565(Q5(a[0]), Q6(a[1]), Q5(a[2])), d1 = Pack565(Q5(b[0]), Q6(b[1]), Q5(b[2]));
@@ -292,13 +263,6 @@ void EncodeColorBlock(const uint8_t rgba[64], uint8_t out[8]) {
 }
 
 namespace {
-constexpr std::array<uint32_t, 256> MakeInvRange20() {
-    std::array<uint32_t, 256> t{};
-    for (uint32_t r = 1u; r < 256u; ++r) t[r] = ((1u << 20u) + r - 1u) / r;
-    return t;
-}
-constexpr std::array<uint32_t, 256> kInvRange20 = MakeInvRange20();
-
 // The alpha palette as vgx_backend_gl.cpp DecodeDxt5 builds it.
 inline void AlphaPalette(int a0, int a1, int pal[8]) {
     pal[0] = a0; pal[1] = a1;
@@ -309,48 +273,6 @@ inline uint32_t AlphaAssign(const uint8_t* a16, int a0, int a1, uint8_t idx[16])
     int pal[8];
     AlphaPalette(a0, a1, pal);
     uint32_t total = 0;
-    if (a0 > a1) {
-        const uint32_t range = static_cast<uint32_t>(a0 - a1);
-        const uint32_t inv = kInvRange20[range];
-        const uint32_t halfR = range >> 1u;
-        for (int i = 0; i < 16; ++i) {
-            const int v = a16[i];
-            if (v >= a0) {
-                idx[i] = 0;
-                const int d = v - a0;
-                total += static_cast<uint32_t>(d * d);
-            } else if (v <= a1) {
-                idx[i] = 1;
-                const int d = a1 - v;
-                total += static_cast<uint32_t>(d * d);
-            } else if (range < 7u) {
-                int best = 1 << 30;
-                uint8_t bi = 0;
-                for (uint8_t e = 0; e < 8; ++e) {
-                    const int d = std::abs(v - pal[e]);
-                    if (d < best) { best = d; bi = e; }
-                }
-                idx[i] = bi;
-                total += static_cast<uint32_t>(best * best);
-            } else {
-                const uint32_t num = static_cast<uint32_t>(a0 - v) * 7u + halfR;
-                int s = static_cast<int>((num * inv) >> 20u);
-                if (s > 7) s = 7;
-                const int sLo = s > 0 ? s - 1 : 0;
-                const int sHi = s < 7 ? s + 1 : 7;
-                int best = 1 << 30;
-                uint8_t bi = 0;
-                for (int k = sLo; k <= sHi; ++k) {
-                    const uint8_t e = k == 0 ? 0u : (k == 7 ? 1u : static_cast<uint8_t>(k + 1));
-                    const int d = std::abs(v - pal[e]);
-                    if (d < best || (d == best && e < bi)) { best = d; bi = e; }
-                }
-                idx[i] = bi;
-                total += static_cast<uint32_t>(best * best);
-            }
-        }
-        return total;
-    }
     for (int i = 0; i < 16; ++i) {
         int best = 1 << 30;
         uint8_t bi = 0;
@@ -408,15 +330,6 @@ void EncodeAlphaBlock(const uint8_t rgba[64], uint8_t out[8]) {
 
 namespace {
 inline void GatherBlock(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t bx, uint32_t by, uint8_t px[64]) {
-    if (bx * 4 + 4 <= w && by * 4 + 4 <= h) {
-        const uint8_t* src = rgba + (static_cast<size_t>(by * 4) * w + bx * 4) * 4;
-        const size_t stride = static_cast<size_t>(w) * 4;
-        std::memcpy(px + 0u, src, 16u);
-        std::memcpy(px + 16u, src + stride, 16u);
-        std::memcpy(px + 32u, src + stride * 2u, 16u);
-        std::memcpy(px + 48u, src + stride * 3u, 16u);
-        return;
-    }
     for (uint32_t y = 0; y < 4; ++y)
         for (uint32_t x = 0; x < 4; ++x) {
             const uint32_t sx = std::min(bx * 4 + x, w - 1), sy = std::min(by * 4 + y, h - 1);
@@ -785,7 +698,7 @@ void Append(uint64_t key, const Encoded* enc, uint16_t w, uint16_t h) {
 }
 
 inline uint64_t NowUs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(port::SteadyNow().time_since_epoch()).count());
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 void Run(Job& j) {
@@ -984,9 +897,9 @@ void NoteApplied(uint32_t oldBytes, uint32_t newBytes) {
 
 namespace {
 void LogMaybe() {
-    static auto last = port::SteadyNow() - std::chrono::seconds(25);
+    static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(25);
     if (!g_logDirty || !port_log_summary) return;
-    const auto now = port::SteadyNow();
+    const auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::seconds(30)) return;
     last = now;
     g_logDirty = false;

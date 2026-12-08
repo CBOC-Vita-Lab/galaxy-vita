@@ -61,7 +61,7 @@ const unsigned char* glGetString(unsigned name) {
 size_t vglMemFree(int) { return 64u << 20; }
 size_t vglMemTotal(int) { return 128u << 20; }
 #undef vglGetTexDataPointer  // (tests31: tests/play_compile_glshim.h wraps calls; the definition is the stub's own)
-void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<void*>(1); }
+const void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<const void*>(1); }
 void vglSetNextSceneDepthModes(unsigned char, unsigned char) {}
 void vglUseLowPrecisionFragmentOnly(unsigned char) {}
 int vglFramebufferDepthTexture(unsigned) { return 0; }

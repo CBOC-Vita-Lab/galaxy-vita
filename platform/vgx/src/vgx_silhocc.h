@@ -42,15 +42,14 @@ inline const char* WhyName(int w) {
 }
 
 struct History {
-    // Back-end written summary (cache-line separated from front-end ring).
-    alignas(64) std::atomic<uint64_t> lastHit{0};   // frame + 1 of the newest picture whose silhouette showed >= minPx samples (0: none)
+    std::atomic<uint64_t> lastHit{0};   // frame + 1 of the newest picture whose silhouette showed >= minPx samples (0: none)
     std::atomic<uint64_t> lastSeen{0};  // frame + 1 of the newest picture whose result arrived (0: none)
     std::atomic<uint32_t> hits{0};      // pictures with a hit, ever
     // per-picture note written by the front end: tag (frame low 24 bits) << 8 | 0x80 valid | rawHint << 4 | downgraded << 3 | gated << 2
-    alignas(64) std::atomic<uint32_t> ring[kRing];
+    std::atomic<uint32_t> ring[kRing];
     // census: results by raw hint (0 none, 1 cannot show, 2 may show) x hit; gated pictures with a result and the ones that showed (the misses);
-    // decisions by Why (back-end written, own cache lines)
-    alignas(64) std::atomic<uint64_t> byHint[3][2];
+    // decisions by Why
+    std::atomic<uint64_t> byHint[3][2];
     std::atomic<uint64_t> gatedResults{0}, gatedShowed{0}, unmatched{0}, results{0}, samplesSum{0};
     std::atomic<uint64_t> decisions[kWhyCount];
     std::atomic<uint64_t> glueBegan{0}, gluePolled{0}, glueNoSlot{0}, glueForced{0}; // (the back end's totals, stored once a picture)

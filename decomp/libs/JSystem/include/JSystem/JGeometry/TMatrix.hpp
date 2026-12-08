@@ -8,12 +8,6 @@
 #include <cmath>
 #include <revolution/mtx.h>
 
-#ifdef TARGET_PC
-#define JGEOM_TMATRIX_NO_INLINE
-#else
-#define JGEOM_TMATRIX_NO_INLINE NO_INLINE
-#endif
-
 inline f32 SIN(f32 angle) {
     return sin(angle);
 }
@@ -61,7 +55,7 @@ namespace JGeometry {
             JMath::gekko_ps_copy12(this, rSrc);
         }
 
-        void set(T xx, T xy, T xz, T tx, T yx, T yy, T yz, T ty, T zx, T zy, T zz, T tz) JGEOM_TMATRIX_NO_INLINE {
+        void set(T xx, T xy, T xz, T tx, T yx, T yy, T yz, T ty, T zx, T zy, T zz, T tz) NO_INLINE {
             mMtx[0][0] = xx;
             mMtx[0][1] = xy;
             mMtx[0][2] = xz;
@@ -184,13 +178,13 @@ namespace JGeometry {
     template < typename T >
     struct TMatrix34 : public T {
     public:
-        void identity() JGEOM_TMATRIX_NO_INLINE {
+        void identity() NO_INLINE {
             this->mMtx[1][0] = this->mMtx[2][0] = this->mMtx[0][1] = this->mMtx[2][1] = this->mMtx[0][2] = this->mMtx[1][2] = this->mMtx[0][3] =
                 this->mMtx[1][3] = this->mMtx[2][3] = 0.0f;
             this->mMtx[0][0] = this->mMtx[1][1] = this->mMtx[2][2] = 1.0f;
         }
 
-        void concat(const T& rSrcA, const T& rSrcB) JGEOM_TMATRIX_NO_INLINE {
+        void concat(const T& rSrcA, const T& rSrcB) NO_INLINE {
             this->set(rSrcA(0, 2) * rSrcB(2, 0) + (rSrcA(0, 0) * rSrcB(0, 0) + rSrcA(0, 1) * rSrcB(1, 0)),
                       rSrcA(0, 2) * rSrcB(2, 1) + (rSrcA(0, 0) * rSrcB(0, 1) + rSrcA(0, 1) * rSrcB(1, 1)),
                       rSrcA(0, 2) * rSrcB(2, 2) + (rSrcA(0, 0) * rSrcB(0, 2) + rSrcA(0, 1) * rSrcB(1, 2)),
@@ -205,7 +199,7 @@ namespace JGeometry {
                       rSrcA(2, 3) + (rSrcA(2, 2) * rSrcB(2, 3) + (rSrcA(2, 0) * rSrcB(0, 3) + rSrcA(2, 1) * rSrcB(1, 3))));
         }
 
-        void concat(const T& rSrc) JGEOM_TMATRIX_NO_INLINE {
+        void concat(const T& rSrc) NO_INLINE {
             this->set((*this)(0, 2) * rSrc(2, 0) + ((*this)(0, 0) * rSrc(0, 0) + (*this)(0, 1) * rSrc(1, 0)),
                       (*this)(0, 2) * rSrc(2, 1) + ((*this)(0, 0) * rSrc(0, 1) + (*this)(0, 1) * rSrc(1, 1)),
                       (*this)(0, 2) * rSrc(2, 2) + ((*this)(0, 0) * rSrc(0, 2) + (*this)(0, 1) * rSrc(1, 2)),
@@ -226,7 +220,7 @@ namespace JGeometry {
                    (*this)(0, 2) * ((*this)(1, 0) * (*this)(2, 1) - (*this)(1, 1) * (*this)(2, 0));
         }
 
-        bool invert(const TMatrix34< T >& rSrc) JGEOM_TMATRIX_NO_INLINE {
+        bool invert(const TMatrix34< T >& rSrc) NO_INLINE {
             f32 determinant = rSrc.determinant33();
 
             if (determinant <= TUtil< f32 >::epsilon() && determinant >= -TUtil< f32 >::epsilon()) {
@@ -269,13 +263,13 @@ namespace JGeometry {
             return true;
         }
 
-        void mult(const TVec3f& rSrc, TVec3f& rDest) const JGEOM_TMATRIX_NO_INLINE {
+        void mult(const TVec3f& rSrc, TVec3f& rDest) const NO_INLINE {
             rDest.set< f32 >((*this)(0, 3) + (rSrc.z * (*this)(0, 2) + (rSrc.x * (*this)(0, 0) + rSrc.y * (*this)(0, 1))),
                              (*this)(1, 3) + (rSrc.z * (*this)(1, 2) + (rSrc.x * (*this)(1, 0) + rSrc.y * (*this)(1, 1))),
                              (*this)(2, 3) + (rSrc.z * (*this)(2, 2) + (rSrc.x * (*this)(2, 0) + rSrc.y * (*this)(2, 1))));
         }
 
-        void multTranspose(const TVec3f& rSrc, TVec3f& rDest) const JGEOM_TMATRIX_NO_INLINE {
+        void multTranspose(const TVec3f& rSrc, TVec3f& rDest) const NO_INLINE {
             TVec3f translated;
             translated.x = rSrc.x - (*this)(0, 3);
             translated.y = rSrc.y - (*this)(1, 3);
@@ -362,7 +356,7 @@ namespace JGeometry {
             this->mMtx[2][0] = rSrc.z;
         }
 
-        void setXDir(f32 x, f32 y, f32 z) JGEOM_TMATRIX_NO_INLINE {
+        void setXDir(f32 x, f32 y, f32 z) NO_INLINE {
             this->mMtx[0][0] = x;
             this->mMtx[1][0] = y;
             this->mMtx[2][0] = z;
@@ -374,7 +368,7 @@ namespace JGeometry {
             this->mMtx[2][1] = rSrc.z;
         }
 
-        void setYDir(f32 x, f32 y, f32 z) JGEOM_TMATRIX_NO_INLINE {
+        void setYDir(f32 x, f32 y, f32 z) NO_INLINE {
             this->mMtx[0][1] = x;
             this->mMtx[1][1] = y;
             this->mMtx[2][1] = z;
@@ -386,7 +380,7 @@ namespace JGeometry {
             this->mMtx[2][2] = rSrc.z;
         }
 
-        void setZDir(f32 x, f32 y, f32 z) JGEOM_TMATRIX_NO_INLINE {
+        void setZDir(f32 x, f32 y, f32 z) NO_INLINE {
             this->mMtx[0][2] = x;
             this->mMtx[1][2] = y;
             this->mMtx[2][2] = z;
@@ -500,7 +494,7 @@ namespace JGeometry {
             this->mMtx[0][2] = 0.0f;
         }
 
-        void getQuat(TQuat4f& rDest) const JGEOM_TMATRIX_NO_INLINE {
+        void getQuat(TQuat4f& rDest) const NO_INLINE {
             if ((*this)(0, 0) + (*this)(1, 1) + (*this)(2, 2) >= 0.0f) {
                 f32 root = (*this)(0, 0) + (*this)(1, 1) + (*this)(2, 2);
                 root += 1.0f;
@@ -594,7 +588,7 @@ namespace JGeometry {
         }
 
         void setScale(const TVec3f& rSrc);
-        void setScale(f32 x, f32 y, f32 z) JGEOM_TMATRIX_NO_INLINE {
+        void setScale(f32 x, f32 y, f32 z) NO_INLINE {
             this->mMtx[0][0] = x;
             this->mMtx[0][1] = 0.0f;
             this->mMtx[0][2] = 0.0f;
@@ -1226,5 +1220,3 @@ typedef JGeometry::TPosition3< TMtx34f > TPos3f;
 typedef JGeometry::SMatrix44C< f32 > TSMtx44f;
 typedef JGeometry::TMatrix44< TSMtx44f > TMtx44f;
 typedef JGeometry::TProjection3< TMtx44f > TProj3f;
-
-#undef JGEOM_TMATRIX_NO_INLINE

@@ -138,43 +138,18 @@ struct KeyZTable {
     }
 };
 constexpr KeyZTable kKeyZ;
-static inline constexpr __attribute__((always_inline)) uint64_t KeyZ(uint32_t i, uint32_t v) {
+static inline __attribute__((always_inline)) uint64_t KeyZ(uint32_t i, uint32_t v) {
     uint32_t a = (v ^ kKeyZ.a[i]) * 0x85EBCA6Bu;
     a ^= a >> 15; a *= 0xC2B2AE35u; a ^= a >> 13;
     uint32_t b = (v + kKeyZ.b[i]) * 0x846CA68Bu;
     b ^= b >> 16; b *= 0x2C1B3C6Du; b ^= b >> 12;
     return (static_cast<uint64_t>(a) << 32) | b;
 }
-struct KzCache { uint32_t v, a, b; };
-struct KzTable {
-    KzCache e[0x159]{};
-    constexpr KzTable() {
-        for (uint32_t r = 0; r < 0x159; ++r) {
-            const uint64_t z = KeyZ(r, 0);
-            e[r] = KzCache{0, static_cast<uint32_t>(z >> 32), static_cast<uint32_t>(z)};
-        }
-    }
-};
-KzTable g_kz; // (KeyZ's index: BP registers 0..255, XF registers 0x100 + r)
-inline uint64_t KeyZCached(uint32_t reg, uint32_t v) {
-    const KzCache& c = g_kz.e[reg];
-    if (c.v == v) return (static_cast<uint64_t>(c.a) << 32) | c.b;
-    return KeyZ(reg, v);
-}
-inline void KeyZRemember(uint32_t reg, uint32_t v, uint64_t z) { g_kz.e[reg] = KzCache{v, static_cast<uint32_t>(z >> 32), static_cast<uint32_t>(z)}; }
 static inline __attribute__((always_inline)) void KeyHashBP(uint32_t reg, uint32_t oldv, uint32_t newv) {
-    if (RsCacheMode() != 0) {
-        const uint64_t zn = KeyZCached(reg, newv);
-        g.keyHash ^= KeyZCached(reg, oldv) ^ zn;
-        KeyZRemember(reg, newv, zn);
-    }
+    if (RsCacheMode() != 0) g.keyHash ^= KeyZ(reg, oldv) ^ KeyZ(reg, newv);
 }
 static inline void KeyHashXF(uint32_t r, uint32_t oldv, uint32_t newv) {
-    if (IsKeyXF(r) && RsCacheMode() != 0) {
-        const uint64_t zn = KeyZCached(0x100u + r, newv);
-        g.keyHash ^= KeyZCached(0x100u + r, oldv) ^ zn;
-        KeyZRemember(0x100u + r, newv, zn);
-    }
+    if (IsKeyXF(r) && RsCacheMode() != 0) g.keyHash ^= KeyZ(0x100u + r, oldv) ^ KeyZ(0x100u + r, newv);
 }
 uint64_t KeyHashOf(const State& s) {
     uint64_t h = 0;
@@ -213,7 +188,7 @@ uint64_t KeyHashOf(const State& s) {
 // GX_ZT_REPLACE draw writes (BuildRenderState): kMarkRs (bpRsDirty).
 // Values of the TEV uniform block only: TEV / konst colours, fog parameters and colour,
 // Z-texture bias, indirect matrices and scales: kMarkTev (bpDirty).
-enum : uint8_t { kMarkKey = 1, kMarkTev = 2, kMarkRs = 4, kMarkClip = 8 };
+enum : uint8_t { kMarkKey = 1, kMarkTev = 2, kMarkRs = 4 };
 struct BpMarkTable {
     uint8_t t[256];
     constexpr BpMarkTable() : t() {
@@ -222,7 +197,6 @@ struct BpMarkTable {
             if (IsKeyBP(reg)) c = kMarkKey;
             else {
                 if (reg == 0xF4 || reg == 0x20 || reg == 0x21 || reg == 0x22 || reg == 0x40 || reg == 0x59) c |= kMarkRs;
-                if (reg == 0x20 || reg == 0x21 || reg == 0x59) c |= kMarkClip;
                 if ((reg >= 0xE0 && reg <= 0xE7) || reg == 0xEE || reg == 0xEF || reg == 0xF0 || reg == 0xF2 || reg == 0xF4 || (reg >= 0x06 && reg <= 0x0E) ||
                     reg == 0x25 || reg == 0x26)
                     c |= kMarkTev;
@@ -232,9 +206,6 @@ struct BpMarkTable {
     }
 };
 constexpr BpMarkTable kBpMark;
-bool g_clipDirty = true;
-uint8_t g_layoutDirtyMask = 0xFF;
-bool g_ourLayoutDirty = true;
 // Sampler-only changes still invalidate the binding at the caller, but do not rebuild unrelated shaders or uniforms.
 static inline void LodRegChanged(uint32_t reg, uint32_t oldv, uint32_t newv) {
     if (!IsLodReg(reg) || !FixLodBias()) return;
@@ -271,7 +242,6 @@ static inline __attribute__((always_inline)) void MarkBP(uint8_t reg, uint32_t o
     }
     if (c & (kMarkKey | kMarkTev)) g.bpDirty = true;
     if (c & kMarkRs) g.bpRsDirty = true;
-    if (c & kMarkClip) g_clipDirty = true;
     // (everything else: copy set-up 0x49-0x54, read when a copy is made; texture and TLUT
     // registers, bound through GXLoadTexObj; coordinate scales; performance counters)
 }
@@ -289,8 +259,8 @@ static inline __attribute__((always_inline)) void MarkXFRegFlags(uint32_t r) {
     if (r == 0x18 || r == 0x19) return;                   // matrix indices: xfMtxDirty (set by the caller)
     // GXV_FOGVTX: the vertex-fog coefficients in the TEV block come from the projection and the viewport's z range
     if (r - 0x1Cu <= 0xAu && FogVtxTrack()) g.bpDirty = true;
-    if (r >= 0x1A && r <= 0x1F) { g.xfViewDirty = true; g_clipDirty = true; }
-    else if (r >= 0x20 && r <= 0x26) { g.xfProjDirty = true; g_clipDirty = true; }
+    if (r >= 0x1A && r <= 0x1F) g.xfViewDirty = true;
+    else if (r >= 0x20 && r <= 0x26) g.xfProjDirty = true;
     else if (r >= 0x0A && r <= 0x0D) g.xfColorDirty = true;
     else if (r == 0x09 || (r >= 0x0E && r <= 0x12) || r == 0x3F || (r >= 0x40 && r <= 0x4F)) g.xfKeyDirty = true;
     else if (r >= 0x50 && r <= 0x57) { g.xfKeyDirty = true; g.xfMtxDirty = true; } // post-transform: key and matrix rows
@@ -735,8 +705,6 @@ void SetVcd(int attr, int type) {
     if (g.vcd[attr] != type) {
         g.vcd[attr] = static_cast<uint8_t>(type);
         g.layoutDirty = true;
-        g_ourLayoutDirty = true;
-        g_layoutDirtyMask = 0xFF;
         ++g.vcdGen;
     }
 }
@@ -748,8 +716,6 @@ void SetVat(int fmt, int attr, int cnt, int type, int frac) {
         f.type = static_cast<uint8_t>(type);
         f.frac = static_cast<uint8_t>(frac);
         g.layoutDirty = true;
-        g_ourLayoutDirty = true;
-        g_layoutDirtyMask |= static_cast<uint8_t>(1u << fmt);
     }
 }
 // The slot of State::cpRaw a CP register has (-1: none): 0x50, 0x60, 0x70..0x77, 0x80..0x87, 0x90..0x97.
@@ -863,34 +829,29 @@ static inline void SyncArrays(uint16_t mask) {
     while (m) { const int n = __builtin_ctz(m); m &= static_cast<uint16_t>(m - 1); BpArraySync(n); }
 }
 
-void InitState(State& s) {
-    s = State{};
-    s.bpMask = 0x00FFFFFFu;
-    s.bp[0x00] = 0; // genMode: one TEV stage, no texgens
-    s.bp[0xF3] = 0x3F0000; // alpha compare: ALWAYS / ALWAYS
+void InitState(State& g) {
+    g = State{};
+    g.bpMask = 0x00FFFFFFu;
+    g.bp[0x00] = 0; // genMode: one TEV stage, no texgens
+    g.bp[0xF3] = 0x3F0000; // alpha compare: ALWAYS / ALWAYS
     for (int f = 0; f < 8; ++f)
-        for (int a = 0; a < 26; ++a) s.vat[f][a] = VtxAttrFmt{};
-    s.vcd[A_POS] = T_DIRECT;
+        for (int a = 0; a < 26; ++a) g.vat[f][a] = VtxAttrFmt{};
+    g.vcd[A_POS] = T_DIRECT;
     // Identity in the matrix slots the SDK defaults to.
     for (int r = 0; r < 64; ++r)
-        for (int c = 0; c < 4; ++c) s.xfPos[r][c] = (r % 3 == c) ? 1.0f : 0.0f;
+        for (int c = 0; c < 4; ++c) g.xfPos[r][c] = (r % 3 == c) ? 1.0f : 0.0f;
     for (int r = 0; r < 64; ++r)
-        for (int c = 0; c < 4; ++c) s.xfPost[r][c] = (r % 3 == c) ? 1.0f : 0.0f;
+        for (int c = 0; c < 4; ++c) g.xfPost[r][c] = (r % 3 == c) ? 1.0f : 0.0f;
     for (int r = 0; r < 32; ++r)
-        for (int c = 0; c < 3; ++c) s.xfNrm[r][c] = (r % 3 == c) ? 1.0f : 0.0f;
-    s.matIdxA = 0x3CF3CF00u;
-    s.matIdxB = 0x00F3CF3Cu;
-    for (int i = 0; i < 8; ++i) s.xfReg[0x50 + i] = 61; // post matrix = identity slot
-    s.xfReg[0x1A] = f2u(320.0f); s.xfReg[0x1B] = f2u(-240.0f); s.xfReg[0x1C] = f2u(16777215.0f);
-    s.xfReg[0x1D] = f2u(320.0f + 342.0f); s.xfReg[0x1E] = f2u(240.0f + 342.0f); s.xfReg[0x1F] = f2u(16777215.0f);
-    s.xfReg[0x26] = 1;
-    s.xfReg[0x20] = f2u(1.0f); s.xfReg[0x22] = f2u(1.0f); s.xfReg[0x24] = f2u(1.0f);
-    s.keyHash = KeyHashOf(s);
-    if (&s == &g) {
-        g_clipDirty = true;
-        g_layoutDirtyMask = 0xFF;
-        g_ourLayoutDirty = true;
-    }
+        for (int c = 0; c < 3; ++c) g.xfNrm[r][c] = (r % 3 == c) ? 1.0f : 0.0f;
+    g.matIdxA = 0x3CF3CF00u;
+    g.matIdxB = 0x00F3CF3Cu;
+    for (int i = 0; i < 8; ++i) g.xfReg[0x50 + i] = 61; // post matrix = identity slot
+    g.xfReg[0x1A] = f2u(320.0f); g.xfReg[0x1B] = f2u(-240.0f); g.xfReg[0x1C] = f2u(16777215.0f);
+    g.xfReg[0x1D] = f2u(320.0f + 342.0f); g.xfReg[0x1E] = f2u(240.0f + 342.0f); g.xfReg[0x1F] = f2u(16777215.0f);
+    g.xfReg[0x26] = 1;
+    g.xfReg[0x20] = f2u(1.0f); g.xfReg[0x22] = f2u(1.0f); g.xfReg[0x24] = f2u(1.0f);
+    g.keyHash = KeyHashOf(g);
 }
 void ResetState() { J3n2Flush(); InitState(g); }
 
@@ -1012,23 +973,7 @@ const Plan& GetFoldedPlanIn(PlanCache& cache, int fmt, const Plan& base) {
 }
 
 namespace {
-inline const Plan& GetPlan(int fmt) {
-    if (g.layoutDirty) {
-        if (!g_ourLayoutDirty) g_layoutDirtyMask = 0xFF;
-        g.layoutDirty = false;
-        g_ourLayoutDirty = false;
-    }
-    const int idx = fmt & 7;
-    const uint8_t bit = static_cast<uint8_t>(1u << idx);
-    if (g_layoutDirtyMask & bit) {
-        g_plans.p[idx].valid = false;
-        g_plans.f[idx].valid = false;
-        g_layoutDirtyMask = static_cast<uint8_t>(g_layoutDirtyMask & ~bit);
-    }
-    if (g_plans.p[idx].valid) return g_plans.p[idx];
-    bool noDirty = false;
-    return GetPlanIn(g_plans, noDirty, g.vcd, g.vat, fmt, true);
-}
+inline const Plan& GetPlan(int fmt) { return GetPlanIn(g_plans, g.layoutDirty, g.vcd, g.vat, fmt, true); }
 
 inline float ReadComp(const uint8_t* s, int type, bool le) {
     switch (type) {
@@ -1147,52 +1092,6 @@ template <int TYPE, bool LE> inline __attribute__((always_inline)) uint32_t Attr
 template <int IDX, int TYPE, int N, bool PAD, bool LE, bool POS_DEFAULTS = false>
 __attribute__((noinline)) uint32_t DecodeAttr(const uint8_t* s, uint8_t* o, uint32_t count, uint32_t ss, uint32_t os, const uint8_t* adata,
                                               uint32_t astride, uint32_t maxOff, float scale) {
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    if constexpr (IDX == 0 && TYPE == C_F32 && !PAD && (N == 2 || N == 3)) {
-        if constexpr (N == 2) {
-            for (uint32_t v = 0; v < count; ++v, s += ss, o += os) {
-                uint8x8_t x = vld1_u8(s);
-                if constexpr (!LE) x = vrev32_u8(x);
-                if constexpr (POS_DEFAULTS) {
-                    vst1q_u8(o, vcombine_u8(x, vdup_n_u8(0)));
-                } else {
-                    vst1_u8(o, x);
-                }
-            }
-            return 0;
-        } else {
-            // For v < count - 1, ss >= 12 guarantees s + 16 <= s + ss + 12 <= input end (no over-read).
-            if (count > 1) {
-                for (uint32_t v = 0; v < count - 1; ++v, s += ss, o += os) {
-                    uint8x16_t x = vld1q_u8(s);
-                    if constexpr (!LE) x = vrev32q_u8(x);
-                    if constexpr (POS_DEFAULTS) {
-                        const uint32x4_t zeroW = vsetq_lane_u32(0u, vreinterpretq_u32_u8(x), 3);
-                        vst1q_u8(o, vreinterpretq_u8_u32(zeroW));
-                    } else {
-                        vst1_u8(o, vget_low_u8(x));
-                        const uint32_t w2 = vgetq_lane_u32(vreinterpretq_u32_u8(x), 2);
-                        std::memcpy(o + 8, &w2, 4);
-                    }
-                }
-            }
-            if (count > 0) {
-                uint8x8_t xy = vld1_u8(s);
-                if constexpr (!LE) xy = vrev32_u8(xy);
-                const uint32_t z = rd32(s + 8, LE);
-                if constexpr (POS_DEFAULTS) {
-                    uint32x4_t xyzw = vreinterpretq_u32_u8(vcombine_u8(xy, vdup_n_u8(0)));
-                    xyzw = vsetq_lane_u32(z, xyzw, 2);
-                    vst1q_u8(o, vreinterpretq_u8_u32(xyzw));
-                } else {
-                    vst1_u8(o, xy);
-                    std::memcpy(o + 8, &z, 4);
-                }
-            }
-            return 0;
-        }
-    }
-#endif
     uint32_t oob = 0;
     const uint32_t* const lut = (TYPE == C_S8 || TYPE == C_U8) ? ByteLut(TYPE == C_S8, scale) : nullptr;
     for (uint32_t v = 0; v < count; ++v, s += ss, o += os) {
@@ -1303,43 +1202,6 @@ bool DecodeDirectQuad(const Plan& p, const uint8_t* src, uint8_t* out) {
     constexpr int stride = tex + (FIXED ? 4 : 8);
     const int dstStride = p.layout.stride, texOut = p.layout.offTex[0];
     const float scale = FIXED ? p.a[COLOR ? 2 : 1].scale : 1.f;
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    // Require positive normal power-of-two range [2^-31 .. 1.0f] so non-zero u16*scale is never subnormal in ARMv7 NEON.
-    const uint32_t scaleBits = f2u(scale);
-    const bool neonFixed = !FIXED || (scaleBits >= 0x30000000u && scaleBits <= 0x3F800000u);
-    if (neonFixed) {
-        uint32_t texRaw[4] = {};
-        for (int i = 0; i < 4; ++i) {
-            const uint8_t* s = src + i * stride;
-            uint8_t* d = out + i * dstStride;
-            if constexpr (N == 3) {
-                // stride >= 16 when N == 3, so vld1q_u8(s) stays within vertex i.
-                uint32x4_t pos = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(s)));
-                pos = vsetq_lane_u32(0u, pos, 3);
-                vst1q_u8(d, vreinterpretq_u8_u32(pos));
-            } else {
-                const uint8x8_t xy = vrev32_u8(vld1_u8(s));
-                vst1q_u8(d, vcombine_u8(xy, vdup_n_u8(0)));
-            }
-            if constexpr (COLOR) std::memcpy(d + p.layout.offCol0, s + 4 * N, 4);
-            if constexpr (FIXED) {
-                std::memcpy(&texRaw[i], s + tex, 4);
-            } else {
-                vst1_u8(d + texOut, vrev32_u8(vld1_u8(s + tex)));
-            }
-        }
-        if constexpr (FIXED) {
-            const uint16x8_t u16 = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(texRaw))));
-            const float32x4_t st01 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16))), scale);
-            const float32x4_t st23 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16))), scale);
-            vst1_u8(out + 0 * dstStride + texOut, vreinterpret_u8_f32(vget_low_f32(st01)));
-            vst1_u8(out + 1 * dstStride + texOut, vreinterpret_u8_f32(vget_high_f32(st01)));
-            vst1_u8(out + 2 * dstStride + texOut, vreinterpret_u8_f32(vget_low_f32(st23)));
-            vst1_u8(out + 3 * dstStride + texOut, vreinterpret_u8_f32(vget_high_f32(st23)));
-        }
-        return true;
-    }
-#endif
     for (int i = 0; i < 4; ++i) {
         const uint8_t* s = src + i*stride;
         uint8_t* d = out + i*dstStride;
@@ -1365,31 +1227,6 @@ static bool DecodeParticleQuad(const Plan& p, const uint8_t* src, uint8_t* out) 
     const auto& tex = g.arrays[A_TEX0];
     if (std::memcmp(src, corners, sizeof corners) || pos.stride != 3 || tex.stride != 2 ||
         pos.size < 12 || tex.size < 8 || !pos.data || !tex.data) return false;
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON)
-    const int dstStride = p.layout.stride, texOut = p.layout.offTex[0];
-    const int16x8_t p0 = vmovl_s8(vld1_s8(reinterpret_cast<const int8_t*>(pos.data)));
-    const int16x8_t p1 = vmovl_s8(vld1_s8(reinterpret_cast<const int8_t*>(pos.data + 4)));
-    const int16x4_t p0Lo = vget_low_s16(p0), p0Hi = vget_high_s16(p0);
-    const int16x4_t p1Lo = vget_low_s16(p1), p1Hi = vget_high_s16(p1);
-    const int16x4_t pv[4] = {
-        p0Lo,
-        vext_s16(p0Lo, p0Hi, 3),
-        vext_s16(p1Lo, p1Hi, 2),
-        vext_s16(p1Hi, p1Hi, 1),
-    };
-    const int32x4_t maskXYZ = vsetq_lane_s32(0, vdupq_n_s32(-1), 3);
-    for (int i = 0; i < 4; ++i) {
-        const float32x4_t xyzw = vcvtq_f32_s32(vandq_s32(vmovl_s16(pv[i]), maskXYZ));
-        vst1q_u8(out + i * dstStride, vreinterpretq_u8_f32(xyzw));
-    }
-    const int16x8_t t16 = vmovl_s8(vld1_s8(reinterpret_cast<const int8_t*>(tex.data)));
-    const float32x4_t st01 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(t16)));
-    const float32x4_t st23 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(t16)));
-    vst1_u8(out + 0 * dstStride + texOut, vreinterpret_u8_f32(vget_low_f32(st01)));
-    vst1_u8(out + 1 * dstStride + texOut, vreinterpret_u8_f32(vget_high_f32(st01)));
-    vst1_u8(out + 2 * dstStride + texOut, vreinterpret_u8_f32(vget_low_f32(st23)));
-    vst1_u8(out + 3 * dstStride + texOut, vreinterpret_u8_f32(vget_high_f32(st23)));
-#else
     for (int i=0; i<4; ++i) {
         const auto* v = reinterpret_cast<const int8_t*>(pos.data + 3*i);
         const auto* t = reinterpret_cast<const int8_t*>(tex.data + 2*i);
@@ -1399,7 +1236,6 @@ static bool DecodeParticleQuad(const Plan& p, const uint8_t* src, uint8_t* out) 
         std::memcpy(d, xyzw, sizeof xyzw);
         std::memcpy(d + p.layout.offTex[0], st, sizeof st);
     }
-#endif
     return true;
 }
 decltype(Plan::quad) QuadRecipe(const Plan& p) {
@@ -2336,7 +2172,7 @@ inline bool StateXfSame(uint32_t addr, uint32_t cnt, const uint8_t* be) {
 template <bool kVerify>
 __attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_t* const end, uint32_t& stateCmds) {
     uint32_t n = 0;
-    while (end - p >= 5) {
+    while (end - p >= 6) {
         const uint8_t cmd = p[0];
         if (cmd == 0x61) {
             const uint32_t rv = be32(p + 1);
@@ -2364,32 +2200,16 @@ __attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_
             }
             ++n;
         } else if (cmd == 0x08) {
-            if (end - p < 6) break;
             const uint8_t reg = p[1];
             const uint32_t v = be32(p + 2);
             p += 6;
-            if constexpr (kVerify) {
-                if (CpIsNoop(reg, v)) {
-                    const uint64_t before = NoopDigest();
-                    WriteCPInline(reg, v);
-                    ++g_sfChecked;
-                    if (NoopDigest() != before) { ++g_sfBad; VGX_LOG_N(16, "statefast: MISMATCH (CP register 0x%02X)\n", reg); }
-                } else {
-                    WriteCPInline(reg, v);
-                }
+            if (kVerify && CpIsNoop(reg, v)) {
+                const uint64_t before = NoopDigest();
+                WriteCPInline(reg, v);
+                ++g_sfChecked;
+                if (NoopDigest() != before) { ++g_sfBad; VGX_LOG_N(16, "statefast: MISMATCH (CP register 0x%02X)\n", reg); }
             } else {
-                if (reg >= 0xA0 && reg <= 0xBF) {
-                    const int idx = reg & 0xF;
-                    uint32_t& d = (reg & 0x10) ? g.cpStride[idx] : g.cpBase[idx];
-                    const uint32_t nv = (reg & 0x10) ? (v & 0xFF) : v;
-                    if (d != nv) { d = nv; g.cpArrayStale |= static_cast<uint16_t>(1u << idx); }
-                } else if (reg == 0x30) {
-                    if (g.matIdxA != v) { g.matIdxA = v; g.xfMtxDirty = true; }
-                } else if (reg == 0x40) {
-                    if (g.matIdxB != v) { g.matIdxB = v; g.xfMtxDirty = true; }
-                } else {
-                    WriteCP(reg, v);
-                }
+                WriteCPInline(reg, v);
             }
             ++n;
         } else if (cmd == 0x10) {
@@ -3271,7 +3091,6 @@ struct alignas(32) SlEntry {
     uint32_t dbytes = 0;          // (its size in bytes, for GXV_FECUT_HINT; in the alignment gap before `gen` on the console)
     uint64_t gen = 0, quietUntil = 0;
     // ---- the rest
-    uint64_t checkedEpoch = ~0ull;
     uint64_t hash = 0;
     std::vector<uint8_t> bytes; // (GXV_SLBYTES: the list as parsed, to tell a rewrite with the same bytes from a change)
     uint64_t parseFrame = 0; // (GXV_SLDELTA) the frame of the last parse
@@ -3539,9 +3358,26 @@ enum : uint32_t { kDBpKey, kDBp, kDBpMask, kDTex, kDTev, kDTevBp, kDXfWKey, kDXf
 // word, register << 24 | value: BpKey 3 words {rv, KeyZ(register, value) high, low}, Bp 1 {rv}, BpMask 2 {register << 24 | value &
 // mask, ~mask}, Tex 1 {rv}, Tev 1 {tevRaw slot << 24 | value}, TevBp 1 {rv}, XfWKey 4 {register, value, KeyZ(0x100 + register, value) high, low}, XfW 2 {register, value}, XfB 1 + n {address | n << 16, words}, Cp 2 {reg, value}).
 // KeyZ of the value each BP register was last given here (GXV_SLDELTA): the key hash's "out" term of a changed register is
-// (GXV_FECUT_SLHOT / MarkBP: g_kz and KeyZCached / KeyZRemember live above KeyHashBP so MarkBP shares the same cache.)
+// usually the value an earlier delta put there. Checked by the value, so writes elsewhere only make it miss.
+struct KzCache { uint32_t v, a, b; };
+KzCache g_kz[0x159]; // (KeyZ's index: BP registers 0..255, XF registers 0x100 + r)
+inline uint64_t KeyZCached(uint32_t reg, uint32_t v) {
+    const KzCache& c = g_kz[reg];
+    if (c.v == v) return (static_cast<uint64_t>(c.a) << 32) | c.b;
+    return KeyZ(reg, v);
+}
+inline void KeyZRemember(uint32_t reg, uint32_t v, uint64_t z) { g_kz[reg] = KzCache{v, static_cast<uint32_t>(z >> 32), static_cast<uint32_t>(z)}; }
+// GXV_FECUT_SLHOT (read once; default 0 = the layout above): the compact layout. A delta replay compares every record with the
+// register and, mostly, finds it unchanged; the precomputed KeyZ words of the key-register records (BpKey 2 of its 3 words, XfWKey 2
+// of its 4) are read only for the records that changed, but they sit between the others and take a third of a J3D material list's
+// delta (~165 words, ~660 bytes, of which ~53 words KeyZ; tests/vgx_fe_work.cpp's lists taken from the game). The compact layout keeps
+// BpKey as 1 word {rv} and XfWKey as 2 {register, value}, and SlDeltaApply works KeyZ(register, new value) out for a changed one (the
+// same pure function the compile used: the same key hash). A material hit then reads about a third fewer lines of its delta, which
+// the game's turn has pushed out of the caches since the last picture, for ~20 instructions per changed key register.
 inline bool SlHotCompact() { return VGX_KNOB(EnvInt("GXV_FECUT_SLHOT", 0) != 0) != 0; }
 bool SlCompileDelta(SlEntry& e) {
+    static const bool kzInit = [] { for (uint32_t r = 0; r < 0x159; ++r) KeyZRemember(r, 0, KeyZ(r, 0)); return true; }();
+    (void)kzInit;
     e.delta.clear();
     // (the player's thread only: scratch kept between compiles, no allocation in the steady state)
     static std::vector<uint32_t> sec[kDSections];
@@ -3765,29 +3601,19 @@ template <bool kCompact, int kPart = 0> void SlDeltaApplyT(const SlEntry& e) {
             g.bpTexStale |= bit;
         }
     }
-    {
-        uint32_t tevMask = 0;
-        for (q = p + n[kDTev]; p < q; ++p) {
-            // (kind 6's test, then WriteTevColor; its bp[] store is TevBp's below)
-            const uint32_t slot = p[0] >> 24, nv = p[0] & 0x00FFFFFFu;
-            if (g.tevRaw[slot] == nv) continue;
-            const uint32_t reg = 0xE0u + (slot >> 1), idx = slot >> 2;
-            const bool konst = (nv & 0x800000u) != 0;
-            int* const d = (konst ? g.tevKonst : g.tevReg)[idx];
-            const int lo = sext11(nv & 0x7FF), hi = sext11((nv >> 12) & 0x7FF);
-            const uint8_t bit = static_cast<uint8_t>(1u << (idx + (konst ? 4 : 0)));
-            if (reg & 1) { if (d[2] != lo || d[1] != hi) { d[2] = lo; d[1] = hi; g.tevColDirty |= bit; } } // BG
-            else { if (d[0] != lo || d[3] != hi) { d[0] = lo; d[3] = hi; g.tevColDirty |= bit; } }         // RA
-            if (!konst) tevMask |= 1u << idx;
-            g.tevRaw[slot] = nv;
-        }
-        if (tevMask && TevOorTracked()) {
-            while (tevMask) {
-                const int idx = __builtin_ctz(tevMask);
-                tevMask &= tevMask - 1u;
-                TevOorUpdate(idx);
-            }
-        }
+    for (q = p + n[kDTev]; p < q; ++p) {
+        // (kind 6's test, then WriteTevColor; its bp[] store is TevBp's below)
+        const uint32_t slot = p[0] >> 24, nv = p[0] & 0x00FFFFFFu;
+        if (g.tevRaw[slot] == nv) continue;
+        const uint32_t reg = 0xE0u + (slot >> 1), idx = slot >> 2;
+        const bool konst = (nv & 0x800000u) != 0;
+        int* const d = (konst ? g.tevKonst : g.tevReg)[idx];
+        const int lo = sext11(nv & 0x7FF), hi = sext11((nv >> 12) & 0x7FF);
+        const uint8_t bit = static_cast<uint8_t>(1u << (idx + (konst ? 4 : 0)));
+        if (reg & 1) { if (d[2] != lo || d[1] != hi) { d[2] = lo; d[1] = hi; g.tevColDirty |= bit; } } // BG
+        else { if (d[0] != lo || d[3] != hi) { d[0] = lo; d[3] = hi; g.tevColDirty |= bit; } }         // RA
+        if (!konst) TevOorUpdate(static_cast<int>(idx));
+        g.tevRaw[slot] = nv;
     }
     for (q = p + n[kDTevBp]; p < q; ++p) g.bp[p[0] >> 24] = p[0] & 0x00FFFFFFu;
     for (q = p + n[kDXfWKey] * kXfKeyRec; p < q; p += kXfKeyRec) { // (kind 7's path, the key hash collected)
@@ -3819,7 +3645,6 @@ flags:
         if (cls & kMarkKey) g.bpKeyDirty = true;
         if (cls & (kMarkKey | kMarkTev)) g.bpDirty = true;
         if (cls & kMarkRs) g.bpRsDirty = true;
-        if (cls & kMarkClip) g_clipDirty = true;
     }
     if (kh && RsCacheMode() != 0) g.keyHash ^= kh;
 }
@@ -3855,7 +3680,6 @@ inline void SlRun(SlEntry& e, int bpFast) {
             SlDeltaApply(e);
             std::memcpy(&byDelta, &g, sizeof(State));
             std::memcpy(&g, &before, sizeof(State));
-            g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true;
             SlReplay(e, bpFast);
             ++g_slDeltaChecked;
             if (std::memcmp(&byDelta, &g, sizeof(State)) != 0) {
@@ -4076,7 +3900,6 @@ int MixRun(SlEntry& e, const uint8_t* list, uint32_t nbytes, int bpFast, const F
                     if (d.cmd != st.cmd || d.src != list + st.off || d.count != st.count || d.avail != avail) { *at = static_cast<uint32_t>(di); *what = 1; result = 2; break; }
                     if (std::memcmp(chk->before[di].get(), &g, sizeof(State)) != 0) { *at = static_cast<uint32_t>(di); *what = 2; result = 2; break; }
                     std::memcpy(&g, chk->after[di].get(), sizeof(State));
-                    g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true;
                     ++di;
                 } else {
                     ++g_sd.draws[1];
@@ -4303,13 +4126,11 @@ bool MixCall(SlEntry& e, const uint8_t* list, uint32_t nbytes, int bpFast, int m
         if (e.mix->trigger) { ++g_fpTriggers; return true; }
         std::memcpy(&byParse, &g, sizeof(State));
         std::memcpy(&g, &before, sizeof(State));
-        g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true;
         uint32_t at = 0;
         int what = 0;
         int r = MixRun(e, list, nbytes, bpFast, &rec, &at, &what);
         if (r == 0 && std::memcmp(&g, &byParse, sizeof(State)) != 0) { r = 2; what = 5; at = static_cast<uint32_t>(rec.n); }
         std::memcpy(&g, &byParse, sizeof(State));
-        g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true;
         if (r == 3) { ++g_fpUncompared; e.live = false; return true; }
         ++g_fpChecked;
         if (r == 2) {
@@ -4392,20 +4213,16 @@ bool StateListFastHit(const uint8_t* list, uint32_t nbytes) {
     if (FeCutHint() && (e.delta0 == 2 || e.delta0 == 4)) FePrefetchLines(e.dp, e.dbytes, 24);
     const uint64_t frame = CurrentFrame();
     if (frame < e.quietUntil) return false;
-    const uint64_t epoch = GuestWriteEpoch();
+    const uint64_t gen = GuestWriteGeneration(list, nbytes);
     bool same = false;
-    if (e.checkedEpoch != epoch) {
-        const uint64_t gen = GuestWriteGeneration(list, nbytes);
-        if (gen != e.gen) {
-            if (!wide || gen == kNotGuest || !SlKeepBytes() || e.bytes.size() != nbytes) return false;
-            // (the generation is read before the bytes, as the geometry cache reads them: a write that lands after this moves it again)
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (FeCutHint()) { FePrefetchLines(list, nbytes, 8); FePrefetchLines(e.bytes.data(), nbytes, 8); } // (GXV_FECUT_HINT: the first lines of both)
-            if (!SameBytes(list, e.bytes.data(), nbytes)) return false;
-            e.gen = gen; // (StateListCall's "a write near it, not on it")
-            same = true;
-        }
-        e.checkedEpoch = gen != kNotGuest ? epoch : ~0ull;
+    if (gen != e.gen) {
+        if (!wide || gen == kNotGuest || !SlKeepBytes() || e.bytes.size() != nbytes) return false;
+        // (the generation is read before the bytes, as the geometry cache reads them: a write that lands after this moves it again)
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (FeCutHint()) { FePrefetchLines(list, nbytes, 8); FePrefetchLines(e.bytes.data(), nbytes, 8); } // (GXV_FECUT_HINT: the first lines of both)
+        if (!SameBytes(list, e.bytes.data(), nbytes)) return false;
+        e.gen = gen; // (StateListCall's "a write near it, not on it")
+        same = true;
     }
     if (fromTable) { f.list = list; f.e = &e; } // (as StateListCall's lookup leaves the front)
     const int bpFastMode = static_cast<int>(VGX_KNOB(static_cast<int>(EnvInt("GXV_BPFAST", 1))));
@@ -4602,12 +4419,10 @@ inline bool StateListCallP(const uint8_t* list, uint32_t nbytes, bool plans) {
             e->quietUntil = frame + 300;
             e->quietWhy = 4;
             e->live = false;
-            e->checkedEpoch = ~0ull;
             g_slWhy = 6;
             return false;
         }
         const uint64_t epoch0 = GuestWriteEpoch();
-        e->checkedEpoch = ~0ull;
         e->nbytes = nbytes;
         e->usable = SlParse(*e, list, nbytes);
         e->mix.reset();
@@ -4652,7 +4467,6 @@ inline bool StateListCallP(const uint8_t* list, uint32_t nbytes, bool plans) {
         ProcessStream(list, nbytes);
         std::memcpy(&byParser, &g, sizeof(State));
         std::memcpy(&g, &before, sizeof(State));
-        g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true;
         SlReplay(*e, bpFast);
         static uint64_t checked = 0, bad = 0;
         ++checked;
@@ -4662,7 +4476,6 @@ inline bool StateListCallP(const uint8_t* list, uint32_t nbytes, bool plans) {
             ++g_slBad;
             VGX_LOG_N(16, "statelist: MISMATCH for list %p (%u bytes)\n", (const void*)list, nbytes);
             std::memcpy(&g, &byParser, sizeof(State));
-            g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true;
         }
         if ((checked & 0x3FFFu) == 0) VGX_LOG_N(100, "statelist: %llu replays checked, %llu mismatching\n", (unsigned long long)checked, (unsigned long long)bad);
         return true;
@@ -4713,9 +4526,6 @@ extern "C" void vgx2_b_state_cold(void) {
     g.tevColDirty = 0xFF;
     g.texSlotDirty = 0xFF;
     g.bpTexStale = 0xFF;
-    g_clipDirty = true;
-    g_layoutDirtyMask = 0xFF;
-    g_ourLayoutDirty = true;
 }
 #endif
 } // namespace vgx

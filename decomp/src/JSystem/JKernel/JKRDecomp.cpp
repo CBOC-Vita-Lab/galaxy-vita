@@ -1,7 +1,6 @@
 #include "JSystem/JKernel/JKRDecomp.hpp"
 #include "JSystem/JKernel/JKRAramPiece.hpp"
 #include "JSystem/JKernel/JKRHeap.hpp"
-#include <cstring>
 #include <revolution.h>
 
 #ifdef TARGET_PC
@@ -206,36 +205,25 @@ void JKRDecomp::decodeSZP(u8* src, u8* dst, u32 srcLength, u32 dstLength) {
 }
 
 void JKRDecomp::decodeSZS(u8* pSrc, u8* pDst, u32 compressedSize, u32 a4) {
+    u32 decompSize = ((s32)(uintptr_t)pDst + JKRDecompExpandSize(pSrc)) - a4;
+    u8* copySrc;
+    s32 validBitCount = 0;
+    u32 curBlock;
+
     if (compressedSize == 0) {
         return;
     }
 
-    if (pSrc[0] != 'Y' || pSrc[1] != 'a' || pSrc[2] != 'z' || pSrc[3] != '0') {
+    if (a4 > *(u32*)pSrc) {
         return;
     }
-
-    const u32 expandSize = JKRDecompExpandSize(pSrc);
-    if (a4 >= expandSize) {
-        return;
-    }
-
-    const u32 rem = expandSize - a4;
-    const u32 outLimit = (compressedSize < rem) ? compressedSize : rem;
-    if (outLimit == 0) {
-        return;
-    }
-
-    u8* const pDstStart = pDst;
-    u8* const destEnd = pDst + outLimit;
-    s32 validBitCount = 0;
-    u32 curBlock = 0;
 
     pSrc += 0x10;
 #ifdef TARGET_PC
     u32 pollCount = 0;
 #endif
 
-    while (pDst < destEnd) {
+    do {
         if (validBitCount == 0) {
             curBlock = *pSrc;
             validBitCount = 8;
@@ -247,19 +235,14 @@ void JKRDecomp::decodeSZS(u8* pSrc, u8* pDst, u32 compressedSize, u32 a4) {
                 port_irq_poll();
             }
 #endif
-            if (curBlock == 0xFF && a4 == 0 && static_cast<size_t>(destEnd - pDst) >= 8) {
-                std::memcpy(pDst, pSrc, 8);
-                pSrc += 8;
-                pDst += 8;
-                validBitCount = 0;
-                continue;
-            }
         }
 
         if ((curBlock & 0x80) != 0) {
             if (a4 == 0) {
+                compressedSize--;
                 *pDst++ = *pSrc;
-                if (pDst >= destEnd) {
+
+                if (compressedSize == 0) {
                     return;
                 }
             } else {
@@ -268,9 +251,10 @@ void JKRDecomp::decodeSZS(u8* pSrc, u8* pDst, u32 compressedSize, u32 a4) {
 
             pSrc++;
         } else {
-            const u32 distance = pSrc[1] | ((pSrc[0] & 0xF) << 8);
+            u32 distance = pSrc[1] | ((pSrc[0] & 0xF) << 8);
             u32 numBytes = pSrc[0] >> 4;
             pSrc += 2;
+            copySrc = pDst - distance;
 
             if (numBytes == 0) {
                 numBytes = *pSrc++ + 0x12;
@@ -278,57 +262,26 @@ void JKRDecomp::decodeSZS(u8* pSrc, u8* pDst, u32 compressedSize, u32 a4) {
                 numBytes += 2;
             }
 
-            if (a4 == 0) {
-                const u32 written = static_cast<u32>(pDst - pDstStart);
-                if (distance >= written) {
-                    return;
-                }
-                const u8* srcPtr = pDst - distance - 1;
-                const u32 outRem = static_cast<u32>(destEnd - pDst);
-                const u32 copyLen = (numBytes < outRem) ? numBytes : outRem;
-                if (distance == 0) {
-                    std::memset(pDst, *srcPtr, copyLen);
-                } else if (distance + 1 >= copyLen) {
-                    std::memcpy(pDst, srcPtr, copyLen);
-                } else {
-                    for (u32 i = 0; i < copyLen; ++i) {
-                        pDst[i] = srcPtr[i];
-                    }
-                }
-                pDst += copyLen;
-                if (pDst >= destEnd) {
-                    return;
-                }
-            } else if (a4 >= numBytes) {
-                a4 -= numBytes;
-            } else {
-                const u32 skip = a4;
-                a4 = 0;
-                u32 emit = numBytes - skip;
-                const u32 written = static_cast<u32>(pDst - pDstStart);
-                if (distance >= written + skip) {
-                    return;
-                }
-                const u8* srcPtr = pDst + skip - distance - 1;
-                const u32 outRem = static_cast<u32>(destEnd - pDst);
-                if (emit > outRem) {
-                    emit = outRem;
-                }
-                for (u32 i = 0; i < emit; ++i) {
-                    if (srcPtr >= pDst) {
+            do {
+                if (a4 == 0) {
+                    compressedSize--;
+                    *pDst = *(copySrc - 1);
+                    pDst++;
+
+                    if (compressedSize == 0) {
                         return;
                     }
-                    *pDst++ = *srcPtr++;
+                } else {
+                    a4--;
                 }
-                if (pDst >= destEnd) {
-                    return;
-                }
-            }
+
+                copySrc++;
+            } while (--numBytes != 0);
         }
 
         curBlock <<= 1;
         validBitCount--;
-    }
+    } while ((u32)pDst != decompSize);
 }
 
 EJKRCompression JKRDecomp::checkCompressed(unsigned char* pSrc) {

@@ -63,10 +63,8 @@ void JASDsp::setFilterTable(s16* param_0, s16* param_1, u32 param_2) {
 }
 
 void JASDsp::flushBuffer() {
-#ifndef TARGET_PC
     DCFlushRange(CH_BUF, sizeof(TChannel) * 64);
     DCFlushRange(FX_BUF, sizeof(FxBuf) * 4);
-#endif
 }
 
 void JASDsp::invalChannelAll() {
@@ -291,9 +289,7 @@ void JASDsp::TChannel::setPauseFlag(u8 flag) {
 }
 
 void JASDsp::TChannel::flush() {
-#ifndef TARGET_PC
     DCFlushRange(this, sizeof(*this));
-#endif
 }
 
 void JASDsp::TChannel::initFilter() {

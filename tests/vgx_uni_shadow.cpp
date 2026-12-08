@@ -191,10 +191,7 @@ unsigned char vglDrawElementsDirect(unsigned, int, uint32_t, unsigned, uint32_t,
     check("u_tev", UB_TEV, 0, "u_tev is not the draw's");
     return 1;
 }
-void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<void*>(1); }
-#ifdef __VGX_VITA__
-void sceGxmFinish(SceGxmContext*) {}
-#endif
+const void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<const void*>(1); }
 void vglSetNextSceneDepthModes(unsigned char, unsigned char) {}
 void vglUseLowPrecisionFragmentOnly(unsigned char) {}
 int vglFramebufferDepthTexture(unsigned) { return 0; }

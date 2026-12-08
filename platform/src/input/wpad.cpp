@@ -56,7 +56,7 @@ static int sReadsSinceAB[4] = {1000, 1000, 1000, 1000};
 static bool sPulsePending[4];
 static WPADConnectCallback sConnectCb[4];
 static WPADExtensionCallback sExtCb[4];
-static bool sConnectedReported[4];
+static int sReportedConnected[4];
 static int sReportedExtension[4];
 static int sExtRefresh[4];                  // KPADReads since the Nunchuk was last reported
 static const int kExtRefreshReads = 30;
@@ -322,59 +322,30 @@ static bool shakePulseRead(int chan, bool held, bool abTrigger, float acc[3]) {
     return true;
 }
 
-static u32 wpadDevType(int chan) {
-    // Channel 1 (Co-Star Luma) is a bare Wii Remote (no Nunchuk required).
-    return chan == 1 ? WPAD_DEV_CORE : WPAD_DEV_FREESTYLE;
-}
-
-// Synchronizes hotplug connect/disconnect transitions across all 4 channels so a newly
-// connected pad (e.g. chan 1 Co-Star Luma) fires its connect callback even if only chan 0 is polled.
-static void sync_hotplug() {
-    struct Pending {
-        WPADConnectCallback cb = nullptr;
-        s32 err = WPAD_ERR_NONE;
-    } events[4];
-    {
-        std::lock_guard<std::mutex> lk(sInputMutex);
-        for (int i = 0; i < 4; ++i) {
-            const bool connected = sPad[i].connected != 0;
-            if (connected != sConnectedReported[i]) {
-                // A change nobody has been told about stays pending until the game has registered its callback (issue 36).
-                if (sConnectCb[i] || !connected) {
-                    sConnectedReported[i] = connected;
-                    if (!connected) {
-                        sReportedExtension[i] = 0;
-                    }
-                    if (sConnectCb[i]) {
-                        events[i].cb = sConnectCb[i];
-                        events[i].err = connected ? WPAD_ERR_NONE : WPAD_ERR_NO_CONTROLLER;
-                    }
-                }
-            }
-        }
-    }
-    for (int i = 0; i < 4; ++i) {
-        if (events[i].cb) {
-            events[i].cb(i, events[i].err);
-        }
-    }
-}
-
 // Reports connection and Nunchuk changes through the registered callbacks,
 // as the Bluetooth stack does.  Runs on the game thread from KPADRead.
 static void pollConnection(int chan, const PortPadState& s) {
-    const bool connected = s.connected != 0;
-    if (chan == 0 || connected != sConnectedReported[chan]) {
-        sync_hotplug();
+    if (s.connected != sReportedConnected[chan]) {
+        // A change nobody has been told about stays pending until the game has registered its callback: a connection seen before
+        // that was marked as reported and lost, and the game then never learned that the pad was there (issue 36).
+        if (sConnectCb[chan] || !s.connected) {
+            sReportedConnected[chan] = s.connected;
+            if (!s.connected) {
+                sReportedExtension[chan] = 0;
+            }
+            if (sConnectCb[chan]) {
+                sConnectCb[chan](chan, s.connected ? WPAD_ERR_NONE : WPAD_ERR_NO_CONTROLLER);
+            }
+        }
     }
-    if (connected && sConnectedReported[chan] && sExtCb[chan]) {
+    if (s.connected && sReportedConnected[chan] && sExtCb[chan]) {
         // The Nunchuk is the handheld's own stick: always there while the pad is.  The game keeps "Nunchuk present" only from the
         // last callback and clears it when it handles a disconnect, so the report is repeated about every half second.  The callback
         // only sets that flag, so repeating it is harmless, and a state lost any other way heals itself.
         if (!sReportedExtension[chan] || ++sExtRefresh[chan] >= kExtRefreshReads) {
             sReportedExtension[chan] = 1;
             sExtRefresh[chan] = 0;
-            sExtCb[chan](chan, static_cast<s32>(wpadDevType(chan)));
+            sExtCb[chan](chan, WPAD_DEV_FREESTYLE);
         }
     }
 }
@@ -385,17 +356,12 @@ extern "C" {
 // WPAD
 // ---------------------------------------------------------------------------
 s32 WPADProbe(s32 chan, u32* type) {
-    if (chan < 0 || chan >= 4) {
-        if (type) *type = WPAD_DEV_NOT_FOUND;
-        return WPAD_ERR_NO_CONTROLLER;
-    }
-    sync_hotplug();
     PortPadState s = snapshot(chan);
     if (!s.connected) {
         if (type) *type = WPAD_DEV_NOT_FOUND;
         return WPAD_ERR_NO_CONTROLLER;
     }
-    if (type) *type = wpadDevType(chan);
+    if (type) *type = WPAD_DEV_FREESTYLE;
     return WPAD_ERR_NONE;
 }
 
@@ -449,24 +415,14 @@ void WPADRegisterAllocator(WPADAlloc, WPADFree) {}
 void WPADSetAutoSleepTime(u8) {}
 
 WPADConnectCallback WPADSetConnectCallback(s32 chan, WPADConnectCallback cb) {
-    if (chan < 0 || chan >= 4) return nullptr;
-    std::lock_guard<std::mutex> lk(sInputMutex);
-    WPADConnectCallback old = sConnectCb[chan];
-    sConnectCb[chan] = cb;
-    // Never invoke `cb` synchronously here: WPadHolder::WPadHolder() registers WPad::connectCallback
-    // before GameSystemObjHolder::mWPadHolder is assigned, so calling cb synchronously dereferences
-    // a NULL WPadHolder*. Reset sConnectedReported[chan] so the next KPADRead / WPADProbe fires
-    // sync_hotplug() safely once WPadHolder construction completes.
-    sConnectedReported[chan] = false;
-    sReportedExtension[chan] = 0;
+    WPADConnectCallback old = sConnectCb[chan & 3];
+    sConnectCb[chan & 3] = cb;
     return old;
 }
 
 WPADExtensionCallback WPADSetExtensionCallback(s32 chan, WPADExtensionCallback cb) {
-    if (chan < 0 || chan >= 4) return nullptr;
-    std::lock_guard<std::mutex> lk(sInputMutex);
-    WPADExtensionCallback old = sExtCb[chan];
-    sExtCb[chan] = cb;
+    WPADExtensionCallback old = sExtCb[chan & 3];
+    sExtCb[chan & 3] = cb;
     return old;
 }
 
@@ -554,7 +510,7 @@ s32 KPADRead(s32 chan, KPADStatus samples[], u32 length) {
     k->horizon.y = 0.0f;
     k->dist = s.pointerDist > 0.0f ? s.pointerDist : 2.0f;
     k->dpd_valid_fg = s.pointerValid ? 2 : 0;
-    k->dev_type = wpadDevType(chan);
+    k->dev_type = WPAD_DEV_FREESTYLE;
     k->wpad_err = WPAD_ERR_NONE;
     k->data_format = WPAD_FMT_FREESTYLE_ACC_DPD;
     auto& fs = k->ex_status.fs;

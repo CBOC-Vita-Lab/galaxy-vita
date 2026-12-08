@@ -92,10 +92,7 @@ export function createBudget(db, cfg, rateScale, cal) {
     const day = cal.dayIndex(now);
     if (st.day === day) return;
     if (st.day !== -1 && day < st.day) return; // F1 (Fable): a held poll resuming after midnight with its old `now` must not flip the day back
-    let row = null;
-    try {
-      row = db.get(`SELECT value FROM settings WHERE key = ?`, KEY);
-    } catch (e) { /* never let bookkeeping read failure fail a request */ }
+    const row = db.get(`SELECT value FROM settings WHERE key = ?`, KEY);
     const s = parse(row && row.value, day);
     st.day = day; st.n = s.n; st.ra = s.ra; st.rb = s.rb; st.ob = s.ob; st.su = s.su; st.rs = s.rs; st.rw = s.rw; st.rwEst = 0; st.stored = s.ob; st.alarmsUnsaved = 0;
     st.force = true; // F1: a start or a new day saves at the end of its first request (settle); no margin: a margin per restart would compound
@@ -184,10 +181,9 @@ export function createBudget(db, cfg, rateScale, cal) {
      *  when nothing but the alarm itself is unsaved (a live room's steady alarms then cost a row per SAVE_EVERY runs, not one per run). */
     alarm(now) {
       roll(now); // a life woken by its alarm: `force` is set first, so that life's count is saved too
-      const isPending = () => st.force || st.ob - st.stored > st.alarmsUnsaved;
-      const wasPending = isPending();
+      const pending = st.force || st.ob - st.stored > st.alarmsUnsaved;
       api.touch(now);
-      if (wasPending && isPending()) save(now); // only when something besides the alarms' own counts is STILL unsaved after touch(now)
+      if (pending) save(now); // only when something besides the alarms' own counts is unsaved: an idle alarm writes nothing
       else if (st.ob !== st.stored) st.alarmsUnsaved++; // (the every-SAVE_EVERY save in touch still writes them)
     },
     /** F1: the end of every request (app.js handle). The first request after a start or a new day saves here, with its own counts in. Never throws. */

@@ -2,10 +2,6 @@
 #include "Game/Util/MathUtil.hpp"
 #include <JSystem/JMath/JMATrigonometric.hpp>
 #include <JSystem/JMath/JMath.hpp>
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#include <cstdint>
-#endif
 
 static Mtx mtrans_org = {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
 
@@ -720,28 +716,6 @@ namespace MR {
     bool isSameMtx(MtxPtr pMtxA, MtxPtr pMtxB) {
         f32* pA = (f32*)pMtxA;
         f32* pB = (f32*)pMtxB;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-        {
-            const uint32x4_t a0 = vld1q_u32(reinterpret_cast< const uint32_t* >(pA));
-            const uint32x4_t b0 = vld1q_u32(reinterpret_cast< const uint32_t* >(pB));
-            const uint32x4_t a1 = vld1q_u32(reinterpret_cast< const uint32_t* >(pA + 4));
-            const uint32x4_t b1 = vld1q_u32(reinterpret_cast< const uint32_t* >(pB + 4));
-            const uint32x4_t a2 = vld1q_u32(reinterpret_cast< const uint32_t* >(pA + 8));
-            const uint32x4_t b2 = vld1q_u32(reinterpret_cast< const uint32_t* >(pB + 8));
-
-            const uint32x4_t eq = vandq_u32(vandq_u32(vceqq_u32(a0, b0), vceqq_u32(a1, b1)), vceqq_u32(a2, b2));
-            const uint32x4_t absMask = vdupq_n_u32(0x7FFFFFFFu);
-            const uint32x4_t infBits = vdupq_n_u32(0x7F800000u);
-            const uint32x4_t mx =
-                vmaxq_u32(vmaxq_u32(vandq_u32(a0, absMask), vandq_u32(a1, absMask)), vandq_u32(a2, absMask));
-            const uint32x4_t ok = vandq_u32(eq, vcgeq_u32(infBits, mx));
-            const uint32x2_t ok2 = vand_u32(vget_low_u32(ok), vget_high_u32(ok));
-            const uint32x2_t folded = vand_u32(ok2, vrev64_u32(ok2));
-            if (vget_lane_u32(folded, 0) == 0xFFFFFFFFu) {
-                return true;
-            }
-        }
-#endif
         for (int i = 0; i < 12; i++) {
 #ifdef TARGET_PC
             if (fp40ElemDiffers(pA, pB)) {

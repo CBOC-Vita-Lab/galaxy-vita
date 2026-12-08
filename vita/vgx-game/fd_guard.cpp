@@ -11,22 +11,19 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <mutex>
 
 extern "C" {
 void* __vita_fd_grab(int fd);
 void __vita_fd_drop(void* descriptor);
 void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));  // (the basic log in ux0:data/smg/log.txt)
-void port_stdio_lock_acquire(void);
-void port_stdio_lock_release(void);
-void port_vita_arena_bypass_push(void) __attribute__((weak));
-void port_vita_arena_bypass_pop(void) __attribute__((weak));
 off_t __real__lseek_r(struct _reent* reent, int fd, off_t offset, int whence);
 
 off_t __wrap__lseek_r(struct _reent* reent, int fd, off_t offset, int whence) {
     void* descriptor = __vita_fd_grab(fd);
     if (!descriptor) {
         static int reported = 0;
-        if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 3 && port_log_summary) port_log_summary("io: a seek on file handle %d, which is not open, was refused (EBADF)", fd);
+        if (reported++ < 3 && port_log_summary) port_log_summary("io: a seek on file handle %d, which is not open, was refused (EBADF)", fd);
         if (reent) reent->_errno = EBADF;
         return static_cast<off_t>(-1);
     }
@@ -55,24 +52,20 @@ off_t __wrap__lseek_r(struct _reent* reent, int fd, off_t offset, int whence) {
 // The lock is recursive so that a hook that opens a file from inside the release (the cold-trace build's sceIoClose observer) cannot wait for
 // itself. An fclose that flushes a big buffer holds the lock for that write; opens wait, nothing else does. GXV_FCLOSE_LOCK=0 (env.txt, default 1)
 // leaves fclose unlocked as before (fopen and freopen keep their lock either way).
-struct StdioLockGuard {
-    StdioLockGuard() noexcept { port_stdio_lock_acquire(); }
-    ~StdioLockGuard() { port_stdio_lock_release(); }
-};
-struct ArenaBypassGuard {
-    ArenaBypassGuard() noexcept { if (port_vita_arena_bypass_push) port_vita_arena_bypass_push(); }
-    ~ArenaBypassGuard() { if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop(); }
-};
+extern "C++" {
+static std::recursive_mutex& StdioOpenLock() {
+    static std::recursive_mutex lock;
+    return lock;
+}
+}
 FILE* __real_fopen(const char* path, const char* mode);
 FILE* __wrap_fopen(const char* path, const char* mode) {
-    StdioLockGuard hold;
-    ArenaBypassGuard bypass;
+    std::lock_guard<std::recursive_mutex> hold(StdioOpenLock());
     return __real_fopen(path, mode);
 }
 FILE* __real_freopen(const char* path, const char* mode, FILE* stream);
 FILE* __wrap_freopen(const char* path, const char* mode, FILE* stream) {
-    StdioLockGuard hold;
-    ArenaBypassGuard bypass;
+    std::lock_guard<std::recursive_mutex> hold(StdioOpenLock());
     return __real_freopen(path, mode, stream);
 }
 int __real_fclose(FILE* stream);
@@ -80,7 +73,7 @@ static int sFcloseLock = 1;   // (read once, by port_fd_guard_configure, before 
 void port_fd_guard_configure(const char* fcloseLock) { sFcloseLock = !(fcloseLock && fcloseLock[0] == '0'); }
 int __wrap_fclose(FILE* stream) {
     if (!sFcloseLock) return __real_fclose(stream);
-    StdioLockGuard hold;
+    std::lock_guard<std::recursive_mutex> hold(StdioOpenLock());
     return __real_fclose(stream);
 }
 

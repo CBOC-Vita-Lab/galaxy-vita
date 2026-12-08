@@ -30,29 +30,17 @@ public:
         double quietSeconds = 0.0;
     };
     // limitSeconds <= 0: the watch is off and never reports a stall.
-    // suspendGapUs > 0: if consecutive Update() calls jump by more than suspendGapUs (PS-button / LiveArea sleep),
-    // reset the stall anchor instead of flagging a stall.
-    explicit StallWatch(double limitSeconds, uint64_t suspendGapUs = 0) : limit_(limitSeconds), suspendGapUs_(suspendGapUs) {}
+    explicit StallWatch(double limitSeconds) : limit_(limitSeconds) {}
     // `words`: every number that moves while the start-up is alive. Any change of any word is a sign of life.
     Result Update(uint64_t nowUs, const uint64_t* words, int count) {
         Result r;
         if (count > kSignatureWords) count = kSignatureWords;
-        const bool jumped = suspendGapUs_ > 0 && started_ && nowUs > lastUs_ && (nowUs - lastUs_) > suspendGapUs_;
-        lastUs_ = nowUs;
         bool changed = !started_ || count != count_;
         for (int i = 0; !changed && i < count; ++i) changed = words[i] != last_[i];
         if (changed) {
             started_ = true;
             count_ = count;
             for (int i = 0; i < count; ++i) last_[i] = words[i];
-            changeUs_ = nowUs;
-            if (stalled_) {
-                stalled_ = false;
-                r.resumed = true;
-            }
-            return r;
-        }
-        if (jumped) {
             changeUs_ = nowUs;
             if (stalled_) {
                 stalled_ = false;
@@ -74,12 +62,10 @@ public:
 
 private:
     double limit_;
-    uint64_t suspendGapUs_;
     bool started_ = false, stalled_ = false;
     int count_ = 0;
     uint64_t last_[kSignatureWords] = {};
     uint64_t changeUs_ = 0;
-    uint64_t lastUs_ = 0;
 };
 
 // The game thread has run at least `minFrames` pictures in the last `windowSeconds` seconds.

@@ -36,7 +36,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
-#include <new>
 #include <thread>
 
 #include "port/heap_routing.h"
@@ -46,12 +45,7 @@
 #include "port/game_progress.h"
 #include "port/qemu_hooks.h"
 #include "port/vclock.h"
-#include "port/vita_lwcond.h"
 #include "revolution/os.h"
-
-#ifdef __vita__
-extern "C" void port_vita_rend_arena_register_game(void) __attribute__((weak));
-#endif
 
 extern "C" {
 OSThread* __OSCurrentThread;
@@ -137,16 +131,11 @@ static OSContext* sCurrentContext;
 // ---------------------------------------------------------------------------
 // Host side of each OSThread
 // ---------------------------------------------------------------------------
-// Immortal storage: detached threads waiting during exit() must never touch destroyed LwMutex/LwCond.
-alignas(port::LwMutex) static unsigned char sCpuMutexBuf[sizeof(port::LwMutex)];
-static port::LwMutex& sCpuMutex = *::new (static_cast<void*>(sCpuMutexBuf)) port::LwMutex("smg_cpu_m");
-static OSThread* sCpuOwner;  // guarded by sCpuMutex
-
 struct HostThread {
     OSThread* thread = nullptr;
     void* (*func)(void*) = nullptr;
     void* param = nullptr;
-    port::LwCond cv{sCpuMutex, "smg_cpu_c"};
+    std::condition_variable cv;
     bool started = false;
     bool cancelled = false;
     bool intEnabled = true;  // saved MSR[EE] while switched out
@@ -156,16 +145,11 @@ struct HostThread {
 };
 
 static constexpr int kMaxThreads = 64;
-alignas(HostThread) static unsigned char sHostBuf[sizeof(HostThread) * kMaxThreads];
-static HostThread (&InitHostThreads())[kMaxThreads] {
-    HostThread* arr = reinterpret_cast<HostThread*>(sHostBuf);
-    for (int i = 0; i < kMaxThreads; ++i) {
-        ::new (static_cast<void*>(arr + i)) HostThread();
-    }
-    return *reinterpret_cast<HostThread (*)[kMaxThreads]>(arr);
-}
-static HostThread (&sHost)[kMaxThreads] = InitHostThreads();
+static HostThread sHost[kMaxThreads];
 static OSThread* sHostOwner[kMaxThreads];
+
+static std::mutex sCpuMutex;
+static OSThread* sCpuOwner;  // guarded by sCpuMutex
 // (tls40) the three per-thread words in ONE thread_local: the console's emulated TLS costs a call of __emutls_get_address per thread_local
 // variable per function (port_use_game_heap, asked by every malloc, read two); one block is one call. The old names stay as macros.
 struct TlsBlock { OSThread* self; int hostAllocDepth; bool deliveringIrqs; };
@@ -201,10 +185,8 @@ static HostThread* hostOf(OSThread* t) {
 static bool sIntEnabled = false;  // MSR[EE] of the running thread
 static bool sInIrq = false;       // running interrupt handlers
 static std::atomic<u32> sPendingIrq{0};
-alignas(port::LwMutex) static unsigned char sIdleMutexBuf[sizeof(port::LwMutex)];
-static port::LwMutex& sIdleMutex = *::new (static_cast<void*>(sIdleMutexBuf)) port::LwMutex("smg_idl_m");
-alignas(port::LwCond) static unsigned char sIdleCvBuf[sizeof(port::LwCond)];
-static port::LwCond& sIdleCv = *::new (static_cast<void*>(sIdleCvBuf)) port::LwCond(sIdleMutex, "smg_idl_c");
+static std::mutex sIdleMutex;
+static std::condition_variable sIdleCv;
 static PortIrqHandler sIrqHandlers[PORT_IRQ_COUNT];
 
 extern "C" void port_irq_set_handler(int irq, PortIrqHandler handler) { sIrqHandlers[irq] = handler; }
@@ -446,7 +428,7 @@ static void cpu0Account(int cls) {  // CPU0 passes to a holder of class `cls`
 static void cpu1Notify() {  // tells the audio host thread (waiting for a dispatch) to look again
     HostThread* h = sAudioHost.load(std::memory_order_acquire);
     if (!h) return;
-    std::lock_guard<port::LwMutex> lk(sCpuMutex);
+    std::lock_guard<std::mutex> lk(sCpuMutex);
     h->cv.notify_one();
 }
 
@@ -573,7 +555,7 @@ extern "C" void port_irq_raise(int irq) {
     if (((1u << irq) & kAudioIrqBits) && sCpu1Mode && sCpu0Gate.load(std::memory_order_seq_cst) && sCpu1Waiting.load(std::memory_order_seq_cst)) cpu1Notify();
     // Skip sIdleMutex lock whenever CPU0 is active (Dekker-ordered against idleUntilRunnable's store sCpu0Idle=true -> load sPendingIrq)
     if (sCpu0Idle.load(std::memory_order_seq_cst)) {
-        std::lock_guard<port::LwMutex> lk(sIdleMutex);
+        std::lock_guard<std::mutex> lk(sIdleMutex);
         sIdleCv.notify_all();
     }
 }
@@ -974,11 +956,11 @@ static void startHostThread(OSThread* t, HostThread* h) {
     h->started = true;
 }
 
-static bool cpu1Wait(std::unique_lock<port::LwMutex>& lk, OSThread* self, HostThread* h);  // (GXV_AUDIO_CPU1, below)
+static bool cpu1Wait(std::unique_lock<std::mutex>& lk, OSThread* self, HostThread* h);  // (GXV_AUDIO_CPU1, below)
 
 // Waits (with sCpuMutex held via lk) until `self` owns the CPU again.  Returns true when the thread was given CPU1 instead
 // (GXV_AUDIO_CPU1: only the audio thread).
-static bool waitForCpu(std::unique_lock<port::LwMutex>& lk, OSThread* self, HostThread* h) {
+static bool waitForCpu(std::unique_lock<std::mutex>& lk, OSThread* self, HostThread* h) {
     if (sCpu1Mode && h == sAudioHost.load(std::memory_order_relaxed)) {
         return cpu1Wait(lk, self, h);
     }
@@ -1033,7 +1015,7 @@ static void switchTo(OSThread* next, bool callerExiting) {
     }
     HostThread* hn = hostOf(next);
     HostThread* hs = (self && !callerExiting) ? hostOf(self) : nullptr;
-    std::unique_lock<port::LwMutex> lk(sCpuMutex);
+    std::unique_lock<std::mutex> lk(sCpuMutex);
     if (hs) {
         hs->intEnabled = sIntEnabled;
     }
@@ -1059,7 +1041,7 @@ static void* hostThreadMain(void* arg) {
     h->hasPt = true;
     PORT_QEMU_OSTHREAD(h->func, h->param);
     {
-        std::unique_lock<port::LwMutex> lk(sCpuMutex);
+        std::unique_lock<std::mutex> lk(sCpuMutex);
         waitForCpu(lk, self, h);
     }
 #if defined(__vita__)
@@ -1097,7 +1079,7 @@ static void idleUntilRunnable() {
             port_vclock_idle_step([]() -> int { return sPendingIrq.load() != 0; });
             sCpu0Idle.store(true, std::memory_order_seq_cst);
             if (sPendingIrq.load(std::memory_order_seq_cst) == 0) {
-                std::unique_lock<port::LwMutex> lk(sIdleMutex);
+                std::unique_lock<std::mutex> lk(sIdleMutex);
                 sIdleCv.wait_for(lk, std::chrono::microseconds(200), [] { return sPendingIrq.load() != 0; });
             }
             sCpu0Idle.store(false, std::memory_order_relaxed);
@@ -1107,7 +1089,7 @@ static void idleUntilRunnable() {
         {
             sCpu0Idle.store(true, std::memory_order_seq_cst);
             if (sPendingIrq.load(std::memory_order_seq_cst) == 0) {
-                std::unique_lock<port::LwMutex> lk(sIdleMutex);
+                std::unique_lock<std::mutex> lk(sIdleMutex);
                 sIdleCv.wait(lk, [] { return sPendingIrq.load() != 0; });
             }
             sCpu0Idle.store(false, std::memory_order_relaxed);
@@ -1221,7 +1203,7 @@ static int cpu1Claim(OSThread* self) {
 
 // waitForCpu for the audio thread: a dispatch on CPU0 (sCpuOwner, as for any thread) or a chance on CPU1 (an audio interrupt is pending
 // and the gate is open: port_irq_raise and cpu0GateOpen tell it, store-load against sCpu1Waiting).
-static bool cpu1Wait(std::unique_lock<port::LwMutex>& lk, OSThread* self, HostThread* h) {
+static bool cpu1Wait(std::unique_lock<std::mutex>& lk, OSThread* self, HostThread* h) {
     const auto chance = [] {
         return (sPendingIrq.load(std::memory_order_seq_cst) & kAudioIrqBits) != 0 && sCpu0Gate.load(std::memory_order_seq_cst);
     };
@@ -1267,7 +1249,7 @@ static OSThread* cpu1Select() {
         sAudioHost.store(nullptr, std::memory_order_relaxed);
         return self;
     }
-    std::unique_lock<port::LwMutex> lk(sCpuMutex);
+    std::unique_lock<std::mutex> lk(sCpuMutex);
     const bool cpu1 = waitForCpu(lk, self, h);
     lk.unlock();
     resumeAfterWait(self, h, cpu1);
@@ -1634,7 +1616,7 @@ void OSCancelThread(OSThread* thread) {
     {
         // Release the host thread parked waiting for the CPU.
         HostThread* h = hostOf(thread);
-        std::lock_guard<port::LwMutex> lk(sCpuMutex);
+        std::lock_guard<std::mutex> lk(sCpuMutex);
         h->cancelled = true;
         h->cv.notify_one();
         for (int i = 0; i < kMaxThreads; i++) {
@@ -1841,7 +1823,7 @@ extern "C" void port_os_lend_main(int on) { tlsSelf = on ? &DefaultThread : null
 extern "C" int port_owns_game_cpu(void) {
     if (!tlsSelf) return 0;
     if (sCpu1Mode && onCpu1()) return 1;  // (GXV_AUDIO_CPU1: the audio thread holds CPU1)
-    std::lock_guard<port::LwMutex> lock(sCpuMutex);
+    std::lock_guard<std::mutex> lock(sCpuMutex);
     return sCpuOwner==tlsSelf;
 }
 extern "C" int port_use_game_heap(void) { return tlsSelf != nullptr && tlsHostAllocDepth == 0; }
@@ -2432,12 +2414,11 @@ static void* defaultThreadMain(void*) {
     thread->stackEnd = (u32*)stack;
     PORT_LOG("thread: Vita main kernel stack %p+%u", stack, stackSize);
     port_thread_class(3);
-    if (port_vita_rend_arena_register_game) port_vita_rend_arena_register_game();
 #endif
     __OSCurrentThread = thread;
     sCurrentContext = &thread->context;
     {
-        std::lock_guard<port::LwMutex> lk(sCpuMutex);
+        std::lock_guard<std::mutex> lk(sCpuMutex);
         sCpuOwner = thread;
 #if defined(__vita__)
         port_game_progress_cpu_checkpoint(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(thread)));

@@ -30,8 +30,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include "port/fpbits.h"
-
 namespace port {
 namespace shadowmemo {
 
@@ -256,9 +254,8 @@ struct BatchIndex {
 
     static bool Range(float lo, float hi, int32_t* a, int32_t* b) {
         if (!(lo >= -1.0e7f && hi <= 1.0e7f)) return false;
-        constexpr float kInvCell = 1.0f / kCell;
-        *a = static_cast<int32_t>(fpb::Active::FloorI(lo * kInvCell));
-        *b = static_cast<int32_t>(fpb::Active::FloorI(hi * kInvCell));
+        *a = static_cast<int32_t>(std::floor(lo / kCell));
+        *b = static_cast<int32_t>(std::floor(hi / kCell));
         return *b - *a < kMaxSpan;
     }
     static uint32_t Hash(int32_t x, int32_t y, int32_t z) {
@@ -269,20 +266,8 @@ struct BatchIndex {
         from = batchFrom;
         to = log.seq;
         nIns = nOver = 0;
-        if (from == to) {
-            usable = true;
-            return;
-        }
-        const uint32_t count = to - from;
-        usable = count <= kCap;
+        usable = to - from <= kCap;
         if (!usable) return;
-        if (count <= 8) {
-            for (uint32_t q = from; q != to; ++q) {
-                over[nOver++] = q;
-            }
-            ++built;
-            return;
-        }
         for (int i = 0; i < kBuckets; ++i) head[i] = -1;
         for (uint32_t q = from; q != to; ++q) {
             const Change& c = log.ring[q % kCap];
@@ -313,7 +298,6 @@ struct BatchIndex {
             ++*scanned;
             if (Log<kCap>::Affects(log.ring[over[k] % kCap], slot, s, slo, shi)) return false;
         }
-        if (nIns == 0) return true;
         int32_t a[3], b[3];
         const bool fits = Range(slo[0], shi[0], &a[0], &b[0]) && Range(slo[1], shi[1], &a[1], &b[1]) && Range(slo[2], shi[2], &a[2], &b[2]);
         if (!fits) {  // (a segment too long for the grid: the whole batch)

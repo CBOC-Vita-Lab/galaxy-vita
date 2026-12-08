@@ -9,10 +9,12 @@
 inline bool HpRigidOutside(const ClipNow& c, const float* const m[3], const uint8_t* v, uint32_t count, uint32_t stride) {
     using F = ::fpb::Active; // (neonbox40: the compares without vcmp / vmrs, port/fpbits.h; exact for every input)
     uint32_t all = 31u;
-    // The matrix rows' absolute values and the largest absolute row sum, computed lazily after vertex 0 survives margin-0.
-    bool haveAm = false;
-    float am[3][4];
-    float R = 0.0f;
+    // The matrix rows' absolute values and the largest absolute row sum, once.
+    float am[3][4], R = 0.0f;
+    for (int r = 0; r < 3; ++r) {
+        for (int k = 0; k < 4; ++k) am[r][k] = std::fabs(m[r][k]);
+        R = F::Max(R, am[r][0] + am[r][1] + am[r][2] + am[r][3]);
+    }
     const uint32_t sideBits = c.sides ? 15u : 0u;
     for (uint32_t i = 0; i < count; ++i, v += stride) {
         float q[3];
@@ -29,13 +31,6 @@ inline bool HpRigidOutside(const ClipNow& c, const float* const m[3], const uint
         const uint32_t m0 = (((F::GtZ(tx) ? 1u : 0u) | (F::GtZ(nx) ? 2u : 0u) | (F::GtZ(ty) ? 4u : 0u) | (F::GtZ(ny) ? 8u : 0u)) & sideBits) | (F::GtZ(-cw) ? 16u : 0u);
         const uint32_t cand = all & m0;
         if (cand == 0) return false;
-        if (!haveAm) {
-            haveAm = true;
-            for (int r = 0; r < 3; ++r) {
-                for (int k = 0; k < 4; ++k) am[r][k] = std::fabs(m[r][k]);
-                R = F::Max(R, am[r][0] + am[r][1] + am[r][2] + am[r][3]);
-            }
-        }
         const float a = std::fabs(p[0] * ex) + std::fabs(p[1] * ez) + std::fabs(p[2] * ey) + std::fabs(p[3] * ez) + std::fabs(ez);
         const float ax = std::fabs(x), ay = std::fabs(y), az = std::fabs(z);
         {

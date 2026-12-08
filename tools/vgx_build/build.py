@@ -43,10 +43,6 @@ PROFDATA_MAGIC = b"\xfflprofi\x81"
 PROFILE_TREES = rb"(?:decomp/(?:src|libs|include)|platform/(?:src|vgx|include)|vita/(?:runtime|include))"
 PROFILE_PATH_RX = re.compile(rb"(/[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)/" + PROFILE_TREES + rb"/")
 PROFILE_TEXT_PATH_RX = re.compile(rb"^(/[^:\n]*?)/" + PROFILE_TREES + rb"/", re.M)
-# Drop renderer buffer-clearing / uninitialized-append loops whose iteration counts skew PGO hot/cold thresholds.
-PROFILE_DROP_BYTES_RX = re.compile(rb"(?:^|;)_ZN3vgx6CmdBuf5clearEv$|NoInitAlloc(?:ator)?.*(?:_M_default_append|__append)")
-PROFILE_DROP_BIN_RX = re.compile(rb"_ZN3vgx6CmdBuf5clearEv|NoInitAlloc(?:ator)?.*?(?:_M_default_append|__append)")
-PROFILE_FILTER_TAG = b"pgo-drop-v1\0"
 
 
 def digest(path):
@@ -119,86 +115,43 @@ def profile_path_prefix(data):
     return found.group(1).decode() if found else None
 
 
-def filter_profile_text(body):
-    """Drop noisy renderer clear/append records from llvm-profdata text, preserving any leading header."""
-    blocks = body.strip(b"\n").split(b"\n\n")
-    keep = []
-    dropped = 0
-    for block in blocks:
-        lines = block.split(b"\n")
-        i = 0
-        while i < len(lines) and (lines[i].startswith(b"#") or lines[i].startswith(b":")):
-            i += 1
-        func = lines[i] if i < len(lines) else b""
-        if func and PROFILE_DROP_BYTES_RX.search(func):
-            dropped += 1
-            if i > 0:
-                keep.append(b"\n".join(lines[:i]))
-        else:
-            keep.append(block)
-    return (b"\n\n".join(keep) + b"\n") if keep else b"", dropped
-
-
 def prepare_profile(profile, root, directory, env):
     """The profile the game units are compiled with, as <directory>/<sha256 prefix>.profdata.
 
-    The name changes with the content and filter tag, so a different profile or filter rebuilds the units (ninja does not
-    watch the profile). A profile recorded in another checkout is rewritten to this one's path with llvm-profdata, and
-    noisy buffer-clearing / uninitialized-append records are stripped via text export and --sparse merge."""
+    The name changes with the content, so a different profile rebuilds the units (ninja does not watch the profile).
+    A profile recorded in another checkout is rewritten to this one's path with llvm-profdata, so that the functions
+    with internal linkage still match; one without such functions, or from this checkout, is copied unchanged."""
     data = profile.read_bytes()
     if profile.suffix == ".gz":
         data = gzip.decompress(data)
     if not data.startswith(PROFDATA_MAGIC):
         raise ValueError(f"{profile} is not an indexed profile: merge the .profraw files with llvm-profdata merge -o")
     directory.mkdir(parents=True, exist_ok=True)
-    out = directory / (hashlib.sha256(PROFILE_FILTER_TAG + str(root).encode() + b"\0" + data).hexdigest()[:12] + ".profdata")
-    if out.is_file() and out.read_bytes().startswith(PROFDATA_MAGIC):
-        print(f"PGO profile {out.name} ({out.stat().st_size} bytes, cached)", flush=True)
-        return out
-    tool = shutil.which("llvm-profdata", path=env["PATH"]) or shutil.which("llvm-profdata-18", path=env["PATH"])
+    prefix = profile_path_prefix(data)
     note = "used as it is"
-    if tool:
+    if prefix is not None and prefix != str(root):
+        tool = shutil.which("llvm-profdata", path=env["PATH"]) or shutil.which("llvm-profdata-18", path=env["PATH"])
+        if not tool:
+            raise ValueError(f"The profile was recorded in {prefix}; rewriting it for {root} needs llvm-profdata")
         plain = directory / "profile-input.profdata"
         plain.write_bytes(data)
         text = directory / "profile.txt"
         run([tool, "merge", "--text", "-o", text, plain], env)
-        plain.unlink(missing_ok=True)
-        if text.is_file():
-            body = text.read_bytes()
-            notes = []
-            root_bytes = str(root).encode()
-            rewritten_prefixes = []
-
-            def rewrite_prefix(match):
-                old_prefix = match.group(1)
-                if old_prefix != root_bytes:
-                    old_text = old_prefix.decode(errors="replace")
-                    if old_text not in rewritten_prefixes:
-                        rewritten_prefixes.append(old_text)
-                    return root_bytes + match.group(0)[len(old_prefix):]
-                return match.group(0)
-
-            body = PROFILE_TEXT_PATH_RX.sub(rewrite_prefix, body)
-            if rewritten_prefixes:
-                notes.append(f"paths rewritten from {', '.join(rewritten_prefixes)}")
-            body, dropped = filter_profile_text(body)
-            if dropped:
-                notes.append(f"{dropped} noisy records dropped")
-            if rewritten_prefixes or dropped:
-                text.write_bytes(body)
-                rewritten = directory / "profile-rewritten.profdata"
-                run([tool, "merge", "--sparse", "-o", rewritten, text], env)
-                data = rewritten.read_bytes()
-                rewritten.unlink()
-                note = ", ".join(notes)
-            text.unlink()
-    else:
-        prefix = profile_path_prefix(data)
-        needs_rebase = prefix is not None and prefix != str(root)
-        needs_filter = bool(PROFILE_DROP_BIN_RX.search(data))
-        if needs_rebase or needs_filter:
-            why = f"rewriting it from {prefix} for {root}" if needs_rebase else "filtering noisy PGO records"
-            raise ValueError(f"{profile}: {why} needs llvm-profdata")
+        plain.unlink()
+        body = text.read_bytes()
+        found = PROFILE_TEXT_PATH_RX.search(body)
+        if found:
+            prefix = found.group(1).decode()
+            body = re.sub(rb"^" + re.escape(found.group(1)) + rb"(?=/(?:decomp|platform|vita)/)", str(root).encode(), body,
+                          flags=re.M)
+        text.write_bytes(body)
+        rewritten = directory / "profile-rewritten.profdata"
+        run([tool, "merge", "-o", rewritten, text], env)
+        text.unlink()
+        data = rewritten.read_bytes()
+        rewritten.unlink()
+        note = f"paths rewritten from {prefix}"
+    out = directory / (hashlib.sha256(data).hexdigest()[:12] + ".profdata")
     out.write_bytes(data)
     print(f"PGO profile {out.name} ({len(data)} bytes, {note})", flush=True)
     return out
@@ -465,7 +418,7 @@ def main():
             if not pgo_generate and env.get("SMG_NO_SECTION_ORDER") != "1":
                 order_src = None
                 if args.pgo_profile is not None:
-                    order_src = pgo or pgo_runtime or prepare_profile(args.pgo_profile.resolve(), game_root, build / "pgo", env)
+                    order_src = args.pgo_profile.resolve()
                 elif (build / "pgo").is_dir():
                     existing_pgo = sorted((build / "pgo").glob("*.profdata"), key=lambda p: p.stat().st_mtime)
                     if existing_pgo:

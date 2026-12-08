@@ -292,12 +292,11 @@ int main(int argc, char** argv) {
     // turn 1: listed; turn 2: MarioActor::changeDisplayMode(2); the drawn turn's flush
     Request(mario);
     marioMaker.model = &bee;
-    void* const before0 = bee.packet[1].getDisplayListObj()->mpDisplayList[0];
-    void* const before1 = bee.packet[1].getDisplayListObj()->mpDisplayList[1];
+    J3DDisplayListObj before = *bee.packet[1].getDisplayListObj();
     Flush(mario);
 
     const J3DDisplayListObj& after = *bee.packet[1].getDisplayListObj();
-    assert(after.mpDisplayList[0] == before0 && after.mpDisplayList[1] == before1);
+    assert(after.mpDisplayList[0] == before.mpDisplayList[0] && after.mpDisplayList[1] == before.mpDisplayList[1]);
     assert(bee.packet[0].getDisplayListObj()->mSize <= bee.packet[0].getDisplayListObj()->mMaxSize);
     if (strcmp(mode, "key") == 0) {
         assert(sStale == 1 && sFatal == 0);

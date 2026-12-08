@@ -260,38 +260,33 @@ inline J3DMtxCalcNoAnmBase::J3DMtxCalcNoAnmBase() {
 }
 
 #ifdef TARGET_PC
-#include <atomic>
 #include <new>
 // GXV_PAR_ANIM (joint15; decomp/include/Game/Animation/XanimeSpecWalk.hpp): which of the three basic matrix calculators above a
 // model data's is (its init decides how J3DJointTree::calc starts the walk): 0 Basic, 1 Softimage, 2 Maya, -1 none of them. By the
-// object's vtable, against one probe of each (made here, where their constructors are; never destroyed).
+// object's vtable, against one probe of each (made here, where their constructors are; never destroyed). Game thread only.
 typedef J3DMtxCalcNoAnm< J3DMtxCalcCalcTransformBasic, J3DMtxCalcJ3DSysInitBasic > PortMtxCalcBasic;
 typedef J3DMtxCalcNoAnm< J3DMtxCalcCalcTransformSoftimage, J3DMtxCalcJ3DSysInitSoftimage > PortMtxCalcSoftimage;
 typedef J3DMtxCalcNoAnm< J3DMtxCalcCalcTransformMaya, J3DMtxCalcJ3DSysInitMaya > PortMtxCalcMaya;
 extern "C" int port_j3d_basic_calc_kind(const J3DMtxCalc* calc) {
+    struct Probes {
+        const void* vt[3];
+    };
+    static const Probes probes = [] {
+        alignas(PortMtxCalcBasic) static unsigned char m0[sizeof(PortMtxCalcBasic)];
+        alignas(PortMtxCalcSoftimage) static unsigned char m1[sizeof(PortMtxCalcSoftimage)];
+        alignas(PortMtxCalcMaya) static unsigned char m2[sizeof(PortMtxCalcMaya)];
+        Probes p;
+        p.vt[0] = *reinterpret_cast< const void* const* >(new (static_cast< void* >(m0)) PortMtxCalcBasic());
+        p.vt[1] = *reinterpret_cast< const void* const* >(new (static_cast< void* >(m1)) PortMtxCalcSoftimage());
+        p.vt[2] = *reinterpret_cast< const void* const* >(new (static_cast< void* >(m2)) PortMtxCalcMaya());
+        return p;
+    }();
     if (calc == NULL) {
         return -1;
     }
-    static std::atomic< int > sReady{0};
-    static const void* sVt[3] = {nullptr, nullptr, nullptr};
-    if (sReady.load(std::memory_order_acquire) != 2) {
-        int expected = 0;
-        if (sReady.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-            alignas(PortMtxCalcBasic) static unsigned char m0[sizeof(PortMtxCalcBasic)];
-            alignas(PortMtxCalcSoftimage) static unsigned char m1[sizeof(PortMtxCalcSoftimage)];
-            alignas(PortMtxCalcMaya) static unsigned char m2[sizeof(PortMtxCalcMaya)];
-            sVt[0] = *reinterpret_cast< const void* const* >(new (static_cast< void* >(m0)) PortMtxCalcBasic());
-            sVt[1] = *reinterpret_cast< const void* const* >(new (static_cast< void* >(m1)) PortMtxCalcSoftimage());
-            sVt[2] = *reinterpret_cast< const void* const* >(new (static_cast< void* >(m2)) PortMtxCalcMaya());
-            sReady.store(2, std::memory_order_release);
-        } else {
-            while (sReady.load(std::memory_order_acquire) != 2) {
-            }
-        }
-    }
     const void* vt = *reinterpret_cast< const void* const* >(calc);
     for (int i = 0; i < 3; i++) {
-        if (vt == sVt[i]) {
+        if (vt == probes.vt[i]) {
             return i;
         }
     }

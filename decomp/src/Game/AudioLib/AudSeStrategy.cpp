@@ -65,12 +65,10 @@ void AudSeStrategy::calc(JAISe* pSe) {
 
     JASTrack* track = pSe->getTrack();
     if (track != nullptr) {
-        const s16* c = sIIRCutoff[cutoff];
-        const s16 iir[8] = {c[0], c[1], c[2], c[3], 0, 0, 0, 0};
         JASCriticalSection crit;
         for (u32 i = 0; i < JASTrack::MAX_CHILDREN; i++) {
             if (track->getChild(i) != nullptr) {
-                track->getChild(i)->setIIR(iir);
+                track->getChild(i)->setIIR(sIIRCutoff[cutoff]);
             }
         }
     }

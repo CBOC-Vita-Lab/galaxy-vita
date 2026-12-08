@@ -243,20 +243,16 @@ async function publicBoard(request, env, smg) {
 // so a spent budget costs no Durable Object requests. For `new-over` that means every request EXCEPT the room and relay routes a running
 // session uses (requestClass 'live'). Every request here still counts as a Worker request: this protects the object's quota and makes
 // the game's clients back off and give up; it cannot stop traffic from anyone else (README.md "Quota defence").
-const DAY_MS = 86400_000;
-const over = {
-  hard: { until: 0, probeAt: 0, day: -1, payload: null, body: null, flag: 'over' },
-  soft: { until: 0, probeAt: 0, day: -1, payload: null, body: null, flag: 'new-over' },
-};
+const over = { hard: { until: 0, probeAt: 0, payload: null, body: null }, soft: { until: 0, probeAt: 0, payload: null, body: null } };
 function overAnswer(st, now) {
   if (!st.until) return null;
-  if (now >= st.until || Math.floor(now / DAY_MS) !== st.day) { st.until = 0; return null; }
+  if (now >= st.until) { st.until = 0; return null; }
   if (now >= st.probeAt) { st.probeAt = now + 600_000; return null; }
   const wait = Math.max(60, Math.ceil((st.until - now) / 1000));
   const body = st.payload
     ? JSON.stringify({ ...st.payload, error: { ...st.payload.error, retryAfterSec: wait } })
     : st.body;
-  return new Response(body, { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'retry-after': String(wait), 'x-msc-budget': st.flag } });
+  return new Response(body, { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'retry-after': String(wait), 'x-msc-budget': 'over' } });
 }
 async function forward(request, env) {
   let resp;
@@ -282,7 +278,6 @@ async function forward(request, env) {
     const st = flag === 'over' ? over.hard : over.soft;
     st.until = now + wait * 1000;
     st.probeAt = now + 600_000;
-    st.day = Math.floor(now / DAY_MS);
     st.body = await resp.clone().text();
     try {
       const parsed = JSON.parse(st.body);

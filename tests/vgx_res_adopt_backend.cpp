@@ -67,8 +67,7 @@ size_t vglMemTotal(int) {
 #endif
 }
 #ifndef C185_ASTRO_MASK
-void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<void*>(1); }
-void sceGxmFinish(SceGxmContext*) {}
+const void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<const void*>(1); }
 #endif
 void vglSetNextSceneDepthModes(unsigned char, unsigned char) {}
 void vglUseLowPrecisionFragmentOnly(unsigned char) {}

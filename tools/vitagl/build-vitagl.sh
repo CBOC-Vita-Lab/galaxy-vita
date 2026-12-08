@@ -23,12 +23,11 @@ VGL_LIBS=${VGL_LIBS:?set VGL_LIBS to the folder with lib/ and include/ of the ot
 SDK=${VITASDK:-/opt/vitasdk}
 OUT=${OUT:-$ROOT/build/vitagl/$name}
 JOBS=${JOBS:-2}
-CC="$SDK/bin/arm-vita-eabi-gcc -std=gnu17"
+CC=$SDK/bin/arm-vita-eabi-gcc
 AR=$SDK/bin/arm-vita-eabi-ar
 CXX=$SDK/bin/arm-vita-eabi-g++
 
 # The base options: the port's shader seed key (GXV_VGL_ID in vgx_host_galaxy_vita.cpp) lists them.
-# Keep NO_DEBUG / SKIP_ERROR_HANDLING OFF: Galaxy relies on OOM/handle early-outs.
 base="HAVE_SHADER_CACHE HAVE_SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE"
 # An option written "-NAME" in the extra list removes NAME from the base set.
 keep=""
@@ -40,28 +39,16 @@ done
 defs=""
 for d in $keep; do defs="$defs -D$d"; done
 for x in $extra; do case "$x" in -*) ;; *) defs="$defs -D$x" ;; esac; done
-# GCC 15 needs -Wno-incompatible-pointer-types for the source (its pointer casts are old-style), -std=gnu17 on C,
-# -ffunction-sections -fdata-sections for gen_section_order.py, and -mfp16-format=ieee for __fp16.
-# Apply -fno-unwind-tables -fno-asynchronous-unwind-tables to C only (glslang/vitaGL C++ files use throw).
-COMMON_FLAGS="-O3 -ffast-math -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -mfp16-format=ieee -ffunction-sections -fdata-sections $defs"
-if [ "${VGL_PGO:-}" = "GEN" ]; then
-  COMMON_FLAGS="$COMMON_FLAGS -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info"
-elif [ "${VGL_PGO:-}" = "USE" ]; then
-  if [ -n "${VGL_PGO_DIR:-}" ]; then
-    COMMON_FLAGS="$COMMON_FLAGS -fprofile-use=${VGL_PGO_DIR} -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
-  else
-    COMMON_FLAGS="$COMMON_FLAGS -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
-  fi
-fi
-CFLAGS="$COMMON_FLAGS -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-incompatible-pointer-types"
-CXXFLAGS="$COMMON_FLAGS -std=gnu++17 -fno-sized-deallocation"
+# GCC 15 needs -Wno-incompatible-pointer-types for the source (its pointer casts are old-style) and
+# -mfp16-format=ieee for __fp16 (the existing library records the IEEE 754 half format).
+CFLAGS="-O3 -ffast-math -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -mfp16-format=ieee -Wno-incompatible-pointer-types $defs"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/lib" "$OUT/include" "$OUT/obj"
 cp "$VGL_SRC/vitaGL.h" "$OUT/include/"
 cp -r "$VGL_LIBS/include/." "$OUT/include/"
 # Every other archive of the link set, from VGL_LIBS.
-for a in libvitashark.a libSceShaccCgExt.a libmathneon.a libtaihen_stub.a libkubridge_stub.a libkubridge_stub_weak.a; do
+for a in libvitashark.a libSceShaccCgExt.a libmathneon.a libtaihen_stub.a libkubridge_stub.a; do
   [ -f "$VGL_LIBS/lib/$a" ] && cp "$VGL_LIBS/lib/$a" "$OUT/lib/"
 done
 
@@ -175,7 +162,6 @@ s = open(p).read()
 old_vars = "static uint32_t unif_rollovers = 0;\n"
 assert s.count(old_vars) == 1
 s = s.replace(old_vars, old_vars + """#ifdef UNIFORM_PINGPONG
-extern uint32_t vgl_unif_pool_gen;
 static uint8_t *unif_spare = NULL;       // the other arena, kept allocated
 static uint32_t unif_spare_fence = 0;    // the spare may be written once the GPU's notification value has reached this
 static uint32_t unif_pp_fast = 0, unif_pp_waits = 0;
@@ -236,7 +222,6 @@ static __attribute__((noinline, cold)) void vglRolloverUniformPool(uint32_t size
 	vglResumeUniformPoolScene(resume);
 	vglRestoreVertexUniformBuffer();
 	vglRestoreFragmentUniformBuffer();
-	if (++vgl_unif_pool_gen == 0) vgl_unif_pool_gen = 1;
 	unif_rollovers++;
 	if (unif_rollovers <= 8 || unif_rollovers % 600 == 0) {
 		vgl_log("[VGL_UNIFORM_LIFETIME] rollover=%u frame=%u old_bytes=%u cached_bytes=%u request=%u resumed=%u pingpong fast=%u waits=%u\\n",
@@ -387,8 +372,8 @@ n=0
 for s in $srcs; do
   o="$OUT/obj/$(echo "$s" | tr '/' '_' | sed 's/\.cpp$/.o/; s/\.c$/.o/')"
   case "$s" in
-    *.cpp) echo "$CXX $CXXFLAGS -I. -Iutils -I\"$ROOT/platform/vgx/vita\" -I$VGL_LIBS/include -c $s -o $o" ;;
-    *)     echo "$CC $CFLAGS -I. -Iutils -I\"$ROOT/platform/vgx/vita\" -I$VGL_LIBS/include -c $s -o $o" ;;
+    *.cpp) echo "$CXX $CFLAGS -std=gnu++17 -fno-sized-deallocation -I. -Iutils -I$VGL_LIBS/include -c $s -o $o" ;;
+    *)     echo "$CC $CFLAGS -I. -Iutils -I$VGL_LIBS/include -c $s -o $o" ;;
   esac
 done > "$OUT/compile.txt"
 # Compile JOBS at a time.

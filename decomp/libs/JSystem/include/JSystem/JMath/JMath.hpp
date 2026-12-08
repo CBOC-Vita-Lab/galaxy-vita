@@ -2,33 +2,8 @@
 
 #include <revolution/mtx.h>
 #include <revolution/types.h>
-#if defined(TARGET_PC) && !defined(PORT_JMATH_IMPL) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 
-#if defined(TARGET_PC) && !defined(PORT_JMATH_IMPL)
-static inline void JMAMTXApplyScale(const Mtx src, Mtx dst, f32 x, f32 y, f32 z) {
-#ifdef __ARM_NEON
-    const f32 svArr[4] = {x, y, z, 1.0f};
-    const float32x4_t sv = vld1q_f32(svArr);
-    const float32x4_t r0 = vmulq_f32(vld1q_f32(src[0]), sv);
-    const float32x4_t r1 = vmulq_f32(vld1q_f32(src[1]), sv);
-    const float32x4_t r2 = vmulq_f32(vld1q_f32(src[2]), sv);
-    vst1q_f32(dst[0], r0);
-    vst1q_f32(dst[1], r1);
-    vst1q_f32(dst[2], r2);
-#else
-    const f32 m00 = src[0][0] * x, m01 = src[0][1] * y, m02 = src[0][2] * z, m03 = src[0][3];
-    const f32 m10 = src[1][0] * x, m11 = src[1][1] * y, m12 = src[1][2] * z, m13 = src[1][3];
-    const f32 m20 = src[2][0] * x, m21 = src[2][1] * y, m22 = src[2][2] * z, m23 = src[2][3];
-    dst[0][0] = m00; dst[0][1] = m01; dst[0][2] = m02; dst[0][3] = m03;
-    dst[1][0] = m10; dst[1][1] = m11; dst[1][2] = m12; dst[1][3] = m13;
-    dst[2][0] = m20; dst[2][1] = m21; dst[2][2] = m22; dst[2][3] = m23;
-#endif
-}
-#else
 void JMAMTXApplyScale(const Mtx, Mtx, f32, f32, f32);
-#endif
 void JMAVECLerp(const Vec*, const Vec*, Vec*, f32);
 void JMAVECScaleAdd(const Vec*, const Vec*, Vec*, f32);
 void JMAQuatLerp(const Quaternion*, const Quaternion*, f32, Quaternion*);

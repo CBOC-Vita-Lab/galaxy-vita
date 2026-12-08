@@ -19,7 +19,7 @@
 // The fourth core (1.3). An application may use the system core only when the console's owner has installed a kernel plug-in that
 // opens it to game-mode applications (GrapheneCt's CapUnlocker); the game neither needs nor looks for one. Every use below is gated
 // by one probe per process (ProveSystemCore, run by vita/runtime/memory.cpp port_vita_core3_available): a thread made for the
-// system core must run, end within 200 ms, report CPU 3 and the mask 0x80000 alone, and get at least half of a 4 ms spin.
+// system core must run, end within 200 ms, report CPU 3 and the mask 0x80000 alone, and get at least half of a 10 ms spin.
 // Anything else is "not available" and nothing moves (the basic log says which, in a "clocks/cores: fourth core" line).
 //   GXV_CORE3=0          nothing uses the fourth core, whatever the part switches say, and there is no probe.
 //   GXV_CORE3 unset/auto (default) the parts below as their own switches say: GXV_CORE3_IO (entry.cpp sets 1), the audio output
@@ -187,7 +187,7 @@ template <class Kernel> Placement PlaceIoThread(Kernel& kernel, const Switches& 
 // ---- the probe that proves the fourth core (once per process; vita/runtime/memory.cpp port_vita_core3_available)
 constexpr int kProofStartMask = kUser2;            // the second route: a thread made on core 2, then moved
 constexpr unsigned kProofTimeoutUs = 200 * 1000;   // a probe thread that has not ended in 200 ms has no usable core
-constexpr unsigned kProofSpinUs = 4 * 1000;        // the probe spins this long by the clock, measuring its own CPU time
+constexpr unsigned kProofSpinUs = 10 * 1000;       // the probe spins this long by the clock, measuring its own CPU time
 constexpr unsigned kProofMinSharePct = 50;         // and must get at least this share of it
 
 struct Proof {
@@ -230,7 +230,7 @@ template <class Api> Proof ProveSystemCore(Api& api) {
     return r;
 }
 
-// The share is a 4 ms sample taken at start-up, while the system core is busy with the launch itself. On the console (6 Nov,
+// The share is a 10 ms sample taken at start-up, while the system core is busy with the launch itself. On the console (6 Nov,
 // CapUnlocker) one launch measured 3 % and ran its whole session without the fourth core (the t82 tour; other launches 53-91 %).
 // A low share alone is therefore retried, up to kProofTries probes kProofRetryGapUs apart; every other failure (a refused mask, the
 // wrong core, no report, a thread that did not end ...) is final at once. Api also needs void Sleep(unsigned us). *tries: probes run.

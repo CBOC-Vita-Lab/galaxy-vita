@@ -4,9 +4,6 @@
 #include "JSystem/JMath/JMATrigonometric.hpp"
 #include <cmath>
 #include <revolution/mtx.h>
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#endif
 
 const J3DTransformInfo j3dDefaultTransformInfo = {
     {1.0f, 1.0f, 1.0f},
@@ -133,23 +130,20 @@ lbl_8005F118:
 #else
 void J3DPSCalcInverseTranspose(Mtx src, Mtx33 dst) {
     // Inverse-transpose of the upper 3x3 (cofactor matrix / determinant).
-    const f32 s00 = src[0][0], s01 = src[0][1], s02 = src[0][2];
-    const f32 s10 = src[1][0], s11 = src[1][1], s12 = src[1][2];
-    const f32 s20 = src[2][0], s21 = src[2][1], s22 = src[2][2];
-    const f32 c00 = s11 * s22 - s21 * s12;
-    const f32 c01 = s12 * s20 - s22 * s10;
-    const f32 c02 = s10 * s21 - s11 * s20;
-    const f32 c10 = s21 * s02 - s01 * s22;
-    const f32 c11 = s22 * s00 - s02 * s20;
-    const f32 c12 = s01 * s20 - s00 * s21;
-    const f32 c20 = s01 * s12 - s11 * s02;
-    const f32 c21 = s02 * s10 - s12 * s00;
-    const f32 c22 = s00 * s11 - s01 * s10;
-    const f32 det = s00 * c00 + s10 * c10 + s20 * c20;
+    f32 c00 = src[1][1] * src[2][2] - src[2][1] * src[1][2];
+    f32 c01 = src[1][2] * src[2][0] - src[2][2] * src[1][0];
+    f32 c02 = src[1][0] * src[2][1] - src[1][1] * src[2][0];
+    f32 c10 = src[2][1] * src[0][2] - src[0][1] * src[2][2];
+    f32 c11 = src[2][2] * src[0][0] - src[0][2] * src[2][0];
+    f32 c12 = src[0][1] * src[2][0] - src[0][0] * src[2][1];
+    f32 c20 = src[0][1] * src[1][2] - src[1][1] * src[0][2];
+    f32 c21 = src[0][2] * src[1][0] - src[1][2] * src[0][0];
+    f32 c22 = src[0][0] * src[1][1] - src[0][1] * src[1][0];
+    f32 det = src[0][0] * c00 + src[1][0] * c10 + src[2][0] * c20;
     if (det == 0.0f) {
         return;
     }
-    const f32 inv = 1.0f / det;
+    f32 inv = 1.0f / det;
     dst[0][0] = c00 * inv;
     dst[0][1] = c01 * inv;
     dst[0][2] = c02 * inv;
@@ -451,42 +445,6 @@ asm void J3DMtxProjConcat(__REGISTER Mtx mtx1, __REGISTER Mtx mtx2, __REGISTER M
 #else
 void J3DMtxProjConcat(Mtx mtx1, Mtx mtx2, Mtx dst) {
     // dst(3x4) = mtx1(3x4) * mtx2, where mtx2 is read as a full 4x4.
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    {
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
-        const f32* m2 = &mtx2[0][0];
-        const float32x4_t b0 = vld1q_f32(m2 + 0);
-        const float32x4_t b1 = vld1q_f32(m2 + 4);
-        const float32x4_t b2 = vld1q_f32(m2 + 8);
-        const float32x4_t b3 = vld1q_f32(m2 + 12);
-
-        const float32x4_t a0 = vld1q_f32(mtx1[0]);
-        const float32x4_t a1 = vld1q_f32(mtx1[1]);
-        const float32x4_t a2 = vld1q_f32(mtx1[2]);
-
-        const float32x2_t a0_lo = vget_low_f32(a0), a0_hi = vget_high_f32(a0);
-        const float32x2_t a1_lo = vget_low_f32(a1), a1_hi = vget_high_f32(a1);
-        const float32x2_t a2_lo = vget_low_f32(a2), a2_hi = vget_high_f32(a2);
-
-        float32x4_t r0 = vaddq_f32(vmulq_lane_f32(b0, a0_lo, 0), vmulq_lane_f32(b1, a0_lo, 1));
-        r0 = vaddq_f32(r0, vmulq_lane_f32(b2, a0_hi, 0));
-        r0 = vaddq_f32(r0, vmulq_lane_f32(b3, a0_hi, 1));
-
-        float32x4_t r1 = vaddq_f32(vmulq_lane_f32(b0, a1_lo, 0), vmulq_lane_f32(b1, a1_lo, 1));
-        r1 = vaddq_f32(r1, vmulq_lane_f32(b2, a1_hi, 0));
-        r1 = vaddq_f32(r1, vmulq_lane_f32(b3, a1_hi, 1));
-
-        float32x4_t r2 = vaddq_f32(vmulq_lane_f32(b0, a2_lo, 0), vmulq_lane_f32(b1, a2_lo, 1));
-        r2 = vaddq_f32(r2, vmulq_lane_f32(b2, a2_hi, 0));
-        r2 = vaddq_f32(r2, vmulq_lane_f32(b3, a2_hi, 1));
-
-        vst1q_f32(dst[0], r0);
-        vst1q_f32(dst[1], r1);
-        vst1q_f32(dst[2], r2);
-    }
-#else
     const f32* m2 = &mtx2[0][0];
     Mtx tmp;
     for (int r = 0; r < 3; r++) {
@@ -495,7 +453,6 @@ void J3DMtxProjConcat(Mtx mtx1, Mtx mtx2, Mtx dst) {
         }
     }
     PSMTXCopy(tmp, dst);
-#endif
 }
 #endif
 
@@ -611,43 +568,8 @@ void J3DPSMtxArrayConcat(Mtx mA, Mtx mB, Mtx mAB, u32 count) {
     // mB and mAB point at arrays of `count` consecutive 3x4 matrices.
     Mtx* pB = reinterpret_cast< Mtx* >(mB);
     Mtx* pAB = reinterpret_cast< Mtx* >(mAB);
-#ifdef __ARM_NEON
-    if (count == 0) {
-        return;
-    }
-    const float32x4_t a0 = vld1q_f32(mA[0]);
-    const float32x4_t a1 = vld1q_f32(mA[1]);
-    const float32x4_t a2 = vld1q_f32(mA[2]);
-    const float32x2_t a0_lo = vget_low_f32(a0), a0_hi = vget_high_f32(a0);
-    const float32x2_t a1_lo = vget_low_f32(a1), a1_hi = vget_high_f32(a1);
-    const float32x2_t a2_lo = vget_low_f32(a2), a2_hi = vget_high_f32(a2);
-    const f32 a03 = vgetq_lane_f32(a0, 3);
-    const f32 a13 = vgetq_lane_f32(a1, 3);
-    const f32 a23 = vgetq_lane_f32(a2, 3);
-    for (u32 i = 0; i < count; i++) {
-        const float32x4_t b0 = vld1q_f32(pB[i][0]);
-        const float32x4_t b1 = vld1q_f32(pB[i][1]);
-        const float32x4_t b2 = vld1q_f32(pB[i][2]);
-        float32x4_t r0 = vmulq_lane_f32(b0, a0_lo, 0);
-        float32x4_t r1 = vmulq_lane_f32(b0, a1_lo, 0);
-        float32x4_t r2 = vmulq_lane_f32(b0, a2_lo, 0);
-        r0 = vmlaq_lane_f32(r0, b1, a0_lo, 1);
-        r1 = vmlaq_lane_f32(r1, b1, a1_lo, 1);
-        r2 = vmlaq_lane_f32(r2, b1, a2_lo, 1);
-        r0 = vmlaq_lane_f32(r0, b2, a0_hi, 0);
-        r1 = vmlaq_lane_f32(r1, b2, a1_hi, 0);
-        r2 = vmlaq_lane_f32(r2, b2, a2_hi, 0);
-        r0 = vsetq_lane_f32(vgetq_lane_f32(r0, 3) + a03, r0, 3);
-        r1 = vsetq_lane_f32(vgetq_lane_f32(r1, 3) + a13, r1, 3);
-        r2 = vsetq_lane_f32(vgetq_lane_f32(r2, 3) + a23, r2, 3);
-        vst1q_f32(pAB[i][0], r0);
-        vst1q_f32(pAB[i][1], r1);
-        vst1q_f32(pAB[i][2], r2);
-    }
-#else
     for (u32 i = 0; i < count; i++) {
         PSMTXConcat(mA, pB[i], pAB[i]);
     }
-#endif
 }
 #endif  // clang-format on

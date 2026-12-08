@@ -400,12 +400,6 @@ struct JASTrack : public JASPoolAllocObject_MultiThreaded< JASTrack > {
         volatile u8 byteRepr;
     };
     /* 0x248 */ JGadget::TLinkListNode mNode;
-    u16 mChildMask;
-    u8 mTimedParamMask;
-    u16 mCachedTempo;
-    u16 mCachedTimebase;
-    f32 mCachedTempoRate;
-    f32 mCachedDacRate;
 };
 
 #ifndef __MWERKS__

@@ -4,10 +4,9 @@
 
 #include <pthread.h>
 #if defined(__vita__)
-#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/threadmgr/thread.h> // (sceKernelGetThreadCpuAffinityMask: GXV_FE_TWOCORE's placement)
 #endif
 
-#include "port/vita_fastclock.h" // (port::SteadyNow, port::NapUs: the console's timed sleeps and clock calls are slow)
 #include "port/core3_budget.h" // (core3-38: the core-3 yield cap and meter)
 #include <algorithm>
 #include <atomic>
@@ -73,10 +72,6 @@ extern "C" void port_gx_use_recorder_backend(void);
 extern "C" int port_native_window(const void* p, void** base, size_t* bytes);
 extern "C" int port_memory_region(unsigned index, void** base, void** alias, uint32_t* physical, uint32_t* size, int* kind);
 extern "C" int64_t port_thread_cpu_us(void); // CPU time of the calling thread
-#ifdef __vita__
-extern "C" void port_vita_rend_arena_register_player(void) __attribute__((weak));
-extern "C" void port_vita_rend_arena_register_render(void) __attribute__((weak));
-#endif
 extern "C" void port_perf_game_totals(int64_t* workNs, uint32_t* frames, int64_t* cpuUs, int64_t* maxWorkNs); // port/perf.cpp
 extern "C" uint32_t port_frameskip_count(void);
 extern "C" int port_screen_quiet(void) __attribute__((weak));
@@ -378,10 +373,8 @@ void PerfFrame(int64_t execNs, uint32_t drawCalls) {
 #if defined(GXV_DRAW_REJECT_COUNTERS) && GXV_DRAW_REJECT_COUNTERS
             vgx::backend::DrawRejectReport();
 #endif
-#if PORT_RUNTIME_DIAGNOSTICS
             static unsigned windows = 0;
             if (++windows % 6 == 0 && port_host_heap_summary) { port_host_heap_summary(); port_vgx_census_log("every 30 s"); }  // (every 30 s: the C heap's use, so a slow growth shows before it runs out)
-#endif
         }
         sPerf = w;
         return;
@@ -652,12 +645,12 @@ inline uint32_t EwUsD(uint64_t a, uint64_t b) { return a >= b ? EwUs(a - b) : 0u
 // ---- pace33 PATCH4: GXV_FE_LANE (default 1; 0 = off; port/fe_lane.h): the "fe-lane:" line, every 5 s. The game thread notes each drawn turn's start under its stamp (LaneTurn); the player
 // times its picture (first byte, last sleep's end, display copy, join, hand-over, the queue wait inside it, its own CPU time). Off: one flag read at each of those points.
 bool LaneOn() {
-    static const bool on = vgx::EnvInt("GXV_FE_LANE", PORT_RUNTIME_DIAGNOSTICS ? 1 : 0) != 0;
+    static const bool on = vgx::EnvInt("GXV_FE_LANE", 1) != 0;
     return on;
 }
-struct alignas(64) LaneTurnNote { std::atomic<uint32_t> tag{0}; std::atomic<int64_t> ns{0}; std::atomic<uint32_t> gapUs{0}; };
+struct LaneTurnNote { std::atomic<uint32_t> tag{0}; std::atomic<int64_t> ns{0}; std::atomic<uint32_t> gapUs{0}; };
 LaneTurnNote sLaneTurn[8];
-alignas(64) std::atomic<int64_t> sLaneDrawEndNs{0};   // (PATCH5) the game's draw of the current picture ended (the thread that draws writes it)
+std::atomic<int64_t> sLaneDrawEndNs{0};   // (PATCH5) the game's draw of the current picture ended (the thread that draws writes it)
 int64_t sLaneFirstNs = 0, sLaneBusyFromNs = 0, sLaneIdleNs = 0, sLaneGateNs = 0, sLaneCpuUs = 0, sLaneWindowNs = 0;   // player thread
 port::felane::Census sLane;
 // game thread, a drawn turn's start
@@ -805,7 +798,7 @@ uint32_t sHrwQueued = 0;                // the pair number of the last picture F
 struct HrwAsk { bool valid = false; uint32_t id = 0, stamp = 0; float d[12] = {}; } sHrwAsk;  // an ask that came before its picture's job (sMtx)
 // render-side counters, read by the game thread's log: 0 asks queued, 1 replays run, 2..9 drops by vgx::hrw::WhyName, 10 verify runs, 11 verify bad, 12 kept pictures, 13 kept but unusable
 // (hrwfeel36) a pair's second picture lost: game side (the pair was opened and the second picture not asked for) or render side (dropped on its way)
-static double HrwFeelNowMs() { return static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(port::SteadyNow().time_since_epoch()).count()) / 1000.0; }
+static double HrwFeelNowMs() { return static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) / 1000.0; }
 static void HrwFeelLost(int side) {
     std::lock_guard<std::mutex> lk(port::hrwfeel::GlobalMutex());
     port::hrwfeel::Global().Lost(HrwFeelNowMs(), side);
@@ -1185,9 +1178,6 @@ unsigned long long CompleteJob() {
 void RenderMain() {
     PORT_QEMU_THREAD("vgx-render");
     port_thread_class(3);
-#ifdef __vita__
-    if (port_vita_rend_arena_register_render) port_vita_rend_arena_register_render();
-#endif
     bool ok;
 #if defined(__vita__)
     ok = port_vgx_vita_start() != 0;
@@ -3607,26 +3597,22 @@ std::atomic<bool> sPlayerOn{false};
 uint8_t* sSegBase[2] = {nullptr, nullptr};
 size_t sSegSize = 0;
 // epoch << 32 | bytes published in segment (epoch & 1). Written by the game thread.
-alignas(64) std::atomic<uint64_t> sPubState{0};
+std::atomic<uint64_t> sPubState{0};
 // Written by the player: the bytes it has consumed, then epoch << 32 | the published position
 // it has worked up to. When the second equals sPubState the player has nothing to do, and the
 // first is stable.
-alignas(64) std::atomic<uint32_t> sPlRd{0};
-alignas(64) std::atomic<uint64_t> sPlDone{0};
-alignas(64) std::atomic<bool> sPlSleeping{false};
-// (Never destroyed: PlayerMain is detached and may still wait on them when the process exits.)
-port::LwMutex& sPlMtx = *new port::LwMutex("smg_pl_m");
-port::LwCond& sPlCv = *new port::LwCond(sPlMtx, "smg_pl_c");
-#ifdef __vita__
-SceUID sPlSem = -1;
-#endif
+std::atomic<uint32_t> sPlRd{0};
+std::atomic<uint64_t> sPlDone{0};
+std::atomic<bool> sPlSleeping{false};
+std::mutex sPlMtx;
+std::condition_variable sPlCv;
 pthread_t sPlThread;
 // polish23 (8 Nov): GXV_COPY_DROP (read once; default 0 until the console check; the count line is written either way). A scene's
 // destruction (GameSystemSceneController::exeDestroyScene, game thread, after the front end has drawn the scene's last picture) hands
 // over its heaps' ranges; the front end, before the first command published after that, counts the EFB-copy textures made into them
 // (vgx_texcache.cpp CopyTexturesInRange) and with the switch frees them. The request is stored before anything of the next scene is
 // published, and the publication's release / acquire orders it before the commands that follow.
-port::LwMutex& sCopyDropMtx = *new port::LwMutex("smg_cd_m");
+std::mutex sCopyDropMtx;
 std::atomic<unsigned> sCopyDropSeq{0};
 unsigned sCopyDropDone = 0;  // (front-end thread)
 const void* sCopyDropRange[2][2] = {};
@@ -3649,7 +3635,7 @@ inline void CopyDropService() {
     if (__builtin_expect(seq == sCopyDropDone, 1)) return;
     const void* r[2][2];
     {
-        std::lock_guard<port::LwMutex> lk(sCopyDropMtx);
+        std::lock_guard<std::mutex> lk(sCopyDropMtx);
         std::memcpy(r, sCopyDropRange, sizeof r);
         sCopyDropDone = sCopyDropSeq.load(std::memory_order_relaxed);
     }
@@ -3711,7 +3697,7 @@ size_t sGmPubOff = 0, sGmWakeOff = 0;
 // with the game thread's time in those waits; reported on the basic log every ~10 s. Game thread only.
 struct SegCounters { uint32_t idle = 0, full = 0; int64_t fullNs = 0; uint32_t pre = 0, preMiss = 0; int64_t preNs = 0, preMaxNs = 0; };  // (pre*: pace33 PATCH9, port/seg_prewait.h)
 port::segpre::State sSegPre;
-alignas(64) std::atomic<uint64_t> sPlProg{0};   // (pace33 PATCH9) the player's read position after its last batch: epoch << 32 | offset; read by the game thread's pre-wait rule only
+std::atomic<uint64_t> sPlProg{0};   // (pace33 PATCH9) the player's read position after its last batch: epoch << 32 | offset; read by the game thread's pre-wait rule only
 SegCounters sSeg, sSegReported;
 int64_t sSegReportAt = 0;
 
@@ -3719,7 +3705,6 @@ void* PlayerMain(void*) {
     PORT_THREAD_NAME("vgx-player");  // (the "cores-5s:" lines name it)
 #if defined(__vita__)
     port_vita_pin_core(2);
-    if (port_vita_rend_arena_register_player) port_vita_rend_arena_register_player();
 #endif
     port_thread_class(3);
     uint32_t epoch = 0;
@@ -3745,29 +3730,16 @@ void* PlayerMain(void*) {
             // More usually follows at once while the game is drawing: look again a few
             // times before going to sleep (a wake-up costs the game thread a kernel call).
             bool more = false;
-            for (int i = 0; i < 400 && !more; ++i) more = sPubState.load(std::memory_order_relaxed) != st;
-            if (more) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                continue;
-            }
-            sPlSleeping.store(true, std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (sPubState.load(std::memory_order_acquire) != st) {
-                sPlSleeping.store(false, std::memory_order_relaxed);
-                continue;
-            }
+            for (int i = 0; i < 400 && !more; ++i) more = sPubState.load(std::memory_order_acquire) != st;
+            if (more) continue;
+            sPlSleeping.store(true);
+            if (sPubState.load() != st) { sPlSleeping.store(false); continue; }
             const int64_t ewSleep0 = EwOn() && sEwStart ? port_host_time_ns() : 0;  // (endwait26: sleeping inside a picture is idle time, not the picture's work)
             const int64_t laneSleep0 = LaneOn() ? port_host_time_ns() : 0;
-#ifdef __vita__
-            if (sPlSem >= 0) {
-                SceUInt to = 2000;
-                sceKernelWaitSema(sPlSem, 1, &to);
-            } else
-#endif
             {
-                std::unique_lock<port::LwMutex> lk(sPlMtx);
+                std::unique_lock<std::mutex> lk(sPlMtx);
                 // (the time limit bounds how long bytes that were published without a wake-up can wait)
-                sPlCv.wait_for(lk, std::chrono::milliseconds(2), [&] { return sPubState.load(std::memory_order_acquire) != st; });
+                sPlCv.wait_for(lk, std::chrono::milliseconds(2), [&] { return sPubState.load() != st; });
             }
             if (ewSleep0) sEwIdleNs += port_host_time_ns() - ewSleep0;
             if (laneSleep0) {   // (pace33 PATCH4: the picture's idle time; the front end is busy again from here)
@@ -3775,7 +3747,7 @@ void* PlayerMain(void*) {
                 if (sLaneFirstNs) sLaneIdleNs += t - laneSleep0;
                 sLaneBusyFromNs = t;
             }
-            sPlSleeping.store(false, std::memory_order_relaxed);
+            sPlSleeping.store(false);
             continue;
         }
         seen = pub;
@@ -3795,16 +3767,9 @@ inline void WakePlayer() {
     // Pair with the player's sleeping-store/publication-load: release publication
     // alone does not order this store-to-load handshake on ARM.
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (sPlSleeping.load(std::memory_order_relaxed)) {
-#ifdef __vita__
-        if (sPlSem >= 0) {
-            sceKernelSignalSema(sPlSem, 1);
-        } else
-#endif
-        {
-            std::lock_guard<port::LwMutex> lk(sPlMtx);
-            sPlCv.notify_one();
-        }
+    if (sPlSleeping.load()) {
+        std::lock_guard<std::mutex> lk(sPlMtx);
+        sPlCv.notify_one();
     }
 }
 } // namespace
@@ -3824,7 +3789,7 @@ extern "C" int port_vgx_settings_hold(unsigned generation, unsigned timeoutMs) {
     const int64_t deadline = port_host_time_ns() + int64_t(timeoutMs) * 1000000;
     __PortGXFifoFlush();
     const uint64_t published = sPubState.load(std::memory_order_acquire);
-    while (sPlayerOn.load(std::memory_order_acquire) && sPlDone.load(std::memory_order_acquire) != published) {
+    while (sPlayerOn.load() && sPlDone.load(std::memory_order_acquire) != published) {
         if (port_host_time_ns() >= deadline) return 0;
         WakePlayer();
         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -4000,7 +3965,7 @@ extern "C" uint8_t* port_vgx_publish(uint8_t* wr, int flags) {
                     if (sPlDone.load(std::memory_order_acquire) == want) { done = true; break; }
                     if (port_host_time_ns() - t0 >= pc.waitNs) break;
                     WakePlayer();
-                    port::NapUs(50); // (the console's sleep_for(50 us) sleeps ~378 us; this waits for the player)
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
                 }
                 const int64_t dt = port_host_time_ns() - t0;
                 sSeg.preNs += dt;
@@ -4033,7 +3998,7 @@ extern "C" uint8_t* port_vgx_publish(uint8_t* wr, int flags) {
             WakePlayer();
             // (real time, not port_host_sleep_ns: under the ARM harness's virtual clock that one
             // only returns when every game thread is idle, and this is a game thread waiting)
-            port::NapUs(50); // (the console's sleep_for(50 us) sleeps ~378 us: the game thread idled up to 0.33 ms a picture past the player's finish)
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         if (PORT_RUNTIME_DIAGNOSTICS && sPerfSeconds > 0) sGmWaitNs.fetch_add(port_host_time_ns() - t0, std::memory_order_relaxed);
         if (tSeg) {
@@ -4082,7 +4047,7 @@ extern "C" void port_vgx_census_log(const char* when) {
 // A stall report: the hand-over state between the game thread, the player and the back end.
 extern "C" void port_vgx_debug_dump(void) {
     if (!PORT_RUNTIME_DIAGNOSTICS) return;
-    const uint64_t pub = sPubState.load(std::memory_order_relaxed), done = sPlDone.load(std::memory_order_relaxed);
+    const uint64_t pub = sPubState.load(), done = sPlDone.load();
     size_t jobs = 0, freeBufs = 0;
     {
         std::lock_guard<port::LwMutex> lk(sMtx);
@@ -4093,8 +4058,8 @@ extern "C" void port_vgx_debug_dump(void) {
     const int stage = sBackStage.load();
     const double stageMs = (port_host_time_ns() - sBackSince.load()) / 1e6;
     port_log("vgx: published epoch %u offset %u; player done epoch %u offset %u, read %u, %s; frames queued %llu, shown %llu; back end: %u job(s) waiting, %u free buffer(s), queue limit %u, %s for %.0f ms",
-             static_cast<unsigned>(pub >> 32), static_cast<unsigned>(pub), static_cast<unsigned>(done >> 32), static_cast<unsigned>(done), sPlRd.load(std::memory_order_relaxed),
-             sPlSleeping.load(std::memory_order_relaxed) ? "asleep" : "awake", sFramesQueued.load(), sFramesShown.load(), static_cast<unsigned>(jobs), static_cast<unsigned>(freeBufs),
+             static_cast<unsigned>(pub >> 32), static_cast<unsigned>(pub), static_cast<unsigned>(done >> 32), static_cast<unsigned>(done), sPlRd.load(),
+             sPlSleeping.load() ? "asleep" : "awake", sFramesQueued.load(), sFramesShown.load(), static_cast<unsigned>(jobs), static_cast<unsigned>(freeBufs),
              sQueueLimit, kStage[stage >= 0 && stage < 3 ? stage : 3], stageMs);
 }
 
@@ -4127,7 +4092,7 @@ extern "C" void port_vgx_scene_heaps_gone(const void* lo0, const void* hi0, cons
                                                    "the game's heap: %u so far, %u since the last scene (each was a crash waiting for the next stage change)", size, cap, game, game - was);
         }
     }
-    std::lock_guard<port::LwMutex> lk(sCopyDropMtx);
+    std::lock_guard<std::mutex> lk(sCopyDropMtx);
     sCopyDropRange[0][0] = lo0;
     sCopyDropRange[0][1] = hi0;
     sCopyDropRange[1][0] = lo1;
@@ -4247,26 +4212,15 @@ extern "C" void port_gx_select_backend(void) {
     // GXV_PLAYER=0: the front end runs on the game thread, inside the GX flush (to tell a fault
     // of the hand-over from one of the renderer).
     if (vgx::EnvInt("GXV_PLAYER", 1)) {
-#ifdef __vita__
-        if (sPlSem < 0) sPlSem = sceKernelCreateSema("smg_pl", 0, 0, 1, nullptr);
-#endif
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 1u << 20);
-        if (pthread_create(&sPlThread, &attr, &PlayerMain, nullptr) == 0) {
-            sPlayerOn.store(true, std::memory_order_release);
-        }
-#ifdef __vita__
-        else if (sPlSem >= 0) {
-            sceKernelDeleteSema(sPlSem);
-            sPlSem = -1;
-        }
-#endif
+        if (pthread_create(&sPlThread, &attr, &PlayerMain, nullptr) == 0) sPlayerOn.store(true);
         pthread_attr_destroy(&attr);
     }
     sActive.store(true);
     port_log("gx: vgx renderer selected (EFB %ux%u, %u frame(s) in flight%s, front end on %s)", vgx::g.efbW, vgx::g.efbH, sMaxInFlight,
-             sAdaptDepth ? ", cut to one while the back end is the bottleneck" : "", sPlayerOn.load(std::memory_order_relaxed) ? "its own thread" : "the game thread");
+             sAdaptDepth ? ", cut to one while the back end is the bottleneck" : "", sPlayerOn.load() ? "its own thread" : "the game thread");
 }
 
 #else // !PORT_GX_VGX

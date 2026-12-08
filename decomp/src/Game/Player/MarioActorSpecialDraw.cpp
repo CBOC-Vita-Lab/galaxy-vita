@@ -13,7 +13,6 @@
 #include "Game/Util/FurMulti.hpp"
 #include "Game/Util/SchedulerUtil.hpp"
 #include <JSystem/JGeometry/TBox.hpp>
-#include <JSystem/JKernel/JKRSolidHeap.hpp>
 #include <JSystem/JUtility/JUTTexture.hpp>
 #include <new>
 #ifdef TARGET_PC
@@ -559,94 +558,7 @@ void MarioActor::drawWallShade(const TVec3f& rPosition, const TVec3f& rNormal, f
 void MarioActor::drawSpinInhibit() const {
 }
 
-#ifdef TARGET_PC
-// The scene copy for drawColdWaterDamage and drawRasterScroll. It is made from the current JKRHeap (a texture copy target must be in guest memory, so the host
-// heap is no choice), which is the scene's: it is given back when the scene is destroyed (port_raster_image_drop, called from
-// GameSystemSceneController::exeDestroyScene). A function-local `static` kept the pointer across the scene change; the next scene
-// then drew into, and the front end read, memory that the new scene's objects own.
-static u8* sRasterImage = nullptr;
-static u32 sRasterImageSize = 0;
-PORT_HEAP_GUARD_PTR(sRasterImage);
-
-extern "C" void port_raster_image_drop(void) {
-    u8* const image = sRasterImage;
-    sRasterImage = nullptr;
-    sRasterImageSize = 0;
-    delete[] image;
-}
-
-static u8* ensureRasterImage(u16 width, u16 height) {
-    const u32 needed = GXGetTexBufferSize(width, height, GX_TF_RGB565, GX_FALSE, 0);
-    if (needed == 0) {
-        return nullptr;
-    }
-    if (sRasterImage == nullptr || sRasterImageSize < needed) {
-        JKRSolidHeap* const sceneHeap = MR::getSceneHeapGDDR3();
-        if (sceneHeap == nullptr) {
-            return nullptr;
-        }
-        delete[] sRasterImage;
-        sRasterImage = nullptr;
-        sRasterImageSize = 0;
-        MR::CurrentHeapRestorer restorer(static_cast< JKRHeap* >(sceneHeap));
-        sRasterImage = new (0x20) u8[needed];
-        if (sRasterImage != nullptr) {
-            sRasterImageSize = needed;
-        }
-    }
-    return sRasterImage;
-}
-#endif
-
 void MarioActor::drawColdWaterDamage() const {
-#ifdef TARGET_PC
-    const u16 width = MR::getFrameBufferWidth();
-    const u16 height = MR::getScreenHeight();
-    if (width == 0 || height == 0) {
-        return;
-    }
-    u8* const image = ensureRasterImage(width, height);
-    if (image == nullptr) {
-        return;
-    }
-    GXTexModeSync();
-    GXPixModeSync();
-    TDDraw::setup(1, 0, 2);
-    GXSetTexCopyDst(width, height, GX_TF_RGB565, GX_FALSE);
-    GXSetTexCopySrc(0, 0, width, height);
-    GXCopyTex(image, GX_FALSE);
-    GXTexModeSync();
-    GXPixModeSync();
-    GXTexObj texture;
-    GXInitTexObj(&texture, image, width, height, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
-    GXLoadTexObj(&texture, GX_TEXMAP0);
-    f32 frequency = 89.0f * MR::sin((TWO_PI * mMario->mSwim->mColdWaterDamageInterval) / 120.0f);
-    if (frequency > 0.0f) {
-        frequency = 0.0f;
-    }
-    const f32 screenWidth = MR::getScreenWidth();
-    for (u32 baseRow = 0; baseRow < height; baseRow += 16383u) {
-        const u32 rem = height - baseRow;
-        const u32 chunkRows = rem < 16383u ? rem : 16383u;
-        GXBegin(GX_QUADS, GX_VTXFMT0, static_cast< u16 >(chunkRows * 4));
-        for (u32 row = baseRow; row < baseRow + chunkRows; row++) {
-            const f32 offset = 5.0f * MR::sin(2.0f * (((_37C + row * frequency) / height) * JGeometry::TUtil< f32 >::PI()));
-            const f32 top = static_cast< f32 >(row) / height;
-            const f32 bottom = static_cast< f32 >(row + 1) / height;
-            const f32 y0 = static_cast< f32 >(row);
-            const f32 y1 = static_cast< f32 >(row + 1);
-            GXPosition3f32(offset, y0, 0.0f);
-            GXTexCoord2f32(0.0f, top);
-            GXPosition3f32(offset + screenWidth, y0, 0.0f);
-            GXTexCoord2f32(1.0f, top);
-            GXPosition3f32(offset + screenWidth, y1, 0.0f);
-            GXTexCoord2f32(1.0f, bottom);
-            GXPosition3f32(offset, y1, 0.0f);
-            GXTexCoord2f32(0.0f, bottom);
-        }
-        GXEnd();
-    }
-#else
     u32 next;
     u32 stripHeight = 4;
     GXTexObj textures[2];
@@ -693,7 +605,6 @@ void MarioActor::drawColdWaterDamage() const {
     }
 
     GXDrawDone();
-#endif
 }
 
 void MarioActor::setRasterScroll(s32 i1, s32 i2, s32 i3) {
@@ -721,6 +632,21 @@ void MarioActor::updateRasterScroll() {
     }
 }
 
+#ifdef TARGET_PC
+// The scene copy for drawRasterScroll. It is made from the current JKRHeap (a texture copy target must be in guest memory, so the host
+// heap is no choice), which is the scene's: it is given back when the scene is destroyed (port_raster_image_drop, called from
+// GameSystemSceneController::exeDestroyScene). A function-local `static` kept the pointer across the scene change; the next scene
+// then drew into, and the front end read, memory that the new scene's objects own.
+static u8* sRasterImage = nullptr;
+PORT_HEAP_GUARD_PTR(sRasterImage);
+
+extern "C" void port_raster_image_drop(void) {
+    u8* const image = sRasterImage;
+    sRasterImage = nullptr;
+    delete[] image;
+}
+#endif
+
 void MarioActor::drawRasterScroll(f32 amplitude, s16 period, f32 wavelength) const {
     if (wavelength == 0.0f) {
         return;
@@ -736,13 +662,11 @@ void MarioActor::drawRasterScroll(f32 amplitude, s16 period, f32 wavelength) con
     // textured strip; the same geometry then works for every eye/scale.
     const u16 width = MR::getFrameBufferWidth();
     const u16 height = MR::getScreenHeight();
-    if (width == 0 || height == 0) {
-        return;
+    if (sRasterImage == nullptr) {
+        sRasterImage = new (0x20) u8[GXGetTexBufferSize(width, height, GX_TF_RGB565, GX_FALSE, 0)];
     }
-    u8* const image = ensureRasterImage(width, height);
-    if (image == nullptr) {
-        return;
-    }
+    u8* const image = sRasterImage;
+    GXDrawDone();
     GXTexModeSync();
     GXPixModeSync();
     TDDraw::setup(1, 0, 2);
@@ -757,28 +681,23 @@ void MarioActor::drawRasterScroll(f32 amplitude, s16 period, f32 wavelength) con
     const f32 phase = (_37C * JMath::TAngleConstant_< f32 >::RADIAN_DEG360()) / period;
     const f32 spatialPhase = TWO_PI / wavelength;
     const f32 screenWidth = MR::getScreenWidth();
-    for (u32 baseRow = 0; baseRow < height; baseRow += 16383u) {
-        const u32 rem = height - baseRow;
-        const u32 chunkRows = rem < 16383u ? rem : 16383u;
-        GXBegin(GX_QUADS, GX_VTXFMT0, static_cast< u16 >(chunkRows * 4));
-        for (u32 row = baseRow; row < baseRow + chunkRows; row++) {
-            const f32 angle = MR::sin(spatialPhase * row) * JGeometry::TUtil< f32 >::PI();
-            const f32 offset = amplitude * MR::sin(angle + phase);
-            const f32 top = static_cast< f32 >(row) / height;
-            const f32 bottom = static_cast< f32 >(row + 1) / height;
-            const f32 y0 = static_cast< f32 >(row);
-            const f32 y1 = static_cast< f32 >(row + 1);
-            GXPosition3f32(offset, y0, 0.0f);
-            GXTexCoord2f32(0.0f, top);
-            GXPosition3f32(offset + screenWidth, y0, 0.0f);
-            GXTexCoord2f32(1.0f, top);
-            GXPosition3f32(offset + screenWidth, y1, 0.0f);
-            GXTexCoord2f32(1.0f, bottom);
-            GXPosition3f32(offset, y1, 0.0f);
-            GXTexCoord2f32(0.0f, bottom);
-        }
+    for (u32 row = 0; row < height; row++) {
+        const f32 angle = MR::sin(spatialPhase * row) * JGeometry::TUtil< f32 >::PI();
+        const f32 offset = amplitude * MR::sin(angle + phase);
+        const f32 top = static_cast< f32 >(row) / height;
+        const f32 bottom = static_cast< f32 >(row + 1) / height;
+        GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 4);
+        GXPosition3f32(offset, row, 0.0f);
+        GXTexCoord2f32(0.0f, top);
+        GXPosition3f32(offset + screenWidth, row, 0.0f);
+        GXTexCoord2f32(1.0f, top);
+        GXPosition3f32(offset, row + 1, 0.0f);
+        GXTexCoord2f32(0.0f, bottom);
+        GXPosition3f32(offset + screenWidth, row + 1, 0.0f);
+        GXTexCoord2f32(1.0f, bottom);
         GXEnd();
     }
+    GXDrawDone();
 #else
     u32 next;
     u32 stripHeight = 4;

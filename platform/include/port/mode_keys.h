@@ -117,7 +117,7 @@ inline constexpr Row kRows[] = {
     {"GXV_Q30_LOCK_STEPS", "-", "28671", "Quality's lock ladder without step 3j (far flower / bush / plant groups beyond 45 m not drawn): it REMOVES far plants, against the owner's 13 Nov 11:50 rule (no far things appearing and going); the low-detail stand-ins (GXV_PLANT_IMP) never shipped. 32767 = every step (3j back)"},
     {"GXV_PAR_DL_VIEW", "0", "-", "the candidate env; code default 1"},
     {"GXV_UPSCALE", "1", "1", "entry.cpp turns it on when env.txt sets GXV_STAGE_PRESETS=1 (the candidate env did); the table sets GXV_STAGE_PRESETS after that point, so it is written here; idle at 960x544 shown 1:1"},
-    {"GXV_UPSCALE_LITE", "0", "0", "symmetric 5-tap Catmull-Rom upscaler (0) instead of asymmetric 3-tap diagonal; idle at 960x544 shown 1:1"},
+    {"GXV_UPSCALE_LITE", "1", "1", "as GXV_UPSCALE. Quality 1 since c173: the 896x512 step (GXV_Q30_MID) is shown through it; at 960x544 it is idle"},
     {"GXV_Q30_MID", "-", "1", "Quality's GPU step (owner 15 Nov 07:11: \"Yes, to 896x512 as a step for gpu\"): the ladder's step 6, the 3D at 896x512 with the HUD and 2D at 960x544, taken only behind a cover (a stage load, the pause menu, a wipe, a movie) once the GPU steps before it are not enough; the card remembers it per stage and gives it back when the GPU has room"},
     // cpu34d (14 Nov): five front-end / particle switches that existed exact but were never A/B'd. Console c146 (2932a verify, 2932b hub, 2932c Honeyhive):
     // tevcol verify 5.5 M checked 0 differing; reinitgx 61 k resets 0 mismatches; ptclcull 67 % of particle quads outside the clip volume not sent.
@@ -145,7 +145,7 @@ inline constexpr Row kRows[] = {
     {"GXV_CPULOD_MEMO", "1", "1", "perf32 (20 Nov): the detail-level table found by the name's address (confirmed against the name) instead of ~14 string compares, 300-450 lookups a turn in Quality; exact: host 70 M lookups and emulator verify mode 2.1 M lookups, 0 differ; strictly less work; GXV_CPULOD_MEMO=0 in env.txt restores the old search"},
     {"GXV_PTCL_PRE", "1", "1", "perf32 (Vita night32, 21 Nov): a particle quad far outside the view answered by one centre test before the full clip test; exact: Vita verify mode 97.2 % answered, 0 wrong; Quality pair at matched draws (Q0b 143 / Q1 142): game turn 1.57 -> 1.46 ms, 30.0 both; GXV_PTCL_PRE=0 in env.txt restores the old path"},
     // gpu896 (21 Nov, the owner's policy: "any time the gpu is the issue, dropping graphics to 896x512 in performance is fine and then dropping to 30fps"): Performance only. Owner 21 Nov 08:24 widened it: a GPU-limited stage walks cheaper picture -> 896x512 -> 848x480 -> edge smoothing off (then the even 30), and back up with room (Controller::LadderStep); CPU-limited stages give nothing up; HUD and 2D layers at 960x544. Needs a Vita check (log "stage-preset: GXV_PERF_GPU896=1", then "[autoq] rung 6 -> 4 ... Performance ladder"); GXV_PERF_GPU896=0 in env.txt restores 960x544 fixed
-    // GXV_PERF_GPU896 (row removed to keep 128-bit table headroom <= 96 rows: code default is already 0; opt-in via env.txt GXV_PERF_GPU896=1).
+    {"GXV_PERF_GPU896", "0", "-", "gpu896 (21 Nov): Performance ladder when the GPU is the limit: cheaper picture, 896x512, 848x480, edge smoothing off, before the even 30, and back up with room; GPU-gated (GXV_AUTOQ_GPUGATE), HUD native; Quality untouched (960x544 fixed); GXV_PERF_GPU896=0 restores 960x544 fixed"},
     // GXV_PERF_HALFGLOW (row removed 26 Nov to make room: code default is already 0, opt-in via env.txt GXV_PERF_HALFGLOW=1 with GXV_PERF_GPU896=1).
     {"GXV_BOWL_POSE", "-", "1", "bowl31 (Vita night32, 21 Nov): a Beach Bowl fish's pose left out of the skip turn that nothing reads (pose age at draw 0, always); exact: Vita verify mode 0 mismatches; Beach pair at matched draws (B0 193 / B6 190): game turn 3.37 -> 2.52 ms; Quality only (verified there); GXV_BOWL_POSE=0 in env.txt restores the old path"},
     {"GXV_POSE_PHASE", "1", "1", "Vita QS1 vs QS0: stale poses (age 1+) 13.0 % -> 0.06 % (census 22.4 % -> 0.08 %), drawn turn +0.05 ms [-0.02,+0.11] (free), render thread -0.42 ms; fixes the lily / flower / Luma vibration; both modes (the rule reads the skip turns of a pair, harmless in a plain 30 / 60)"},
@@ -156,7 +156,7 @@ inline constexpr Row kRows[] = {
     // code defaults (0) apply: GXV_HRW_STAGE_AUTO_RETRY (was 3), GXV_HRW41_DEPTH, GXV_HRW41_BOXKEY, GXV_HRW41_BOX_ROUND, GXV_HRW41_BUDGET (were 1). env.txt sets them
     // for the A/B arms (docs/RELEASE-3.0-CHECKLIST.md, the console A/B list).
     // GXV_HRW41_OCCLUDE (row removed 26 Nov to make room: it set "-" in both modes; C182 opt-in via env.txt).
-    // defaults48 (22 Nov 2026, the confirm pass on the Vita, builds c36c / c36e; DEFAULTS48.md and IMPROVE45.md Part 4). The owner's rule of 08:23:
+    // defaults48 (22 Nov 2026, the confirm pass on the Vita, builds c36c / c36e; /home/claude/g31/DEFAULTS48.md and IMPROVE45.md Part 4). The owner's rule of 08:23:
     // "anything exact can be enabled for Quality as well".
     // GXV_PIX_ZERO: defaults46 put =1 in Performance. The confirm pass, with windows paired at the same PLACE (player within 200 units), not only the same draw count:
     // Honeyhive, 30 pairs twice: drawn turn +0.83 / +0.91 ms, GPU 3D -0.31 / -0.35 ms, 3.2 / 3.5 fps SLOWER (the game thread is the limit there); Beach Bowl drawn turn
@@ -216,19 +216,16 @@ inline constexpr Row kRows[] = {
     {"GXV_PACE_PASSOFFER", "1", "1", "pace: fixed-30 skipped due turn passes picture to next turn (3-vblank hold instead of 4); harmless in 60 mode"},
     {"GXV_PAR_PRIO", "1", "1", "parprio31: lifts core-3 par workers two steps above game thread so finisher never starves parallel joins"},
     {"GXV_PAR_PAUSE", "1", "1", "parprio31: proportional serial fallback after a par-ptcl join stall instead of fixed 120-turn pause"},
-    // g30 Wave 3/4/D crispness & visual upgrades (zero shader-pack change; 100% env.txt-overridable).
-    {"GXV_RUNG_LODBIAS_EXTRA_AF", "2", "2", "crispness: -0.25 extra mip bias while anisotropic filtering is active"},
-    {"GXV_PLAYER_LODBIAS", "-50", "-50", "mario24 crispness: -0.5 mip bias on Mario's mipmapped textures (sharper character detail)"},
-    {"GXV_PLAYER_DOF", "0", "0", "mario24 crispness: starts DoF ramp behind Mario so Mario himself is never blurred by depth of field"},
-    {"GXV_AUTOMIP", "1", "1", "automip25 crispness: generates mip chains for mip-less 3D textures (stops far-surface shimmering/sparkling; 6 MiB cap)"},
-    // g30 Wave 4/7/D: 60 Assist exact scissor + scoped AF + visual upgrades (trilinear+AF automip, alpha-weighted cutout automip, max player AF, depth-gated edge AA, pooled upload scratch).
+    // g30 Wave 3 Quality-30 crispness & visual upgrades (Quality only; zero shader-pack change; 100% env.txt-overridable; GXV_EDGE_DEPTH kept opt-in until console A/B).
+    {"GXV_RUNG_LODBIAS_EXTRA_AF", "-", "2", "Quality crispness: -0.25 extra mip bias while anisotropic filtering is active"},
+    {"GXV_PLAYER_LODBIAS", "-", "-50", "mario24 Quality crispness: -0.5 mip bias on Mario's mipmapped textures (sharper character detail at 1.0x)"},
+    {"GXV_PLAYER_DOF", "-", "0", "mario24 Quality crispness: starts DoF ramp behind Mario so Mario himself is never blurred by depth of field"},
+    {"GXV_AUTOMIP", "-", "1", "automip25 Quality crispness: generates mip chains for mip-less 3D textures (stops far-surface shimmering/sparkling; 6 MiB cap)"},
+    // g30 Wave 4: 60 Assist exact scissor + scoped AF (Performance only) + Quality-30 visual max-out (trilinear+AF automip, max player AF, auto 2x MSAA rung 7 -> 1x rung 6 floor + Vita MSAA stencil).
     {"GXV_HRW_OWN_SCISSOR", "1", "-", "g30 Wave 4 (04-hrw-gpucost): exact conservative scissoring/skipping of OwnMarkToAlpha quads in 60 Assist (0/255 host pixel oracle)"},
-    {"GXV_VGL_ANISO_SCOPE", "1", "1", "g30 Wave 4/7 (vitaGL 0044): scoped AF on opaque depth-writing draws in both Performance and Quality 30 (blended/no-depth-write draws use trilinear)"},
-    {"GXV_AUTOMIP_FILTER", "2", "2", "g30 Wave 4/D: trilinear auto-mipmaps (GL_LINEAR_MIPMAP_LINEAR), unlocking hardware SGX anisotropic filtering on originally mip-less 3D textures"},
-    {"GXV_AUTOMIP_ALPHA", "1", "1", "g30 Wave D: alpha-weighted RGB downsample + coverage-preserving alpha mipmaps on cutout textures (grass, leaves, fences, eyes)"},
-    {"GXV_PLAYER_ANISO", "3", "3", "g30 Wave 4/D: highest hardware anisotropic filtering on Mario/Luigi trilinear textures"},
-    {"GXV_EDGE_DEPTH", "-", "1", "g30 Wave D: depth-gated edge AA on 1x 960x544 Quality frames (blends only at geometry depth jumps, preserving texture/HUD detail)"},
-    {"GXV_TEXUP_SCRATCH", "1", "1", "g30 Wave D (texup31): reuses pooled upload scratch blocks instead of per-upload alloc/free (faster stage arrivals)"},
+    {"GXV_VGL_ANISO_SCOPE", "1", "-", "g30 Wave 4 (vitaGL 0044, Strikers 0057): Performance-only scoped AF on opaque depth-writing draws (Quality 30 keeps full AF on blended/water/decal surfaces)"},
+    {"GXV_AUTOMIP_FILTER", "-", "2", "g30 Wave 4 Quality max-out: trilinear auto-mipmaps (GL_LINEAR_MIPMAP_LINEAR), unlocking hardware SGX anisotropic filtering on originally mip-less 3D textures"},
+    {"GXV_PLAYER_ANISO", "-", "3", "g30 Wave 4 Quality max-out: highest hardware anisotropic filtering on Mario/Luigi trilinear textures"},
     {"GXV_Q30_MSAA", "-", "1", "g30 Wave 4 Quality max-out: starts Quality 30 at rung 7 (960x544 hardware 2x MSAA, auto-disables post-process edge5 blur) with auto step-down to rung 6 (1x + edge5) before any detail cut"},
     {"GXV_Q30_MSAA_STENCIL", "-", "1", "g30 Wave 4 Quality max-out: keeps Vita shadow-stencil optimization active under 2x MSAA (Vita-only guard in MsaaStencilOn)"},
     {"GXV_MP_DET_LOD", "1", "1", "g30 Wave 8: deterministic lockstep-safe visual-only LOD (mLogicFreeJoints != 0) recovers CPU headroom during multiplayer"},

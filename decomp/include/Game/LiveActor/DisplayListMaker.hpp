@@ -57,5 +57,4 @@ public:
     /* 0x14 */ J3DModel* mModel;
     /* 0x18 */ FogCtrl* mFogCtrl;
     /* 0x1C */ const ResourceHolder* mResHolder;
-    /* 0x20 */ u16 mMaterialNum;
 };

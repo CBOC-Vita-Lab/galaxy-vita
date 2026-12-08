@@ -39,7 +39,7 @@ int main() {
     const Env user = {{"GXV_CHARAA_AUTO", "0"}, {"GXV_SHADERPACK", "1"}, {"GXV_DLWELD", "0"}};
     struct Want { const char* key; const char* perf; } want[] = {
         {"GXV_HRW", "5"}, {"GXV_HRW_WARP_DEPTH", "4"}, {"GXV_HRW_SETTLE", "100"}, {"GXV_HRW_SETTLE_RESUME", "60"}, {"GXV_HRW_WARP_FRESH", "1"}, {"GXV_DRAIN33", "1"}, {"GXV_LATENCY24", "1"}, {"GXV_LATENCY24_WINDOW", "45"},
-        {"GXV_FE_GOV", "3"}, {"GXV_GAME_GOV", "3"}, {"GXV_STAGE_PRESETS", "1"}, {"GXV_PAR_DL_VIEW", "0"}, {"GXV_UPSCALE", "1"}, {"GXV_UPSCALE_LITE", "0"}, {"GXV_SKIP_MAXSTEP", "2"},
+        {"GXV_FE_GOV", "3"}, {"GXV_GAME_GOV", "3"}, {"GXV_STAGE_PRESETS", "1"}, {"GXV_PAR_DL_VIEW", "0"}, {"GXV_UPSCALE", "1"}, {"GXV_UPSCALE_LITE", "1"}, {"GXV_SKIP_MAXSTEP", "2"},
         {"GXV_CPULOD", "2"}, {"GXV_ACROSS", "1"}, {"GXV_FARLOGIC", "2"}};
     // 1. Performance with env-user.txt alone = the candidate
     Startup(user);
@@ -65,7 +65,7 @@ int main() {
     Mode(true);
     int changed = 0;
     for (const Want& w : want) if (std::string(w.key) != "GXV_SKIP_MAXSTEP" && std::string(w.key) != "GXV_STAGE_PRESETS" && std::string(w.key) != "GXV_UPSCALE" && std::string(w.key) != "GXV_UPSCALE_LITE" && std::string(w.key).rfind("GXV_HOTPROF_", 0) != 0 && std::string(w.key) != "GXV_FE_STATEFAST" && std::string(w.key) != "GXV_SHAPECULL" && std::string(w.key) != "GXV_SHADOW_STENCIL" && V(w.key) != (before.count(w.key) ? before.at(w.key) : "(unset)")) ++changed;   // (c172: Quality has its own stage table value: 1, it starts the Quality lock ladder)
-    CHECK(V("GXV_STAGE_PRESETS") == "1" && V("GXV_UPSCALE") == "1" && V("GXV_UPSCALE_LITE") == "0" && V("GXV_Q30_MID") == "1");   // (c173: the 896x512 step and its upscaler)
+    CHECK(V("GXV_STAGE_PRESETS") == "1" && V("GXV_UPSCALE") == "1" && V("GXV_UPSCALE_LITE") == "1" && V("GXV_Q30_MID") == "1");   // (c173: the 896x512 step and its upscaler)
     std::printf("Quality, env-user.txt only: %d of this patch's keys changed (must be 0); GXV_HRW=%s GXV_CPULOD=%s GXV_DRAIN33=%s\n", changed, V("GXV_HRW").c_str(), V("GXV_CPULOD").c_str(), V("GXV_DRAIN33").c_str());
     CHECK(changed == 0 && V("GXV_HRW") == "0" && V("GXV_CPULOD") == "0");
     // 3. every key is switchable back by env.txt

@@ -15,13 +15,9 @@ struct JASCallbackMgr {
         /* 0x4 */ void* mArg;
     };
 
-    JASCallbackMgr() : mActiveMask(0) {
-    }
-
     bool regist(JASCallback*, void*);
     s32 reject(JASCallback*, void*);
     void callback();
 
     /* 0x0 */ TCallback mCallbacks[JASCALLBACK_MAX_CALLBACKS];
-    u32 mActiveMask;
 };

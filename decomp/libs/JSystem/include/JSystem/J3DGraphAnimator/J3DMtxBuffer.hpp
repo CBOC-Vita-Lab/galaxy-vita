@@ -4,9 +4,6 @@
 #include "JSystem/J3DGraphBase/J3DSys.hpp"
 #include "JSystem/J3DGraphBase/J3DTransform.hpp"
 #include <revolution.h>
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#endif
 
 class J3DJointTree;
 
@@ -165,23 +162,11 @@ public:
     static void portCalcNrmMtxCore(J3DJointTree* tree, const u8* scaleFlag, const u8* envScaleFlag, Mtx* draw, Mtx33* nrm);
     static void portCalcBBoardMtxCore(J3DJointTree* tree, Mtx* draw, Mtx33* nrm);
     static void portSetNrmMtx(Mtx33& dst, const Mtx mtx) {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-        const float32x4_t r0 = vld1q_f32(&mtx[0][0]);
-        const float32x4_t r1 = vld1q_f32(&mtx[1][0]);
-        const float32x4_t r2 = vld1q_f32(&mtx[2][0]);
-        vst1_f32(&dst[0][0], vget_low_f32(r0));
-        vst1q_lane_f32(&dst[0][2], r0, 2);
-        vst1_f32(&dst[1][0], vget_low_f32(r1));
-        vst1q_lane_f32(&dst[1][2], r1, 2);
-        vst1_f32(&dst[2][0], vget_low_f32(r2));
-        vst1q_lane_f32(&dst[2][2], r2, 2);
-#else
         for (int r = 0; r < 3; r++) {
             dst[r][0] = mtx[r][0];
             dst[r][1] = mtx[r][1];
             dst[r][2] = mtx[r][2];
         }
-#endif
     }
 #endif
 

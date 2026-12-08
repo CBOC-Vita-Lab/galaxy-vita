@@ -9,8 +9,6 @@ decltype(sceIoOpen) __real_sceIoOpen;
 void vgxvita_prepareShaderCacheWrite_v1(const char* path, int flags, SceMode mode);
 SceUID vgxvita_openShaderCacheFallback_v1(const char* path, SceUID failed);
 void port_vgx_shader_bucket_open_guard_v1() {}
-void port_vita_arena_bypass_push(void) __attribute__((weak));
-void port_vita_arena_bypass_pop(void) __attribute__((weak));
 }
 
 #if VGX_COLDTRACE
@@ -25,10 +23,6 @@ static_assert(sizeof(SceGxmOutputRegisterFormat)==4 && sizeof(SceGxmMultisampleM
 
 namespace {
 using namespace vgx::coldtrace;
-struct SharkArenaBypass {
-    SharkArenaBypass() noexcept { if (port_vita_arena_bypass_push) port_vita_arena_bypass_push(); }
-    ~SharkArenaBypass() { if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop(); }
-};
 struct ErrnoShield {
     int saved=errno;
     void Before() noexcept {errno=saved;}
@@ -89,11 +83,9 @@ int __wrap_sceIoClose(SceUID fd) {
     return Observe(Phase::Close,IoClass::Meta,0,[&]{return __real_sceIoClose(fd);});
 }
 SceGxmProgram* __wrap_shark_compile_shader_extended(const char* src,uint32_t* size,shark_type type,shark_opt opt,int32_t fastmath,int32_t fastprecision,int32_t fastint) {
-    SharkArenaBypass arenaBypass;
     return Observe(Phase::Shark,IoClass::None,0,[&]{return __real_shark_compile_shader_extended(src,size,type,opt,fastmath,fastprecision,fastint);});
 }
 SceGxmProgram* __wrap_shark_compile_shader(const char* src,uint32_t* size,shark_type type) {
-    SharkArenaBypass arenaBypass;
     return Observe(Phase::Shark,IoClass::None,0,[&]{return __real_shark_compile_shader(src,size,type);});
 }
 int __wrap_sceGxmShaderPatcherRegisterProgram(SceGxmShaderPatcher* patcher,const SceGxmProgram* program,SceGxmShaderPatcherId* id) {

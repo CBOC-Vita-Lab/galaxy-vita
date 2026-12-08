@@ -10,9 +10,6 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#if defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 
 namespace vgx {
 namespace swz {
@@ -88,37 +85,6 @@ inline void SwizzleU8(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h) 
     const uint32_t k = Log2(m);
     const uint32_t mask = m - 1u;
     const uint32_t shift = 2u * k;
-#if defined(__ARM_NEON)
-    if (w >= 8u && h >= 4u) {
-        const uint32_t qw = w >> 2;
-        uint32_t xLut4[256];
-        for (uint32_t xi = 0; xi < qw; ++xi) {
-            const uint32_t x = xi << 2;
-            xLut4[xi] = (Part1By1(x & mask) << 1) | (w >= h ? ((x >> k) << shift) : 0u);
-        }
-        for (uint32_t y = 0; y < h; y += 4u) {
-            const uint32_t yBits = Part1By1(y & mask) | (w < h ? ((y >> k) << shift) : 0u);
-            const uint8_t* r0 = src + static_cast<size_t>(y) * w;
-            const uint8_t* r1 = r0 + w;
-            const uint8_t* r2 = r1 + w;
-            const uint8_t* r3 = r2 + w;
-            for (uint32_t xi = 0; xi < qw; xi += 2u) {
-                const uint32_t x = xi << 2;
-                const uint8x8_t a0 = vld1_u8(r0 + x);
-                const uint8x8_t a1 = vld1_u8(r1 + x);
-                const uint8x8_t a2 = vld1_u8(r2 + x);
-                const uint8x8_t a3 = vld1_u8(r3 + x);
-                const uint8x8x2_t p01 = vzip_u8(a0, a1);
-                const uint8x8x2_t p23 = vzip_u8(a2, a3);
-                const uint32x2x2_t b0 = vzip_u32(vreinterpret_u32_u8(p01.val[0]), vreinterpret_u32_u8(p23.val[0]));
-                const uint32x2x2_t b1 = vzip_u32(vreinterpret_u32_u8(p01.val[1]), vreinterpret_u32_u8(p23.val[1]));
-                vst1q_u8(dst + (yBits | xLut4[xi]), vcombine_u8(vreinterpret_u8_u32(b0.val[0]), vreinterpret_u8_u32(b0.val[1])));
-                vst1q_u8(dst + (yBits | xLut4[xi + 1u]), vcombine_u8(vreinterpret_u8_u32(b1.val[0]), vreinterpret_u8_u32(b1.val[1])));
-            }
-        }
-        return;
-    }
-#endif
     const uint32_t hw = w >> 1;
     uint32_t xLut[512];
     for (uint32_t xi = 0; xi < hw; ++xi) {

@@ -155,9 +155,9 @@ static bool mixThreadWanted() {
 }
 
 // (Never destroyed: the mixer thread is detached and still waits on them when the process exits.)
-static port::LwMutex& sJobMutex = *new port::LwMutex("smg_dsp_m");
-static port::LwCond& sJobCv = *new port::LwCond(sJobMutex, "smg_dsp_j");   // the mixer thread waits here for a job
-static port::LwCond& sDoneCv = *new port::LwCond(sJobMutex, "smg_dsp_d");  // the guest waits here for the job in flight
+static std::mutex& sJobMutex = *new std::mutex;
+static std::condition_variable& sJobCv = *new std::condition_variable;   // the mixer thread waits here for a job
+static std::condition_variable& sDoneCv = *new std::condition_variable;  // the guest waits here for the job in flight
 static MixJob sJob;
 static bool sJobPending = false;           // guarded by sJobMutex
 static std::atomic<bool> sJobBusy{false};  // handed over, and its reply mail is not queued yet
@@ -174,7 +174,7 @@ static void* mixThreadMain(void*) {
     for (;;) {
         MixJob job;
         {
-            std::unique_lock<port::LwMutex> lk(sJobMutex);
+            std::unique_lock<std::mutex> lk(sJobMutex);
             sJobCv.wait(lk, [] { return sJobPending; });
             job = sJob;
             sJobPending = false;
@@ -186,10 +186,10 @@ static void* mixThreadMain(void*) {
         // The mail first, then the "free" flag: whoever sees the flag clear queues its own mail behind this one.
         queueMail(0xDCD10004, 0xF355FF00);
         {
-            std::lock_guard<port::LwMutex> lk(sJobMutex);
+            std::lock_guard<std::mutex> lk(sJobMutex);
             sJobBusy.store(false, std::memory_order_release);
-            sDoneCv.notify_all();
         }
+        sDoneCv.notify_all();
         port_irq_raise(PORT_IRQ_DSP);
     }
     return nullptr;
@@ -202,7 +202,7 @@ static void drainMix() {
     }
     const int64_t t0 = PORT_RUNTIME_DIAGNOSTICS ? port_host_time_ns() : 0;
     {
-        std::unique_lock<port::LwMutex> lk(sJobMutex);
+        std::unique_lock<std::mutex> lk(sJobMutex);
         sDoneCv.wait(lk, [] { return !sJobBusy.load(std::memory_order_acquire); });
     }
     sMixDrainWaits.fetch_add(1, std::memory_order_relaxed);
@@ -236,12 +236,12 @@ static bool submitMix(const MixJob& job) {
     }
     drainMix();  // (lock-step: nothing is in flight here unless the game broke the protocol)
     {
-        std::lock_guard<port::LwMutex> lk(sJobMutex);
+        std::lock_guard<std::mutex> lk(sJobMutex);
         sJob = job;
         sJobPending = true;
         sJobBusy.store(true, std::memory_order_release);
-        sJobCv.notify_one();
     }
+    sJobCv.notify_one();
     return true;
 }
 

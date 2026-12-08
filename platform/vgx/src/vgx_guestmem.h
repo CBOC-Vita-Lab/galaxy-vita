@@ -12,9 +12,7 @@ void GuestWriteGenerationPrefetch(const void* p, uint32_t n);
 bool IsGuestRam(const void* p, uint32_t n);
 bool HaveGuestRam(); // has the runtime registered its memory banks?
 // Changes whenever any write notification arrives (to detect a write that
-// raced with a decode). GuestWriteStarted() advances before per-page counters
-// are incremented; GuestWriteEpoch() advances after.
-uint64_t GuestWriteStarted();
+// raced with a decode).
 uint64_t GuestWriteEpoch();
 // Whether a write notification numbered [from, to) (epochs, as GuestWriteEpoch counts them) touched any of
 // the byte ranges, or cannot be told apart from one that did (the log of recent notifications is short).

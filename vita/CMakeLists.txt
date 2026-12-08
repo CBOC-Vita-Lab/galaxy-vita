@@ -85,7 +85,7 @@ target_compile_options(vita_source_options INTERFACE
   # may treat such a call as unreachable and drop the code after it (JASChannel, 11 Nov): arguments and returns are not
   # marked "never undefined".
   "SHELL:-Xclang -no-enable-noundef-analysis"
-  -fno-fast-math -fno-math-errno -fno-trapping-math -fms-extensions -ferror-limit=0
+  -fno-fast-math -fno-math-errno -fms-extensions -ferror-limit=0
   "-ffile-prefix-map=${GALAXY_ROOT}/=" "-ffile-prefix-map=${GALAXY_ROOT}=."
   "-ffile-prefix-map=${VITASDK}=vitasdk"
   "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/vita_source_prelude.h"
@@ -101,7 +101,7 @@ target_compile_options(vita_source_options INTERFACE
   -Wno-ignored-attributes -Wno-microsoft-template -Wno-void-pointer-to-int-cast
   -Wno-microsoft-cast -Wno-microsoft-anon-tag -Wno-microsoft-include
   -Wno-language-extension-token
-  "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti;-fno-threadsafe-statics>")
+  "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
 
 # Optional profile-guided optimisation of the game units (tools/pgo/README.md): a merged clang IR profile.  Empty (the
 # default): the plain build.  tools/vgx_build/build.py --pgo-profile sets it.

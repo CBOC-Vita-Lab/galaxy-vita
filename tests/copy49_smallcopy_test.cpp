@@ -1,489 +1,308 @@
-// copy49: host test of platform/include/port/smallcopy.h and vita/vgx-game/smallcopy_wrap.cpp (2-instruction uncached CDRAM
-// range check [0x60000000, 0x80000000), full-size NEON memcpy/memmove/memset/sceClibMemcpy, backward-overlap memmove,
-// uncached-CDRAM WC burst path, and census). Build and run: tools/test_copy49.sh
-#include <atomic>
-#include <cstdarg>
-#include <cstdint>
+// copy49: host test of platform/include/port/smallcopy.h (the inline copy / fill) and of vita/vgx-game/smallcopy_wrap.cpp (the three link wrappers,
+// the verify mode and the census) with stubs for the system calls. Every size 0..1100 (the whole range of the wrappers, and past it), source and
+// destination alignments 0..31, buffers allocated to the exact size so that AddressSanitizer sees any byte read or written past the range, all
+// overlaps of the same buffer for memmove, guard bytes around the destination checked. Build and run: tools/test_copy49.sh
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
-#include <random>
-#include <string>
-#include <sys/mman.h>
-#include <thread>
+#include <cstdint>
 #include <vector>
+#include <atomic>
+#include <random>
 #include "port/smallcopy.h"
+#include <psp2/kernel/sysmem.h>
 
 extern "C" {
-void port_smallcopy_init(void);
-int port_smallcopy_active(void);
-void vgxvita_copyCensusPicture_v1(void);
 void* __wrap_sceClibMemcpy(void*, const void*, size_t);
-void* __wrap_memcpy(void*, const void*, size_t);
 void* __wrap_memmove(void*, const void*, size_t);
 void* __wrap_memset(void*, int, size_t);
-
-// Stubs for real libc / sceClib / PSP2 kernel calls used by smallcopy_wrap.cpp.
-static unsigned g_realCopy = 0, g_realMove = 0, g_realSet = 0;
-static bool g_stubInterceptReal = false;
-static void* g_lastRealDst = nullptr;
-static const void* g_lastRealSrc = nullptr;
-static size_t g_lastRealN = 0;
-
-void* __real_sceClibMemcpy(void* d, const void* s, size_t n) {
-    ++g_realCopy;
-    g_lastRealDst = d;
-    g_lastRealSrc = s;
-    g_lastRealN = n;
-    if (g_stubInterceptReal) return d;
-    return std::memmove(d, s, n);
+void vgxvita_copyCensusPicture_v1(void);
+int __wrap_sceKernelFreeMemBlock(int);
+int __wrap_sceKernelAllocMemBlock(const char*, unsigned, size_t, void*);
+static unsigned g_realFree, g_realAlloc, g_allocType = 0x09408060;   // the self-test's CDRAM block (a test can make it look cached)
+static uint8_t* g_selfBuf;
+static void StubDropSelf();
+static void StubAddSelf();
+static int g_raceOnce;   // the stub changes the world during one lookup (a free racing a lookup)
+int __real_sceKernelFreeMemBlock(int) { ++g_realFree; StubDropSelf(); return 0; }
+int __real_sceKernelAllocMemBlock(const char*, unsigned t, size_t n, void*) { ++g_realAlloc; if (t == 0x09408060) { if (!g_selfBuf) g_selfBuf = static_cast<uint8_t*>(std::malloc(n)); StubAddSelf(); return 77; } return 78; }
+int sceKernelGetMemBlockBase(int, void** b) { *b = g_selfBuf; return 0; }
+int sceKernelDelayThread(unsigned) { return 0; }
+// sc55 stub memory map: blocks the test declares; an address in none is "unknown" (the call fails)
+struct StubBlock { uintptr_t base, size; unsigned type; };
+static std::vector<StubBlock> g_stubBlocks;
+static unsigned g_infoCalls;
+static void StubAddSelf() { g_stubBlocks.push_back({reinterpret_cast<uintptr_t>(g_selfBuf), 256 * 1024, g_allocType}); }
+static void StubDropSelf() { for (size_t i = 0; i < g_stubBlocks.size(); ++i) if (g_stubBlocks[i].base == reinterpret_cast<uintptr_t>(g_selfBuf)) { g_stubBlocks.erase(g_stubBlocks.begin() + i); return; } }
+int sceKernelGetMemBlockInfoByAddr(void* a, SceKernelMemBlockInfo* i) {
+    ++g_infoCalls;
+    if (g_raceOnce == 1) {   // the answer is the OLD one, but a free (a block now of another type) completes before the lookup stores it
+        g_raceOnce = 2;
+        SceKernelMemBlockInfo old = {};
+        const int r = sceKernelGetMemBlockInfoByAddr(a, &old);
+        *i = old;
+        g_stubBlocks[0].type = 0x0C208060;
+        __wrap_sceKernelFreeMemBlock(1);
+        g_raceOnce = 3;
+        return r;
+    }
+    for (const StubBlock& b : g_stubBlocks)
+        if (reinterpret_cast<uintptr_t>(a) >= b.base && reinterpret_cast<uintptr_t>(a) < b.base + b.size) {
+            i->mappedBase = reinterpret_cast<void*>(b.base); i->mappedSize = b.size; i->type = b.type; i->memoryType = 0; return 0;
+        }
+    return -1;
 }
-void* __real_memmove(void* d, const void* s, size_t n) {
-    ++g_realMove;
-    g_lastRealDst = d;
-    g_lastRealSrc = s;
-    g_lastRealN = n;
-    if (g_stubInterceptReal) return d;
-    return std::memmove(d, s, n);
-}
-void* __real_memset(void* d, int c, size_t n) {
-    ++g_realSet;
-    g_lastRealDst = d;
-    g_lastRealSrc = nullptr;
-    g_lastRealN = n;
-    if (g_stubInterceptReal) return d;
-    return std::memset(d, c, n);
-}
-
-uint64_t sceKernelGetProcessTimeWide(void) {
-    static uint64_t t = 0;
-    return t += 1000000;
-}
+// stubs: the "system calls"
+static unsigned g_realCopy, g_realMove, g_realSet;
+void* __real_sceClibMemcpy(void* d, const void* s, size_t n) { ++g_realCopy; return memmove(d, s, n); }
+void* __real_memmove(void* d, const void* s, size_t n) { ++g_realMove; return memmove(d, s, n); }
+void* __real_memset(void* d, int c, size_t n) { ++g_realSet; return memset(d, c, n); }
+uint64_t sceKernelGetProcessTimeWide(void) { static uint64_t t = 0; return t += 1000000; }
 int sceKernelGetThreadId(void) { return 0x1234; }
 struct SceKernelThreadInfo;
 int sceKernelGetThreadInfo(int, SceKernelThreadInfo*) { return -1; }
-
-// sc70: newlib's first __getreent() of a thread initializes _reent with memset; wrappers must never trigger it.
-static unsigned g_getreentCalls = 0, g_getreentDepthMax = 0;
-static thread_local int t_getreentDepth = 0;
+// sc70: newlib's first __getreent() of a thread BUILDS its _reent, which memsets it: model that, and count the calls (the wrappers must make none)
+static unsigned g_getreentCalls, g_getreentDepthMax;
+static thread_local int t_getreentDepth;
+void* __wrap_memset(void*, int, size_t);
 struct _reent* __getreent(void) {
-    static char x;
-    static char scratch[64];
+    static char x; static char scratch[64];
     ++g_getreentCalls;
-    if (++t_getreentDepth > static_cast<int>(g_getreentDepthMax)) {
-        g_getreentDepthMax = static_cast<unsigned>(t_getreentDepth);
-    }
-    if (t_getreentDepth < 4) __wrap_memset(scratch, 0, sizeof scratch);
+    if (++t_getreentDepth > g_getreentDepthMax) g_getreentDepthMax = t_getreentDepth;
+    if (t_getreentDepth < 4) __wrap_memset(scratch, 0, sizeof scratch);   // (the real one would recurse until the stack ends)
     --t_getreentDepth;
     return reinterpret_cast<struct _reent*>(&x);
 }
-
-static std::vector<std::string> g_summaryLines;
-void port_log_summary(const char* fmt, ...) {
-    char buf[512];
-    va_list args;
-    va_start(args, fmt);
-    std::vsnprintf(buf, sizeof buf, fmt, args);
-    va_end(args);
-    g_summaryLines.emplace_back(buf);
+void port_log_summary(const char* fmt, ...) { (void)fmt; }
 }
-}  // extern "C"
 
-namespace smallcopy {
-enum Kind : unsigned { kCopy, kMove, kSet, kKinds };
-constexpr unsigned kBuckets = 10;
-extern std::atomic<int> g_enabled;
-extern std::atomic<int> g_census;
-extern std::atomic<uint32_t> g_kinds;
-extern std::atomic<uint64_t> g_calls[kKinds][kBuckets];
-extern std::atomic<uint64_t> g_bytes[kKinds][kBuckets];
-extern std::atomic<uint32_t> g_inlined[kKinds];
-extern std::atomic<uint32_t> g_refusedUncached[kKinds];
-}  // namespace smallcopy
-
+namespace smallcopy { extern std::atomic<uint32_t> g_clears, g_everLookup, g_lookupFail, g_lookups, g_pageMisses; }
 static int g_fail = 0;
-#define CHECK(c, ...)                                                               \
-    do {                                                                            \
-        if (!(c)) {                                                                 \
-            if (g_fail++ < 25) {                                                    \
-                std::printf("FAIL %s:%d ", __FILE__, __LINE__);                     \
-                std::printf(__VA_ARGS__);                                           \
-                std::printf("\n");                                                  \
-            }                                                                       \
-        }                                                                           \
-    } while (0)
+#define CHECK(c, ...) do { if (!(c)) { if (g_fail++ < 20) { std::printf("FAIL %s:%d ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
 
 static std::mt19937 rng(12345);
 
-static void TestCopyDistinct(bool viaWrapper, bool useMemcpyWrapper) {
-    std::vector<size_t> sizes;
-    for (size_t n = 0; n <= 1100; ++n) sizes.push_back(n);
-    sizes.push_back(1500);
-    sizes.push_back(2048);
-    sizes.push_back(4099);
-
-    for (size_t n : sizes) {
-        for (unsigned so = 0; so < 32; so += (n < 40 ? 1 : 7)) {
-            for (unsigned dop = 0; dop < 32; dop += (n < 40 ? 1 : 5)) {
-                uint8_t* sblk = static_cast<uint8_t*>(std::malloc(n + so ? n + so : 1));
-                uint8_t* dblk = static_cast<uint8_t*>(std::malloc(n + dop ? n + dop : 1));
-                uint8_t* s = sblk + so;
-                uint8_t* d = dblk + dop;
-                for (size_t i = 0; i < n; ++i) s[i] = static_cast<uint8_t>(rng());
-                for (size_t i = 0; i < dop; ++i) dblk[i] = static_cast<uint8_t>(rng());
-                std::vector<uint8_t> before(dblk, dblk + dop);
-                std::vector<uint8_t> ref(s, s + n);
-                void* r = nullptr;
-                bool did = true;
-                if (viaWrapper) {
-                    r = useMemcpyWrapper ? __wrap_memcpy(d, s, n) : __wrap_sceClibMemcpy(d, s, n);
-                } else {
-                    if (n >= 1) did = portsc::Copy(d, s, n);
-                    r = d;
-                }
-                CHECK(did && r == d, "copy n=%lu so=%u do=%u did=%d", static_cast<unsigned long>(n), so, dop, did);
-                CHECK(n == 0 || std::memcmp(d, ref.data(), n) == 0, "copy content n=%lu so=%u do=%u", static_cast<unsigned long>(n), so, dop);
-                CHECK(dop == 0 || std::memcmp(dblk, before.data(), dop) == 0, "copy wrote before dst n=%lu", static_cast<unsigned long>(n));
-                CHECK(n == 0 || std::memcmp(s, ref.data(), n) == 0, "copy changed src n=%lu", static_cast<unsigned long>(n));
-                std::free(sblk);
-                std::free(dblk);
-            }
+// copy with distinct buffers: the inline code, then the real memcpy as the reference
+static void TestCopyDistinct(bool viaWrapper) {
+    for (size_t n = 0; n <= 1100; ++n)
+        for (unsigned so = 0; so < 32; so += (n < 40 ? 1 : 7)) for (unsigned dop = 0; dop < 32; dop += (n < 40 ? 1 : 5)) {
+                        // exact allocation: the source ends right at the end of a malloc block
+            uint8_t* sblk = static_cast<uint8_t*>(std::malloc(n + so ? n + so : 1));
+            uint8_t* dblk = static_cast<uint8_t*>(std::malloc(n + dop ? n + dop : 1));
+            uint8_t* s = sblk + so; uint8_t* d = dblk + dop;
+            for (size_t i = 0; i < n; ++i) s[i] = static_cast<uint8_t>(rng());
+            std::vector<uint8_t> before(dblk, dblk + dop);   // (uninitialised malloc bytes: only compared with themselves)
+            std::vector<uint8_t> ref(s, s + n);
+            void* r = nullptr;
+            bool did = true;
+            if (viaWrapper) r = __wrap_sceClibMemcpy(d, s, n);
+            else { if (n >= 1) did = portsc::Copy(d, s, n); r = d; }
+            CHECK(did && r == d, "copy n=%zu so=%u do=%u did=%d", n, so, dop, did);
+            CHECK(n == 0 || std::memcmp(d, ref.data(), n) == 0, "copy content n=%zu so=%u do=%u", n, so, dop);
+            CHECK(dop == 0 || std::memcmp(dblk, before.data(), dop) == 0, "copy wrote before the destination n=%zu", n);
+            CHECK(n == 0 || std::memcmp(s, ref.data(), n) == 0, "copy changed the source n=%zu", n);
+            std::free(sblk); std::free(dblk);
         }
-    }
 }
 
+// memmove / overlapping: one buffer, every relative offset
 static void TestMove(bool viaWrapper) {
-    for (size_t n = 1; n <= 1100; n += (n < 140 ? 1 : 13)) {
+    for (size_t n = 1; n <= 1100; n += (n < 140 ? 1 : 13))
         for (int shift = -140; shift <= 140; shift += (std::abs(shift) < 20 || n < 40 ? 1 : 7)) {
             const size_t total = n + 300;
             uint8_t* blk = static_cast<uint8_t*>(std::malloc(total));
             for (size_t i = 0; i < total; ++i) blk[i] = static_cast<uint8_t>(rng());
             std::vector<uint8_t> ref(blk, blk + total);
-            const size_t so = 150;
-            const size_t dop = static_cast<size_t>(static_cast<ptrdiff_t>(so) + shift);
-            std::memmove(ref.data() + dop, ref.data() + so, n);
-            if (viaWrapper) {
-                void* r = __wrap_memmove(blk + dop, blk + so, n);
-                CHECK(r == blk + dop, "memmove ret n=%lu shift=%d", static_cast<unsigned long>(n), shift);
-            } else {
-                if (!portsc::Copy(blk + dop, blk + so, n)) std::memmove(blk + dop, blk + so, n);
-            }
-            CHECK(std::memcmp(blk, ref.data(), total) == 0, "move n=%lu shift=%d", static_cast<unsigned long>(n), shift);
+            const size_t so = 150, dop = 150 + shift;
+            std::memmove(ref.data() + dop, ref.data() + so, n);   // libc reference (bigger buffer: the whole range is inside)
+            if (viaWrapper) __wrap_memmove(blk + dop, blk + so, n);
+            else { if (!portsc::Copy(blk + dop, blk + so, n)) std::memmove(blk + dop, blk + so, n); }
+            CHECK(std::memcmp(blk, ref.data(), total) == 0, "move n=%zu shift=%d", n, shift);
             std::free(blk);
         }
-    }
-    if (viaWrapper) {
-        // Exercise larger CopyBackward & non-overlapping memmove across alignments.
-        const size_t largeSizes[] = {257, 512, 1025, 2051};
-        const int largeShifts[] = {1, 15, 16, 63, 64, 127, -127, -300, 3000};
-        for (size_t n : largeSizes) {
-            for (int shift : largeShifts) {
-                const size_t pad = 3200;
-                const size_t total = n + pad * 2;
-                uint8_t* blk = static_cast<uint8_t*>(std::malloc(total));
-                for (size_t i = 0; i < total; ++i) blk[i] = static_cast<uint8_t>(rng());
-                std::vector<uint8_t> ref(blk, blk + total);
-                const size_t so = pad;
-                const size_t dop = static_cast<size_t>(static_cast<ptrdiff_t>(so) + shift);
-                std::memmove(ref.data() + dop, ref.data() + so, n);
-                __wrap_memmove(blk + dop, blk + so, n);
-                CHECK(std::memcmp(blk, ref.data(), total) == 0, "large move n=%lu shift=%d", static_cast<unsigned long>(n), shift);
-                std::free(blk);
-            }
-        }
-    }
 }
 
 static void TestFill(bool viaWrapper) {
-    std::vector<size_t> sizes;
-    for (size_t n = 0; n <= 1100; ++n) sizes.push_back(n);
-    sizes.push_back(2049);
-    sizes.push_back(4099);
-
-    for (size_t n : sizes) {
+    for (size_t n = 0; n <= 1100; ++n)
         for (unsigned dop = 0; dop < 32; dop += (n < 40 ? 1 : 3)) {
-            const int c = static_cast<int>(rng() & 0x1FF);
+            const int c = static_cast<int>(rng() & 0x1FF);   // (a value above 255: only the low byte counts)
             uint8_t* blk = static_cast<uint8_t*>(std::malloc(n + dop + 40));
             for (size_t i = 0; i < n + dop + 40; ++i) blk[i] = static_cast<uint8_t>(rng());
             std::vector<uint8_t> ref(blk, blk + n + dop + 40);
             std::memset(ref.data() + dop, c, n);
-            if (viaWrapper) {
-                void* r = __wrap_memset(blk + dop, c, n);
-                CHECK(r == blk + dop, "memset ret n=%lu", static_cast<unsigned long>(n));
-            } else if (n >= 1) {
-                portsc::Fill(blk + dop, c, n);
-            }
-            CHECK(std::memcmp(blk, ref.data(), n + dop + 40) == 0, "fill n=%lu do=%u c=%d", static_cast<unsigned long>(n), dop, c);
+            if (viaWrapper) __wrap_memset(blk + dop, c, n);
+            else if (n >= 1) portsc::Fill(blk + dop, c, n);
+            CHECK(std::memcmp(blk, ref.data(), n + dop + 40) == 0, "fill n=%zu do=%u c=%d", n, dop, c);
             std::free(blk);
-
+            // exactly sized (the end of the block is the end of the range)
             uint8_t* e = static_cast<uint8_t*>(std::malloc(n ? n : 1));
-            if (viaWrapper) __wrap_memset(e, c, n);
-            else if (n >= 1) portsc::Fill(e, c, n);
-            for (size_t i = 0; i < n; ++i) {
-                if (e[i] != static_cast<uint8_t>(c)) {
-                    CHECK(false, "fill exact n=%lu", static_cast<unsigned long>(n));
-                    break;
-                }
-            }
+            if (viaWrapper) __wrap_memset(e, c, n); else if (n >= 1) portsc::Fill(e, c, n);
+            for (size_t i = 0; i < n; ++i) if (e[i] != static_cast<uint8_t>(c)) { CHECK(false, "fill exact n=%zu", n); break; }
             std::free(e);
         }
-    }
 }
 
-static int CdramTest() {
-    port_smallcopy_init();
-    vgxvita_copyCensusPicture_v1();
-    CHECK(port_smallcopy_active() == 1, "smallcopy should be active");
-
-    // 1. Verify the 2-instruction IsUncachedCdram range check [0x60000000, 0x80000000) via refusal fallbacks.
-    g_stubInterceptReal = true;
-    uint8_t cached[512];
-    for (size_t i = 0; i < sizeof cached; ++i) cached[i] = static_cast<uint8_t>(i * 13 + 5);
-
-    const uintptr_t cdramAddrs[] = {0x60000000u, 0x60000001u, 0x68001234u, 0x7FFFFF00u};
-    for (uintptr_t addr : cdramAddrs) {
-        void* cdramPtr = reinterpret_cast<void*>(addr);
-
-        // Source in uncached CDRAM -> always refused for memcpy, sceClibMemcpy, memmove.
-        g_realCopy = 0;
-        __wrap_sceClibMemcpy(cached, cdramPtr, 16);
-        CHECK(g_realCopy == 1 && g_lastRealSrc == cdramPtr, "sceClibMemcpy src CDRAM refused at 0x%lx", static_cast<unsigned long>(addr));
-        __wrap_memcpy(cached, cdramPtr, 256);
-        CHECK(g_realCopy == 2 && g_lastRealSrc == cdramPtr, "memcpy src CDRAM refused at 0x%lx", static_cast<unsigned long>(addr));
-
-        g_realMove = 0;
-        __wrap_memmove(cached, cdramPtr, 256);
-        CHECK(g_realMove == 1 && g_lastRealSrc == cdramPtr, "memmove src CDRAM refused at 0x%lx", static_cast<unsigned long>(addr));
-
-        // Destination in uncached CDRAM with n < 64 -> refused for memcpy/sceClibMemcpy/memmove.
-        g_realCopy = 0;
-        __wrap_sceClibMemcpy(cdramPtr, cached, 63);
-        CHECK(g_realCopy == 1 && g_lastRealDst == cdramPtr, "sceClibMemcpy dst CDRAM n=63 refused at 0x%lx", static_cast<unsigned long>(addr));
-        __wrap_memcpy(cdramPtr, cached, 1);
-        CHECK(g_realCopy == 2 && g_lastRealDst == cdramPtr, "memcpy dst CDRAM n=1 refused at 0x%lx", static_cast<unsigned long>(addr));
-
-        g_realMove = 0;
-        __wrap_memmove(cdramPtr, cached, 63);
-        CHECK(g_realMove == 1 && g_lastRealDst == cdramPtr, "memmove dst CDRAM n=63 refused at 0x%lx", static_cast<unsigned long>(addr));
-
-        // Overlapping memmove with dst in uncached CDRAM -> refused regardless of size.
-        g_realMove = 0;
-        __wrap_memmove(reinterpret_cast<void*>(addr + 16), reinterpret_cast<void*>(addr), 128);
-        CHECK(g_realMove == 1, "overlapping memmove in CDRAM refused");
-
-        // Destination in uncached CDRAM -> always refused for memset.
-        g_realSet = 0;
-        __wrap_memset(cdramPtr, 0x5A, 64);
-        CHECK(g_realSet == 1 && g_lastRealDst == cdramPtr, "memset dst CDRAM refused at 0x%lx", static_cast<unsigned long>(addr));
-    }
-    CHECK(smallcopy::g_refusedUncached[smallcopy::kCopy].load() >= 16, "census counted refused copies");
-    CHECK(smallcopy::g_refusedUncached[smallcopy::kMove].load() >= 12, "census counted refused moves");
-    CHECK(smallcopy::g_refusedUncached[smallcopy::kSet].load() >= 4, "census counted refused sets");
-
-    // 2. If host VA layout allows mapping inside [0x60000000, 0x80000000), exercise CopyToUncachedCdramWC live.
-    g_stubInterceptReal = false;
-    const size_t mapLen = 1u << 20;
-    void* mapped = mmap(reinterpret_cast<void*>(0x60000000u), mapLen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    const uintptr_t mappedAddr = reinterpret_cast<uintptr_t>(mapped);
-    if (mapped != MAP_FAILED && mappedAddr >= 0x60000000u && mappedAddr + mapLen <= 0x80000000u) {
-        uint8_t* cdram = static_cast<uint8_t*>(mapped);
-        for (size_t n : {size_t(64), size_t(65), size_t(95), size_t(128), size_t(255), size_t(512)}) {
-            for (unsigned mis = 0; mis < 32; mis += 7) {
-                for (unsigned soff = 0; soff < 16; soff += 5) {
-                    std::vector<uint8_t> src(n + soff + 16);
-                    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(rng());
-                    std::memset(cdram, 0xCC, n + mis + 64);
-
-                    g_realCopy = 0;
-                    __wrap_sceClibMemcpy(cdram + mis, src.data() + soff, n);
-                    CHECK(g_realCopy == 0, "WC burst memcpy n=%lu mis=%u should not call real", static_cast<unsigned long>(n), mis);
-                    CHECK(std::memcmp(cdram + mis, src.data() + soff, n) == 0, "WC burst memcpy data mismatch");
-                    for (unsigned i = 0; i < mis; ++i) CHECK(cdram[i] == 0xCC, "WC burst pre-guard overwritten");
-                    for (unsigned i = 0; i < 32; ++i) CHECK(cdram[mis + n + i] == 0xCC, "WC burst post-guard overwritten");
-
-                    std::memset(cdram, 0xDD, n + mis + 64);
-                    g_realMove = 0;
-                    __wrap_memmove(cdram + mis, src.data() + soff, n);
-                    CHECK(g_realMove == 0, "WC burst memmove n=%lu mis=%u should not call real", static_cast<unsigned long>(n), mis);
-                    CHECK(std::memcmp(cdram + mis, src.data() + soff, n) == 0, "WC burst memmove data mismatch");
-                }
-            }
+// sc55: the wrappers must not do the copy inline into / out of non-cached memory, must do it inline in cached memory, and must forget a freed block.
+static int RegistryTest() {
+    constexpr size_t MB = 1u << 20;
+    uint8_t* raw = static_cast<uint8_t*>(std::aligned_alloc(MB, 12 * MB));
+    std::memset(raw, 0, 12 * MB);
+    const uintptr_t R = reinterpret_cast<uintptr_t>(raw);
+    // granule 0: one cached block over all of it; granule 1: one non-cached block over all of it; granule 2: mixed, pages 0-3 cached, 4-7 non-cached,
+    // the rest unknown (cached); granule 3: a block of 2 granules, non-cached, starting 4 KiB into granule 2? (kept simple: it starts at granule 3)
+    g_stubBlocks = {{R, MB, 0x0C20D060}, {R + MB, MB, 0x0C208060}, {R + 2 * MB, 4096 * 4, 0x0C20D060}, {R + 2 * MB + 4096 * 4, 4096 * 4, 0x09408060},
+                    {R + 3 * MB, 2 * MB, 0x09408060}, {R + 10 * MB, 16384, 0x0C208060}};
+    vgxvita_copyCensusPicture_v1();   // reads the env (GXV_SMALLCOPY=1, max 256); runs the self-test
+    int bad = 0;
+    // fx59 self-test: a CDRAM block was allocated and freed with the real calls, left the map as it was, and the inline path is still on
+    if (g_realAlloc != 1 || g_realFree != 1 || g_stubBlocks.size() != 6) { std::printf("   FAIL selftest: alloc %u free %u blocks %zu\n", g_realAlloc, g_realFree, g_stubBlocks.size()); ++bad; }
+    auto count = [&](bool useMemcpy, void* d, const void* s, size_t n) {
+        g_realCopy = g_realSet = 0;
+        if (useMemcpy) __wrap_sceClibMemcpy(d, s, n); else __wrap_memset(d, 7, n);
+        return (useMemcpy ? g_realCopy : g_realSet) != 0;   // true: went to the real function
+    };
+    struct Case { size_t dOff, sOff; size_t n; bool expectReal; const char* what; bool srcOnly = false; };
+    const Case cases[] = {
+        {0 * MB + 100, 0 * MB + 5000, 40, false, "cached -> cached"},
+        {1 * MB + 100, 0 * MB + 5000, 40, true, "cached -> non-cached (granule)"},
+        {0 * MB + 100, 1 * MB + 5000, 40, true, "non-cached -> cached", true},
+        {2 * MB + 100, 0 * MB + 5000, 40, false, "mixed granule, cached page"},
+        {2 * MB + 4096 * 4 + 100, 0 * MB + 5000, 40, true, "mixed granule, non-cached page"},
+        {2 * MB + 4096 * 4 - 16, 0 * MB + 5000, 40, true, "straddles a cached and a non-cached page"},
+        {2 * MB + 4096 * 9, 0 * MB + 5000, 40, true, "unknown memory (lookup fails) is NOT cached (fx59)"},
+        {3 * MB + 100, 0 * MB + 5000, 200, true, "CDRAM, 2-granule block"},
+        {4 * MB + 100, 0 * MB + 5000, 200, true, "CDRAM, second granule of the block"},
+        {5 * MB + 100, 0 * MB + 5000, 200, true, "after the block: unknown = not cached (fx59)"},
+        {0 * MB + 100, 0 * MB + 5000, 300, true, "above the limit"},
+    };
+    for (const Case& c : cases) {
+        for (int pass = 0; pass < 2; ++pass) {   // the second pass answers from the tables: no further call of the stub
+            const unsigned before = g_infoCalls;
+            const bool real = count(true, raw + c.dOff, raw + c.sOff, c.n);
+            if (real != c.expectReal) { std::printf("   FAIL registry (copy) %s pass %d: real=%d\n", c.what, pass, real); ++bad; }
+            if (pass == 1 && g_infoCalls != before) { std::printf("   FAIL registry %s: second pass called the stub\n", c.what); ++bad; }
         }
-        std::printf("cdram test (live WC burst + range refusals): %s (%d)\n", g_fail ? "FAILED" : "PASS", g_fail);
-    } else {
-        std::printf("cdram test (range refusals; live <4GiB mmap unavailable on host VA): %s (%d)\n", g_fail ? "FAILED" : "PASS", g_fail);
+        const bool realSet = count(false, raw + c.dOff, nullptr, c.n);
+        if (realSet != (c.expectReal && !c.srcOnly)) { std::printf("   FAIL registry (set) %s: real=%d\n", c.what, realSet); ++bad; }
     }
-    if (mapped != MAP_FAILED) munmap(mapped, mapLen);
-    return g_fail ? 1 : 0;
+    // the freed block: granule 0 turns non-cached; without the free wrapper the table would still say cached
+    g_stubBlocks[0].type = 0x0C208060;
+    const bool stale = !count(true, raw + 100, raw + 5000, 40);
+    __wrap_sceKernelFreeMemBlock(1);
+    const bool fresh = count(true, raw + 100, raw + 5000, 40);
+    if (!stale || !fresh) { std::printf("   FAIL registry: stale=%d fresh=%d (want 1 1)\n", stale, fresh); ++bad; }
+    // fx59: the alloc wrapper clears too
+    g_stubBlocks[0].type = 0x0C20D060;
+    __wrap_sceKernelFreeMemBlock(1);
+    const bool cachedAgain = !count(true, raw + 100, raw + 5000, 40);
+    g_stubBlocks[0].type = 0x0C208060;
+    const bool stale2 = !count(true, raw + 100, raw + 5000, 40);
+    __wrap_sceKernelAllocMemBlock("x", 0x0C20D060, 4096, nullptr);
+    const bool fresh2 = count(true, raw + 100, raw + 5000, 40);
+    if (!cachedAgain || !stale2 || !fresh2) { std::printf("   FAIL alloc wrapper: %d %d %d (want 1 1 1)\n", cachedAgain, stale2, fresh2); ++bad; }
+    // fx59: a free racing a lookup: the lookup answers with the old type but must not store it
+    g_stubBlocks[0].type = 0x0C20D060;
+    __wrap_sceKernelFreeMemBlock(1);
+    g_raceOnce = 1;
+    const bool first = count(false, raw + 100, nullptr, 40);   // old answer (cached) -> inline; world changed meanwhile
+    const unsigned c0 = g_infoCalls;
+    const bool second = count(false, raw + 100, nullptr, 40);   // must look again and see non-cached
+    if (first || !second || g_infoCalls == c0) { std::printf("   FAIL race: first real %d second real %d (want 0 1), stub calls after %u\n", first, second, g_infoCalls - c0); ++bad; }
+    g_raceOnce = 0;
+    // fx59: failures are counted and remembered (no system call a copy for unknown memory)
+    {
+        const uint32_t f0 = smallcopy::g_lookupFail.load();
+        const unsigned c1 = g_infoCalls;
+        for (int i = 0; i < 5; ++i) count(true, raw + 8 * MB + 64 * i, raw + 5000, 40);   // unknown, beyond all blocks
+        if (smallcopy::g_lookupFail.load() <= f0 || g_infoCalls - c1 > 2) { std::printf("   FAIL failure accounting: fail +%u, stub calls %u\n", smallcopy::g_lookupFail.load() - f0, g_infoCalls - c1); ++bad; }
+    }
+    // fx59: 2-way page table: two hot pages in one set (8 MiB apart) cost one stub call each, not a call a copy
+    {
+        g_stubBlocks[0].type = 0x0C20D060;
+        __wrap_sceKernelFreeMemBlock(1);
+        count(true, raw + 2 * MB + 100, raw + 5000, 40); count(true, raw + 10 * MB + 100, raw + 5000, 40);   // learn both (mixed granules 2 and 10)
+        const unsigned c2 = g_infoCalls;
+        bool a = true, b = false;
+        for (int i = 0; i < 50; ++i) { a &= !count(true, raw + 2 * MB + 100, raw + 5000, 40); b |= !count(true, raw + 10 * MB + 100, raw + 5000, 40); }
+        if (!a || b || g_infoCalls != c2) { std::printf("   FAIL 2-way: cached ok %d, non-cached went inline %d, stub calls %u (want 1 0 0)\n", a, b, g_infoCalls - c2); ++bad; }
+    }
+    // the copy is right whichever way it went
+    for (size_t n = 1; n <= 256; ++n) {
+        for (int i = 0; i < 300; ++i) raw[3 * MB + 1000 + i] = static_cast<uint8_t>(i * 7 + n);
+        __wrap_sceClibMemcpy(raw + 4 * MB + 33, raw + 3 * MB + 1000, n);
+        if (std::memcmp(raw + 4 * MB + 33, raw + 3 * MB + 1000, n)) { std::printf("   FAIL data n=%zu\n", n); ++bad; break; }
+    }
+    std::printf("registry test: %s (%d)\n", bad ? "FAILED" : "PASS", bad);
+    std::free(raw);
+    return bad;
 }
 
+// fx59: switch off = no clearing at all; self-test failure = inline path off
 static int OffTest() {
-    port_smallcopy_init();
     vgxvita_copyCensusPicture_v1();
-    CHECK(port_smallcopy_active() == 0, "GXV_SMALLCOPY=0 should disable smallcopy");
-    uint8_t a[300] = {}, b[300];
-    for (size_t i = 0; i < sizeof b; ++i) b[i] = static_cast<uint8_t>(i);
-    g_realCopy = g_realMove = g_realSet = 0;
-    __wrap_sceClibMemcpy(a, b, 32);
-    __wrap_memcpy(a + 32, b + 32, 256);
-    __wrap_memmove(a + 8, a, 64);
-    __wrap_memset(a + 128, 0x77, 48);
-    CHECK(g_realCopy == 2 && g_realMove == 1 && g_realSet == 1, "off mode must forward all calls");
-    CHECK(smallcopy::g_inlined[smallcopy::kCopy].load() == 0, "off mode must not inline copy");
-    CHECK(smallcopy::g_inlined[smallcopy::kMove].load() == 0, "off mode must not inline move");
-    CHECK(smallcopy::g_inlined[smallcopy::kSet].load() == 0, "off mode must not inline set");
-    std::printf("off test: %s (%d)\n", g_fail ? "FAILED" : "PASS", g_fail);
-    return g_fail ? 1 : 0;
+    int bad = 0;
+    for (int i = 0; i < 100; ++i) { __wrap_sceKernelFreeMemBlock(1); __wrap_sceKernelAllocMemBlock("x", 0x0C20D060, 4096, nullptr); }
+    if (smallcopy::g_clears.load() || smallcopy::g_everLookup.load() || g_infoCalls || g_realFree != 100 || g_realAlloc != 100) { std::printf("   FAIL off: clears %u lookups %u stub %u free %u alloc %u\n", smallcopy::g_clears.load(), smallcopy::g_lookups.load(), g_infoCalls, g_realFree, g_realAlloc); ++bad; }
+    uint8_t a[64] = {}, b[64] = {1};
+    __wrap_sceClibMemcpy(a, b, 40);
+    if (!g_realCopy || g_infoCalls) { std::printf("   FAIL off: a copy was not left to the real function\n"); ++bad; }
+    std::printf("off test: %s (%d)\n", bad ? "FAILED" : "PASS", bad);
+    return bad;
+}
+static int SelfTestFailTest() {
+    g_allocType = 0x0C20D060;   // the "CDRAM" block looks cached: the lookup is not what the code assumes
+    vgxvita_copyCensusPicture_v1();
+    uint8_t* raw = static_cast<uint8_t*>(std::malloc(1 << 20));
+    g_stubBlocks.push_back({reinterpret_cast<uintptr_t>(raw), 1 << 20, 0x0C20D060});
+    g_realCopy = 0;
+    __wrap_sceClibMemcpy(raw + 100, raw + 5000, 40);
+    int bad = g_realCopy == 1 ? 0 : 1;
+    if (bad) std::printf("   FAIL selftest-fail: a cached copy was still done inline\n");
+    std::printf("self-test failure test: %s (%d)\n", bad ? "FAILED" : "PASS", bad);
+    std::free(raw);
+    return bad;
 }
 
-static int KindsTest() {
-    port_smallcopy_init();
-    vgxvita_copyCensusPicture_v1();
-    uint8_t a[128] = {}, b[128];
-    for (size_t i = 0; i < sizeof b; ++i) b[i] = static_cast<uint8_t>(i + 1);
-    g_realCopy = g_realMove = g_realSet = 0;
-    __wrap_sceClibMemcpy(a, b, 32);
-    __wrap_memcpy(a + 32, b + 32, 32);
-    __wrap_memmove(a + 10, a, 32);
-    __wrap_memset(a + 80, 0x33, 32);
-    CHECK(g_realCopy == 2, "GXV_SMALLCOPY_KINDS=2 disables copy wrappers");
-    CHECK(g_realMove == 0, "GXV_SMALLCOPY_KINDS=2 enables memmove wrapper");
-    CHECK(g_realSet == 1, "GXV_SMALLCOPY_KINDS=2 disables memset wrapper");
-    std::printf("kinds test: %s (%d)\n", g_fail ? "FAILED" : "PASS", g_fail);
-    return g_fail ? 1 : 0;
-}
-
-// sc70: GXV_SMALLCOPY=1 GXV_COPY_CENSUS=1: counting from several threads must never ask newlib for _reent.
+// sc70: GXV_SMALLCOPY=1 GXV_COPY_CENSUS=1 (the crashing console run): counting from several threads, the first call of each being a memset/memmove/memcpy,
+// must never ask newlib for the thread's _reent (c46: __getreent -> reent init -> memset -> Count -> __getreent ...).
 static void CensusThreadBody() {
     uint8_t a[64], b[64];
-    __wrap_memset(a, 1, sizeof a);
+    __wrap_memset(a, 1, sizeof a);   // (first call of this thread)
     __wrap_sceClibMemcpy(b, a, 40);
-    __wrap_memcpy(b, a, 40);
     __wrap_memmove(b + 3, b, 30);
     CHECK(b[5] == 1, "census thread copy");
 }
-
 static int CensusReentTest() {
     vgxvita_copyCensusPicture_v1();
     g_getreentCalls = 0;
     CensusThreadBody();
     std::thread t1(CensusThreadBody), t2(CensusThreadBody);
-    t1.join();
-    t2.join();
-    CHECK(g_getreentCalls == 0, "census asked newlib for _reent %u times (depth %u)", g_getreentCalls, g_getreentDepthMax);
+    t1.join(); t2.join();
+    CHECK(g_getreentCalls == 0, "the census asked newlib for a _reent %u times (depth %u): first-call recursion", g_getreentCalls, g_getreentDepthMax);
     std::printf("-- census without __getreent: %u calls, depth %u: %s\n", g_getreentCalls, g_getreentDepthMax, g_fail ? "FAILED" : "PASS");
     return g_fail ? 1 : 0;
 }
-
-static void TestAligned32Boundaries() {
-    uint8_t* rawS = nullptr;
-    uint8_t* rawD = nullptr;
-    uint8_t* rawM = nullptr;
-    if (posix_memalign(reinterpret_cast<void**>(&rawS), 32, 4096) != 0 ||
-        posix_memalign(reinterpret_cast<void**>(&rawD), 32, 4096) != 0 ||
-        posix_memalign(reinterpret_cast<void**>(&rawM), 32, 4096) != 0) {
-        CHECK(false, "posix_memalign failed");
-        std::free(rawS);
-        std::free(rawD);
-        std::free(rawM);
-        return;
-    }
-    const size_t sizes[] = {64, 65, 96, 127, 128, 129, 159, 160, 161, 191, 192, 255, 256, 288, 319, 320, 321, 384, 512, 1025};
-    const unsigned aligns[] = {0, 1, 15, 16, 17, 31};
-    for (size_t n : sizes) {
-        for (unsigned doff : aligns) {
-            for (unsigned soff : aligns) {
-                for (size_t i = 0; i < 4096; ++i) {
-                    rawS[i] = static_cast<uint8_t>(rng());
-                    rawD[i] = 0xA5;
-                    rawM[i] = rawS[i];
-                }
-                std::vector<uint8_t> ref(rawS + soff, rawS + soff + n);
-                __wrap_memcpy(rawD + doff, rawS + soff, n);
-                CHECK(std::memcmp(rawD + doff, ref.data(), n) == 0, "aligned32 memcpy n=%lu do=%u so=%u", static_cast<unsigned long>(n), doff, soff);
-                CHECK(doff == 0 || rawD[doff - 1] == 0xA5, "aligned32 memcpy pre-guard n=%lu do=%u", static_cast<unsigned long>(n), doff);
-                CHECK(rawD[doff + n] == 0xA5, "aligned32 memcpy post-guard n=%lu do=%u", static_cast<unsigned long>(n), doff);
-
-                const int c = static_cast<int>(rng() & 0xFF);
-                __wrap_memset(rawD + doff, c, n);
-                for (size_t i = 0; i < n; ++i) {
-                    if (rawD[doff + i] != static_cast<uint8_t>(c)) {
-                        CHECK(false, "aligned32 memset n=%lu do=%u i=%lu", static_cast<unsigned long>(n), doff, static_cast<unsigned long>(i));
-                        break;
-                    }
-                }
-                CHECK(doff == 0 || rawD[doff - 1] == 0xA5, "aligned32 memset pre-guard n=%lu do=%u", static_cast<unsigned long>(n), doff);
-                CHECK(rawD[doff + n] == 0xA5, "aligned32 memset post-guard n=%lu do=%u", static_cast<unsigned long>(n), doff);
-
-                // Overlapping d < s memmove across 32B alignment boundaries
-                std::vector<uint8_t> mref(rawM, rawM + 4096);
-                std::memmove(mref.data() + doff, mref.data() + doff + 13, n);
-                __wrap_memmove(rawM + doff, rawM + doff + 13, n);
-                CHECK(std::memcmp(rawM, mref.data(), 4096) == 0, "aligned32 memmove d<s n=%lu do=%u", static_cast<unsigned long>(n), doff);
-            }
-        }
-    }
-    std::free(rawS);
-    std::free(rawD);
-    std::free(rawM);
-}
-
 int main(int argc, char** argv) {
-    if (argc > 1 && !std::strcmp(argv[1], "censusreent")) {
-        setenv("GXV_SMALLCOPY", "1", 1);
-        setenv("GXV_COPY_CENSUS", "1", 1);
-        return CensusReentTest();
+    if (argc > 1 && !std::strcmp(argv[1], "censusreent")) { setenv("GXV_SMALLCOPY", "1", 1); setenv("GXV_SMALLCOPY_MAX", "256", 1); setenv("GXV_COPY_CENSUS", "1", 1); return CensusReentTest(); }
+    if (argc > 1 && !std::strcmp(argv[1], "off")) { setenv("GXV_SMALLCOPY", "0", 1); unsetenv("GXV_COPY_CENSUS"); return OffTest() ? 1 : 0; }
+    if (argc > 1 && !std::strcmp(argv[1], "selftestfail")) { setenv("GXV_SMALLCOPY", "1", 1); setenv("GXV_SMALLCOPY_MAX", "256", 1); unsetenv("GXV_COPY_CENSUS"); return SelfTestFailTest() ? 1 : 0; }
+    if (argc > 1 && !std::strcmp(argv[1], "registry")) {
+        setenv("GXV_SMALLCOPY", "1", 1); setenv("GXV_SMALLCOPY_MAX", "256", 1); unsetenv("GXV_COPY_CENSUS");
+        return RegistryTest() ? 1 : 0;
     }
-    if (argc > 1 && !std::strcmp(argv[1], "off")) {
-        setenv("GXV_SMALLCOPY", "0", 1);
-        unsetenv("GXV_COPY_CENSUS");
-        return OffTest();
-    }
-    if (argc > 1 && !std::strcmp(argv[1], "kinds")) {
-        setenv("GXV_SMALLCOPY", "1", 1);
-        setenv("GXV_SMALLCOPY_KINDS", "2", 1);
-        unsetenv("GXV_COPY_CENSUS");
-        return KindsTest();
-    }
-    if (argc > 1 && !std::strcmp(argv[1], "cdram")) {
-        setenv("GXV_SMALLCOPY", "1", 1);
-        setenv("GXV_COPY_CENSUS", "1", 1);
-        return CdramTest();
-    }
-
     std::printf("-- the header alone\n");
-    TestCopyDistinct(false, false);
-    TestMove(false);
-    TestFill(false);
+    TestCopyDistinct(false); TestMove(false); TestFill(false);
     std::printf("   failures so far: %d\n", g_fail);
-
-    std::printf("-- the wrappers, GXV_SMALLCOPY=1 GXV_COPY_CENSUS=1\n");
-    setenv("GXV_SMALLCOPY", "1", 1);
-    setenv("GXV_COPY_CENSUS", "1", 1);
-    port_smallcopy_init();
-    CHECK(port_smallcopy_active() == 1, "port_smallcopy_active()");
+    // the wrappers: mode 2 (verify) + census, limit 1024; every kind
+    std::printf("-- the wrappers, GXV_SMALLCOPY=2 GXV_SMALLCOPY_MAX=1024 GXV_COPY_CENSUS=1\n");
+    setenv("GXV_SMALLCOPY", "2", 1); setenv("GXV_SMALLCOPY_MAX", "1024", 1); setenv("GXV_COPY_CENSUS", "1", 1);
+    vgxvita_copyCensusPicture_v1();
     g_realCopy = g_realMove = g_realSet = 0;
-    TestCopyDistinct(true, false);
-    TestCopyDistinct(true, true);
-    TestMove(true);
-    TestFill(true);
-    TestAligned32Boundaries();
-    CHECK(smallcopy::g_inlined[smallcopy::kCopy].load() > 0, "expected inlined memcpy/sceClibMemcpy calls");
-    CHECK(smallcopy::g_inlined[smallcopy::kMove].load() > 0, "expected inlined memmove calls");
-    CHECK(smallcopy::g_inlined[smallcopy::kSet].load() > 0, "expected inlined memset calls");
-    CHECK(smallcopy::g_refusedUncached[smallcopy::kCopy].load() == 0, "unexpected refused copy on cached RAM");
-    CHECK(smallcopy::g_refusedUncached[smallcopy::kMove].load() == 0, "unexpected refused move on cached RAM");
-    CHECK(smallcopy::g_refusedUncached[smallcopy::kSet].load() == 0, "unexpected refused set on cached RAM");
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    CHECK(g_realCopy == 0 && g_realMove == 0 && g_realSet == 0, "NEON build must not fall back on cached RAM (copy=%u move=%u set=%u)", g_realCopy, g_realMove, g_realSet);
-#endif
-    for (int i = 0; i < 8; ++i) vgxvita_copyCensusPicture_v1();
-    bool sawCensus = false;
-    for (const std::string& line : g_summaryLines) {
-        if (line.find("copy-census:") == 0) sawCensus = true;
-    }
-    CHECK(sawCensus, "expected copy-census summary line");
-    std::printf("   failures so far: %d (real copy=%u move=%u set=%u)\n", g_fail, g_realCopy, g_realMove, g_realSet);
+    TestCopyDistinct(true); TestMove(true); TestFill(true);
+    // (verify mode itself calls the real copy once a call, plus the calls of size 0 / above the limit)
+    for (int i = 0; i < 8; ++i) vgxvita_copyCensusPicture_v1();   // each stub tick is 1 s: reports a line every 5 pictures
+    std::printf("   failures so far: %d (real copy calls %u, move %u, set %u)\n", g_fail, g_realCopy, g_realMove, g_realSet);
     std::printf("%s\n", g_fail ? "FAILED" : "PASS");
     return g_fail ? 1 : 0;
 }

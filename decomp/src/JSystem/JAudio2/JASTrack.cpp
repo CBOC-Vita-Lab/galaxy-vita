@@ -77,7 +77,6 @@ void JASTrack::init() {
     for (u32 i = 0; i < 0x10; i++) {
         mChildren[i] = nullptr;
     }
-    mChildMask = 0;
 
     mChannelMgrs[0]->init();
     mChannelMgrCount = 1;
@@ -107,10 +106,6 @@ void JASTrack::init() {
     mTempo = 120;
     mTimebase = 48;
     mTempoRate = 1.0f;
-    mCachedTempo = 0;
-    mCachedTimebase = 0;
-    mCachedTempoRate = 0.0f;
-    mCachedDacRate = 0.0f;
     updateTempo();
 
     mTranspose = 0;
@@ -165,7 +160,6 @@ void JASTrack::initTimed() {
         mMoveParam.array[i].mCount = 0;
         mMoveParam.array[i].mTarget = mMoveParam.array[i].mValue;
     }
-    mTimedParamMask = 0;
 }
 
 void JASTrack::inherit(const JASTrack& rParent) {
@@ -220,17 +214,13 @@ void JASTrack::start() {
 }
 
 void JASTrack::close() {
-    u32 mask = mChildMask;
-    while (mask) {
-        s32 i = __builtin_ctz(mask);
-        mask &= mask - 1;
+    for (s32 i = 0; i < 16; i++) {
         JASTrack* currChild = mChildren[i];
         if (currChild != nullptr) {
             currChild->close();
             if (currChild->mIsOwnedByParent) {
                 delete currChild;
                 mChildren[i] = nullptr;
-                mChildMask &= static_cast< u16 >(~(1u << i));
             }
         }
     }
@@ -252,9 +242,6 @@ bool JASTrack::connectChild(u32 idx, JASTrack* child) {
 
     child->mParent = this;
     mChildren[idx] = child;
-    if (child != nullptr) {
-        mChildMask |= static_cast< u16 >(1u << idx);
-    }
     return true;
 }
 
@@ -266,7 +253,6 @@ void JASTrack::closeChild(u32 idx) {
         if (child->mIsOwnedByParent) {
             delete child;
             mChildren[idx] = nullptr;
-            mChildMask &= static_cast< u16 >(~(1u << idx));
         }
     }
 }
@@ -285,7 +271,6 @@ JASTrack* JASTrack::openChild(u32 idx) {
             child->init();
             child->mIsOwnedByParent = tmp;
             mChildren[idx] = nullptr;
-            mChildMask &= static_cast< u16 >(~(1u << idx));
             connectChild(idx, child);
             break;
         }
@@ -421,19 +406,10 @@ void JASTrack::overwriteOsc(JASChannel* channel) {
 }
 
 void JASTrack::updateTimedParam() {
-    u32 mask = mTimedParamMask;
-    while (mask) {
-        int i = __builtin_ctz(mask);
-        mask &= mask - 1;
-        MoveParam_& timed = mMoveParam.array[i];
-        if (timed.mCount) {
-            timed.mValue += (timed.mTarget - timed.mValue) / timed.mCount;
-            timed.mCount--;
-            if (timed.mCount == 0) {
-                mTimedParamMask &= static_cast< u8 >(~(1u << i));
-            }
-        } else {
-            mTimedParamMask &= static_cast< u8 >(~(1u << i));
+    for (u32 i = 0; i < 6; i++) {
+        if (mMoveParam.array[i].mCount) {
+            mMoveParam.array[i].mValue += (mMoveParam.array[i].mTarget - mMoveParam.array[i].mValue) / mMoveParam.array[i].mCount;
+            mMoveParam.array[i].mCount--;
         }
     }
 }
@@ -488,14 +464,8 @@ void JASTrack::updateTrack(f32 num) {
 
 void JASTrack::updateTempo() {
     if (!mParent) {
-        const f32 rate = JASDriver::getDacRate();
-        if (mTempo != mCachedTempo || mTimebase != mCachedTimebase || mTempoRate != mCachedTempoRate || rate != mCachedDacRate) {
-            mCachedTempo = mTempo;
-            mCachedTimebase = mTimebase;
-            mCachedTempoRate = mTempoRate;
-            mCachedDacRate = rate;
-            mSampleInterval = mTempoRate * (1.33333337307f * (mTimebase * mTempo) / rate);
-        }
+        f32 rate = JASDriver::getDacRate();
+        mSampleInterval = mTempoRate * (1.33333337307f * (mTimebase * mTempo) / rate);
     } else {
         mTempo = mParent->mTempo;
         mTimebase = mParent->mTimebase;
@@ -513,15 +483,8 @@ void JASTrack::updateSeq(bool update, f32 num) {
         updateTrack(num);
     }
 
-    if (mChildMask == 0) {
-        return;
-    }
-
     num *= mPanPower;
-    u32 mask = mChildMask;
-    while (mask) {
-        int i = __builtin_ctz(mask);
-        mask &= mask - 1;
+    for (int i = 0; i < 0x10; i++) {
         JASTrack* child = mChildren[i];
         if (child && child->mStatus == 1) {
             child->updateSeq(update, num);
@@ -545,9 +508,6 @@ void JASTrack::setParam(u32 param, f32 value, u32 b) {
     timed.mTarget = value;
     if (!b) {
         timed.mValue = timed.mTarget;
-        mTimedParamMask &= static_cast< u8 >(~(1u << param));
-    } else {
-        mTimedParamMask |= static_cast< u8 >(1u << param);
     }
 
     timed.mCount = b;
@@ -558,10 +518,7 @@ void JASTrack::noteOffAll(u16 a) {
         noteOff((u8)i, a);
     }
 
-    u32 mask = mChildMask;
-    while (mask) {
-        int i = __builtin_ctz(mask);
-        mask &= mask - 1;
+    for (int i = 0; i < 0x10; i++) {  // Probably a template
         JASTrack* child = mChildren[i];
         if (child && child->mStatus == 1) {
             child->noteOffAll(a);
@@ -612,18 +569,9 @@ void JASTrack::setFIR(const s16* FIRFilter) {
 }
 
 void JASTrack::setIIR(const s16* IIRFilter) {
-#ifdef TARGET_PC
-    for (u32 i = 0; i < 4; i++) {
-        mIIR[i] = IIRFilter[i];
-    }
-    for (u32 i = 4; i < 8; i++) {
-        mIIR[i] = 0;
-    }
-#else
     for (u32 i = 0; i < 8; i++) {
         mIIR[i] = IIRFilter[i];
     }
-#endif
 
     mFilterMode |= 0x20;
 }
@@ -656,10 +604,7 @@ void JASTrack::setChannelPauseFlag(bool pauseFlag) {
         }
     }
 
-    u32 mask = mChildMask;
-    while (mask) {
-        int i = __builtin_ctz(mask);
-        mask &= mask - 1;
+    for (int i = 0; i < 0x10; i++) {
         JASTrack* child = mChildren[i];
         if (child) {
             child->setChannelPauseFlag(pauseFlag);
@@ -793,14 +738,7 @@ int JASTrack::tickProc() {
         return -1;
     }
 
-    if (mChildMask == 0) {
-        return 0;
-    }
-
-    u32 mask = mChildMask;
-    while (mask) {
-        int i = __builtin_ctz(mask);
-        mask &= mask - 1;
+    for (int i = 0; i < 0x10; i++) {
         JASTrack* child = mChildren[i];
         if (child && child->mStatus == 1) {
             if (child->tickProc() < 0) {
@@ -809,7 +747,6 @@ int JASTrack::tickProc() {
                 if (child->mIsOwnedByParent) {
                     delete child;
                     mChildren[i] = nullptr;
-                    mChildMask &= static_cast< u16 >(~(1u << i));
                 }
             }
         }

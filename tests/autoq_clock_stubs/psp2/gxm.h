@@ -20,7 +20,3 @@ inline int sceGxmMidSceneFlush(SceGxmContext*, unsigned int, SceGxmSyncObject*, 
     if (g_stubMidRc >= 0) { ++g_stubMidCalls; if (g_stubMidHook) g_stubMidHook(); }
     return g_stubMidRc;
 }
-// Template fallback so host tests that do not define their own extern "C" sceGxmFinish(SceGxmContext*)
-// compile and link cleanly, while tests defining a concrete sceGxmFinish still win overload resolution.
-template <class T = SceGxmContext>
-inline void sceGxmFinish(T*) {}

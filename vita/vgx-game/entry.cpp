@@ -22,7 +22,6 @@
 //                           PETARI_SCRIPT_LOG=1 logs "script:" lines (the file's grammar and these rules: agents/route24/FORMAT.md).
 //   ux0:data/smg/shadercache  vitaGL's compiled-shader cache
 #include <bits/gthr.h>
-#include <cstdlib>
 #include <malloc.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -37,6 +36,7 @@
 #include <exception>
 #include <mutex>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -155,36 +155,11 @@ void EnvLockSelfTest() {
 }  // namespace
 
 extern "C" void port_boot(const char*, const char*);
-extern "C" void port_dvd_set_root(const char*);
 extern "C" int port_vita_pin_core(int core);
 extern "C" int port_vita_thread_class(int cls);
 extern "C" int port_vita_core0_alone(void);   // GXV_CORE0_ALONE=1: the game thread has core 0 to itself (port/core_layout.h)
 extern "C" int port_vita_thread_helper(void);
 extern "C" int port_vita_core3_available(void);  // the fourth core, proven once (vita/runtime/memory.cpp; port/core_layout.h)
-extern "C" int port_vita_core3_reprobe(void) __attribute__((weak));
-extern "C" void port_vita_runtime_hardening_init(void);
-extern "C" void port_vita_rend_arena_init(void);
-extern "C" void port_smallcopy_init(void);
-extern "C" int port_vita_input_poll_slot(int slot, PortPadState* out);
-
-extern "C" const char* port_vita_asset_root(void) {
-    static const char* resolved = []() -> const char* {
-        static constexpr const char* kRoots[] = {
-            "ux0:data/smg/game",
-            "uma0:data/smg/game",
-        };
-        SceIoStat st{};
-        for (const char* root : kRoots) {
-            char probe[128];
-            std::snprintf(probe, sizeof(probe), "%s/sys/main.dol", root);
-            if (sceIoGetstat(probe, &st) >= 0 || sceIoGetstat(root, &st) >= 0) {
-                return root;
-            }
-        }
-        return "ux0:data/smg/game";
-    }();
-    return resolved;
-}
 extern "C" void port_vgx_vita_log_memory(const char* when);
 extern "C" void port_vgx_vita_thread_report(void);
 extern "C" void port_splash_begin(void); // the loading screen (platform/vgx/vita/vgx_host_galaxy_vita.cpp): up from the first moments, until the title has appeared
@@ -452,7 +427,7 @@ static unsigned MeasureArmMHz() {
     for (int lap = 0; lap < 3; ++lap) {
         uint32_t n = iterations;
         const uint64_t t0 = sceKernelGetProcessTimeWide();
-        __asm__ volatile(".balign 8\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+        __asm__ volatile(".balign 4\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
         const uint64_t t1 = sceKernelGetProcessTimeWide();
         if (t1 > t0) best = std::max(best, static_cast<double>(iterations) / static_cast<double>(t1 - t0));
     }
@@ -465,7 +440,7 @@ static unsigned MeasureArmMHzQuick() {
     for (int lap = 0; lap < 4; ++lap) {
         uint32_t n = 250000;
         const uint64_t t0 = sceKernelGetProcessTimeWide();
-        __asm__ volatile(".balign 8\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+        __asm__ volatile(".balign 4\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
         const uint64_t t1 = sceKernelGetProcessTimeWide();
         if (t1 > t0) best = std::max(best, 250000.0 / static_cast<double>(t1 - t0));
     }
@@ -594,7 +569,6 @@ static int DeferredArmClockRequest(SceSize, void*) {
     static const bool stockSim = [] { const char* e = std::getenv("GXV_STOCK_SIM"); return e && *e && std::atoi(e) != 0; }();
     if (stockSim) {
         arm = scePowerSetArmClockFrequency(444);
-        NoteArmClockGot(444);
         port_log_summary("clocks: GXV_STOCK_SIM=1: asked for 444 MHz (rc=0x%08X); the ARM core measured %u MHz before and %u MHz now", static_cast<unsigned>(arm), pre,
                          MeasureArmMHzQuick());
         return sceKernelExitDeleteThread(0);
@@ -630,17 +604,13 @@ extern "C" __attribute__((noreturn, noinline)) void __wrap_abort(void) {
 #ifndef SMG_TITLE_ID
 #define SMG_TITLE_ID "SMGV00001"
 #endif
-static bool HasPsvshellPlus() {
-    SceIoStat st{};
-    return sceIoGetstat("ur0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0 ||
-           sceIoGetstat("ux0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0 ||
-           sceIoGetstat("ur0:data/PSVshell/profiles", &st) >= 0;
-}
 static void EnsurePsvshellProfile() {
     const char* e = std::getenv("GXV_PSVSHELL_AUTO");
     if (e && *e == '0') return;
-    if (!HasPsvshellPlus()) return;
     SceIoStat st{};
+    const bool hasPlugin = sceIoGetstat("ur0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0;
+    const bool hasDir = sceIoGetstat("ur0:data/PSVshell/profiles", &st) >= 0;
+    if (!hasPlugin && !hasDir) return;
     sceIoMkdir("ur0:data/PSVshell", 0777);
     sceIoMkdir("ur0:data/PSVshell/profiles", 0777);
     static constexpr const char* kProfile = "ur0:data/PSVshell/profiles/" SMG_TITLE_ID;
@@ -768,74 +738,6 @@ static void Port23Terminate() {
 }
 extern "C" int port_thp_bench(const char* path);  // (platform/src/sdk/thp_video.cpp)
 
-static void RequestBootClocksEarly() {
-    // Raise Bus/GPU/Xbar immediately before boot I/O; defer CPU clock ONLY when PSVshellPlus is detected
-    // (avoiding the 0.25-0.45 s PSVshellPlus profile-lock window), or raise CPU immediately without it while
-    // preserving the >= 470 MHz 500 MHz protection guard. GXV_VITA_CLOCKS=0 leaves requests untouched.
-    const char* e = std::getenv("GXV_VITA_CLOCKS");
-    const bool requests = !(e && *e && std::atoi(e) == 0);
-    int arm = 0, fallback = 0, bus = 0, gpu = 0, xbar = 0, xbarRequest = 166;
-    unsigned preMHz = 0;
-    bool fallbackTried = false;
-    const bool hasPsvshell = HasPsvshellPlus();
-    const char* cpuReqMode = "deferred";
-    if (requests) {
-        bus = scePowerSetBusClockFrequency(222);
-        gpu = scePowerSetGpuClockFrequency(222);
-        const char* xe = std::getenv("GXV_VITA_XBAR");
-        xbarRequest = xe && *xe ? std::atoi(xe) : 166;
-        xbar = scePowerSetGpuXbarClockFrequency(xbarRequest);
-        sKeptBus.store(bus >= 0 && scePowerGetBusClockFrequency() >= 222 ? 222 : 0, std::memory_order_relaxed);
-        sKeptGpu.store(gpu >= 0 && scePowerGetGpuClockFrequency() >= 222 ? 222 : 0, std::memory_order_relaxed);
-        sKeptXbar.store(xbar >= 0 && scePowerGetGpuXbarClockFrequency() >= xbarRequest ? xbarRequest : 0, std::memory_order_relaxed);
-
-        preMHz = MeasureArmMHzQuick();
-        const char* de = std::getenv("GXV_CLOCK_DEFER");
-        const bool defer = hasPsvshell && !(de && *de == '0');
-        SceUID deferred = -1;
-        if (defer) {
-            deferred = sceKernelCreateThread("smg_clockreq", DeferredArmClockRequest, 0x10000100, 0x4000, 0, 0, nullptr);
-            if (deferred >= 0 && sceKernelStartThread(deferred, 0, nullptr) < 0) {
-                sceKernelDeleteThread(deferred);
-                deferred = -1;
-            }
-        }
-        if (deferred < 0) {
-            const char* se = std::getenv("GXV_STOCK_SIM");
-            const bool stockSim = se && *se && std::atoi(se) != 0;
-            if (stockSim) {
-                arm = scePowerSetArmClockFrequency(444);
-                NoteArmClockGot(444);  // (GXV_CLOCK_KEEP)
-                cpuReqMode = "immediate";
-            } else if (preMHz < 470) {
-                arm = scePowerSetArmClockFrequency(500);
-                if (arm < 0) {
-                    fallbackTried = true;
-                    fallback = scePowerSetArmClockFrequency(444);
-                }
-                NoteArmClockGot(arm < 0 ? 444 : 500);  // (GXV_CLOCK_KEEP)
-                cpuReqMode = "immediate";
-            } else {
-                cpuReqMode = "500-kept";
-            }
-        }
-    }
-    const int reportedArm = scePowerGetArmClockFrequency(), reportedBus = scePowerGetBusClockFrequency();
-    const int reportedGpu = scePowerGetGpuClockFrequency(), reportedXbar = scePowerGetGpuXbarClockFrequency();
-    if (requests) {
-        port_log_summary("clocks: early boot (psvshell=%u); CPU request=%s arm_rc=0x%08X fallback444 fallback_tried=%u fallback_rc=0x%08X; bus request=222 bus_rc=0x%08X; GPU request=222 gpu_rc=0x%08X; xbar request=%d xbar_rc=0x%08X; reported CPU=%d reported bus=%d reported GPU=%d reported xbar=%d MHz (plugin-dependent API reports, not calibrated effective clocks)",
-                         static_cast<unsigned>(hasPsvshell), cpuReqMode,
-                         static_cast<unsigned>(arm), static_cast<unsigned>(fallbackTried), static_cast<unsigned>(fallback),
-                         static_cast<unsigned>(bus), static_cast<unsigned>(gpu), xbarRequest, static_cast<unsigned>(xbar),
-                         reportedArm, reportedBus, reportedGpu, reportedXbar);
-    } else {
-        port_log_summary("clocks: requests disabled (GXV_VITA_CLOCKS=0); reported CPU=%d reported bus=%d reported GPU=%d reported xbar=%d MHz (plugin-dependent API reports, not calibrated effective clocks)",
-                         reportedArm, reportedBus, reportedGpu, reportedXbar);
-    }
-    port_log_summary("clocks: the ARM core measures %u MHz before the requests and %u MHz after them (496-500: a 500 MHz profile works; 440-444: it does not)",
-                     preMHz, MeasureArmMHzQuick());
-}
-
 extern "C" int port_fast_tls_status(void) __attribute__((weak));
 extern "C" void port_fast_tls_env(void) __attribute__((weak));
 extern "C" const char* port_fast_tls_reason(void) __attribute__((weak));  // (imp45: which layout check failed)
@@ -857,13 +759,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // requires it (vita/vgx-game/CMakeLists.txt). One line so that a log shows it.
     port_log_summary("threads: libstdc++ locking %s", __gthread_active_p() ? "active" : "INACTIVE (std::mutex does nothing)");
     LoadEnvFile(SMG_DATA "/env.txt");
-    setenv("GXV_SMALLCOPY", "1", 0);
-    setenv("GXV_MALLOC_ARENA", "1", 0);
-    port_vita_runtime_hardening_init();
-    port_vita_rend_arena_init();
-    port_smallcopy_init();
     EnsurePsvshellProfile();
-    RequestBootClocksEarly();
     LaunchGuardBegin();
     if (port_shader_sentinel_init) port_shader_sentinel_init(SMG_DATA "/shadercache");
     {   // tls40: vita/vgx-game/fast_tls.c (initialised by main before this thread did anything)
@@ -1583,7 +1479,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // 11.06 ms, at 720x404 7.01 / 7.00 (2x) against 6.98; the ground's fine detail (edge energy of the screenshots) +8-16 %. So it is on
     // for good in every mode (GXV_ANISO=4; the automatic quality's anisotropic step then has nothing to give up), small textures plain.
     setenv("GXV_ANISO", "4", 0);
-    setenv("GXV_ANISO_MINSIZE", "64", 0);
+    setenv("GXV_ANISO_MINSIZE", "128", 0);
     setenv("GXV_ANISO_CENSUS", "0", 0);
     // hdcensus: texture magnification census (measurement mode, 0 = off, nothing runs): N = one picture in N; files ux0:data/smg/texmag-<stage>.txt
     setenv("GXV_TEXMAG_CENSUS", "0", 0);
@@ -1616,10 +1512,10 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // fe2-26 (12 Nov, second shift): GXV_FE_STATEFAST (platform/vgx/src/vgx_state.cpp StateRun): one tight loop takes each run of top-level state commands (BP, CP, XF,
     // indexed matrix loads) with the general loop's per-command tests made once, the repeat tests inlined and the same write functions for a change; stops at the first
     // command it does not take (a BP register with an effect, a cut command, any other opcode). Host: -3.8 % of the front end's instructions on a console-weighted
-    // stream (tools/test_vgx_fe2.sh), 25-60 instructions saved per repeated write. 0: off; 1: on (default); 2: verify (the repeats it leaves out are made
+    // stream (tools/test_vgx_fe2.sh), 25-60 instructions saved per repeated write. 0: off (default until the console verify); 1: on; 2: verify (the repeats it leaves out are made
     // the normal way and the state digest compared: "statefast: N checked, M mismatching", M must be 0). Not used with GXV_NOOP_FILTER (its own loop), GXV_BPFAST=0,
     // GXV_FE_TWOCORE or the J3D-native hooks. Log: "workload: statefast per picture" (with GXV_WORKLOAD_PROBE=1).
-    setenv("GXV_FE_STATEFAST", "1", 0);
+    setenv("GXV_FE_STATEFAST", "0", 0);
     // feplan31 (17 Nov): GXV_FEPLAN (platform/vgx/src/vgx_state.cpp "mixed display lists: exact plans"): a display list with state commands AND draws (or a CALL_DL
     // inside, or an opcode the parser stops at), which neither the state-list cache nor the geometry cache takes and which was parsed again on every call, is
     // replayed from a plan: its state sections as state lists (SlRun, register deltas), its draws made exactly as the parse makes them, in list order; a draw
@@ -1627,7 +1523,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // parse runs for real and the plan is checked against it draw by draw, State before / after: "feplan: N plans checked, M mismatching", M must be 0).
     // GXV_FEPLAN_CENSUS=1 (count only, any build): "feplan-census:" lines every 300 pictures (=<n>: every n): the lists parsed again a picture by way and by
     // barrier, their ms, what a plan could take, the eight costliest lists.
-    setenv("GXV_FEPLAN", "1", 0);
+    setenv("GXV_FEPLAN", "0", 0);
     setenv("GXV_FEPLAN_CENSUS", "0", 0);
     // tinylist31 (17 Nov): GXV_TINYLIST (platform/vgx/src/vgx_tinylist.inc): a tiny display list (GXV_DL_TINY, 64 bytes) that begins with a state command
     // (J3D's small differed lists: an XF material colour / texture matrix, 32 or 64 bytes) goes to the state-list cache and is replayed while its bytes are
@@ -1862,8 +1758,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // the stream draws' decode and EmitDraw time by class, whether each draw's inputs (stream bytes, indexed array ranges) are byte-identical
     // to the picture before, and what an exact compare-and-keep decode cache would save and cost. GXV_DYN_CENSUS_KB (default 1024) caps
     // each of its two copy arenas. Census only: nothing drawn changes. Costs about 8 clock reads a stream draw while on.
-    setenv("GXV_FE24_CLIP", "1", 0); // fe24: 1 = clip-volume memo + early-out for a point inside; 2 = also verify every memo hit
-    setenv("GXV_FXJOIN", "1", 0);    // vgx_fesplit.cpp: coalesce consecutive matching particle/dynamic FE jobs into OP_JOBS runs
+    setenv("GXV_FE24_CLIP", "0", 0); // fe24: 1 = clip-volume memo + early-out for a point inside; 2 = also verify every memo hit
     // fesplit23 (8 Nov): GXV_FE_TWOCORE: a two-core front end. A second instance of the front end (vgx_twocore_b*.cpp) on the fourth core
     // runs ahead of the player with a state-only scan and decodes contiguous segments of the picture (state, material lists, cache hits of
     // promoted lists = static J3D geometry) into the split's operations; the player splices them in at the segment's start and adopts B's
@@ -2138,7 +2033,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     //    moving / unbounded ones, in the array's order, with the walk's own body. Exact. 0 until =2 shows "mismatches 0" ("grav-grid:").
     //  GXV_LOGIC_PROF=1 / 2 in env.txt: the "logic-prof:" lines (update and calc-anim by class and by system; 2 adds LiveActor::movement's
     //    phases). Diagnostic, unset = off.
-    for (const char* name : {"GXV_AREA_GRID", "GXV_GRAV_GRID"}) setenv(name, "1", 0);
+    for (const char* name : {"GXV_AREA_GRID", "GXV_GRAV_GRID"}) setenv(name, "0", 0);
     // zoomclip23 (8 Nov): the handheld zoom (settings.ini "zoom", PETARI_ZOOM_FORCE) narrowed the field of view the game's object clipping
     //   judged with: actors a little outside the zoomed picture, but inside the original view, were frozen with their hit sensors off
     //   (coins, star bits, Launch / Pull Stars could not be touched or pointed at). GXV_ZOOM_LOGIC_VIEW: the clipping and every
@@ -2158,9 +2053,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     //   GXV_POPIN_HYST=8      hysteresis of GXV_PB_LOD / _DECOR / _SHADOW / _FUR and of LodCtrl's own swap (8 % of the distance), the particle thinning ramps
     //   GXV_POPIN_ZOOM=1|2    the port's distances (1) and also the game's LodCtrl distances (2) grow with the handheld zoom ratio
     //   GXV_POPIN_CLIPPAD=10  the clipping frustum's sides moved out by 10 % (a CPU / draw cost for the extra ring of actors)
-    setenv("GXV_POPIN_HYST", "8", 0);
-    setenv("GXV_POPIN_ZOOM", "2", 0);
-    for (const char* name : {"GXV_POPIN_LOG", "GXV_POPIN_CLIPPAD"}) setenv(name, "0", 0);
+    for (const char* name : {"GXV_POPIN_LOG", "GXV_POPIN_HYST", "GXV_POPIN_ZOOM", "GXV_POPIN_CLIPPAD"}) setenv(name, "0", 0);
     // popin25 (fly-over pop-ins; every one 0 = as before):
     //   GXV_POPIN_CENSUS=1    the census by cause, per 5 s and per flight ("popin25:", "popin25-top:", "popin25-run:" lines)
     //   GXV_PB_DEMO=1|2       in a flight (a demo, the opening camera, the starter, the star demo, a fast camera far from the player): 1 widens the
@@ -2350,11 +2243,11 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // picture) are left out of a picture that holds no shadow volume when the player's silhouette cannot show (not drawn: exact; or the game's rays find no
     // map geometry between the camera and him, held 8 pictures: a minor change, misses map objects without collision). 0 = today, 1 on, 2 census only
     // ("silhgate:" line). GXV_SILH_RAYS (game side, 1-5 rays, default 4), GXV_SILH_HOLD (pictures kept after a hit, default 8).
-    setenv("GXV_SILH_GATE", "1", 0);
-    // across26 (12 Nov): GXV_SILH_OCC=<0..3> (default 1): the gate also needs an occlusion query's all-clear (vgx_silhocc.h): 1 hold 12 pictures and a hit seen once, 2 hold 5, 3 census
+    setenv("GXV_SILH_GATE", "0", 0);
+    // across26 (12 Nov): GXV_SILH_OCC=<0..3> (default 0): the gate also needs an occlusion query's all-clear (vgx_silhocc.h): 1 hold 12 pictures and a hit seen once, 2 hold 5, 3 census
     // (queries run and are counted, no decision changes). Acts only with GXV_SILH_GATE=1 (census: GXV_SILH_GATE=2). GXV_SILH_OCC_HOLD=<pictures> and GXV_SILH_OCC_MINPX=<samples> tune it.
     // "silhocc:" line every 600 pictures with the gate's line. GXV_ACROSS (above) sets it.
-    setenv("GXV_SILH_OCC", "1", 0);
+    setenv("GXV_SILH_OCC", "0", 0);
     setenv("GXV_ACROSS", "0", 0);
     // shadow25 (11 Nov): GXV_COLSHADOW_STABLE: Mario's drop shadow (CollisionShadow) lists its ground triangles per logic turn with fixed thresholds; a triangle on
     // a threshold (small planet, far camera) or the cut at the 128 cap changes the set turn to turn: a blinking patch. 1 = stable selection (a band on the thresholds,
@@ -2668,11 +2561,6 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // with one room check, the same bytes (GXV_FIFO_BATCH, port/gx_fifo.h, tools/test_fifo_batch.sh); the skinned models'
     // weight envelopes kept in NEON registers, the same arithmetic (GXV_J3D_NEON, J3DMtxBuffer.cpp, tools/test_j3d_envelope_neon.sh).
     for (const char* name : {"GXV_FIFO_BATCH", "GXV_J3D_NEON"}) setenv(name, "1", 0);
-    // Exact lookup / decode defaults (env.txt still overrides via NAME=0):
-    //  GXV_RESIDX_MEMO=1 (ResourceInfo.cpp, port/hot62_memo.h): 512-slot hash/generation memo for ResTable::getResIndex.
-    //  GXV_POSDEFAULT=1 (vgx_state.cpp): fuses direct position z/w defaults into eligible vertex decode loops.
-    setenv("GXV_RESIDX_MEMO", "1", 0);
-    setenv("GXV_POSDEFAULT", "1", 0);
     // The Observatory's not yet powered base models (floors, central metal) are near black in the original until their Grand
     // Stars are back (AstroMapObj.cpp, PETARI_ASTRO_DEAD_LIGHT): on the Vita's screen they read as missing floors, so they are
     // held 30 % into their power-up colour animation: dim but visibly textured. PETARI_ASTRO_DEAD_LIGHT=0 in env.txt: the original look.
@@ -2697,7 +2585,6 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // old verdict (host test tests/texsoft_model.cpp: 4,000 textures, 0 differences). Console logs: 3.1-4.5 ms an upload with the census armed, 0.35-0.5 without, flat in the bytes.
     // Safe: same verdict, no new state. "texup:" lines say whether it acted (soft census fast / OLD / off, uploads' split).
     setenv("GXV_TEXSOFT_FAST", "1", 0);
-    setenv("GXV_TEXUP_SCRATCH", "1", 0); // texup31: 2 MiB linear scratch pool for swizzled texture uploads (saves 20-80 ms on stage arrival)
     // texcomp23 (8 Nov; platform/vgx/src/vgx_texcomp.cpp): GXV_TEX_COMPRESS=1|perf converts the large uncompressed colour textures (RGBA8,
     // RGB5A3, RGB565, palettes, CMPR with transparent texels; not I/IA, not 2D / indirect / small / changing ones) to DXT1 / DXT5 a few
     // pictures after their upload, on a background thread (the fourth core when proven), cached in ux0:data/smg/texcomp.idx/.dat; each
@@ -2745,6 +2632,56 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     port_vita_thread_helper();
     LoadInputScript(SMG_DATA "/input.txt");
     {
+        // Request 500 through the normal API; a supporting OC plugin may grant it or retain its manual policy.
+        // Stock systems can refuse it: fall back to 444 only on failure. GXV_VITA_CLOCKS=0 leaves requests untouched.
+        const char* e = std::getenv("GXV_VITA_CLOCKS");
+        const bool requests = !(e && *e && std::atoi(e) == 0);
+        int arm = 0, fallback = 0, bus = 0, gpu = 0, xbar = 0, xbarRequest = 166;
+        unsigned preMHz = 0;
+        bool fallbackTried = false;
+        if (requests) {
+            // A clock plugin (PSVshellPlus with a 500 MHz profile for SMGV00001) can already have the core at 500 while the
+            // system refuses this request (0x802B0000): then a 444 request would at best do nothing and at worst take the
+            // plugin's 500 away. So the core is measured first, and 444 is asked for only when it runs slower than that.
+            preMHz = MeasureArmMHzQuick();
+            const char* de = std::getenv("GXV_CLOCK_DEFER");
+            SceUID deferred = -1;
+            if (!(de && *de == '0')) {
+                deferred = sceKernelCreateThread("smg_clockreq", DeferredArmClockRequest, 0x10000100, 0x4000, 0, 0, nullptr);
+                if (deferred >= 0 && sceKernelStartThread(deferred, 0, nullptr) < 0) deferred = -1;
+            }
+            if (deferred < 0) {  // (GXV_CLOCK_DEFER=0, or no thread: the request at start, as before)
+                arm = scePowerSetArmClockFrequency(500);
+                if (arm < 0 && preMHz < 470) {
+                    fallbackTried = true;
+                    fallback = scePowerSetArmClockFrequency(444);
+                }
+                if (arm >= 0 || fallbackTried) NoteArmClockGot(arm < 0 ? 444 : 500);  // (GXV_CLOCK_KEEP)
+            }
+            bus = scePowerSetBusClockFrequency(222);
+            gpu = scePowerSetGpuClockFrequency(222);
+            // (the crossbar takes 83, 111 or 166 MHz: 222 is refused; 166 is the most, GXV_VITA_XBAR=111 measures the default)
+            const char* xe = std::getenv("GXV_VITA_XBAR");
+            xbarRequest = xe && *xe ? std::atoi(xe) : 166;
+            xbar = scePowerSetGpuXbarClockFrequency(xbarRequest);
+            // (GXV_CLOCK_KEEP: what the requests got)
+            sKeptBus.store(bus >= 0 && scePowerGetBusClockFrequency() >= 222 ? 222 : 0, std::memory_order_relaxed);
+            sKeptGpu.store(gpu >= 0 && scePowerGetGpuClockFrequency() >= 222 ? 222 : 0, std::memory_order_relaxed);
+            sKeptXbar.store(xbar >= 0 && scePowerGetGpuXbarClockFrequency() >= xbarRequest ? xbarRequest : 0, std::memory_order_relaxed);
+        }
+        const int reportedArm = scePowerGetArmClockFrequency(), reportedBus = scePowerGetBusClockFrequency();
+        const int reportedGpu = scePowerGetGpuClockFrequency(), reportedXbar = scePowerGetGpuXbarClockFrequency();
+        if (requests) {
+            port_log_summary("clocks: CPU request=500 arm_rc=0x%08X fallback444 fallback_tried=%u fallback_rc=0x%08X; bus request=222 bus_rc=0x%08X; GPU request=222 gpu_rc=0x%08X; xbar request=%d xbar_rc=0x%08X; reported CPU=%d reported bus=%d reported GPU=%d reported xbar=%d MHz (plugin-dependent API reports, not calibrated effective clocks)",
+                             static_cast<unsigned>(arm), static_cast<unsigned>(fallbackTried), static_cast<unsigned>(fallback),
+                             static_cast<unsigned>(bus), static_cast<unsigned>(gpu), xbarRequest, static_cast<unsigned>(xbar),
+                             reportedArm, reportedBus, reportedGpu, reportedXbar);
+        } else {
+            port_log_summary("clocks: requests disabled (GXV_VITA_CLOCKS=0); reported CPU=%d reported bus=%d reported GPU=%d reported xbar=%d MHz (plugin-dependent API reports, not calibrated effective clocks)",
+                             reportedArm, reportedBus, reportedGpu, reportedXbar);
+        }
+        port_log_summary("clocks: the ARM core measures %u MHz before the requests and %u MHz after them (496-500: a 500 MHz profile works; 440-444: it does not)",
+                         preMHz, MeasureArmMHzQuick());
         StartClockWatch();
         StartFreezeButton();   // (14 Nov: L + R + Select for 3 s = a core dump)
         if (PORT_RUNTIME_DIAGNOSTICS) port_log("clocks: the ARM core measures %u MHz (the system reports %d; with a PSVshellPlus profile for %s the measured number is the one to read: 496-500 means the profile works, 440-444 means it does not)",
@@ -2799,14 +2736,12 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
         if (port::quality30::Apply([](const char* k) { return getenv(k); }, [](const char* k, const char* v) { setenv(k, v, 1); }, q30, sizeof q30)) port_log_summary("%s", q30);
     }
     // 1.3, the fourth core (port/core_layout.h): proven once, here, after the Settings start-up has put the Core plan row's choice
-    // (GXV_CORE3=0 when Off) and env.txt into the environment, and after port_splash_begin() puts up the loading screen on kCoreAux
-    // (splash never queries Core 3), so the Core 3 probe spin never delays the first splash frame, while still completing before any
-    // thread that may ask for Core 3 starts in port_boot(). One basic-log line,
+    // (GXV_CORE3=0 when Off) and env.txt into the environment, and before any thread that may ask for it starts. One basic-log line,
     // "clocks/cores: fourth core available ..." or "... not available (why)". Without the owner's CapUnlocker plug-in the probe thread
     // is refused at once and nothing moves. Defaults when proven: disc read-ahead, movie decoder 3 and the audio output thread;
     // GXV_CORE3=1 adds the DSP mixer and the front-end finishing thread (or GXV_CORE3_AUDIO=1, GXV_CORE3_SPLIT=1 one by one).
-    port_splash_begin();
     port_vita_core3_available();
+    port_splash_begin();
     if (const char* e = std::getenv("GXV_STDERR_FILE"); PORT_RUNTIME_DIAGNOSTICS && e && *e == '1') {
         // (written in batches, see port_log_file: a line-buffered file costs 12-15 ms per line on the card)
         // stdio31: the splash thread runs already and other threads may print: the reopen is made under the console lock (stdio_safe.cpp).
@@ -2835,9 +2770,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     g_compileAwakeBoot.store(compileAwakeBoot, std::memory_order_release);
     g_inPortBoot.store(true, std::memory_order_release);
     if (compileAwakeBoot) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT); // keepawake33: fresh window entering port_boot (also covers GXV_VITA_SPLASH=0)
-    const char* gameRoot = port_vita_asset_root();
-    port_dvd_set_root(gameRoot);
-    port_boot(gameRoot, SMG_DATA "/saves");
+    port_boot(SMG_DATA "/game", SMG_DATA "/saves");
     g_inPortBoot.store(false, std::memory_order_release);
     port_vgx_vita_log_memory("after port_boot");
     port_title_art_start();  // GXV_TITLEART: the player's own pictures, made from the title screen once it has been shown (title_art_runtime.cpp)
@@ -2857,18 +2790,13 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     }
     const int64_t start = previous;
     int64_t lastReport = previous;
-    int64_t prevLoopNs = previous;
-    bool suspendSinceReport = false;
     for (;;) {
         if (port_settings_input_service()) {
-            previous = lastReport = prevLoopNs = port_host_time_ns();
+            previous = lastReport = port_host_time_ns();
             g_padWallNs = 0;  // (movie47: the Settings menu held this loop: not a suspension)
-            suspendSinceReport = false;
             continue;
         }
         const int64_t now = port_host_time_ns();
-        if (now - prevLoopNs > 2000000000ll) suspendSinceReport = true;
-        prevLoopNs = now;
         PortPadState pad{};
         std::unique_lock<std::mutex> padLock(g_padMutex);  // (held to port_input_set below: PadResample, on the game thread, polls the same state)
         port_vita_input_poll(std::clamp(float(now - g_padPrevNs) / 1000000000.0f, 0.0f, 0.1f), &pad);
@@ -2929,15 +2857,6 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
         }
         port_input_set(0, &pad);
         padLock.unlock();
-        {
-            static bool sPad1Connected = false;
-            PortPadState pad1{};
-            const bool pad1On = port_vita_input_poll_slot(1, &pad1) != 0;
-            if (pad1On || sPad1Connected) {
-                port_input_set(1, &pad1);
-                sPad1Connected = pad1On;
-            }
-        }
         if (!g_lgCleared.load(std::memory_order_relaxed) &&
             port::launchguard::IsStable(g_lgFrames.load(std::memory_order_relaxed))) {
             LaunchGuardClear("300 frames presented");
@@ -3002,7 +2921,6 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
                 clock_gettime(CLOCK_REALTIME, &wall);
                 const int64_t wallNs = static_cast<int64_t>(wall.tv_sec) * 1000000000ll + wall.tv_nsec;
                 const int64_t lastWallNs = g_padWallNs;
-                if (lastWallNs != 0 && wallNs - lastWallNs > 2000000000ll) suspendSinceReport = true;
                 if (lastWallNs != 0 && wallNs - lastWallNs > 3000000000ll)
                     port_log_summary("suspended: the pad thread did not run for %.1f s of wall time: the system had stopped the application (PS button, or automatic standby "
                                      "without a press: see keep-awake) or this thread got no core; game time and the log stood still",
@@ -3012,13 +2930,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
         }
         static int64_t lastClockCheck = start;
         static unsigned lastClockResumeGen = 0;
-        static unsigned lastCore3ResumeGen = 0;
-        const unsigned sysResumeGen = port::ResumeGeneration();
-        if (sysResumeGen != lastCore3ResumeGen) {
-            lastCore3ResumeGen = sysResumeGen;
-            if (port_vita_core3_reprobe && port_vita_core3_available()) port_vita_core3_reprobe();
-        }
-        const unsigned curResumeGen = sysResumeGen + port::ResumeAppGeneration();
+        const unsigned curResumeGen = port::ResumeGeneration() + port::ResumeAppGeneration();
         if (curResumeGen != lastClockResumeGen || now - lastClockCheck >= 5000000000ll) {  // (GXV_CLOCK_KEEP: clocks that dropped after sleep/LiveArea are asked for again immediately + every 5 s)
             lastClockResumeGen = curResumeGen;
             lastClockCheck = now;
@@ -3033,17 +2945,11 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
             }
         }
         if (PORT_RUNTIME_DIAGNOSTICS && now - lastReport >= 10000000000ll) { // every 10 s: where the game is, and the memory
-            const bool suspendJump = suspendSinceReport || (now - lastReport > 12000000000ll);
-            suspendSinceReport = false;
             lastReport = now;
             // Twenty seconds without a finished frame: say where everything is (three times at most per stall).
-            // Reset anchor across >2 s suspend/resume time jumps so PS-button/LiveArea sleep never triggers a false 20 s stall.
             static unsigned long long stallFrames = ~0ull;
             static int stallTicks = 0;
-            if (suspendJump) {
-                stallFrames = port_game_frames();
-                stallTicks = 0;
-            } else if (port_game_frames() == stallFrames) {
+            if (port_game_frames() == stallFrames) {
                 ++stallTicks;
                 if (stallTicks >= 2 && stallTicks <= 4) {
                     port_game_progress_report("no frame for 20 s");

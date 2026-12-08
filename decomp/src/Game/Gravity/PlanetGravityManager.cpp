@@ -233,9 +233,7 @@ bool PlanetGravityManager::portGridWalk(TVec3f* pGravity, GravityInfo* pInfo, co
     GravGridState& st = sGravGrid;
     ++st.walks;
     GravGridLog();
-    if (GravityCullMode() != 1 || !port_on_frame_thread() || mNumGravities <= 0 ||
-        static_cast< size_t >(mNumGravities) > (sizeof(st.boxes) / sizeof(st.boxes[0])) ||
-        !port::lgrid::Finite3(rPosition.x, rPosition.y, rPosition.z, 1e18f)) {
+    if (GravityCullMode() != 1 || !port_on_frame_thread() || !port::lgrid::Finite3(rPosition.x, rPosition.y, rPosition.z, 1e18f)) {
         ++st.whole;
         return calcTotalGravityVectorRaw(pGravity, pInfo, rPosition, gravityType, host);
     }

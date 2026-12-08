@@ -1578,9 +1578,6 @@ struct Pipeline {
     u64 periodN = 0, mvPeriodN0 = 0;
     double mvPeriodSum0 = 0;
     u32 sizeOver = 0;  // frames larger than kFrameCap (cut: they cannot be decoded)
-    const void* lastTileY = nullptr;
-    const void* lastTileU = nullptr;
-    const void* lastTileV = nullptr;
 };
 
 Pipeline* gPipe = nullptr;
@@ -1594,8 +1591,6 @@ u32 gNoFrame0 = 0;
 std::mutex gPipeInitMu;
 bool gPipeInitDone = false;
 u32 gFrameSizeHint = 0;
-bool gHeldSkipHint = false;
-bool gLastDecodeHeld = false;
 
 void pinWorker(int index) {
 #if defined(__vita__) && !defined(THP_STANDALONE)
@@ -1906,7 +1901,6 @@ s32 decodePipelined(Pipeline* p, const void* file, void* tileY, void* tileU, voi
         p->base = p->calls;
         p->anyShown = false;
         p->haveFreshAt = false;
-        p->lastTileY = p->lastTileU = p->lastTileV = nullptr;
     }
     p->lastCall = now;
 
@@ -1979,15 +1973,11 @@ s32 decodePipelined(Pipeline* p, const void* file, void* tileY, void* tileU, voi
         use = choose();
     }
     if (use < 0) {
-        gHeldSkipHint = false;
-        gLastDecodeHeld = false;
         return kErrNoInput;  // the player retries on its next turn
     }
     const Slot& src = p->slots[use];
     const bool dueIsReal = seq >= p->base + p->delay;  // (GXV_THP_DELAY: false during the first `delay` calls of a movie)
-    bool isHeld = false;
     if (p->anyShown && src.seq == p->lastShownSeq) {
-        isHeld = true;
         if (p->delay && thpDue(p->base, seq, p->delay) <= p->lastShownSeq) {
             p->held++;  // (the due picture is the one on the screen: the first, until the delay line has filled; not the decoder's doing)
         } else {
@@ -2023,24 +2013,13 @@ s32 decodePipelined(Pipeline* p, const void* file, void* tileY, void* tileU, voi
         p->anyShown = true;
     }
     p->shown++;
-    const bool sameTiles = (tileY == p->lastTileY && tileU == p->lastTileU && tileV == p->lastTileV);
-    const bool skipUpload = isHeld && (sameTiles || gHeldSkipHint);
-    if (!skipUpload) {
-        p->lastTileY = tileY;
-        p->lastTileU = tileU;
-        p->lastTileV = tileV;
-    }
     lock.unlock();
-    gHeldSkipHint = false;
-    gLastDecodeHeld = skipUpload;
-    if (!skipUpload) {
-        memcpy(tileY, src.y.data(), src.y.size());
-        memcpy(tileU, src.u.data(), src.u.size());
-        memcpy(tileV, src.v.data(), src.v.size());
-        port_gpu_memory_written(tileY, (u32)src.y.size());
-        port_gpu_memory_written(tileU, (u32)src.u.size());
-        port_gpu_memory_written(tileV, (u32)src.v.size());
-    }
+    memcpy(tileY, src.y.data(), src.y.size());
+    memcpy(tileU, src.u.data(), src.u.size());
+    memcpy(tileV, src.v.data(), src.v.size());
+    port_gpu_memory_written(tileY, (u32)src.y.size());
+    port_gpu_memory_written(tileU, (u32)src.u.size());
+    port_gpu_memory_written(tileV, (u32)src.v.size());
     if ((p->shown % 600) == 0 && thpLogOn()) {
         thpLog("THP: %llu turns, %llu new pictures (on average %.1f turns old), %llu shown again (decoder behind), %llu not decoded in time, "
                  "%llu decoded (%.2f ms each, %.2f ms of processor time), %llu not submitted",
@@ -2060,8 +2039,6 @@ BOOL THPInit(void) { return TRUE; }
 
 // The size of the video component about to be decoded (the movie player knows it; the SDK's decoder did not need it).
 void port_thp_frame_size(u32 size) { gFrameSizeHint = size; }
-void port_thp_held_skip_hint(int allow) { gHeldSkipHint = (allow != 0); }
-int port_thp_last_decode_held(void) { return gLastDecodeHeld ? 1 : 0; }
 
 // The movie player found no frame to decode (THPSimplePlayerWrapper::decode returned 2: the card has not delivered it; for
 // the sound-only frame of PETARI_MOVIE_INHAND too). Counted for the movie's summary line: with a full-size movie this is
@@ -2104,25 +2081,17 @@ s32 THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, void* work
     // (vita/vgx-game/entry.cpp): a movie is up to 169 s without a press, and the system's automatic standby would stop the game in it.
     if (port_movie_awake_note) port_movie_awake_note();
     if (!file) {
-        gHeldSkipHint = false;
-        gLastDecodeHeld = false;
         return kErrNoInput;
     }
     if (!tileY || !tileU || !tileV) {
-        gHeldSkipHint = false;
-        gLastDecodeHeld = false;
         return kErrNoOutput;
     }
     if (!work) {
-        gHeldSkipHint = false;
-        gLastDecodeHeld = false;
         return kErrNoWork;
     }
     if (Pipeline* p = pipeline()) {
         return decodePipelined(p, file, tileY, tileU, tileV);
     }
-    gHeldSkipHint = false;
-    gLastDecodeHeld = false;
     const u32 limit = gFrameSizeHint ? gFrameSizeHint : (4u << 20);
     s32 status = decodeFrame(sDec, file, limit, (u8*)tileY, (u8*)tileU, (u8*)tileV);
     if (status == 0) {

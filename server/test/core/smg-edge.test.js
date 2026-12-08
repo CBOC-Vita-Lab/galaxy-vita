@@ -79,20 +79,18 @@ describe('smg config and info', () => {
     // Both just registered -> authenticated /v1/me marks them online; no public rooms yet.
     expect((await s.call('GET', '/v1/me', undefined, a.token)).status).toBe(200);
     expect((await s.call('GET', '/v1/me', undefined, b.token)).status).toBe(200);
-    expect((await s.call('GET', '/v1/info')).data.live).toMatchObject({ online: 2, openRooms: 0 });
+    expect((await s.call('GET', '/v1/info')).data.live).toEqual({ online: 2, openRooms: 0 });
     // Ana opens a public room (2 max), Ben opens a private code room -> 1 open public room, still 2 unique online players.
     const pub = await s.call('POST', '/v1/rooms', { mode: 'coop', maxMembers: 2, visibility: 'public' }, a.token);
     expect(pub.status).toBe(200);
     expect((await s.call('POST', '/v1/rooms', { mode: 'coop', maxMembers: 2, visibility: 'code' }, b.token)).status).toBe(200);
-    s.advance(5_000);
-    expect((await s.call('GET', '/v1/info')).data.live).toMatchObject({ online: 2, openRooms: 1 });
+    expect((await s.call('GET', '/v1/info')).data.live).toEqual({ online: 2, openRooms: 1 });
     // When Ben joins Ana's 2-slot public room, it is full -> openRooms drops to 0 while online stays 2.
     expect((await s.call('POST', '/v1/rooms/join', { code: pub.data.code }, b.token)).status).toBe(200);
-    s.advance(5_000);
-    expect((await s.call('GET', '/v1/info')).data.live).toMatchObject({ online: 2, openRooms: 0 });
+    expect((await s.call('GET', '/v1/info')).data.live).toEqual({ online: 2, openRooms: 0 });
     // After host link is lost and online TTL expires, stale rooms and players are no longer counted.
     s.advance(120_000);
-    expect((await s.call('GET', '/v1/info')).data.live).toMatchObject({ online: 0, openRooms: 0 });
+    expect((await s.call('GET', '/v1/info')).data.live).toEqual({ online: 0, openRooms: 0 });
   });
 
   it('kill switches use the Galaxy names', async () => {

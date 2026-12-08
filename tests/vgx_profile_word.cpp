@@ -26,8 +26,9 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> env;
     g_env = &env;
     const uint64_t base = ProfileWord(Get);
-    // shader37 + 3.1: optional switches do not move the word while at default; GXV_TEVWRAP_ELIDE defaults to 1 in 3.1.
-    CHECK(base == 0xdf18a5da5098c71cull, "off-state word %016llx is not expected df18a5da5098c71c", static_cast<unsigned long long>(base));
+    // shader37: the optional switches (GXV_FS_ATFAST, GXV_VS_NOBRANCH) do not move the word while off: the all-defaults word is the one of the
+    // commit before they existed (2683603a), and any other value of them does move it
+    CHECK(base == 0xc0edfb62828480ebull, "off-state word %016llx is not the parent's c0edfb62828480eb", static_cast<unsigned long long>(base));
     for (size_t i = 0; i < kTextSwitchOptCount; ++i) {
         env.clear(); env[kTextSwitchesOpt[i].name] = kTextSwitchesOpt[i].dflt;
         CHECK(ProfileWord(Get) == base, "%s at its default changes the word", kTextSwitchesOpt[i].name);

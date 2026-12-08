@@ -231,13 +231,7 @@ bool JPABaseParticle::calc_p(JPAEmitterWorkData* pWork) {
         return true;
     }
 
-#ifdef TARGET_PC
-    if (!pWork->mPortLookSkipP) {
-        pWork->mpRes->calc_p(pWork, this);
-    }
-#else
     pWork->mpRes->calc_p(pWork, this);
-#endif
     u16 angle = getRotateAngle();
     mRotateAngle = angle + mRotateSpeed;
 
@@ -286,13 +280,7 @@ bool JPABaseParticle::calc_c(JPAEmitterWorkData* pWork) {
         return true;
     }
 
-#ifdef TARGET_PC
-    if (!pWork->mPortLookSkipC) {
-        pWork->mpRes->calc_c(pWork, this);
-    }
-#else
     pWork->mpRes->calc_c(pWork, this);
-#endif
     u16 angle = getRotateAngle();
     mRotateAngle = angle + mRotateSpeed;
     mLocalPosition.add(mVelocity);

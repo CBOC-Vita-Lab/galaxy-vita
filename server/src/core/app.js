@@ -86,8 +86,6 @@ export function createApp(deps) {
   let lastBetaSweep = 0;
   // GAME=smg: pid -> ms of the player's last authenticated call (friends' "online"); memory only, pruned by the sweep
   const online = deps.online || new Map();
-  let liveSnap = null;
-  const liveCache = deps.liveCache || { get: () => liveSnap, set: (v) => { liveSnap = v; } };
   const game = cfg.game;
   const smg = game === 'smg';
   const KILL_NAMES = killNamesFor(game);
@@ -114,7 +112,7 @@ export function createApp(deps) {
 
   function ctxFor(now) {
     return {
-      db, tx, now, cfg, reportsDb: env.REPORTS_DB || null, turn: turnProvider, turnGuard, presence, direct, powUsed, regSeen, online, liveCache, killNames: KILL_NAMES,
+      db, tx, now, cfg, reportsDb: env.REPORTS_DB || null, turn: turnProvider, turnGuard, presence, direct, powUsed, regSeen, online, killNames: KILL_NAMES,
       killSwitches: () => loadSettings().kill,
       invalidateSettings: () => { settings = null; },
       budgetStatus: () => bud.status(now),
@@ -272,10 +270,7 @@ export function createApp(deps) {
       }
     }),
     R('POST', '/v1/rooms/:code/accept', { auth: true, kill: 'rooms', rl: ['roomacc', 30, 60, 'pid'] }, (c, r) => rooms4.acceptMember(c, r.player, r.params.code, r.body)),
-    R('GET', '/v1/rooms/public', { auth: true, kill: 'rooms', rl: ['roomlist', 12, 60, 'pid'] }, (c, r) => ({
-      ...rooms4.publicRooms(c, r.player, r.query, ver(r)),
-      live: rooms4.liveStats(c, c.now),
-    })),
+    R('GET', '/v1/rooms/public', { auth: true, kill: 'rooms', rl: ['roomlist', 12, 60, 'pid'] }, (c, r) => rooms4.publicRooms(c, r.player, r.query, ver(r))),
     R('GET', '/v1/rooms/:code', { auth: true, rl: ['roomget', 150, 60, 'pid'] }, async (c, r) => {
       const v = r.query.get('v');
       const since = v === null ? undefined : Number(v);
@@ -293,15 +288,14 @@ export function createApp(deps) {
       // LINK_LOST_SEC 20). The longest hold is the service's own plan (pollPlan: 25 s forming, 55 s for a settled host); a client that does not
       // ask for the plan (old) is held at most HELD_MAX_SEC (8 s, 11 s while the budget asks for pacing).
       const wait = Number(r.query.get('wait'));
-      if (first.changed !== false || first.peersQuiet || !(wait >= 1 && wait <= (opts.plan ? 60 : 20)) || since === undefined) return withPace(withRoomLive(c, first, opts));
+      if (first.changed !== false || first.peersQuiet || !(wait >= 1 && wait <= (opts.plan ? 60 : 20)) || since === undefined) return withPace(first);
       // quota32: a backed-off hold (longer than the busy base) ends early when a peer goes quiet, so a lost host is still noticed within ~4 s of
       // the 12 s quiet limit and the takeover (checkHostLost, 20 s) is not later than with the old 8 s polls.
       const longHold = first.poll && first.poll.holdSec > cfg.rooms.poll.busyHoldSec && first.poll.holdSec <= cfg.rooms.poll.busyMaxHoldSec && first.poll.nextSec < 1 && first.state === 'started'; // fix33 (S1): the backed-off busy plan only (nextSec 0.3), never the settled host's 55 s plan
       const tick = () => { const cx = ctxFor(clock()); rooms4.holdPresence(cx, r.player.pid, first.code); return longHold && rooms4.peersQuietNow(cx, r.player.pid, first.code); };
       const cap = first.poll ? first.poll.holdSec : bud.pace() > 1 ? HELD_MAX_PACED_SEC : HELD_MAX_SEC;
-      if (!cap || !(await waitForRoom(first.code, Math.min(Math.floor(wait), cap) * 1000, r.player.pid, tick, r.signal))) return withPace(withRoomLive(c, first, opts));
-      const cx = ctxFor(clock());
-      return withPace(withRoomLive(cx, rooms4.getRoom(cx, r.player, r.params.code, since, opts), opts));
+      if (!cap || !(await waitForRoom(first.code, Math.min(Math.floor(wait), cap) * 1000, r.player.pid, tick))) return withPace(first);
+      return withPace(rooms4.getRoom(ctxFor(clock()), r.player, r.params.code, since, opts));
     }),
     R('POST', '/v1/rooms/:code/endpoint', { auth: true, rl: ['roomep', 20, 60, 'pid'] }, (c, r) => rooms4.postEndpoint(c, r.player, r.params.code, r.body, r.ipk)),
     R('POST', '/v1/rooms/:code/punch', { auth: true, rl: ['roompunch', 30, 60, 'pid'] }, (c, r) => rooms4.reportPunch(c, r.player, r.params.code, r.body)),
@@ -327,10 +321,7 @@ export function createApp(deps) {
     R('POST', '/v1/invites/:code/keep', { auth: true, kill: 'rooms', rl: ['invkeep', 20, 600, 'pid'] }, (c, r) => { noBody(r.body); return invites.keepInvite(c, r.player, r.params.code); }),
     R('POST', '/v1/invites/:code/close', { auth: true, kill: 'rooms', rl: ['invclose', 30, 600, 'pid'] }, (c, r) => { noBody(r.body); return invites.closeOwnInvite(c, r.player, r.params.code); }),
     R('DELETE', '/v1/invites/:code', { auth: true, kill: 'rooms', rl: ['invclose', 30, 600, 'pid'] }, (c, r) => { noBody(r.body); return invites.closeOwnInvite(c, r.player, r.params.code); }),
-    R('POST', '/v1/quick', { auth: true, kill: 'quick', rl: ['quick', 10, 600, 'pid'] }, (c, r) => ({
-      ...rooms4.quick(c, r.player, r.body, ver(r), r.ipk),
-      live: rooms4.liveStats(c, c.now),
-    })),
+    R('POST', '/v1/quick', { auth: true, kill: 'quick', rl: ['quick', 10, 600, 'pid'] }, (c, r) => rooms4.quick(c, r.player, r.body, ver(r), r.ipk)),
 
     R('GET', '/v1/friends', { auth: true, kill: 'friends', rl: ['friends', 6, 60, 'pid'] }, (c, r) => friends.listFriends(c, r.player, ver(r))),
     R('POST', '/v1/friends', { auth: true, kill: 'friends', rl: ['friendadd', 20, 3600, 'pid'] }, (c, r) => friends.addFriend(c, r.player, r.body)),
@@ -391,15 +382,14 @@ export function createApp(deps) {
   const HELD_TICK_MS = deps.heldTickMs || 4000;
   const waitersByPid = new Map();
   let nWaiters = 0;
-  /** Resolves true when woken (the room may have changed) or false at the timeout or client abort. false at once when aborted or too many are waiting already. */
-  function waitForRoom(code, ms, pid, tick, signal) {
-    if (signal?.aborted || nWaiters >= MAX_WAITERS || (waitersByPid.get(pid) || 0) >= MAX_WAITERS_PER_PID) return Promise.resolve(false);
+  /** Resolves true when woken (the room may have changed) or false at the timeout. false at once when too many are waiting already. */
+  function waitForRoom(code, ms, pid, tick) {
+    if (nWaiters >= MAX_WAITERS || (waitersByPid.get(pid) || 0) >= MAX_WAITERS_PER_PID) return Promise.resolve(false);
     return new Promise((resolve) => {
       waitersByPid.set(pid, (waitersByPid.get(pid) || 0) + 1);
       let set = waiters.get(code);
       if (!set) { set = new Set(); waiters.set(code, set); }
       nWaiters++;
-      const onAbort = () => done(false);
       const done = (woken) => {
         if (!set.delete(entry)) return;
         nWaiters--;
@@ -407,14 +397,12 @@ export function createApp(deps) {
         clearInterval(ticker);
         if (!set.size && waiters.get(code) === set) waiters.delete(code);
         clearTimeout(timer);
-        if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
         resolve(woken);
       };
       const entry = { done };
       const timer = setTimeout(() => done(false), ms);
       const ticker = setInterval(() => { try { if (tick() === true) done(true); } catch { /* presence is best effort */ } }, HELD_TICK_MS);
       set.add(entry);
-      if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
     });
   }
   function wakeRoom(code) {
@@ -596,12 +584,6 @@ export function createApp(deps) {
   }
   /** A request that frees resources (leave, close): never refused by the budget. */
   const freeing = (route) => smg && ((route.method === 'POST' && (route.pattern === '/v1/rooms/:code/leave' || route.pattern === '/v1/invites/:code/close')) || (route.method === 'DELETE' && (route.pattern === '/v1/rooms/:code' || route.pattern === '/v1/invites/:code')));
-  const FORMING_STATES = new Set(['open', 'joined', 'ready']);
-  const withRoomLive = (cx, view, opts) => (
-    view && typeof view === 'object' && FORMING_STATES.has(view.state) && (opts.plan || view.changed !== false)
-      ? { ...view, live: rooms4.liveStats(cx, cx.now) }
-      : view
-  );
   /** Room answers tell the clients how much to stretch their polls (1 = not at all); absent at 1 so the usual answer is unchanged. */
   const withPace = (view) => {
     const p = bud.pace();
@@ -706,7 +688,6 @@ export function createApp(deps) {
       const rq = {
         body: undefined, query, params, player: null, ip: ipk, ipk, host: url.hostname.toLowerCase(),
         app: request.headers.get('x-msc-app') || '', build: request.headers.get('x-msc-build') || '',
-        signal: request.signal || null,
       };
       if (o.auth) {
         try {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(galaxy_vgx_game LANGUAGES C CXX ASM)   # (C: MP3 net/ monocypher.c; ASM: smallcopy_aeabi.S)
+project(galaxy_vgx_game LANGUAGES C CXX)   # (C: MP3 net/ monocypher.c)
 # Link stage of the vgx build (scripts/build-vita-vgx.sh link): the runtime archive (platform + vgx +
 # the Vita host), the game archive and vitaGL with its friends. Title SMGV00001, data in ux0:data/smg.
 include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
@@ -103,17 +103,7 @@ target_link_options(galaxy_native PRIVATE
     "-Wl,--require-defined=port_free_camera_clip_pad"
     # 3.0.3: keep weak-referenced Sling Pod / Pull Star / Bubble touch drag-hold bridge alive across --gc-sections
     "-Wl,--require-defined=port_pointer_set_drag_mode"
-    "-Wl,--require-defined=port_pointer_drag_mode"
-    # 3.1 Vita runtime bridges
-    "-Wl,--require-defined=port_vita_core3_reprobe"
-    "-Wl,--require-defined=port_vita_rend_arena_register_game"
-    "-Wl,--require-defined=port_vita_rend_arena_register_player"
-    "-Wl,--require-defined=port_vita_rend_arena_register_render"
-    "-Wl,--require-defined=port_vita_arena_bypass_push"
-    "-Wl,--require-defined=port_vita_arena_bypass_pop"
-    "-Wl,--require-defined=port_vita_asset_root"
-    "-Wl,--require-defined=port_vita_input_poll_slot"
-    "-Wl,--require-defined=port_os_mem_bounds")
+    "-Wl,--require-defined=port_pointer_drag_mode")
 # Every symbol above, and the multiplayer / SceNet ones, are also listed in tools/vita_must_define.txt: tools/vgx_build/build.py's link stage
 # runs tools/check_weak_links.py on the ELF after the link (each must be T, and no weak-only reference may name code a link input has).
 # The Wi-Fi watch of mp_core_vita.cpp references four SceNet / SceNetCtl calls weakly (null-checked); their stubs are on the link line, but a weak
@@ -160,7 +150,7 @@ if(NOT VGX_COLDTRACE_WRAPPERS)
     set_source_files_properties(wait_wrap.cpp PROPERTIES
         INCLUDE_DIRECTORIES "${VGL_DEPS}/include"
         COMPILE_OPTIONS "-fno-short-enums;-fno-exceptions;-fno-rtti")
-    foreach(symbol IN ITEMS shark_compile_shader_extended shark_compile_shader sceGxmFinish sceGxmBeginScene sceGxmNotificationWait
+    foreach(symbol IN ITEMS shark_compile_shader_extended sceGxmFinish sceGxmBeginScene sceGxmNotificationWait
         sceGxmEndScene sceGxmDisplayQueueAddEntry sceGxmReserveVertexDefaultUniformBuffer sceGxmReserveFragmentDefaultUniformBuffer
         sceGxmTransferFinish sceGxmDraw sceKernelWaitSema sceKernelDelayThread)
         target_link_options(galaxy_native PRIVATE "-Wl,--wrap=${symbol}")
@@ -180,28 +170,18 @@ set_source_files_properties(clock_census.cpp PROPERTIES COMPILE_OPTIONS "-fno-sh
 foreach(symbol IN ITEMS sceKernelGetProcessTimeWide sceKernelGetProcessTimeLow sceKernelGetThreadInfo sceKernelLibcGettimeofday sceRtcGetCurrentTick)
     target_link_options(galaxy_native PRIVATE "-Wl,--wrap=${symbol}")
 endforeach()
-# (3.1 full-size NEON copy/fill + 2-insn uncached CDRAM guard + pure Thumb-2 integer __aeabi_mem* wraps)
-target_sources(galaxy_native PRIVATE smallcopy_wrap.cpp smallcopy_aeabi.S
-    fast_gettimeofday_vita.cpp vita_rend_arena.cpp vita_runtime_hardening.cpp)
+# (copy49, GXV_SMALLCOPY / GXV_COPY_CENSUS, default 0) newlib's memcpy is a tail jump to sceClibMemcpy (~190 ns a call), which vitaGL calls directly too:
+# smallcopy_wrap.cpp wraps sceClibMemcpy (so every memcpy of the link), memmove and memset. Off, each wrapper is a load and a compare in front of the
+# real function. The file is compiled -fno-builtin: its loops must never become a call to memcpy (the wrapper would call itself).
+target_sources(galaxy_native PRIVATE smallcopy_wrap.cpp)
 set_source_files_properties(smallcopy_wrap.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${root}/platform/include"
-    COMPILE_OPTIONS "-O3;-fno-short-enums;-fno-exceptions;-fno-rtti;-fno-builtin;-fno-tree-loop-distribute-patterns")
-set_source_files_properties(smallcopy_aeabi.S PROPERTIES
-    COMPILE_OPTIONS "-mthumb;-mcpu=cortex-a9")
-set_source_files_properties(fast_gettimeofday_vita.cpp vita_rend_arena.cpp vita_runtime_hardening.cpp PROPERTIES
-    COMPILE_OPTIONS "-O3;-fno-short-enums;-fno-exceptions;-fno-rtti")
-foreach(symbol IN ITEMS memcpy memmove memset sceClibMemcpy
-        __aeabi_memcpy __aeabi_memcpy4 __aeabi_memcpy8
-        __aeabi_memmove __aeabi_memmove4 __aeabi_memmove8
-        __aeabi_memset __aeabi_memset4 __aeabi_memset8
-        __aeabi_memclr __aeabi_memclr4 __aeabi_memclr8
-        malloc free realloc calloc malloc_usable_size setvbuf _free_r _realloc_r
-        __sfp __sfp_lock_acquire __sfp_lock_release pthread_create)
+    COMPILE_OPTIONS "-fno-short-enums;-fno-exceptions;-fno-rtti;-fno-builtin;-fno-tree-loop-distribute-patterns")
+foreach(symbol IN ITEMS sceClibMemcpy memmove memset sceKernelFreeMemBlock sceKernelAllocMemBlock)
     target_link_options(galaxy_native PRIVATE "-Wl,--wrap=${symbol}")
 endforeach()
 if(VGX_COLDTRACE_WRAPPERS)
     target_sources(galaxy_native PRIVATE coldtrace_export.cpp)
-    target_compile_definitions(galaxy_native PRIVATE VGX_COLDTRACE_WRAPPERS=1)
     set_source_files_properties(coldtrace_export.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-short-enums;-fno-exceptions;-fno-rtti;-UVGX_COLDTRACE;-DVGX_COLDTRACE=1")
     # Reject a stale or probe-off runtime even when --gc-sections discards unused functions.
@@ -249,8 +229,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${root}/platform
 set_source_files_properties(settings_runtime.cpp PROPERTIES COMPILE_DEFINITIONS "GALAXY_SETTINGS_VERSION=\"${GALAXY_SETTINGS_VERSION}\"")
 target_include_directories(smg_net PUBLIC "${root}/net/include")
 target_compile_options(smg_net PRIVATE -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fsigned-char -fno-short-enums
-    -fno-strict-aliasing -fwrapv -fno-trapping-math -fno-math-errno -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
-    -fomit-frame-pointer -munaligned-access
+    -fno-strict-aliasing -fwrapv -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++20 -fno-exceptions -fno-rtti>
     $<$<COMPILE_LANGUAGE:C>:-std=gnu99 -w>)
 set(smg_mbedtls_libs)
@@ -271,9 +250,8 @@ target_include_directories(galaxy_native PRIVATE "${root}/platform/include" "${r
 target_include_directories(galaxy_native PRIVATE "${root}/platform/vgx/src" "${root}/vita/runtime")
 target_compile_features(galaxy_native PRIVATE cxx_std_20)
 target_compile_options(galaxy_native PRIVATE -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb
-    -fsigned-char -fshort-wchar -fno-builtin-wcslen -fno-fast-math -fno-trapping-math -fno-math-errno
-    -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
-    -fomit-frame-pointer -munaligned-access)
+    -fsigned-char -fshort-wchar -fno-builtin-wcslen -fno-fast-math -ffunction-sections -fdata-sections
+    -fno-unwind-tables -fno-asynchronous-unwind-tables)
 set_source_files_properties(entry.cpp settings_runtime.cpp title_art_runtime.cpp PROPERTIES COMPILE_OPTIONS "-fno-short-enums")
 set_source_files_properties(main.cpp PROPERTIES COMPILE_OPTIONS "-fshort-enums")
 # 3.0.4: optional PGO hot-function link ordering (tools/pgo/gen_section_order.py)
@@ -287,7 +265,7 @@ if(SMG_ORDER_FILE)
     message(STATUS "PGO section ordering enabled: ${SMG_ORDER_FILE}")
 endif()
 # The SDK converter appends SCE metadata to RX before the next load segment.
-target_link_options(galaxy_native PRIVATE -Wl,-O2 -Wl,--gc-sections -Wl,--no-undefined -Wl,-Map,galaxy_native.map
+target_link_options(galaxy_native PRIVATE -Wl,--gc-sections -Wl,--no-undefined -Wl,-Map,galaxy_native.map
     -Wl,--defsym=__sce_headroom=0x1000
     # (main.cpp: the pthread library's polling wait replaced by a blocking one)
     -Wl,--wrap=pte_osSemaphoreCancellablePend)
@@ -296,23 +274,10 @@ target_link_options(galaxy_native PRIVATE -Wl,-O2 -Wl,--gc-sections -Wl,--no-und
 # libstdc++'s __gthread_active_p() is the test "is pthread_cancel linked" (gthr-posix.h): without it every std::mutex and
 # std::condition_variable silently does nothing (Strikers hit this). The link fails here rather than producing such a program.
 target_link_options(galaxy_native PRIVATE "-Wl,--require-defined=pthread_cancel")
-set(kubridge_stub_lib "")
-if(EXISTS "${VGL_DEPS}/lib/libkubridge_stub_weak.a")
-    set(kubridge_stub_lib "${VGL_DEPS}/lib/libkubridge_stub_weak.a")
-elseif(EXISTS "$ENV{VITASDK}/arm-vita-eabi/lib/libkubridge_stub_weak.a")
-    set(kubridge_stub_lib "$ENV{VITASDK}/arm-vita-eabi/lib/libkubridge_stub_weak.a")
-endif()
-if(kubridge_stub_lib)
-    target_link_options(galaxy_native PRIVATE
-        "-Wl,--require-defined=kuKernelRegisterExceptionHandler"
-        "-Wl,--require-defined=kuKernelFlushCaches"
-        "-Wl,--require-defined=kuPowerGetSysClockFrequency")
-endif()
 target_link_libraries(galaxy_native PRIVATE -Wl,--start-group "${RUNTIME_ARCHIVE}" smg_net
     -Wl,--whole-archive "${GAME_ARCHIVE}" -Wl,--no-whole-archive -Wl,--end-group ${smg_mbedtls_libs}
     "${vgl_archive}" "${VGL_DEPS}/lib/libvitashark.a" "${VGL_DEPS}/lib/libSceShaccCgExt.a"
     "${VGL_DEPS}/lib/libmathneon.a" "${VGL_DEPS}/lib/libtaihen_stub.a"
-    ${kubridge_stub_lib}
     -pthread
     SceGxm_stub SceDisplay_stub SceCtrl_stub SceMotion_stub SceTouch_stub SceAudio_stub
     SceKernelThreadMgr_stub SceSysmem_stub SceIofilemgr_stub SceProcessmgr_stub
@@ -328,7 +293,7 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 # key art and logo, shipped as supplied (owner, 17 Nov; never regenerated). The loading-screen pictures are made from the player's own
 # title screen on the first start (title_art_runtime.cpp, docs/ASSETS.md).
 set(sys "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys")
-vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.10 NAME "Super Mario Galaxy"
+vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.04 NAME "Super Mario Galaxy"
     FILE "${sys}/icon0.png" sce_sys/icon0.png
     FILE "${sys}/pic0.png" sce_sys/pic0.png
     FILE "${sys}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png

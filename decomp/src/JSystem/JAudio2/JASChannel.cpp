@@ -307,26 +307,19 @@ s32 JASChannel::updateDSPChannel(JASDsp::TChannel* i_channel) {
             return -1;
         }
     } else {
-        static f32 sLastDacRate = 0.0f;
-        static f32 sLfoInc = 0.0f;
-        static f32 sOscInc = 0.0f;
-        const f32 dacRate = JASDriver::getDacRate();
-        if (dacRate != sLastDacRate) {
-            sLfoInc = 32028.5f / dacRate;
-            sOscInc = 48000.0f / dacRate;
-            sLastDacRate = dacRate;
-        }
-        mVibrate.incCounter(sLfoInc);
-        mTremolo.incCounter(sLfoInc);
+        f32 inc = 32028.5f / JASDriver::getDacRate();
+        mVibrate.incCounter(inc);
+        mTremolo.incCounter(inc);
         if (mUpdateTimer != 0) {
             mUpdateTimer--;
             if (mUpdateTimer == 0 && mCallback != nullptr) {
                 mCallback(CB_TIMER, this, i_channel, mCallbackData);
             }
         }
+        inc = 48000.0f / JASDriver::getDacRate();
         for (u32 i = 0; i < 2; i++) {
             if (mOscillators[i].isValid()) {
-                mOscillators[i].incCounter(sOscInc);
+                mOscillators[i].incCounter(inc);
                 effectOsc(i, &effect_params);
                 if (i == 0 && mOscillators[i].isStop()) {
                     mDspCh->free();

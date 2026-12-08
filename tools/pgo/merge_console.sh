@@ -14,7 +14,6 @@ python3 -I - "$OUT/all.txt" <<'PY'
 import re, sys
 path = sys.argv[1]
 rx = re.compile(r"^/.*?(?=/(?:decomp|platform|vita)/)")
-drop_rx = re.compile(r"(?:^|;)_ZN3vgx6CmdBuf5clearEv$|NoInitAlloc(?:ator)?.*(?:_M_default_append|__append)")
 with open(path, encoding="utf-8", errors="surrogateescape") as f:
     lines = f.read().split("\n")
 n = 0
@@ -22,35 +21,12 @@ for i, line in enumerate(lines):
     new = rx.sub("/source", line, count=1)
     if new != line:
         lines[i] = new; n += 1
-blocks = "\n".join(lines).strip("\n").split("\n\n")
-keep = []
-dropped = 0
-for block in blocks:
-    blines = block.split("\n")
-    j = 0
-    while j < len(blines) and (blines[j].startswith("#") or blines[j].startswith(":")):
-        j += 1
-    func = blines[j] if j < len(blines) else ""
-    if func and drop_rx.search(func):
-        dropped += 1
-        if j > 0:
-            keep.append("\n".join(blines[:j]))
-    else:
-        keep.append(block)
 with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-    f.write("\n\n".join(keep) + "\n")
-print(f"{n} function names rewritten to /source/..., {dropped} summary-skewing records dropped")
+    f.write("\n".join(lines))
+print(f"{n} function names rewritten to /source/...")
 PY
-python3 -I - "$OUT/all.txt" <<'PY'
-import re, sys
-rx = re.compile(r"^/(?!source/).*/(?:decomp|platform|vita)/")
-with open(sys.argv[1], encoding="utf-8", errors="surrogateescape") as f:
-    for line in f:
-        if rx.search(line):
-            print("a host path is left in the profile", file=sys.stderr)
-            sys.exit(1)
-PY
-"$PD" merge --sparse -o "$OUT/smg.profdata" "$OUT/all.txt"
+if grep -q '^/home' "$OUT/all.txt"; then echo "a /home path is left in the profile" >&2; exit 1; fi
+"$PD" merge -o "$OUT/smg.profdata" "$OUT/all.txt"
 gzip -9 -n -c "$OUT/smg.profdata" > "$OUT/smg.profdata.gz"
 "$PD" show --detailed-summary "$OUT/smg.profdata" | sed -n '1,12p'
 echo "profile: $OUT/smg.profdata.gz"

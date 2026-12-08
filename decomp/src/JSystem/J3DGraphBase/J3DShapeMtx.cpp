@@ -98,15 +98,11 @@ void J3DDifferedTexMtx::loadExecute(f32 const (*param_0)[4]) {
     if (!tex_mtx_num)
         return;
 
-    J3DTexCoord* tc = tex_gen_block->getTexCoord(0);
-    if (!tc)
-        return;
-
     if (J3D_DSYS.checkFlag(J3DSysFlag_PostTexMtx)) {
         // Unlike the ordinary path, none of these branches overwrites sp_a8 between inversions.
         DrawViewInverse inverseView;
         for (u16 i = 0; i < tex_mtx_num; i++) {
-            tex_gen_type = static_cast< GXTexGenType >(tc[i].getTexGenType());
+            tex_gen_type = static_cast< GXTexGenType >(tex_gen_block->getTexCoord(i)->getTexGenType());
             if (tex_gen_type != 1 && tex_gen_type != 0) {
                 continue;
             }
@@ -190,7 +186,7 @@ void J3DDifferedTexMtx::loadExecute(f32 const (*param_0)[4]) {
         }
     } else {
         for (u16 i = 0; i < tex_mtx_num; i++) {
-            GXTexGenType tex_gen_type = static_cast< GXTexGenType >(tc[i].getTexGenType());
+            GXTexGenType tex_gen_type = static_cast< GXTexGenType >(tex_gen_block->getTexCoord(i)->getTexGenType());
             if (tex_gen_type != 1 && tex_gen_type != 0) {
                 continue;
             }

@@ -119,9 +119,6 @@ JASDSPChannel* JASDSPChannel::getLowestActiveChannel() {
 }
 
 void JASDSPChannel::updateProc() {
-    if (mStatus == STATUS_INACTIVE && (mFlags & 3) == 0) {
-        return;
-    }
     int ret = 0;
     bool flush;
     if (mChannel->isFinish()) {

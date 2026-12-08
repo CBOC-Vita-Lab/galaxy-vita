@@ -2,9 +2,7 @@
 #include "vgx_cmd.h"
 #include "vgx_common.h"
 
-#include <algorithm>
-#include <array>
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -343,27 +341,6 @@ bool DecodeTextureFast(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, c
     if ((w % t.tw) || (h % t.th)) return false; // (a partial tile: the reference's bounded writes)
     switch (fmt) {
     case 0x0: // I4
-#if defined(__ARM_NEON)
-    {
-        const size_t stride = static_cast<size_t>(w) * 4;
-        for (uint32_t ty = 0; ty < h; ty += 8) {
-            uint8_t* band = d + static_cast<size_t>(ty) * stride;
-            for (uint32_t tx = 0; tx < w; tx += 8, s += 32) {
-                uint8_t* row = band + static_cast<size_t>(tx) * 4;
-                for (uint32_t y = 0; y < 8; y += 2) {
-                    const uint8x8_t packed = vld1_u8(s + y * 4);
-                    uint8x8_t hi = vshr_n_u8(packed, 4), lo = vand_u8(packed, vdup_n_u8(15));
-                    hi = vorr_u8(hi, vshl_n_u8(hi, 4));
-                    lo = vorr_u8(lo, vshl_n_u8(lo, 4));
-                    const uint8x8x2_t pixels = vzip_u8(hi, lo);
-                    StoreGray4(row + static_cast<size_t>(y) * stride, pixels.val[0]);
-                    StoreGray4(row + static_cast<size_t>(y + 1) * stride, pixels.val[1]);
-                }
-            }
-        }
-        return true;
-    }
-#else
         Tiles<8, 8, 32>(s, w, h, d, [](const uint8_t* p, uint32_t y, uint8_t* o) {
             for (uint32_t x = 0; x < 4; ++x) {
                 const uint32_t b = p[y * 4 + x], hi = (b >> 4) * 17u, lo = (b & 0xF) * 17u;
@@ -372,7 +349,6 @@ bool DecodeTextureFast(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, c
             }
         });
         return true;
-#endif
     case 0x1: // I8 (the reference has NEON for this one)
 #if defined(__ARM_NEON)
         return false;
@@ -383,26 +359,6 @@ bool DecodeTextureFast(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, c
         return true;
 #endif
     case 0x2: // IA4
-#if defined(__ARM_NEON)
-    {
-        const size_t stride = static_cast<size_t>(w) * 4;
-        for (uint32_t ty = 0; ty < h; ty += 4) {
-            uint8_t* band = d + static_cast<size_t>(ty) * stride;
-            for (uint32_t tx = 0; tx < w; tx += 8, s += 32) {
-                uint8_t* row = band + static_cast<size_t>(tx) * 4;
-                for (uint32_t y = 0; y < 4; ++y) {
-                    const uint8x8_t packed = vld1_u8(s + y * 8);
-                    const uint8x8_t l = vand_u8(packed, vdup_n_u8(15)), a = vshr_n_u8(packed, 4);
-                    uint8x8x4_t q;
-                    q.val[0] = q.val[1] = q.val[2] = vorr_u8(l, vshl_n_u8(l, 4));
-                    q.val[3] = vorr_u8(a, vshl_n_u8(a, 4));
-                    vst4_u8(row + static_cast<size_t>(y) * stride, q);
-                }
-            }
-        }
-        return true;
-    }
-#else
         Tiles<8, 4, 32>(s, w, h, d, [](const uint8_t* p, uint32_t y, uint8_t* o) {
             for (uint32_t x = 0; x < 8; ++x) {
                 const uint32_t b = p[y * 8 + x], i = (b & 0xF) * 17u, a = (b >> 4) * 17u;
@@ -410,29 +366,7 @@ bool DecodeTextureFast(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, c
             }
         });
         return true;
-#endif
     case 0x3: // IA8
-#if defined(__ARM_NEON)
-    {
-        const size_t stride = static_cast<size_t>(w) * 4;
-        for (uint32_t ty = 0; ty < h; ty += 4) {
-            uint8_t* band = d + static_cast<size_t>(ty) * stride;
-            for (uint32_t tx = 0; tx < w; tx += 4, s += 32) {
-                uint8_t* row = band + static_cast<size_t>(tx) * 4;
-                const uint8x16x2_t ai = vld2q_u8(s);
-                const uint8x16x2_t ii = vzipq_u8(ai.val[1], ai.val[1]);
-                const uint8x16x2_t ia = vzipq_u8(ai.val[1], ai.val[0]);
-                const uint16x8x2_t lo = vzipq_u16(vreinterpretq_u16_u8(ii.val[0]), vreinterpretq_u16_u8(ia.val[0]));
-                const uint16x8x2_t hi = vzipq_u16(vreinterpretq_u16_u8(ii.val[1]), vreinterpretq_u16_u8(ia.val[1]));
-                vst1q_u8(row, vreinterpretq_u8_u16(lo.val[0]));
-                vst1q_u8(row + stride, vreinterpretq_u8_u16(lo.val[1]));
-                vst1q_u8(row + 2 * stride, vreinterpretq_u8_u16(hi.val[0]));
-                vst1q_u8(row + 3 * stride, vreinterpretq_u8_u16(hi.val[1]));
-            }
-        }
-        return true;
-    }
-#else
         Tiles<4, 4, 32>(s, w, h, d, [](const uint8_t* p, uint32_t y, uint8_t* o) {
             for (uint32_t x = 0; x < 4; ++x) {
                 const uint8_t* q = p + (y * 4 + x) * 2;
@@ -440,7 +374,6 @@ bool DecodeTextureFast(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, c
             }
         });
         return true;
-#endif
     case 0x4: // RGB565
         Tiles<4, 4, 32>(s, w, h, d, [](const uint8_t* p, uint32_t y, uint8_t* o) {
             for (uint32_t x = 0; x < 4; ++x) St(o + x * 4, Px565(be16(p + (y * 4 + x) * 2)));
@@ -452,28 +385,6 @@ bool DecodeTextureFast(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, c
         });
         return true;
     case 0x6: // RGBA8
-#if defined(__ARM_NEON)
-    {
-        const size_t stride = static_cast<size_t>(w) * 4;
-        for (uint32_t ty = 0; ty < h; ty += 4) {
-            uint8_t* band = d + static_cast<size_t>(ty) * stride;
-            for (uint32_t tx = 0; tx < w; tx += 4, s += 64) {
-                uint8_t* row = band + static_cast<size_t>(tx) * 4;
-                const uint8x16x2_t ar = vld2q_u8(s);
-                const uint8x16x2_t gb = vld2q_u8(s + 32);
-                const uint8x16x2_t rg = vzipq_u8(ar.val[1], gb.val[0]);
-                const uint8x16x2_t ba = vzipq_u8(gb.val[1], ar.val[0]);
-                const uint16x8x2_t lo = vzipq_u16(vreinterpretq_u16_u8(rg.val[0]), vreinterpretq_u16_u8(ba.val[0]));
-                const uint16x8x2_t hi = vzipq_u16(vreinterpretq_u16_u8(rg.val[1]), vreinterpretq_u16_u8(ba.val[1]));
-                vst1q_u8(row, vreinterpretq_u8_u16(lo.val[0]));
-                vst1q_u8(row + stride, vreinterpretq_u8_u16(lo.val[1]));
-                vst1q_u8(row + 2 * stride, vreinterpretq_u8_u16(hi.val[0]));
-                vst1q_u8(row + 3 * stride, vreinterpretq_u8_u16(hi.val[1]));
-            }
-        }
-        return true;
-    }
-#else
         Tiles<4, 4, 64>(s, w, h, d, [](const uint8_t* p, uint32_t y, uint8_t* o) {
             for (uint32_t x = 0; x < 4; ++x) {
                 const uint8_t* ar = p + (y * 4 + x) * 2;
@@ -482,7 +393,6 @@ bool DecodeTextureFast(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, c
             }
         });
         return true;
-#endif
     case 0x8: { // C4: the 16 entries decoded once
         uint32_t pal[16];
         for (uint32_t i = 0; i < 16; ++i) pal[i] = PxTlut(tlut, tlutFmt, tlutEntries, i);
@@ -651,31 +561,8 @@ bool DecodeTextureI8(const uint8_t* s, uint32_t w, uint32_t h, uint32_t fmt, uin
 bool CmprToDxt1(const uint8_t* s, uint32_t w, uint32_t h, uint8_t* d, bool allowTransparent) {
     const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4; // DXT1 blocks
     const uint32_t tw = (w + 7) / 8;                   // CMPR tiles per row
-#if defined(__ARM_NEON)
-    const uint8x16_t kEpMask = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(0x00000000FFFFFFFFull), vcreate_u64(0x00000000FFFFFFFFull)));
-    const uint8x16_t kMask33 = vdupq_n_u8(0x33u);
-    const uint8x16_t kMaskCC = vdupq_n_u8(0xCCu);
-    const uint8x16_t kMask55 = vdupq_n_u8(0x55u);
-#endif
-    for (uint32_t by = 0; by < bh; ++by) {
-        uint32_t bx = 0;
-#if defined(__ARM_NEON)
-        for (; bx + 1 < bw; bx += 2, d += 16) {
-            const uint8_t* b = s + ((static_cast<size_t>(by >> 1) * tw + (bx >> 1)) * 4 + (by & 1) * 2) * 8;
-            const uint8x16_t in = vld1q_u8(b);
-            if (!allowTransparent) {
-                const uint8x16_t trans = vandq_u8(vandq_u8(in, vshrq_n_u8(in, 1)), kMask55);
-                const uint32x4_t tv = vreinterpretq_u32_u8(trans);
-                if (vgetq_lane_u32(tv, 1) && be16(b) <= be16(b + 2)) return false;
-                if (vgetq_lane_u32(tv, 3) && be16(b + 8) <= be16(b + 10)) return false;
-            }
-            const uint8x16_t swapped = vrev16q_u8(in);
-            const uint8x16_t nib = vorrq_u8(vshlq_n_u8(in, 4), vshrq_n_u8(in, 4));
-            const uint8x16_t rev = vorrq_u8(vshlq_n_u8(vandq_u8(nib, kMask33), 2), vshrq_n_u8(vandq_u8(nib, kMaskCC), 2));
-            vst1q_u8(d, vbslq_u8(kEpMask, swapped, rev));
-        }
-#endif
-        for (; bx < bw; ++bx, d += 8) {
+    for (uint32_t by = 0; by < bh; ++by)
+        for (uint32_t bx = 0; bx < bw; ++bx, d += 8) {
             const uint8_t* b = s + ((static_cast<size_t>(by >> 1) * tw + (bx >> 1)) * 4 + (by & 1) * 2 + (bx & 1)) * 8;
             const uint32_t c0 = be16(b), c1 = be16(b + 2);
             d[0] = b[1]; d[1] = b[0]; d[2] = b[3]; d[3] = b[2];
@@ -686,7 +573,6 @@ bool CmprToDxt1(const uint8_t* s, uint32_t w, uint32_t h, uint8_t* d, bool allow
                 d[4 + y] = static_cast<uint8_t>(((r & 0x03u) << 6) | ((r & 0x0Cu) << 2) | ((r & 0x30u) >> 2) | ((r & 0xC0u) >> 6));
             }
         }
-    }
     return true;
 }
 
@@ -759,94 +645,8 @@ void PackRgba16(std::vector<uint8_t>& lv, uint8_t format) {
 
 void EncodeDxt1(const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* d) {
     const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON)
-    const size_t rowBytes = static_cast<size_t>(w) * 4;
-    static constexpr uint32_t kBits1[4] = {1u << 0, 1u << 2, 1u << 4, 1u << 6};
-    static constexpr uint32_t kBits2[4] = {2u << 0, 2u << 2, 2u << 4, 2u << 6};
-    static constexpr uint32_t kBits3[4] = {3u << 0, 3u << 2, 3u << 4, 3u << 6};
-    const uint32x4_t vBits1 = vld1q_u32(kBits1);
-    const uint32x4_t vBits2 = vld1q_u32(kBits2);
-    const uint32x4_t vBits3 = vld1q_u32(kBits3);
-    const auto hmin_u8 = [](uint8x16_t v) -> int {
-        uint8x8_t m = vmin_u8(vget_low_u8(v), vget_high_u8(v));
-        m = vpmin_u8(m, m);
-        m = vpmin_u8(m, m);
-        m = vpmin_u8(m, m);
-        return vget_lane_u8(m, 0);
-    };
-    const auto hmax_u8 = [](uint8x16_t v) -> int {
-        uint8x8_t m = vmax_u8(vget_low_u8(v), vget_high_u8(v));
-        m = vpmax_u8(m, m);
-        m = vpmax_u8(m, m);
-        m = vpmax_u8(m, m);
-        return vget_lane_u8(m, 0);
-    };
-#endif
     for (uint32_t by = 0; by < bh; ++by)
         for (uint32_t bx = 0; bx < bw; ++bx, d += 8) {
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON)
-            if (bx * 4 + 4 <= w && by * 4 + 4 <= h) {
-                alignas(16) uint8_t blk[64];
-                const uint8_t* src = rgba + (static_cast<size_t>(by) * 4 * w + static_cast<size_t>(bx) * 4) * 4;
-                vst1q_u8(blk + 0, vld1q_u8(src));
-                vst1q_u8(blk + 16, vld1q_u8(src + rowBytes));
-                vst1q_u8(blk + 32, vld1q_u8(src + rowBytes * 2));
-                vst1q_u8(blk + 48, vld1q_u8(src + rowBytes * 3));
-                const uint8x16x4_t px4 = vld4q_u8(blk);
-                const uint8x16_t R = px4.val[0], G = px4.val[1], B = px4.val[2];
-                const int lo[3] = {hmin_u8(R), hmin_u8(G), hmin_u8(B)};
-                const int hi[3] = {hmax_u8(R), hmax_u8(G), hmax_u8(B)};
-                const auto to565 = [](const int* c) { return static_cast<uint32_t>(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3)); };
-                uint32_t c0 = to565(hi), c1 = to565(lo);
-                if (c0 < c1) { const uint32_t t = c0; c0 = c1; c1 = t; }
-                d[0] = static_cast<uint8_t>(c0); d[1] = static_cast<uint8_t>(c0 >> 8);
-                d[2] = static_cast<uint8_t>(c1); d[3] = static_cast<uint8_t>(c1 >> 8);
-                if (c0 == c1) { d[4] = d[5] = d[6] = d[7] = 0; continue; } // (entry 0 of a three-colour block: opaque)
-                uint8_t pal[4][4];
-                Dec565(static_cast<uint16_t>(c0), pal[0]);
-                Dec565(static_cast<uint16_t>(c1), pal[1]);
-                for (int k = 0; k < 3; ++k) {
-                    pal[2][k] = static_cast<uint8_t>((2 * pal[0][k] + pal[1][k] + 1) / 3);
-                    pal[3][k] = static_cast<uint8_t>((pal[0][k] + 2 * pal[1][k] + 1) / 3);
-                }
-                const auto evalDist = [&](int e, uint32x4_t& d0, uint32x4_t& d1, uint32x4_t& d2, uint32x4_t& d3) {
-                    const uint8x16_t dr = vabdq_u8(R, vdupq_n_u8(pal[e][0]));
-                    const uint8x16_t dg = vabdq_u8(G, vdupq_n_u8(pal[e][1]));
-                    const uint8x16_t db = vabdq_u8(B, vdupq_n_u8(pal[e][2]));
-                    const uint16x8_t dr2Lo = vmull_u8(vget_low_u8(dr), vget_low_u8(dr));
-                    const uint16x8_t dg2Lo = vmull_u8(vget_low_u8(dg), vget_low_u8(dg));
-                    const uint16x8_t db2Lo = vmull_u8(vget_low_u8(db), vget_low_u8(db));
-                    d0 = vaddw_u16(vaddl_u16(vget_low_u16(dr2Lo), vget_low_u16(dg2Lo)), vget_low_u16(db2Lo));
-                    d1 = vaddw_u16(vaddl_u16(vget_high_u16(dr2Lo), vget_high_u16(dg2Lo)), vget_high_u16(db2Lo));
-                    const uint16x8_t dr2Hi = vmull_u8(vget_high_u8(dr), vget_high_u8(dr));
-                    const uint16x8_t dg2Hi = vmull_u8(vget_high_u8(dg), vget_high_u8(dg));
-                    const uint16x8_t db2Hi = vmull_u8(vget_high_u8(db), vget_high_u8(db));
-                    d2 = vaddw_u16(vaddl_u16(vget_low_u16(dr2Hi), vget_low_u16(dg2Hi)), vget_low_u16(db2Hi));
-                    d3 = vaddw_u16(vaddl_u16(vget_high_u16(dr2Hi), vget_high_u16(dg2Hi)), vget_high_u16(db2Hi));
-                };
-                uint32x4_t bestD0, bestD1, bestD2, bestD3;
-                evalDist(0, bestD0, bestD1, bestD2, bestD3);
-                uint32x4_t bestB0 = vdupq_n_u32(0), bestB1 = vdupq_n_u32(0), bestB2 = vdupq_n_u32(0), bestB3 = vdupq_n_u32(0);
-                const uint32x4_t bitsTab[3] = {vBits1, vBits2, vBits3};
-                for (int e = 1; e < 4; ++e) {
-                    uint32x4_t curD0, curD1, curD2, curD3;
-                    evalDist(e, curD0, curD1, curD2, curD3);
-                    const uint32x4_t bv = bitsTab[e - 1];
-                    const uint32x4_t m0 = vcltq_u32(curD0, bestD0); bestD0 = vbslq_u32(m0, curD0, bestD0); bestB0 = vbslq_u32(m0, bv, bestB0);
-                    const uint32x4_t m1 = vcltq_u32(curD1, bestD1); bestD1 = vbslq_u32(m1, curD1, bestD1); bestB1 = vbslq_u32(m1, bv, bestB1);
-                    const uint32x4_t m2 = vcltq_u32(curD2, bestD2); bestD2 = vbslq_u32(m2, curD2, bestD2); bestB2 = vbslq_u32(m2, bv, bestB2);
-                    const uint32x4_t m3 = vcltq_u32(curD3, bestD3); bestD3 = vbslq_u32(m3, curD3, bestD3); bestB3 = vbslq_u32(m3, bv, bestB3);
-                }
-                const uint16x8_t b01 = vcombine_u16(vmovn_u32(bestB0), vmovn_u32(bestB1));
-                const uint16x8_t b23 = vcombine_u16(vmovn_u32(bestB2), vmovn_u32(bestB3));
-                const uint8x16_t b0123 = vcombine_u8(vmovn_u16(b01), vmovn_u16(b23));
-                const uint8x8_t p8 = vpadd_u8(vget_low_u8(b0123), vget_high_u8(b0123));
-                const uint8x8_t p4 = vpadd_u8(p8, p8);
-                const uint32_t packed = vget_lane_u32(vreinterpret_u32_u8(p4), 0);
-                std::memcpy(d + 4, &packed, 4);
-                continue;
-            }
-#endif
             uint8_t px[16][3];
             int lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0};
             for (uint32_t y = 0; y < 4; ++y)
@@ -888,103 +688,20 @@ void EncodeDxt1(const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* d) {
         }
 }
 
-namespace {
-constexpr std::array<uint32_t, 1020> MakeDownsampleRecip() {
-    std::array<uint32_t, 1020> t{};
-    for (uint32_t d = 1u; d < 1020u; ++d) t[d] = static_cast<uint32_t>(((1ull << 31u) + d - 1u) / d);
-    return t;
-}
-constexpr std::array<uint32_t, 1020> kDownsampleInv = MakeDownsampleRecip();
-} // namespace
-
 void Downsample(const uint8_t* src, uint32_t w, uint32_t h, std::vector<uint8_t>& dst, uint32_t& dw, uint32_t& dh) {
     dw = w > 1 ? w / 2 : 1;
     dh = h > 1 ? h / 2 : 1;
     dst.resize(static_cast<size_t>(dw) * dh * 4);
-    for (uint32_t y = 0; y < dh; ++y) {
-        const uint32_t y0 = y * 2 < h ? y * 2 : h - 1, y1 = y * 2 + 1 < h ? y * 2 + 1 : h - 1;
-        const uint8_t* row0 = src + static_cast<size_t>(y0) * w * 4;
-        const uint8_t* row1 = src + static_cast<size_t>(y1) * w * 4;
-        uint8_t* drow = dst.data() + static_cast<size_t>(y) * dw * 4;
-        uint32_t x = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-        if (w >= 2u) {
-            for (; x + 8u <= dw; x += 8u) {
-                const uint8x16x4_t r0 = vld4q_u8(row0 + static_cast<size_t>(x) * 8u);
-                const uint8x16x4_t r1 = vld4q_u8(row1 + static_cast<size_t>(x) * 8u);
-                const uint8x16_t amin = vminq_u8(r0.val[3], r1.val[3]);
-                const uint8x8_t amin8 = vmin_u8(vget_low_u8(amin), vget_high_u8(amin));
-                bool fast = vget_lane_u64(vreinterpret_u64_u8(amin8), 0) == ~0ull;
-                if (!fast) {
-                    const uint8x16_t amax = vmaxq_u8(r0.val[3], r1.val[3]);
-                    const uint8x8_t amax8 = vmax_u8(vget_low_u8(amax), vget_high_u8(amax));
-                    fast = vget_lane_u64(vreinterpret_u64_u8(amax8), 0) == 0ull;
-                }
-                if (fast) {
-                    uint8x8x4_t outPx;
-                    outPx.val[0] = vrshrn_n_u16(vaddq_u16(vpaddlq_u8(r0.val[0]), vpaddlq_u8(r1.val[0])), 2);
-                    outPx.val[1] = vrshrn_n_u16(vaddq_u16(vpaddlq_u8(r0.val[1]), vpaddlq_u8(r1.val[1])), 2);
-                    outPx.val[2] = vrshrn_n_u16(vaddq_u16(vpaddlq_u8(r0.val[2]), vpaddlq_u8(r1.val[2])), 2);
-                    outPx.val[3] = vrshrn_n_u16(vaddq_u16(vpaddlq_u8(r0.val[3]), vpaddlq_u8(r1.val[3])), 2);
-                    vst4_u8(drow + static_cast<size_t>(x) * 4u, outPx);
-                } else {
-                    for (uint32_t k = 0; k < 8u; ++k) {
-                        const size_t sx = static_cast<size_t>(x + k) * 8u;
-                        const uint8_t* p00 = row0 + sx;
-                        const uint8_t* p01 = p00 + 4;
-                        const uint8_t* p10 = row1 + sx;
-                        const uint8_t* p11 = p10 + 4;
-                        uint8_t* d = drow + static_cast<size_t>(x + k) * 4u;
-                        const uint32_t a00 = p00[3], a01 = p01[3], a10 = p10[3], a11 = p11[3];
-                        const uint32_t wa = a00 + a01 + a10 + a11;
-                        if (wa == 0u) {
-                            for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>((p00[c] + p01[c] + p10[c] + p11[c] + 2) >> 2);
-                            d[3] = 0;
-                        } else if (wa == 1020u) {
-                            for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>((p00[c] + p01[c] + p10[c] + p11[c] + 2) >> 2);
-                            d[3] = 255;
-                        } else {
-                            const uint32_t half = wa >> 1;
-                            const uint64_t inv = kDownsampleInv[wa];
-                            for (int c = 0; c < 3; ++c) {
-                                const uint32_t num = static_cast<uint32_t>(p00[c]) * a00 + static_cast<uint32_t>(p01[c]) * a01 +
-                                                     static_cast<uint32_t>(p10[c]) * a10 + static_cast<uint32_t>(p11[c]) * a11 + half;
-                                d[c] = static_cast<uint8_t>((static_cast<uint64_t>(num) * inv) >> 31u);
-                            }
-                            d[3] = static_cast<uint8_t>((wa + 2u) >> 2);
-                        }
-                    }
-                }
-            }
-        }
-#endif
-        for (; x < dw; ++x) {
+    for (uint32_t y = 0; y < dh; ++y)
+        for (uint32_t x = 0; x < dw; ++x) {
             const uint32_t x0 = x * 2 < w ? x * 2 : w - 1, x1 = x * 2 + 1 < w ? x * 2 + 1 : w - 1;
-            const uint8_t* p00 = row0 + static_cast<size_t>(x0) * 4;
-            const uint8_t* p01 = row0 + static_cast<size_t>(x1) * 4;
-            const uint8_t* p10 = row1 + static_cast<size_t>(x0) * 4;
-            const uint8_t* p11 = row1 + static_cast<size_t>(x1) * 4;
-            uint8_t* d = drow + static_cast<size_t>(x) * 4;
-            const uint32_t a00 = p00[3], a01 = p01[3], a10 = p10[3], a11 = p11[3];
-            const uint32_t wa = a00 + a01 + a10 + a11;
-            if (wa == 0u) {
-                for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>((p00[c] + p01[c] + p10[c] + p11[c] + 2) >> 2);
-                d[3] = 0;
-            } else if (wa == 1020u) {
-                for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>((p00[c] + p01[c] + p10[c] + p11[c] + 2) >> 2);
-                d[3] = 255;
-            } else {
-                const uint32_t half = wa >> 1;
-                const uint64_t inv = kDownsampleInv[wa];
-                for (int c = 0; c < 3; ++c) {
-                    const uint32_t num = static_cast<uint32_t>(p00[c]) * a00 + static_cast<uint32_t>(p01[c]) * a01 +
-                                         static_cast<uint32_t>(p10[c]) * a10 + static_cast<uint32_t>(p11[c]) * a11 + half;
-                    d[c] = static_cast<uint8_t>((static_cast<uint64_t>(num) * inv) >> 31u);
-                }
-                d[3] = static_cast<uint8_t>((wa + 2u) >> 2);
+            const uint32_t y0 = y * 2 < h ? y * 2 : h - 1, y1 = y * 2 + 1 < h ? y * 2 + 1 : h - 1;
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t sum = src[(static_cast<size_t>(y0) * w + x0) * 4 + k] + src[(static_cast<size_t>(y0) * w + x1) * 4 + k] +
+                                     src[(static_cast<size_t>(y1) * w + x0) * 4 + k] + src[(static_cast<size_t>(y1) * w + x1) * 4 + k];
+                dst[(static_cast<size_t>(y) * dw + x) * 4 + k] = static_cast<uint8_t>((sum + 2) >> 2);
             }
         }
-    }
 }
 
 } // namespace vgx

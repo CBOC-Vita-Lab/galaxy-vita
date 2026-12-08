@@ -68,5 +68,4 @@ public:
 
     /* 0x0C */ bool mBufferAllocated;
     /* 0x0D */ bool mAllocateByCheck;
-    /* 0x0E */ u8 mDirectKind;
 };

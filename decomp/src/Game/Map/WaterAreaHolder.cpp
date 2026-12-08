@@ -60,41 +60,26 @@ WaterAreaHolder::WaterAreaHolder()
 }
 
 void WaterAreaHolder::entryOceanBowl(OceanBowl* pOceanBowl) {
-    if (mNumOceanBowls >= ::sAreaNumMax) {
-        return;
-    }
     mOceanBowls[mNumOceanBowls] = pOceanBowl;
     mNumOceanBowls++;
 }
 
 void WaterAreaHolder::entryOceanRing(OceanRing* pOceanRing) {
-    if (mNumOceanRings >= ::sAreaNumMax) {
-        return;
-    }
     mOceanRings[mNumOceanRings] = pOceanRing;
     mNumOceanRings++;
 }
 
 void WaterAreaHolder::entryOceanSphere(OceanSphere* pOceanSphere) {
-    if (mNumOceanSpheres >= ::sAreaNumMax) {
-        return;
-    }
     mOceanSpheres[mNumOceanSpheres] = pOceanSphere;
     mNumOceanSpheres++;
 }
 
 void WaterAreaHolder::entryWhirlPool(WhirlPool* pWhirlPool) {
-    if (mNumWhirlPools >= ::sAreaNumMax) {
-        return;
-    }
     mWhirlPools[mNumWhirlPools] = pWhirlPool;
     mNumWhirlPools++;
 }
 
 void WaterAreaHolder::entryWhirlPoolAccelerator(WhirlPoolAccelerator* pWhirlPoolAccelerator) {
-    if (mNumWhirlPoolAccelerators >= ::sAreaNumMax) {
-        return;
-    }
     mWhirlPoolAccelerators[mNumWhirlPoolAccelerators] = pWhirlPoolAccelerator;
     mNumWhirlPoolAccelerators++;
 }

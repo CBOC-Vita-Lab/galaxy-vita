@@ -6,7 +6,6 @@
 // the miss path computed for exactly that (hash, mask, flag), so a hit and a miss give the same shader ids; a bigger or
 // differently shaped table can change how often the miss path runs, never what a draw resolves to. Header-only, so that
 // tests/vgx_keymemo_test.cpp can drive the real code.
-#include <algorithm>
 #include <cstdint>
 
 namespace vgx {
@@ -16,7 +15,7 @@ struct KeyMemo {
     uint32_t vcdMtxMask = 0;
     uint16_t fsId = 0, vsId = 0, fsIdFold = 0;
     uint8_t spo = 0;         // short palette (only with a per-vertex position matrix)
-    uint8_t valid = 0, fsIdFoldValid = 0, foldOk = 0, softEligible = 0;
+    uint8_t valid = 0, fsIdFoldValid = 0;
 };
 
 class KeyMemoTable {
@@ -31,7 +30,6 @@ public:
     }
     // The entry for (h, mask, spo), or nullptr. `ways` is 1..kMaxWays (the associativity in use). slot receives the entry's index.
     KeyMemo* Find(uint64_t h, uint32_t mask, uint8_t spo, uint32_t ways, uint32_t& slot) {
-        ways = std::clamp(ways, 1u, kMaxWays);
         const uint32_t base = Set(h, mask, spo) * kMaxWays;
         for (uint32_t w = 0; w < ways; ++w) {
             KeyMemo& m = e_[base + w];
@@ -45,7 +43,6 @@ public:
     // A cleared entry for (h, mask, spo) in its set (a free way, else the oldest insertion); the caller fills in the ids.
     // Only for a key Find has just missed.
     KeyMemo& Insert(uint64_t h, uint32_t mask, uint8_t spo, uint32_t ways, uint32_t& slot) {
-        ways = std::clamp(ways, 1u, kMaxWays);
         const uint32_t set = Set(h, mask, spo);
         const uint32_t base = set * kMaxWays;
         uint32_t w = ways;
