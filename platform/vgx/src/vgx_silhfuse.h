@@ -67,6 +67,9 @@ inline uint8_t CodeS(uint8_t c) { return static_cast<uint8_t>(c & 7u); }
 inline uint8_t CodeD(uint8_t c) { return static_cast<uint8_t>((c >> 3) & 7u); }
 inline bool CodeOn(uint8_t c) { return (c & 0x80u) != 0; }
 
+// ShadowFetch owns only captures it actually marked for calibration/fetch; an enabled mode alone is not a conflict.
+inline bool ShadowFetchOwnsPair(uint8_t fetchMode) { return fetchMode != 0; }
+
 inline int KindOf(uint8_t bf) { // -1: not fusable
     switch (bf) {
     case 0: return K_ZERO;

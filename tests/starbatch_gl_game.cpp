@@ -26,6 +26,7 @@
 #include <JSystem/J3DGraphBase/J3DShape.hpp>
 #include <JSystem/JKernel/JKRHeap.hpp>
 #include <JSystem/J3DGraphBase/J3DShapeMtx.hpp>
+#include <JSystem/J3DGraphBase/J3DSys.hpp>
 #include <revolution/gx.h>
 #include <revolution/mtx.h>
 #include <cmath>
@@ -35,7 +36,15 @@
 #include <map>
 #include <vector>
 
+// This fixture has a single synchronous drawer, no view jobs or HRW pass.
+J3DSys::J3DSys() {}
+J3DSys j3dSys;
+J3DSys* gPortJ3DSysDraw = &j3dSys;
+bool gPortParViewAsync = false;
 extern "C" {
+void port_gx_marker(unsigned) {}
+void port_par_view_touch_out(const void*) {}
+int port_turn_prof_on() { return 0; }
 void* hx_guest_alloc(u32 bytes);
 void hx_fifo_init(void);
 void hx_fifo_flush(void);
@@ -459,5 +468,6 @@ extern "C" void hg_report(void) {
     for (int i = 0; i < J3DPortSortWhy_Count; ++i) if (t.why[i]) std::printf(" %s=%u(%u)", J3DPortSortWhyName(i), t.why[i], t.whyPackets[i]);
     std::printf("\n");
     const J3DPortListStats& c = gJ3DPortListStats;
-    std::printf("liststats drawers %u diffSent %u diffSkipped %u matMerged %u\n", c.drawers, c.diffSent, c.diffSkipped, c.matMerged);
+    std::printf("liststats drawers %u diffSent %u diffSkipped %u matMerged %u firstPackets %d\n", c.drawers, c.diffSent, c.diffSkipped, c.matMerged,
+                sDrawers.empty() ? 0 : sDrawers.front().d->mNumPackets);
 }

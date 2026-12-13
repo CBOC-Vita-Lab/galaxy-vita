@@ -4,19 +4,6 @@
 #include "Game/Util/MathUtil.hpp"
 #include <JSystem/JGeometry/TMatrix.hpp>
 
-Triangle::Triangle() {
-    mParts = nullptr;
-    mIdx = 0xFFFFFFFF;
-    mSensor = nullptr;
-    mNormals[0].zero();
-    mNormals[1].zero();
-    mNormals[2].zero();
-    mNormals[3].zero();
-    mPos[0].zero();
-    mPos[1].zero();
-    mPos[2].zero();
-}
-
 void Triangle::fillData(CollisionParts* pParts, u32 index, HitSensor* pSensor) {
     mParts = pParts;
     mIdx = index;
@@ -192,10 +179,6 @@ TPos3f* Triangle::getBaseInvMtx() const {
 
 TPos3f* Triangle::getPrevBaseMtx() const {
     return &mParts->mPrevBaseMatrix;
-}
-
-HitInfo::HitInfo() : mParentTriangle(), _60(0.0f), mHitPos(0, 0, 0), _70(0, 0, 0), _7C(0, 0, 0) {
-    _88 = 0;
 }
 
 bool HitInfo::isCollisionAtFace() const {

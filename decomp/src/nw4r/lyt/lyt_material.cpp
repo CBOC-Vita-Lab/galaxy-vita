@@ -990,6 +990,12 @@ namespace nw4r {
         void Material::Animate() {
             for (AnimationList::Iterator it = mAnimList.GetBeginIter(); it != mAnimList.GetEndIter(); ++it) {
                 if (it->IsEnable()) {
+#ifdef TARGET_PC
+                    if (detail::PortHudRetainMode() != 0) {  // (GXV_HUDRETAIN, lyt_animation.cpp)
+                        detail::PortAnimateLink(&*it, this);
+                        continue;
+                    }
+#endif
                     AnimTransform* animTrans = it->GetAnimTransform();
                     animTrans->Animate(it->GetIndex(), this);
                 }

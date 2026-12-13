@@ -335,8 +335,12 @@ void kbStep() {
     sKb = false;
     out[sizeof out - 1] = 0;
     if (r > 0 && out[0]) {
-        const bool sent = MpChat::sendText(out);
-        mp_log("ui: chat keyboard done (%s)", sent ? "sent" : "not sent");
+        if (mp_active()) {
+            const bool sent = MpChat::sendText(out);
+            mp_log("ui: chat keyboard done (%s)", sent ? "sent" : "not sent");
+        } else {
+            mp_log("ui: chat keyboard discarded (session ended)");
+        }
     } else {
         mp_log("ui: chat keyboard cancelled");
     }
@@ -643,10 +647,12 @@ void endScene() {
     sSceneBalloons = false;
     if (sRingPhase != RING_CLOSED) ringClose(RING_CLOSED, 0);
     sRingAllowed = false;
+    kbStep();
 }
 
 void sessionTick() {
     ensureInit();
+    kbStep();
     if (!mp_active()) {
         if (sRingPhase != RING_CLOSED) ringClose(RING_CLOSED, 0);
         sRingAllowed = false;
@@ -666,7 +672,6 @@ void update() {
     if (!mp_active()) return;
     testTick();
     MpAway::tick();   // MP3 touches: away (Be right back / idle)
-    kbStep();   // ingame: the ring's keyboard
     stepRing();
     if (sSceneBalloons) stepBalloons();
 }

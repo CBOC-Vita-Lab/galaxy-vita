@@ -10,7 +10,7 @@ src="$root/platform/vgx/src"
 for wrap in 0 1; do
   wrapping=off; [[ $wrap != 1 ]] || wrapping=on
   for value in unset 0 1 2 3 -1 invalid 4294967297 4294967298; do
-    mode=off; [[ $value != 1 && $value != 2 ]] || mode=on
+    mode=off; [[ $value != unset && $value != 1 && $value != 2 ]] || mode=on
     if [[ $value == unset ]]; then
       env -u GXV_TEVWRAP_ELIDE GXV_TEVWRAP="$wrap" "$out/vgx_tevwrap_elide" "$mode" "$wrapping"
     else

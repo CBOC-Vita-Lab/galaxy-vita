@@ -22,17 +22,34 @@
 #include "Game/Util/MapUtil.hpp"
 #include "Game/Util/TriangleFilter.hpp"
 #include "port/bright_occlude.h"
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 
 extern "C" int __PortGXPeekConst(void) __attribute__((weak));
 
 bool portBrightOccludeEnabled() {
-    static const bool sEnvOn = [] {
+    static std::atomic< int > sEnvOn{-1};
+    int v = sEnvOn.load(std::memory_order_relaxed);
+    if (v < 0) {
         const char* e = std::getenv("GXV_BRIGHT_OCCLUDE");
-        return !(e && *e && std::atoi(e) == 0);
-    }();
-    return sEnvOn && __PortGXPeekConst && __PortGXPeekConst() != 0;
+        v = (e && *e && std::atoi(e) == 0) ? 0 : 1;
+        sEnvOn.store(v, std::memory_order_relaxed);
+    }
+    return v != 0 && __PortGXPeekConst && __PortGXPeekConst() != 0;
+}
+
+// GXV_BRIGHT_GLASS (default 1): the map-collision visibility test sees through glass / ice-glass floors (the shell of the Good Egg domes). 0: the glass
+// counts as a wall, so a sun or light behind a glass shell is hidden from inside it (a tester's A/B for issue 43, the glare inside the Good Egg capsule).
+bool portBrightGlassThrough() {
+    static std::atomic< int > sEnvOn{-1};
+    int v = sEnvOn.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("GXV_BRIGHT_GLASS");
+        v = (e && *e && std::atoi(e) == 0) ? 0 : 1;
+        sEnvOn.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 namespace {
@@ -52,6 +69,9 @@ class BrightOpaqueTriangleFilter : public TriangleFilterBase {
 public:
     virtual bool isInvalidTriangle(const Triangle* pTri) const {
         if (!pTri) {
+            return false;
+        }
+        if (!portBrightGlassThrough()) {
             return false;
         }
         const s32 code = MR::getFloorCodeIndex(pTri);

@@ -1,0 +1,401 @@
+diff -ruN c/source/buffers.c b/source/buffers.c
+--- c/source/buffers.c	2026-12-12 17:33:22.868004544 +0000
++++ b/source/buffers.c	2026-12-12 17:33:22.816004544 +0000
+@@ -361,18 +361,18 @@
+ 				} else {
+ 					vgl_free(gpu_buf->ptr);
+ 				}
+-				if ((vbo *)vertex_array_unit == gpu_buf) {
+-					vertex_array_unit = 0;
+-				}
+-				if ((vbo *)uniform_array_unit == gpu_buf) {
+-					uniform_array_unit = 0;
+-				}
+-				if ((vbo *)cur_vao->index_array_unit == gpu_buf) {
+-					cur_vao->index_array_unit = 0;
+-				}
+ 				// Setting back to NULL just to prevent double free crashes
+ 				gpu_buf->ptr = NULL;
+ 			}
++			if ((vbo *)vertex_array_unit == gpu_buf) {
++				vertex_array_unit = 0;
++			}
++			if ((vbo *)uniform_array_unit == gpu_buf) {
++				uniform_array_unit = 0;
++			}
++			if ((vbo *)cur_vao->index_array_unit == gpu_buf) {
++				cur_vao->index_array_unit = 0;
++			}
+ 			vgl_free(gpu_buf);
+ 		}
+ 	}
+@@ -685,10 +685,8 @@
+ 
+ #if !defined(DISABLE_CIRCULAR_POOL)
+ 	if (!gpu_buf->scratch)
+-		vgl_precomp_direct_flush();
+-#else
+-	vgl_precomp_direct_flush();
+ #endif
++		vgl_precomp_direct_flush();
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+ 	if (vgl_stream_is_cached_addr(gpu_buf->ptr))
+ 		vglStreamMarkDirty(gpu_buf->ptr, (size_t)gpu_buf->size);
+diff -ruN c/source/custom_shaders.c b/source/custom_shaders.c
+--- c/source/custom_shaders.c	2026-12-12 17:33:22.871004544 +0000
++++ b/source/custom_shaders.c	2026-12-12 17:33:22.819004544 +0000
+@@ -2195,6 +2195,9 @@
+ 	vgl_pc_stats[0]++;
+ 	if (sceGxmDrawPrecomputed(gxm_context, &rec->draw) < 0)
+ 		vgl_pc_stats[7]++;
++#ifdef GXM_STATE_CACHE
++	gxm_sc_vstream_valid &= ~1u;
++#endif
+ 	return GL_TRUE;
+ 
+ fallback:
+diff -ruN c/source/ffp.c b/source/ffp.c
+--- c/source/ffp.c	2026-12-12 17:33:22.856004544 +0000
++++ b/source/ffp.c	2026-12-12 17:33:22.821004544 +0000
+@@ -835,8 +835,9 @@
+ 			sceIoClose(f);
+ 		} else {
+ 			// Restarting vitaShaRK if we released it before
+-			if (!is_shark_online)
+-				start_shader_compiler();
++			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
++				SET_GL_ERROR_WITH_RET(GL_INVALID_OPERATION, 0)
++			}
+ 
+ 			// Compiling the new shader
+ 			char vshader[8192];
+@@ -1063,8 +1064,9 @@
+ 			sceIoClose(f);
+ 		} else {
+ 			// Restarting vitaShaRK if we released it before
+-			if (!is_shark_online)
+-				start_shader_compiler();
++			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
++				SET_GL_ERROR_WITH_RET(GL_INVALID_OPERATION, 0)
++			}
+ 
+ 			// Compiling the new shader
+ 			char fshader[8192];
+diff -ruN c/source/gxm.c b/source/gxm.c
+--- c/source/gxm.c	2026-12-12 17:33:22.871004544 +0000
++++ b/source/gxm.c	2026-12-12 17:33:22.820004544 +0000
+@@ -644,6 +644,13 @@
+ 	vgl_lazy_shader_compiler = enable ? GL_TRUE : GL_FALSE;
+ }
+ 
++GLboolean vglHasShaderCompiler(void) {
++	return __atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE);
++}
++
++extern void port_vita_arena_bypass_push(void) __attribute__((weak));
++extern void port_vita_arena_bypass_pop(void) __attribute__((weak));
++
+ GLboolean start_shader_compiler(void) {
+ 	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
+ 		return GL_TRUE;
+@@ -673,7 +680,14 @@
+ 	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
+ 		return GL_TRUE;
+ 	vgl_compiler_lock();
+-	GLboolean ok = __atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) ? GL_TRUE : start_shader_compiler();
++	GLboolean ok = GL_TRUE;
++	if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)) {
++		if (port_vita_arena_bypass_push)
++			port_vita_arena_bypass_push();
++		ok = start_shader_compiler();
++		if (port_vita_arena_bypass_pop)
++			port_vita_arena_bypass_pop();
++	}
+ 	vgl_compiler_unlock();
+ 	return ok;
+ }
+diff -ruN c/source/misc.c b/source/misc.c
+--- c/source/misc.c	2026-12-12 17:33:22.869004544 +0000
++++ b/source/misc.c	2026-12-12 17:33:22.817004544 +0000
+@@ -665,9 +665,8 @@
+ 	const GLfloat clear_depth_value = depth_value * 2 - 1;
+ 
+ 	invalidate_depth_test();
+-	// Enable depth write if both depth mask is true and the depth buffer bit is active.
+-	if (depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT))
+-		change_depth_write(SCE_GXM_DEPTH_WRITE_ENABLED);
++	// Depth write only if both depth mask is true and the depth buffer bit is active; otherwise it is off for this clear.
++	change_depth_write((depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT)) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 
+ 	sceGxmSetFrontDepthBias(gxm_context, 0, 0);
+ 	sceGxmSetBackDepthBias(gxm_context, 0, 0);
+@@ -739,6 +738,7 @@
+ 		sceGxmDrawPrecomputed(gxm_context, &clear_draw_state);
+ 
+ 	validate_depth_test();
++	change_depth_write((depth_mask_state && depth_test_state) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 
+ 	refresh_stencil_settings();
+ 
+diff -ruN c/source/textures.c b/source/textures.c
+--- c/source/textures.c	2026-12-12 17:33:22.873004544 +0000
++++ b/source/textures.c	2026-12-12 17:33:22.822004544 +0000
+@@ -957,29 +957,46 @@
+ 	uint32_t po2_w = 0;
+ 	uint32_t po2_h;
+ 
++	const int max_mips = tex->mip_count > 0 ? tex->mip_count : 1;
++	const GLboolean is_2d_target =
++#ifdef HAVE_UNPURE_TEXFORMATS
++		(target == GL_TEXTURE_2D || target == GL_TEXTURE_1D);
++#else
++		(target == GL_TEXTURE_2D);
++#endif
++	if (tex->status != TEX_VALID) {
+ #ifndef SKIP_ERROR_HANDLING
+-	if (xoffset + width > orig_w) {
+-		SET_GL_ERROR(GL_INVALID_VALUE)
+-	} else if (yoffset + height > orig_h) {
+-		SET_GL_ERROR(GL_INVALID_VALUE)
+-	} else if (level < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, level)
+-	} else if (xoffset < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, xoffset)
+-	} else if (yoffset < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, yoffset)
+-	} else if (width < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, width)
+-	} else if (height < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, height)
+-	} else if (tex->status != TEX_VALID) {
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
++#else
++		return;
++#endif
++	}
++	if (level < 0 || (is_2d_target && level >= max_mips)) {
++#ifndef SKIP_ERROR_HANDLING
++		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, level)
++#else
++		return;
++#endif
+ 	}
+-#endif	
++	const uint32_t level_w = (level > 0) ? ((level < 31 && (orig_w >> level)) ? (orig_w >> level) : 1u) : orig_w;
++	const uint32_t level_h = (level > 0) ? ((level < 31 && (orig_h >> level)) ? (orig_h >> level) : 1u) : orig_h;
++	if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 ||
++		(uint32_t)xoffset > level_w || (uint32_t)width > level_w - (uint32_t)xoffset ||
++		(uint32_t)yoffset > level_h || (uint32_t)height > level_h - (uint32_t)yoffset) {
++#ifndef SKIP_ERROR_HANDLING
++		SET_GL_ERROR(GL_INVALID_VALUE)
++#else
++		return;
++#endif
++	}
++	if (width == 0 || height == 0)
++		return;
+ 
+ #ifdef HAVE_TEX_CACHE
+ 	restore_tex_cache(tex);
+ #endif
++	if (!tex->data)
++		return;
+ 
+ #ifndef TEXTURES_SPEEDHACK
+ 	// Copying the texture in a new mem location and dirtying old one
+@@ -2223,7 +2240,7 @@
+ 	}
+ }
+ 
+-static void _glGenerateMipmapTex(texture *tex, GLboolean generate) {
++static void _glGenerateMipmapTex(texture *tex, GLboolean generate, int max_levels) {
+ #ifndef SKIP_ERROR_HANDLING
+ 	// Checking if current texture is valid
+ 	if (tex->status != TEX_VALID)
+@@ -2238,8 +2255,9 @@
+ 	}
+ #endif
+ 
+-	// Allocating (and optionally generating) mipmaps to the max possible level
+-	gpu_alloc_mipmaps_ex(-1, tex, generate);
++	// Allocating (and optionally generating) mipmaps (max_levels <= 0 means full chain)
++	const int req_level = (max_levels > 0) ? (max_levels - 1) : -1;
++	gpu_alloc_mipmaps_ex(req_level, tex, generate);
+ 
+ 	// Setting texture parameters
+ 	vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+@@ -2251,7 +2269,7 @@
+ 	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
+ }
+ 
+-static void _glGenerateMipmap(GLenum target, GLboolean generate) {
++static void _glGenerateMipmap(GLenum target, GLboolean generate, int max_levels) {
+ 	// Setting some aliases to make code more readable
+ 	texture_unit *tex_unit = &texture_units[server_texture_unit];
+ 	int texture2d_idx = tex_unit->tex_id[0];
+@@ -2259,7 +2277,7 @@
+ 
+ 	switch (target) {
+ 	case GL_TEXTURE_2D:
+-		_glGenerateMipmapTex(tex, generate);
++		_glGenerateMipmapTex(tex, generate, max_levels);
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+@@ -2268,17 +2286,22 @@
+ 
+ void glGenerateMipmap(GLenum target) {
+ 	THREAD_SAFE()
+-	_glGenerateMipmap(target, GL_TRUE);
++	_glGenerateMipmap(target, GL_TRUE, -1);
+ }
+ 
+ void vglAllocTextureMips(GLenum target) {
+ 	THREAD_SAFE()
+-	_glGenerateMipmap(target, GL_FALSE);
++	_glGenerateMipmap(target, GL_FALSE, -1);
++}
++
++void vglAllocTextureMipsLevels(GLenum target, int levels) {
++	THREAD_SAFE()
++	_glGenerateMipmap(target, GL_FALSE, levels);
+ }
+ 
+ void glGenerateTextureMipmap(GLuint target) {
+ 	THREAD_SAFE()
+-	_glGenerateMipmapTex(&texture_slots[target], GL_TRUE);
++	_glGenerateMipmapTex(&texture_slots[target], GL_TRUE, -1);
+ }
+ 
+ void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
+diff -ruN c/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+--- c/source/utils/gpu_utils.c	2026-12-12 17:33:22.854004544 +0000
++++ b/source/utils/gpu_utils.c	2026-12-12 17:33:22.803004544 +0000
+@@ -798,7 +798,7 @@
+ 
+ 		if (mip_count >= mip_level)
+ 			texture_data = tex->data;
+-		else if (tex->data && vgl_malloc_usable_size(tex->data) >= (size_t)tex_size) {
++		else if (tex->data && (unsigned)vgl_mem_get_type_by_addr(tex->data) < VGL_MEM_EXTERNAL && vgl_malloc_usable_size(tex->data) >= (size_t)tex_size) {
+ 			// Wave 7 (vglReserveCompressedMips): chain already fits in place without moving or fencing.
+ 			texture_data = tex->data;
+ 			mip_count = mip_level;
+@@ -944,36 +944,51 @@
+ 		uint32_t w = nearest_po2(orig_w);
+ 		uint32_t h = nearest_po2(orig_h);
+ 
+-		// Calculating new texture data buffer size
++		// Calculating mipmap chain geometry and byte sizes
+ 		uint32_t jumps[16];
++		int max_mips = 0;
++		uint32_t full_size = 0;
++		uint32_t old_chain_bytes = 0;
++		while ((w > 1) && (h > 1) && max_mips < 15) {
++			jumps[max_mips] = MAX(w, 8) * h * bpp;
++			full_size += jumps[max_mips];
++			if (max_mips < tex->mip_count)
++				old_chain_bytes += jumps[max_mips];
++			w /= 2;
++			h /= 2;
++			max_mips++;
++		}
++		jumps[max_mips] = MAX(w, 8) * h * bpp;
++		full_size += jumps[max_mips];
++		if (max_mips < tex->mip_count)
++			old_chain_bytes += jumps[max_mips];
++		const int max_levels = max_mips + 1;
++
++		int target_levels;
+ 		uint32_t size = 0;
+-		if (level < 0 || count <= 0) {
+-			int mips = 0;
+-			while ((w > 1) && (h > 1) && mips < 15) {
+-				jumps[mips] = MAX(w, 8) * h * bpp;
+-				size += jumps[mips];
+-				w /= 2;
+-				h /= 2;
+-				mips++;
+-			}
+-			jumps[mips] = MAX(w, 8) * h * bpp;
+-			size += jumps[mips];
+-			if (level < 0)
+-				level = mips + 1;
+-			else
+-				level = (level < 15) ? (level + 1) : 16;
++		if (!generate) {
++			target_levels = (level < 0 || level + 1 > max_levels) ? max_levels : (level + 1);
++			if (target_levels <= tex->mip_count)
++				return;
++			for (int j = 0; j < target_levels; j++)
++				size += jumps[j];
++		} else if (level < 0) {
++			target_levels = max_levels;
++			size = full_size;
+ 		} else {
+-			if (level >= 16)
+-				level = 15;
+-			for (int j = 0; j < level; j++) {
+-				jumps[j] = MAX(w, 8) * h * bpp;
+-				w /= 2;
+-				h /= 2;
++			target_levels = (level < 15) ? (level + 1) : 16;
++			if (target_levels > max_levels)
++				target_levels = max_levels;
++			if (count <= 0) {
++				size = full_size;
++			} else {
++				for (int j = 0; j < target_levels; j++)
++					size += jumps[j];
+ 			}
+-			level++;
+ 		}
++		level = target_levels;
+ 
+-		// Reallocating texture with full mipchain size (deferring free if still in-flight; never relocate via 8-byte-aligned vgl_realloc)
++		// Reallocating texture with requested mipchain size (deferring free if still in-flight; never relocate via 8-byte-aligned vgl_realloc)
+ #ifndef TEXTURES_SPEEDHACK
+ 		const GLboolean can_realloc_in_place = (tex->last_frame == OBJ_NOT_USED || (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ));
+ #else
+@@ -981,13 +996,14 @@
+ #endif
+ 		void *old_data = tex->data;
+ 		void *texture_data = old_data;
+-		if (size > 0 && !(can_realloc_in_place && vgl_malloc_usable_size(old_data) >= size)) {
++		const size_t old_usable = (old_data && (unsigned)vgl_mem_get_type_by_addr(old_data) < VGL_MEM_EXTERNAL) ? vgl_malloc_usable_size(old_data) : 0;
++		if (size > 0 && !(can_realloc_in_place && old_usable >= size)) {
+ 			texture_data = gpu_alloc_mapped_for_gpu_tex(size);
+ 			if (!texture_data)
+ 				return;
+ 			uint32_t copy_bytes = VGL_ALIGN(orig_w, 8) * orig_h * bpp;
+ 			if (count > 0) {
+-				size_t usable = vgl_malloc_usable_size(old_data);
++				size_t usable = old_usable ? old_usable : old_chain_bytes;
+ 				if (usable > copy_bytes)
+ 					copy_bytes = (usable < size) ? (uint32_t)usable : size;
+ 			}
+diff -ruN c/source/vitaGL.h b/source/vitaGL.h
+--- c/source/vitaGL.h	2026-12-12 17:33:22.874004544 +0000
++++ b/source/vitaGL.h	2026-12-12 17:33:22.823004544 +0000
+@@ -1381,6 +1381,11 @@
+ // Defer loading the runtime shader compiler until the first uncached shader compile. Must be called before vglInit*. Default value: GL_FALSE.
+ void vglSetLazyShaderCompiler(GLboolean enable);
+ 
++// Defer loading the runtime shader compiler until the first uncached shader compile. Must be called before vglInit*. Default value: GL_FALSE.
++void vglSetLazyShaderCompiler(GLboolean enable);
++// Returns GL_TRUE if the runtime shader compiler is currently loaded/online.
++GLboolean vglHasShaderCompiler(void);
++
+ // Load a precompiled gxp binary to a given shader handle
+ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary, GLsizei length);
+ 
+@@ -1483,6 +1488,10 @@
+ void vglTexAnisoOff(GLboolean off);
+ void vglSetTiledTargets(int mode);
+ GLboolean vglTexMakeTiledTarget(void);
++// Allocate full mip-chain storage for the bound texture (copies level 0 only, skipping mipmap downsample passes).
++void vglAllocTextureMips(GLenum target);
++// Allocate mip-chain storage for up to `levels` levels (levels <= 0 allocates the full chain), skipping mipmap downsample passes.
++void vglAllocTextureMipsLevels(GLenum target, int levels);
+ void vglTiledStats(uint32_t *made, uint32_t *refused);
+ GLboolean vglTexIsTiled(void);
+ 

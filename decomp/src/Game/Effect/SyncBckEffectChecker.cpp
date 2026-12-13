@@ -34,14 +34,10 @@ bool SyncBckEffectChecker::isCreate(const SyncBckEffectInfo* pInfo, bool checkFr
         return false;
     }
 
-    if (!checkFrame) {
-        return true;
-    }
+    return !checkFrame || isCreateRegistered(pInfo);
+}
 
-    if (!pInfo->isRegisteredBck(mCurrentBckName)) {
-        return false;
-    }
-
+bool SyncBckEffectChecker::isCreateRegistered(const SyncBckEffectInfo* pInfo) const {
     const f32 frame = pInfo->mStartFrame;
     const J3DFrameCtrl* pFrameCtrl = mPlayer->getFrameCtrl();
 
@@ -54,30 +50,23 @@ bool SyncBckEffectChecker::isCreate(const SyncBckEffectInfo* pInfo, bool checkFr
 
 bool SyncBckEffectChecker::isDelete(const SyncBckEffectInfo* pInfo) const {
     if (!pInfo->isRegisteredBck(mCurrentBckName)) {
-        if (pInfo->isBckLoop(mCurrentBckName)) {
-            return mCurrentBckName != mPrevBckName;
-        }
-
-        if (pInfo->mContinueAnimEnd) {
-            const char* pName = mPlayer->getCurrentBckName();
-
-            if (pName == nullptr) {
-                return false;
-            }
-
-            if (!pInfo->isRegisteredBck(pName)) {
-                return mPlayer->isTerminate(pName);
-            }
-        } else {
-            return mCurrentBckName != mPrevBckName;
-        }
+        return isDeleteUnregistered(pInfo);
     }
+    return MR::Effect::isExistSyncBckDeleteFrame(pInfo) && checkPass(pInfo->mEndFrame);
+}
 
-    if (!MR::Effect::isExistSyncBckDeleteFrame(pInfo)) {
+bool SyncBckEffectChecker::isDeleteUnregistered(const SyncBckEffectInfo* pInfo) const {
+    if (!pInfo->mContinueAnimEnd) {
+        return mCurrentBckName != mPrevBckName;
+    }
+    const char* pName = mPlayer->getCurrentBckName();
+    if (!pName) {
         return false;
     }
-
-    return checkPass(pInfo->mEndFrame);
+    if (pName == mCurrentBckName || !pInfo->isRegisteredBck(pName)) {
+        return mPlayer->isTerminate(pName);
+    }
+    return MR::Effect::isExistSyncBckDeleteFrame(pInfo) && checkPass(pInfo->mEndFrame);
 }
 
 bool SyncBckEffectChecker::checkPass(f32 frame) const {

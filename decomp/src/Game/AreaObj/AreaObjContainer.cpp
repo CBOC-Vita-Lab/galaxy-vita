@@ -13,6 +13,7 @@
 #include "port/diagnostics.h"
 #include "port/logic_prof.h"  // (GXV_LOGIC_PROF, logic23: the manager search timed as "area-manager")
 #include "port/gt71.h"
+#include "port/area_memo.h"  // (gamehot: the manager-name memo)
 #include "port/obj_cut.h"     // (GXV_AREA_GRID's manager-name memo: port_area_geo_gen)
 extern "C" int port_area_grid_mode(void);  // (AreaObj.cpp)
 extern "C" int port_on_frame_thread(void);
@@ -406,15 +407,7 @@ void AreaObjContainer::init(const JMapInfoIter& rIter) {
 // would read past the array: left to the original), is not kept. GXV_AREA_GRID=2: every hit also searches; a different manager is
 // counted ("area-grid: ... mismatches X / Y", Y) and the searched one used.
 namespace {
-struct MgrMemo {
-    const AreaObjContainer* owner;
-    const char* key;
-    uint32_t gen;
-    u32 num;
-    u32 index;
-    char text[32];
-};
-MgrMemo sMgrMemo[64];
+port::areamemo::Memo sMgrMemo;  // (port/area_memo.h: 128 sets of two ways; gamehot, was 64 direct-mapped entries)
 }  // namespace
 #endif
 
@@ -427,33 +420,22 @@ AreaObjMgr* AreaObjContainer::getManager(const char* pName) const {
     }
     if (mode != 0 && port_on_frame_thread()) {  // (the memo is the game thread's: a scene's areas are made on the loading thread)
         gPortAreaGridStats[6]++;
-        const uint32_t h = (static_cast< uint32_t >(reinterpret_cast< uintptr_t >(pName)) * 0x9E3779B1u) >> 26;
-        MgrMemo& e = sMgrMemo[h];
-#ifndef PORT_LGRID_NEG
-        const bool hit = e.key == pName && e.owner == this && e.gen == port_area_geo_gen && e.num == mNumManagers &&
-                         std::strncmp(e.text, pName, sizeof(e.text)) == 0;
-#else
-        const bool hit = e.key == pName && e.owner == this && e.gen == port_area_geo_gen && e.num == mNumManagers;  // (negative control)
-#endif
+        const port::areamemo::Entry* const e = sMgrMemo.Find(this, pName, port_area_geo_gen, static_cast< u32 >(mNumManagers));
+        const bool hit = e != nullptr;
         if (hit) {
             gPortAreaGridStats[7]++;
             if (mode == 1) {
-                return mManagerArray[e.index];
+                return mManagerArray[e->index];
             }
         }
         AreaObjMgr* const* pFound =
             std::find_if(mManagerArray, mManagerArray + mNumManagers, std::binder2nd< IsManagerName, const char* >(IsManagerName(), pName));
         const u32 index = static_cast< u32 >(pFound - mManagerArray);
-        if (hit && index != e.index && gPortAreaGridStats[9]++ < 16) {
-            port_log_summary("area-grid: manager memo MISMATCH for \"%.31s\": memo %u search %u", pName, e.index, index);
+        if (hit && index != e->index && gPortAreaGridStats[9]++ < 16) {
+            port_log_summary("area-grid: manager memo MISMATCH for \"%.31s\": memo %u search %u", pName, e->index, index);
         }
-        if (!hit && index < mNumManagers && std::strlen(pName) < sizeof(e.text)) {
-            e.owner = this;
-            e.key = pName;
-            e.gen = port_area_geo_gen;
-            e.num = mNumManagers;
-            e.index = index;
-            std::strncpy(e.text, pName, sizeof(e.text));
+        if (!hit && index < mNumManagers && std::strlen(pName) < port::areamemo::kText) {
+            sMgrMemo.Store(this, pName, port_area_geo_gen, static_cast< u32 >(mNumManagers), index);
         }
         return *pFound;
     }

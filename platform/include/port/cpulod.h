@@ -200,6 +200,52 @@ inline int FindMemberMemo(const char* name) {
 inline int MemoMode() {
     return PORT_STAGE_KNOB(int, [] { const char* e = std::getenv("GXV_CPULOD_MEMO"); return e && *e == '1' ? 1 : e && *e == '2' ? 2 : 0; }());   // (with the stage knobs: read again at a stage change, like FarOn)
 }
+// core0 (GXV_CPULOD_PTR, 11 Dec 2026; default 0; acts only with GXV_CPULOD_MEMO=1 or 2): the memo's hit without a string compare. In the build that was profiled at
+// Beach Bowl (11 Dec) the accessors' name literals (perf.cpp, ClippingActorHolder.cpp) are other copies than the table's (the linker kept both), so FindMemberMemo's
+// "same pointer" test never holds and every hit pays one full strcmp of two equal names (the longest kind); and two of the callers' literals fall into one of the 32
+// slots (GXV_PB_PTCL and GXV_PTCL_THIN_D0), so each of their lookups evicts the other and runs the whole search: strcmp under TableValueMemo was 0.5 % of the game
+// thread there, the function 1.0 %. With the switch on
+//   * the slot table has 256 entries (other bits of the same product), so two names rarely share one;
+//   * each member keeps ONE alias: a caller's pointer whose text was compared equal to the member's name when it was stored. A hit whose pointer is the member's own
+//     or its alias returns at once; any other pointer is confirmed by strcmp as before (and becomes the alias), and a miss runs the search.
+// Why that is exact: an alias is only ever stored after strcmp said "equal", for that member; a later hit on it compares nothing, so it relies on the text at that
+// address not having changed since. Every caller passes a string literal (read-only data), which cannot change. A caller that passed a buffer it later rewrites
+// would be wrong here (and only here): GXV_CPULOD_MEMO=2 runs the old search beside this path for every call and counts differences ("cpulod-memo:" line), and
+// tests/perf32_cpulod_memo.cpp runs both against the old code with names at many addresses, colliding slots and two threads.
+// Threads: each word (a slot byte, an alias pointer) is read and written whole; whatever a slot holds, the answer is taken only after the pointer test or strcmp.
+inline int PtrMode() {
+    return PORT_STAGE_KNOB(int, [] { const char* e = std::getenv("GXV_CPULOD_PTR"); return e && *e == '1' ? 1 : 0; }());
+}
+inline std::atomic<uint8_t> g_ptrSlot[256] = {};                      // index + 1 of the member last found for a name whose address falls in the slot; 0 none
+inline std::atomic<const char*> g_ptrAlias[sizeof kMembers / sizeof kMembers[0]] = {};   // per member: a pointer whose text compared equal to its name
+inline std::atomic<uint32_t> g_ptrHits{0}, g_ptrConfirms{0}, g_ptrSearches{0};   // (the census: pointer hits, strcmp confirmations, searches)
+inline int FindMemberPtr(const char* name) {
+    const unsigned h = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(name)) * 2654435761u) >> 24;
+    const unsigned c = g_ptrSlot[h].load(std::memory_order_relaxed);
+    if (c != 0 && c <= static_cast<unsigned>(kMemberCount)) {
+        const char* const mn = kMembers[c - 1].name;
+#ifndef CPULOD_PTR_NEG
+        if (mn == name || g_ptrAlias[c - 1].load(std::memory_order_relaxed) == name) {
+#else
+        if (true) {   // (the negative control of the host test: the slot trusted without the pointer test)
+#endif
+            g_ptrHits.store(g_ptrHits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            return static_cast<int>(c) - 1;
+        }
+        if (std::strcmp(mn, name) == 0) {
+            g_ptrAlias[c - 1].store(name, std::memory_order_relaxed);
+            g_ptrConfirms.store(g_ptrConfirms.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            return static_cast<int>(c) - 1;
+        }
+    }
+    g_ptrSearches.store(g_ptrSearches.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    const int i = FindMember(name);
+    if (i >= 0) {
+        if (kMembers[i].name != name) g_ptrAlias[i].store(name, std::memory_order_relaxed);
+        g_ptrSlot[h].store(static_cast<uint8_t>(i + 1), std::memory_order_relaxed);
+    }
+    return i;
+}
 inline std::atomic<uint32_t> g_memoChecks{0}, g_memoBad{0};
 inline bool TableValueOld(int level, const char* name, float* out) {
     if (!LevelOk(level)) return false;
@@ -216,7 +262,7 @@ inline bool TableValueOld(int level, const char* name, float* out) {
 inline bool TableValueMemo(int level, const char* name, float* out) {
     if (!LevelOk(level)) return false;
     const bool quality = stageknob::Quality();
-    const int i = FindMemberMemo(name);
+    const int i = __builtin_expect(PtrMode() != 0, 0) ? FindMemberPtr(name) : FindMemberMemo(name);
     if (i < 0) return false;
     if (quality) return QualityOf(kMembers[i], level, out);
     if (Coded(level)) return false;

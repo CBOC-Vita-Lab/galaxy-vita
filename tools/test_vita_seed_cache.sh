@@ -14,7 +14,7 @@ script='
     export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1
     for probe in 0 1; do
     $CXX -std=c++20 $STDLIB -O1 -g -D__vita__ -D__VGX_VITA__ -DNOMINMAX -DVGX_COLDTRACE=$probe -fno-short-enums \
-      -DPORT_RUNTIME_DIAGNOSTICS=0 -DPORT_LOGGING=0 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=sceIoOpen \
+      -DPORT_RUNTIME_DIAGNOSTICS=0 -DPORT_LOGGING=0 -DGXV_SHADER_CACHE_PACK=1 -DGXV_SHADER_CACHE_READER=1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=sceIoOpen \
       -Iplatform/include -Iplatform/vgx/vita/include -I$VGL/include -Iplatform/vgx/src \
       -Iplatform/vgx/third_party -idirafter $SDK/arm-vita-eabi/include \
       -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast -Wno-asm-operand-widths \

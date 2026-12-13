@@ -252,24 +252,63 @@ bool Triple() {
     static const bool on = std::getenv("SF_TRIPLE") && std::atoi(std::getenv("SF_TRIPLE")) == 1;
     return on;
 }
+bool DepthOnlyClear() {
+    static const bool on = std::getenv("SF_DEPTH_ONLY_CLEAR") && std::atoi(std::getenv("SF_DEPTH_ONLY_CLEAR")) == 1;
+    return on;
+}
+void BindConstantFarDepth() {
+    static uint8_t texels[64];
+    static bool ready = false;
+    if (!ready) {
+        std::memset(texels, 0, sizeof texels);
+        for (int i = 0; i < 16; ++i) { texels[2 * i + 1] = 255; texels[32 + 2 * i] = 255; texels[33 + 2 * i] = 255; }
+        ready = true;
+    }
+    TexSlot& t = g.tex[0];
+    t = TexSlot{};
+    t.valid = true; t.obj.data = texels; t.obj.width = t.obj.height = 4; t.obj.format = 6; t.avail = sizeof texels;
+    g.bpTexStale = 0; g.texDirty = true; g.texSlotDirty = 1;
+    GenMode(1, 1); XF(0x103F, 1); XF(0x1040, 5u << 7);
+    BP(0x28, (1u << 6) | (7u << 7));
+    BP(0xF5, 2u | (2u << 2)); // GX_ZT_REPLACE, Z24X8
+    BP(0xF4, 0);
+}
 void ClearEfbQuad() {
-    static const unsigned cull = std::getenv("SF_CLEARCULL") ? static_cast<unsigned>(std::atoi(std::getenv("SF_CLEARCULL"))) : 1u;
-    Viewport(0, 0, kEfb, kEfb);
-    Scissor(0, 0, kEfb, kEfb);
+    static const unsigned cull = DepthOnlyClear() ? (std::getenv("SF_DEPTH_ONLY_CULL") ? static_cast<unsigned>(std::atoi(std::getenv("SF_DEPTH_ONLY_CULL"))) : 0u)
+                                                  : (std::getenv("SF_CLEARCULL") ? static_cast<unsigned>(std::atoi(std::getenv("SF_CLEARCULL"))) : 1u);
+    const bool partialVp = std::getenv("SF_DEPTH_ONLY_PARTIAL_VIEWPORT") != nullptr;
+    const bool partialSc = std::getenv("SF_DEPTH_ONLY_PARTIAL_SCISSOR") != nullptr;
+    Viewport(0, 0, partialVp ? kEfb / 2 : kEfb, kEfb);
+    Scissor(0, 0, partialSc ? kEfb / 2 : kEfb, kEfb);
     Ortho();
     g_cull = cull;
     Plain();
     ZMode(true, 7, true); // ALWAYS, update
-    BlendReg(kCU | kAU);
-    DstAlpha(true, 0);
+    BlendReg(DepthOnlyClear() ? 0u : kCU | kAU);
+    DstAlpha(!DepthOnlyClear(), 0);
     Color(30, 30, 200, 0);
+    if (DepthOnlyClear()) BindConstantFarDepth();
     // (top-left, top-right, bottom-right, bottom-left: clockwise as seen; clip y up, so "top" is y = +1)
     const float z = 1.0f - 1;
     const float v[] = {-1, 1, z, 0, 1, 1, z, 0, 1, -1, z, 0, -1, -1, z, 0};
     DrawDecoded(0x80, 0, reinterpret_cast<const uint8_t*>(v), 4);
+    if (DepthOnlyClear()) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            if (Pending().draws.empty()) std::fprintf(stderr, "depth-only-input: no pending draw record\n");
+            else {
+                const DrawRec& d = Pending().draws.back();
+                std::fprintf(stderr, "depth-only-input: mark=%u idx=%u prim=%u ex=%d,%d,%d,%d sc=%d,%d,%d,%d vp=%.2f,%.2f,%.2f,%.2f state=%u/%u/%u/%u z=%.3f,%.3f cull=%u cover=%u/%u st=%u occ=%u\n",
+                             d.depthMark, d.idxCount, d.prim, d.exX, d.exY, d.exW, d.exH, d.rs.scX, d.rs.scY, d.rs.scW, d.rs.scH, d.rs.vpX, d.rs.vpY, d.rs.vpW,
+                             d.rs.vpH, d.rs.depthTest, d.rs.depthWrite, d.rs.depthFunc, d.rs.blend, d.rs.zNear, d.rs.zFar, d.rs.cull, d.cover, d.coverCull, d.stOp, d.occ);
+            }
+        }
+    }
     g_cull = 0;
     Plain();
     DstAlpha(false, 0);
+    if (DepthOnlyClear()) { BP(0xF5, 0); BP(0xF4, 0); }
 }
 void Copy(void* dest, unsigned format, EfbRect r, bool clear) {
     g.texCopySrc = r;
@@ -859,7 +898,11 @@ int main() {
                 static_cast<unsigned long long>(c[1]), static_cast<unsigned long long>(c[2]), static_cast<unsigned long long>(c[3]),
                 static_cast<unsigned long long>(c[4]), g_staticBounded);
     Check(nonzero > 0, "the volumes put alpha on the screen (the fill has something to darken)");
-    if (cuts && Triple()) {
+    if (cuts && DepthOnlyClear()) {
+        // A Z-only write leaves the previous alpha intact. The standard
+        // triple-buffer fixture's alpha-zero expectations don't apply.
+        Check(c[0] + c[1] + c[2] == 16, "depth-only fixture: all 16 fills accounted for");
+    } else if (cuts && Triple()) {
         // (gpuab23: the game's frame. The clear quad is CPU-transformed (a 4-vertex draw) unless GXV_SOFTXFORM=0, then its pixels are known
         // and, drawn under GX_CULL_BACK and wound as a front face, it takes the screen out of N with GXV_SHADOW_CULLCOVER=1 (default):
         // frame 1 is known as well (left out), the rest as in the double-buffered model. Culled (SF_CLEARCULL=2), switch 0, or not

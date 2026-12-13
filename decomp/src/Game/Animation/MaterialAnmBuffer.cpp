@@ -23,12 +23,19 @@ void modifyDiffFlag(u32* pFlags, const T* pAnm, J3DDiffFlag flag, bool enable, c
 
 void modifyDiffFlagBrk(u32*, const J3DAnmTevRegKey*, bool, const char*);
 
-MaterialAnmBuffer::MaterialAnmBuffer(const ResourceHolder* pResourceHolder, J3DModelData* pModelData, bool useDiffFlag) : _0(), _4() {
+MaterialAnmBuffer::MaterialAnmBuffer(const ResourceHolder* pResourceHolder, J3DModelData* pModelData, bool useDiffFlag) : _0(), _4()
+#ifdef TARGET_PC
+    , mFlagNum(0)
+#endif
+{
     searchUpdateMaterialID(pResourceHolder, pModelData);
     u16 materialNum = pModelData->getMaterialNum();
 
     if (useDiffFlag) {
         _4 = new u32[materialNum];
+#ifdef TARGET_PC
+        mFlagNum = materialNum;
+#endif
         MR::zeroMemory(_4, sizeof(u32) * materialNum);
         setDiffFlag(pResourceHolder);
     }
@@ -39,6 +46,14 @@ MaterialAnmBuffer::MaterialAnmBuffer(const ResourceHolder* pResourceHolder, J3DM
 }
 
 u32 MaterialAnmBuffer::getDiffFlag(s32 index) const {
+#ifdef TARGET_PC
+    // Bee Mushroom crash (#31 #32 #38 #39, PR #40): _4 has the normal body's material count (9) and a player's other bodies are asked
+    // with their own (the bee's 10): the read past the end gave garbage flags, hence a differed list far longer than its buffer. A
+    // material the buffer was not built for has no material animation attached to it: 0, as every in-range answer is unchanged.
+    if (index < 0 || static_cast< u32 >(index) >= mFlagNum) {
+        return 0;
+    }
+#endif
     return _4[index];
 }
 

@@ -7,7 +7,7 @@
     "lib/libSceShaccCgExt.a",
     "lib/libmathneon.a",
     "lib/libtaihen_stub.a",
-    "lib/libkubridge_stub.a",
+    "lib/libkubridge_stub_weak.a",
     "include/vitaGL.h",
     "include/vitashark.h",
     "include/shacccg_ext.h",

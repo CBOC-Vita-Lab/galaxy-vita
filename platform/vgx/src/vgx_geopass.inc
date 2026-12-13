@@ -48,6 +48,18 @@ int GeoPassMode() {
     const int m = VGX_KNOB(EnvInt("GXV_GEOPASS", 0) != 0 ? 1 : 0);
     return m;
 }
+int GpuPriceMode() {
+#if PORT_RUNTIME_DIAGNOSTICS
+    // The passive blend ledger needs the same phase boundaries without
+    // activating the back end's extra draw submissions.
+    return VGX_KNOB(EnvInt("PETARI_BOOT", 0) == 1 &&
+                    (EnvInt("GXV_GPU_PRICE", 0) == 1 || EnvInt("GXV_GPU_PRICE", 0) == 2 ||
+                     (PORT_LOGGING && EnvInt("GXV_GPU_PRICE", 0) == 3 && std::getenv("GXV_GPU_PRICE_KEYS")) ||
+                     EnvInt("GXV_BLEND_LEDGER", 0) == 1) ? 1 : 0);
+#else
+    return 0;
+#endif
+}
 
 namespace {
 uint32_t OcclMinTris() { return static_cast<uint32_t>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_OCCLCULL_MINTRIS", 64), 4, 1 << 20)))); }
@@ -311,7 +323,8 @@ inline uint32_t ViewOccluders() {
         if (g_occ.o[i].sig == sig) m |= 1u << i;
     return m;
 }
-uint8_t g_geoPhase = 16; // (GXV_GEOPASS: the game's draw phase of the draws being emitted; 16 = before the first marker of the picture)
+uint8_t g_geoPhase = 16; // (GXV_GEOPASS: the ordinary game phase; special pricing overrides never enter this value)
+uint8_t g_pricePhase = 16; // (diagnostic GPU pricing; 16 = untagged, 17..30 = temporary game-side categories)
 struct GeoPhaseCtr { uint64_t calls = 0, idx = 0, occCalls = 0, occIdx = 0; };
 GeoPhaseCtr g_geoPh[17];
 // EmitStaticRun, after GXV_STATICCULL: whether the run is hidden (and, unless GXV_OCCLCULL=2, left out: what the run's resolution would
@@ -633,12 +646,12 @@ void GeoFrameScenes() {
 uint32_t LogEveryPictures() { return static_cast<uint32_t>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_GEOPASS_EVERY", 0), 0, 1 << 20)))); }
 inline bool LogDue(std::chrono::steady_clock::time_point& last, uint64_t pictures) {
     if (const uint32_t every = LogEveryPictures()) return pictures >= every;
-    return std::chrono::steady_clock::now() - last >= std::chrono::seconds(10);
+    return port::SteadyNow() - last >= std::chrono::seconds(10);
 }
 void GeoLog() {
-    static auto last = std::chrono::steady_clock::now();
+    static auto last = port::SteadyNow();
     if (!LogDue(last, g_geo.pictures)) return;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = port::SteadyNow();
     const double secs = std::chrono::duration<double>(now - last).count();
     last = now;
     const double n = g_geo.pictures ? static_cast<double>(g_geo.pictures) : 1.0;
@@ -683,9 +696,9 @@ void GeoLog() {
     g_geo = GeoCtr{};
 }
 void OcclLog() {
-    static auto last = std::chrono::steady_clock::now();
+    static auto last = port::SteadyNow();
     if (!LogDue(last, g_oc.pictures)) return;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = port::SteadyNow();
     const double secs = std::chrono::duration<double>(now - last).count();
     last = now;
     const OccCtr& k = g_oc;
@@ -710,7 +723,30 @@ void OcclLog() {
 }
 } // namespace
 
-void GeoPhaseMarker(uint32_t phase) { g_geoPhase = static_cast<uint8_t>(phase < 16 ? phase : 16); }
+void GeoPhaseMarker(uint32_t phase) {
+    const bool geo = GeoPassMode() != 0;
+#if PORT_RUNTIME_DIAGNOSTICS
+    const bool price = GpuPriceMode() != 0;
+#else
+    const bool price = false;
+#endif
+    if (phase <= 16) {
+        if (geo || price) g_geoPhase = static_cast<uint8_t>(phase);
+        if (price) g_pricePhase = static_cast<uint8_t>(phase);
+    } else if (price && phase <= 30) {
+        g_pricePhase = static_cast<uint8_t>(phase);
+    } else if (price && phase == 31) {
+        g_pricePhase = g_geoPhase;
+    }
+}
+void GpuPriceFrameEnd() {
+#if PORT_RUNTIME_DIAGNOSTICS
+    if (GpuPriceMode()) {
+        g_geoPhase = 16;
+        g_pricePhase = 16;
+    }
+#endif
+}
 
 namespace {
 // (vgx_dlcache.cpp Promote, through OcclAnalyse's callers: the census of what was analysed)
@@ -748,6 +784,9 @@ void GeoOcclFrameEnd() {
         GeoLog();
         g_geoPhase = 16;
     }
+#if PORT_RUNTIME_DIAGNOSTICS
+    GpuPriceFrameEnd();
+#endif
 }
 } // namespace
 

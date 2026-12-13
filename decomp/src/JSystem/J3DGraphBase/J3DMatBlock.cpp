@@ -1721,6 +1721,8 @@ void J3DPEBlockFull::reset(J3DPEBlock* pBlock) {
 
 void J3DTexGenBlockPatched::calc(const Mtx modelMtx) {
     Mtx viewMtx;
+    Mtx concatViewMtx;
+    bool haveConcatView = false;
 
     for (s32 i = 0; i < ARRAY_SIZE(mTexMtx); i++) {
         if (mTexMtx[i] != NULL) {
@@ -1733,7 +1735,11 @@ void J3DTexGenBlockPatched::calc(const Mtx modelMtx) {
             case J3DTexMtxMode_Envmap:
 
                 if (J3D_MSYS.checkFlag(8) == 0) {
-                    PSMTXConcat(J3D_MSYS.getViewMtx(), modelMtx, viewMtx);
+                    if (!haveConcatView) {
+                        PSMTXConcat(J3D_MSYS.getViewMtx(), modelMtx, concatViewMtx);
+                        haveConcatView = true;
+                    }
+                    PSMTXCopy(concatViewMtx, viewMtx);
                 } else {
                     PSMTXCopy(J3D_MSYS.getViewMtx(), viewMtx);
                 }
@@ -1753,8 +1759,11 @@ void J3DTexGenBlockPatched::calc(const Mtx modelMtx) {
             case J3DTexMtxMode_ViewProjmapBasic:
             case J3DTexMtxMode_ViewProjmap:
                 if (J3D_MSYS.checkFlag(4) == 0) {
-                    PSMTXConcat(J3D_MSYS.getViewMtx(), modelMtx, viewMtx);
-                    mTexMtx[i]->calc(viewMtx);
+                    if (!haveConcatView) {
+                        PSMTXConcat(J3D_MSYS.getViewMtx(), modelMtx, concatViewMtx);
+                        haveConcatView = true;
+                    }
+                    mTexMtx[i]->calc(concatViewMtx);
                 } else {
                     mTexMtx[i]->calc(J3D_MSYS.getViewMtx());
                 }

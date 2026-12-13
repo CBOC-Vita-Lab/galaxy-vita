@@ -92,6 +92,12 @@ int main() {
         v = {C_DRAW, C_HARMLESS, C_HARMLESS};
         CHECK(NextDraw(0, 3, cl) == -1); // nothing follows
     }
+    // A configured ShadowFetch mode does not own an unrelated capture; only a per-copy fetch/calibration mark blocks SilhFuse.
+    {
+        CHECK(!ShadowFetchOwnsPair(0));
+        CHECK(ShadowFetchOwnsPair(1)); // calibration copy must remain materialized
+        CHECK(ShadowFetchOwnsPair(2)); // fetched copy is left out by ShadowFetch
+    }
     // Census
     {
         Census c; c.Refuse(RJ_TWO_ROUNDINGS); c.Refuse(Census::W_GEOM); c.Refuse(-1); c.Refuse(999);

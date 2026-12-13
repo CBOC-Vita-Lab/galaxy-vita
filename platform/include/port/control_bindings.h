@@ -60,7 +60,7 @@ bool StageActiveMapping(const ProfileMapping&, std::string& error);
 bool CommitStagedMapping();
 uint32_t MappingGeneration();
 void FreezeActiveCapabilities(const ControllerCaps&);
-const ControllerCaps& ActiveCapabilities();
+ControllerCaps ActiveCapabilities();
 bool RemapEnabled();
 // GXV_PAD_DEFAULTS (read once, 1 = on; the Vita player build sets it on at start-up like the other 1.2 defaults, vita/vgx-game/entry.cpp,
 // and NAME=0 in env.txt turns it off; unset it is off): the PlayStation profile's defaults are the ones for a pad on a PS TV or other external

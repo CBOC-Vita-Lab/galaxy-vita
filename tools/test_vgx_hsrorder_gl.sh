@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# GXV_HSR_ORDER (hsrorder25): the planner against a software model of the GPU's per-pixel rules (tests/vgx_hsrorder_plan.cpp: random pictures, negative
-# controls for every rule) and the real front end + GLES back end on Mesa (tests/vgx_hsrorder_gl.cpp: synthetic pictures with opaque, alpha-tested, blended and
-# no-depth-write draws and coplanar decals). Needs CPLUS_INCLUDE_PATH=<tree>/platform/include (as tools/test_vgx_indcap_gl.sh).
+# GXV_HSR_ORDER / GXV_HSR_LAYERED: software per-pixel models (tests/vgx_hsrorder_plan.cpp and tests/vgx_hsr_layered.cpp), plus real Mesa GLES
+# comparisons through the production front end/back end (tests/vgx_hsrorder_gl.cpp, including disjoint scissor fixtures). Needs
+# CPLUS_INCLUDE_PATH=<tree>/platform/include (as tools/test_vgx_indcap_gl.sh).
 #   tools/test_vgx_hsrorder_gl.sh [output-dir]       (Khronos headers: KHR_INCLUDE, default /work/khr/include)
 #   HSR_BASE_TREE=<clean export of the base commit>: the same test is built against it (-DHSR_BASE is not needed: it uses no new API except DebugHsr, stubbed) and its pictures
 #   must equal this tree's with the switches off ("default path bit-identical"); otherwise the baseline hashes in HSR_BASE_HASHES (a file of frame lines) are used.
@@ -23,7 +23,7 @@ grep -q FAIL "$out/plan.log" && { echo "FAILED: planner model test"; exit 1; }
 E="LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 GXV_LOG=0 GXV_SPLIT=0 GXV_AUTOQ=0 GXV_FXHALF=0 GXV_PASSHALF=0 GXV_CROWD=0 GXV_TEXMEMO=0"
 run() { # tag, env...
   local tag=$1; shift
-  env -u GXV_HSR_ORDER -u GXV_HSR_ORDER_TIES -u GXV_DROP_FS -u GXV_DROP_CLASS $E "$@" "$out/hsr" 2>&1 | grep -v '^libunwind' > "$out/$tag.log" || true
+  env -u GXV_HSR_ORDER -u GXV_HSR_ORDER_TIES -u GXV_HSR_LAYERED -u GXV_DROP_FS -u GXV_DROP_CLASS $E "$@" "$out/hsr" 2>&1 | grep -v '^libunwind' > "$out/$tag.log" || true
   grep -q -E "FAIL" "$out/$tag.log" && { echo "FAILED: $tag"; grep FAIL "$out/$tag.log" | head; exit 1; }
   grep -q '^frame1.0' "$out/$tag.log" || { echo "FAILED: $tag produced no picture"; tail -5 "$out/$tag.log"; exit 1; }
   grep -E '^frame' "$out/$tag.log" | sed 's/ scenes=[0-9]*//' > "$out/$tag.hash"
@@ -42,6 +42,7 @@ run dropFs GXV_DROP_FS=0
 run stagek HSR_TEST_STAGEKNOB=1:1
 run stagelate HSR_TEST_STAGEKNOB=1:1 HSR_TEST_STAGEKNOB_LATE=1
 run stageoff HSR_TEST_STAGEKNOB=0
+run layered GXV_HSR_LAYERED=1 GXV_HSR_ORDER_TIES=4
 info() { grep '^info hsr' "$out/$1.log"; }
 echo "off:    $(info off)"; echo "on1:    $(info on1)"; echo "on3:    $(info on3)"; echo "ties0:  $(info ties0)"; echo "alt:    $(info alt)"; echo "census: $(info census)"; echo "dropT:  $(info dropT)"
 cmp -s "$out/off.hash" "$out/off0.hash" || { echo "FAILED: GXV_HSR_ORDER=0 differs from unset"; exit 1; }
@@ -58,6 +59,9 @@ grep -q "frame2" "$out/ties0.frames" || { echo "FAILED: ties 0 should change fra
 cmp -s "$out/off.hash" "$out/stagek.hash" || { echo "FAILED: the stage preset's hsr_order=1 changed a picture"; diff "$out/off.hash" "$out/stagek.hash"; exit 1; }
 cmp -s "$out/off.hash" "$out/stagelate.hash" || { echo "FAILED: a late stage preset changed a picture"; exit 1; }
 cmp -s "$out/off.hash" "$out/stageoff.hash" || { echo "FAILED: the stage preset's hsr_order=0 changed a picture"; exit 1; }
+cmp -s "$out/off.hash" "$out/layered.hash" || { echo "FAILED: strict layered HSR changed GL pixels"; diff "$out/off.hash" "$out/layered.hash"; exit 1; }
+lm=$(info layered | sed -E 's/.*tmoved=([0-9]+).*/\1/'); [[ $lm -gt 0 ]] || { echo "FAILED: strict layered fixture did not move any cutouts (tmoved=$lm)"; exit 1; }
+echo "layered: $(info layered)"
 tk=$(info stagek | sed -E 's/.*tmoved=([0-9]+).*/\1/'); tl=$(info stagelate | sed -E 's/.*tmoved=([0-9]+).*/\1/'); to=$(info stageoff | sed -E 's/.*tmoved=([0-9]+).*/\1/')
 [[ $tk -eq $tm ]] || { echo "FAILED: the stage preset reordered $tk draws, the environment $tm"; exit 1; }
 [[ $tl -gt 0 && $tl -lt $tm ]] || { echo "FAILED: a preset set after round 0 should reorder only round 1 (got $tl of $tm)"; exit 1; }

@@ -37,7 +37,9 @@ alignas(64) int16_t sOutput[kOutputBuffers][kFrames * 2];
 int HelperMask() { return port::cores::HelperMask(port::cores::ReadSwitches([](const char* name) { return getenv(name); })); }
 // (the AI clock is a clock-class thread: GXV_CLOCK_CORE, port/core_layout.h)
 int ClockMask() { return port::cores::ClockMask(port::cores::ReadSwitches([](const char* name) { return getenv(name); })); }
-int sAudioPort = -1;
+// triage-5 bug 10: the output thread (reopenPort) and port_vita_audio_close (its timeout path) both release / replace the port; every release goes through exchange(-1), so a
+// port is released once and a port opened by a stale thread's reopen is never left behind.
+std::atomic<int> sAudioPort{-1};
 SceUID thread = -1;
 PortVitaAudioDrain drainAudio;
 std::atomic<bool> running{false}, failed{false};
@@ -104,11 +106,50 @@ void startResumeWatcher() {
 void startResumeWatcher() {}
 #endif
 
+bool reopenPort(unsigned myGeneration) {
+    if (const int old = sAudioPort.exchange(-1, std::memory_order_acq_rel); old >= 0) sceAudioOutReleasePort(old);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!running.load(std::memory_order_acquire) ||
+            sThreadGeneration.load(std::memory_order_acquire) != myGeneration) {
+            return false;
+        }
+        if (attempt > 0) sceKernelDelayThread(50000);
+        if (!running.load(std::memory_order_acquire) ||
+            sThreadGeneration.load(std::memory_order_acquire) != myGeneration) {
+            return false;
+        }
+        const int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kFrames,
+                                             SCE_AUDIO_OUT_SAMPLE_RATE_48000, SCE_AUDIO_OUT_MODE_STEREO);
+        if (port >= 0) {
+            if (!running.load(std::memory_order_acquire) ||
+                sThreadGeneration.load(std::memory_order_acquire) != myGeneration) {
+                sceAudioOutReleasePort(port);
+                return false;
+            }
+            sAudioPort.store(port, std::memory_order_release);
+            if (!running.load(std::memory_order_acquire) || sThreadGeneration.load(std::memory_order_acquire) != myGeneration) {
+                // (close ran between the check above and the store: it may have missed this port; whoever takes it out of sAudioPort releases it)
+                int expected = port;  // (review311: compare_exchange writes the expected value back on failure: never into the const port)
+                if (sAudioPort.compare_exchange_strong(expected, -1)) sceAudioOutReleasePort(port);
+                return false;
+            }
+            int volume[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
+            sceAudioOutSetVolume(port,
+                                 static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH),
+                                 volume);
+            port_log("audio: reopened output port %d on attempt %d", port, attempt + 1);
+            return true;
+        }
+    }
+    port_log("audio: failed to reopen output port after 3 attempts");
+    return false;
+}
+
 int audioThread(SceSize, void*) {
     // GXV_CORE3_AUDIO=1 or 2 (2 is the default when GXV_CORE3 is not set) with a proven fourth core: this thread runs there; refused or
     // not honoured, it goes back to the helper cores it was made on. It shares no lock with the game's threads (the ring it drains is
     // lock-free), so a late slice on the system core can only cost a device underrun (counted in the audio line), not a game stall.
-    const bool outOnCore3 = port_vita_thread_core3 && port_vita_thread_core3(1, HelperMask()) == 0x80000;
+    bool outOnCore3 = port_vita_thread_core3 && port_vita_thread_core3(1, HelperMask()) == 0x80000;
     // core3-38: the meter slot (the busy time of the drain: the mix of one buffer), and GXV_CORE3_AUDIO_PRIO (default 0 = off): lower than 0x40 while on the system core.
     const int meterSlot = port::core3::RegisterThread("galaxy_audio");
     port::core3::MarkOnCore3(meterSlot, outOnCore3);
@@ -120,12 +161,33 @@ int audioThread(SceSize, void*) {
     port::core3::Worker meter(meterSlot);
     unsigned next = 0;
     unsigned heldGeneration = 0, silentOutputs = 0;
+    unsigned lastResumeGen = sResumeGeneration.load(std::memory_order_acquire);
     const unsigned myGeneration = sThreadGeneration.load(std::memory_order_acquire);
     // GXV_AUDIO_BUFFERS=1: one buffer refilled in place, as before (for comparing by ear on the console).
     const char* nb = getenv("GXV_AUDIO_BUFFERS");
     const unsigned buffers = (nb && nb[0] == '1') ? 1u : (unsigned)kOutputBuffers;
     if (buffers == 1u) port_log("audio: one output buffer refilled in place (GXV_AUDIO_BUFFERS=1)");
     while (running.load(std::memory_order_acquire) && sThreadGeneration.load(std::memory_order_acquire) == myGeneration) {
+        if (outOnCore3 && port_vita_core3_available && !port_vita_core3_available()) {
+            const int fallback = HelperMask();
+            sceKernelChangeThreadCpuAffinityMask(0, fallback ? fallback : 0x60000);
+            outOnCore3 = false;
+            port::core3::MarkOnCore3(meterSlot, false);
+        }
+        const unsigned curResume = sResumeGeneration.load(std::memory_order_acquire);
+        if (curResume != lastResumeGen) {
+            lastResumeGen = curResume;
+#ifdef __vita__
+            if (sceAudioOutGetRestSample(sAudioPort.load(std::memory_order_acquire)) < 0) {
+                if (!reopenPort(myGeneration)) {
+                    failed.store(true, std::memory_order_release);
+                    running.store(false, std::memory_order_release);
+                    break;
+                }
+            }
+#endif
+        }
+
         const unsigned hold = sHold.Requested();
         if (hold != heldGeneration) { heldGeneration = hold; silentOutputs = 0; }
         const int16_t* samples = sSilence;
@@ -155,12 +217,21 @@ int audioThread(SceSize, void*) {
         }
 #endif
         if (loud > peak.load(std::memory_order_relaxed)) peak.store(loud, std::memory_order_relaxed);
-        const int r = sceAudioOutOutput(sAudioPort, samples);
+        int r = sceAudioOutOutput(sAudioPort.load(std::memory_order_acquire), samples);
         outputs.fetch_add(1, std::memory_order_relaxed);
         if (r < 0) {
+            if (!running.load(std::memory_order_acquire) ||
+                sThreadGeneration.load(std::memory_order_acquire) != myGeneration) {
+                break;
+            }
             outputErrors.fetch_add(1, std::memory_order_relaxed);
-            failed.store(true, std::memory_order_release);
-            running.store(false, std::memory_order_release);
+            if (reopenPort(myGeneration)) {
+                r = sceAudioOutOutput(sAudioPort.load(std::memory_order_acquire), sSilence);
+            }
+            if (r < 0) {
+                failed.store(true, std::memory_order_release);
+                running.store(false, std::memory_order_release);
+            }
         } else if (hold && ++silentOutputs >= kOutputBuffers) {
             // The immutable silence buffer never overwrites a queued audible
             // buffer, including the optional legacy single-buffer configuration.
@@ -293,22 +364,22 @@ extern "C" int port_vita_audio_open(PortVitaAudioDrain drain) {
     if (thread >= 0 || sAudioPort >= 0 || !drain) return 0;
     startResumeWatcher();
     failed.store(false);
-    sAudioPort = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kFrames,
+    const int openedPort = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kFrames,
                               SCE_AUDIO_OUT_SAMPLE_RATE_48000, SCE_AUDIO_OUT_MODE_STEREO);
-    if (sAudioPort < 0) { port_log("audio: sceAudioOutOpenPort failed (0x%08X)", static_cast<unsigned>(sAudioPort)); failed.store(true); return 0; }
+    if (openedPort < 0) { port_log("audio: sceAudioOutOpenPort failed (0x%08X)", static_cast<unsigned>(openedPort)); failed.store(true); return 0; }
+    sAudioPort.store(openedPort, std::memory_order_release);
     // A port starts at the system's idea of a default volume; the console's own games and every other
     // port of this project give it explicitly: 0 dB (full scale) on both channels.
     {
         int volume[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
-        const int vr = sceAudioOutSetVolume(sAudioPort, static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), volume);
-        port_log("audio: output port %d opened (MAIN, 48 kHz, 512 frames), volume set to 0 dB: 0x%08X", sAudioPort, static_cast<unsigned>(vr));
+        const int vr = sceAudioOutSetVolume(openedPort, static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), volume);
+        port_log("audio: output port %d opened (MAIN, 48 kHz, 512 frames), volume set to 0 dB: 0x%08X", openedPort, static_cast<unsigned>(vr));
     }
     drainAudio = drain;
     // (off the game's core 0: see port_vita_thread_class; GXV_HELPER_CORES=0 leaves it to the scheduler)
     thread = sceKernelCreateThread("galaxy_audio", audioThread, 0x40, 16 * 1024, 0, HelperMask(), nullptr);
     if (thread < 0) {
-        sceAudioOutReleasePort(sAudioPort);
-        sAudioPort = -1;
+        if (const int old = sAudioPort.exchange(-1); old >= 0) sceAudioOutReleasePort(old);
         failed.store(true);
         return 0;
     }
@@ -317,8 +388,8 @@ extern "C" int port_vita_audio_open(PortVitaAudioDrain drain) {
     if (sceKernelStartThread(thread, 0, nullptr) < 0) {
         running.store(false);
         sceKernelDeleteThread(thread);
-        sceAudioOutReleasePort(sAudioPort);
-        thread = sAudioPort = -1;
+        if (const int old = sAudioPort.exchange(-1); old >= 0) sceAudioOutReleasePort(old);
+        thread = -1;
         failed.store(true);
         return 0;
     }
@@ -337,7 +408,7 @@ extern "C" void port_vita_audio_close(void) {
         int r = sceKernelWaitThreadEnd(thread, nullptr, &timeoutUs);
         if (r == static_cast<int>(0x80028005u) /* SCE_KERNEL_ERROR_WAIT_TIMEOUT */) {
             port_log("audio: the output thread did not stop in %u ms; releasing the port under it", kCloseWaitUs / 1000);
-            if (sAudioPort >= 0) { sceAudioOutReleasePort(sAudioPort); sAudioPort = -1; }
+            if (const int old = sAudioPort.exchange(-1, std::memory_order_acq_rel); old >= 0) sceAudioOutReleasePort(old);
             timeoutUs = kCloseWaitUs;
             r = sceKernelWaitThreadEnd(thread, nullptr, &timeoutUs);
             if (r == static_cast<int>(0x80028005u)) {
@@ -351,12 +422,12 @@ extern "C" void port_vita_audio_close(void) {
             thread = -1;
         }
     }
-    if (sAudioPort >= 0) {
-        sceAudioOutOutput(sAudioPort, nullptr);
-        sceAudioOutReleasePort(sAudioPort);
-        sAudioPort = -1;
+    if (const int old = sAudioPort.exchange(-1, std::memory_order_acq_rel); old >= 0) {
+        sceAudioOutOutput(old, nullptr);
+        sceAudioOutReleasePort(old);
     }
-    drainAudio = nullptr;
+    // Keep drainAudio valid: an abandoned output thread stuck in sceAudioOutOutput may still
+    // complete one last iteration before noticing the new sThreadGeneration.
 }
 
 extern "C" int port_vita_audio_failed(void) { return failed.load(std::memory_order_acquire); }

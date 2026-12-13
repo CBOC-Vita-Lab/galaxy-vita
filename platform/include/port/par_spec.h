@@ -289,37 +289,6 @@ private:
 // the worker is in is waited for, one it has not started is the calling thread's. Returns with every item done and the worker out of the
 // batch (nothing of fn, ctx or the items is touched afterwards). *waitUs: the calling thread's wait for the worker's last item.
 // Items are claimed by atomic exchange, so each runs once, and a result is read only after the acquire load that saw it done.
-inline bool ForkJoin(SpecWorker& w, std::atomic< uint8_t >* items, ItemFn fn, void (*mainFn)(void*), void* ctx, uint32_t n, uint32_t* waitUs) {
-    *waitUs = 0;
-    if (!w.Ready() || n == 0) {
-        return false;
-    }
-    for (uint32_t i = 0; i < n; ++i) {
-        items[i].store(kJobPending, std::memory_order_relaxed);
-    }
-    w.Dispatch(fn, ctx, items, n);  // (the release store inside publishes the items)
-    if (mainFn != nullptr) {
-        mainFn(ctx);
-    }
-    for (uint32_t i = n; i-- > 0;) {
-        uint8_t v = kJobPending;
-        if (items[i].compare_exchange_strong(v, kJobTaken, std::memory_order_acq_rel)) {
-            fn(ctx, i);
-            items[i].store(kJobDone, std::memory_order_release);
-        }
-    }
-    const uint64_t t0 = NowUs();
-    for (uint32_t i = 0; i < n; ++i) {
-        // (hitch30: a job the worker is in cannot be taken over; spin at most GXV_BOUND_SPIN_US, then nap so that the worker can run)
-        std::atomic< uint8_t >& item = items[i];
-        BoundedWait([&item]() { return item.load(std::memory_order_acquire) == kJobRunning; }, SpecWaitCensus(), WaitBoundSpinUs(),
-                    WaitBoundNapUs());
-    }
-    w.Quiesce();
-    *waitUs = static_cast< uint32_t >(NowUs() - t0);
-    return true;
-}
-
 // GXV_PAR_PTCL_OVERLAP (gamepar, 8 Nov): ForkJoin in two halves, so that the calling thread can do other, independent work between the
 // publish and the join. ForkBegin publishes the items (false: no worker, nothing published); ForkEnd is ForkJoin's second half (mainFn,
 // the claims from the end, the wait, Quiesce). Every ForkBegin that returned true is followed by exactly one ForkEnd with the same items.
@@ -337,22 +306,33 @@ inline void ForkEnd(SpecWorker& w, std::atomic< uint8_t >* items, ItemFn fn, voi
     if (mainFn != nullptr) {
         mainFn(ctx);
     }
+    // Exactly one worker claims forwards. At the first failed strong
+    // claim from the back it has already finished every lower index;
+    // only the meeting item can still be running. Quiesce below also
+    // acquires the worker's whole-batch completion before we return.
+    std::atomic<uint8_t>* running = nullptr;
     for (uint32_t i = n; i-- > 0;) {
         uint8_t v = kJobPending;
-        if (items[i].compare_exchange_strong(v, kJobTaken, std::memory_order_acq_rel)) {
-            fn(ctx, i);
-            items[i].store(kJobDone, std::memory_order_release);
+        if (!items[i].compare_exchange_strong(v, kJobTaken, std::memory_order_acq_rel)) {
+            if (v == kJobRunning) running = &items[i];
+            break;
         }
+        fn(ctx, i);
+        items[i].store(kJobDone, std::memory_order_release);
     }
     const uint64_t t0 = NowUs();
-    for (uint32_t i = 0; i < n; ++i) {
-        // (hitch30: a job the worker is in cannot be taken over; spin at most GXV_BOUND_SPIN_US, then nap so that the worker can run)
-        std::atomic< uint8_t >& item = items[i];
-        BoundedWait([&item]() { return item.load(std::memory_order_acquire) == kJobRunning; }, SpecWaitCensus(), WaitBoundSpinUs(),
+    if (running) {
+        BoundedWait([running]() { return running->load(std::memory_order_acquire) == kJobRunning; }, SpecWaitCensus(), WaitBoundSpinUs(),
                     WaitBoundNapUs());
     }
     w.Quiesce();
     *waitUs = static_cast< uint32_t >(NowUs() - t0);
+}
+inline bool ForkJoin(SpecWorker& w, std::atomic< uint8_t >* items, ItemFn fn, void (*mainFn)(void*), void* ctx, uint32_t n, uint32_t* waitUs) {
+    *waitUs = 0;
+    if (!ForkBegin(w, items, fn, ctx, n)) return false;
+    ForkEnd(w, items, fn, mainFn, ctx, n, waitUs);
+    return true;
 }
 
 }  // namespace par

@@ -14,6 +14,8 @@ uint64_t g_state = 1469598103934665603ull;      // every state call, in order (n
 uint64_t g_digest = 1469598103934665603ull;     // per draw: the call hash so far, the program, that program's uniforms, the draw's own arguments
 unsigned g_draws = 0, g_curProg = 0, g_prevProg = ~0u, g_afterFlushDraws = 0, g_sameAfterFlush = 0, g_diffAfterFlush = 0, g_uniCalls = 0, g_useCalls = 0;
 bool g_justFlushed = false;
+unsigned g_streamFlushes = 0;
+bool g_orderError = false;
 std::map<std::pair<unsigned, int>, uint64_t> g_uni;   // (program, location) -> hash of what it holds
 inline void Mix(uint64_t& h, uint64_t v) { h = (h ^ v) * 1099511628211ull; }
 template <class T> inline uint64_t Bits(T v) {
@@ -96,6 +98,20 @@ SceGxmContext* gxm_context = reinterpret_cast<SceGxmContext*>(0x1000);
 const SceGxmFragmentProgram* gxm_sc_fprog = nullptr;
 const SceGxmVertexProgram* gxm_sc_vprog = nullptr;
 uint32_t gxm_sc_ftex_valid = 0;
+#ifndef MFT_NO_STREAM_CACHE
+uint32_t gxm_sc_vstream_valid = 0;
+#endif
+#ifndef MFT_NO_STREAM_FLUSH
+void vglFlushStreamArena(void) {
+    // A direct GXM submit must come after this hook and clear the cache before returning.
+    if (mft::g_streamFlushes != static_cast<unsigned>(g_stubMidCalls)) mft::g_orderError = true;
+    ++mft::g_streamFlushes;
+#ifndef MFT_NO_STREAM_CACHE
+    if (gxm_sc_vstream_valid) mft::g_orderError = true;
+    gxm_sc_vstream_valid = ~0u;
+#endif
+}
+#endif
 }
 namespace vgx { bool LogEnabled() { return false; } }
 #include <psp2/kernel/threadmgr.h>
@@ -186,7 +202,48 @@ static CmdBuf Picture(uint64_t frame, unsigned nDraws) {
     b.cmds.push_back({CMD_PRESENT, 0});
     return b;
 }
-static void Hook() { mft::g_justFlushed = true; mft::g_prevProg = mft::g_curProg; }
+static void CheckMergeFilter() {
+    auto b = Picture(10, 3);
+    auto& a = b.draws[0];
+    a.prim = PRIM_TRIANGLES;
+    a.idxOffset = 0;
+    const int old = bemerge::g_fast;
+    const auto counters = bemerge::g_c;
+    for (int variation = 0; variation <= 8; ++variation) {
+        auto& second = b.draws[1];
+        auto& third = b.draws[2];
+        second = third = a;
+        second.idxOffset = 3;
+        third.idxOffset = 6;
+        switch (variation) {
+            case 1: ++second.idxOffset; break;
+            case 2: ++second.vbuf; break;
+            case 3: ++second.vtxOffset; break;
+            case 4: ++second.vsId; break;
+            case 5: ++second.fsId; break;
+            case 6: second.rs.depthWrite ^= 1; break;
+            case 7: second.ublock[UB_PROJ] = 16; break;
+            case 8: ++third.idxOffset; break;
+        }
+        DrawRec original, experimental;
+        const size_t n = bemerge::RunFrom(b, 0, b.cmds.size(), original);
+        Check(n == (variation == 0 ? 3u : variation == 8 ? 2u : 1u), "merge oracle");
+        for (int mode : {1, 2}) {
+            bemerge::g_fast = mode;
+            Check(bemerge::TryRun(b, 0, experimental) == n, "fast merge length");
+            if (n > 1) Check(original.idxCount == experimental.idxCount && original.vtxCount == experimental.vtxCount, "merged counts");
+        }
+    }
+    Check(bemerge::g_rejected == 10 && !bemerge::g_differ, "merge rejection coverage");
+    bemerge::g_c = counters;
+    bemerge::g_fast = old;
+    bemerge::g_rejected = 0;
+}
+static void Hook() {
+    if (mft::g_streamFlushes != static_cast<unsigned>(g_stubMidCalls)) mft::g_orderError = true;
+    mft::g_justFlushed = true;
+    mft::g_prevProg = mft::g_curProg;
+}
 
 int main(int argc, char** argv) {
     const std::string value = argc > 1 ? argv[1] : "0";
@@ -199,6 +256,7 @@ int main(int argc, char** argv) {
     setenv("GXV_RING_CENSUS", "1", 1);
     setenv("GXV_MIDFLUSH_CENSUS_MS", getenv("MFT_CENSUS_MS") ? getenv("MFT_CENSUS_MS") : "3600000", 1);  // (MFT_CENSUS_MS=0: a census line every picture, which also clears the window's counts)
     if (!Init(32, 32)) { std::fprintf(stderr, "FAIL: Init\n"); return 1; }
+    CheckMergeFilter();
     for (uint16_t i = 0; i < 4; ++i) {
         g_vsrc[i].id = i; g_vsrc[i].keyHash = 0x1000 + i;
         g_vsrc[i].text = "attribute vec4 a_pos; uniform mat4 u_proj; void main(){gl_Position=u_proj*a_pos;} // vs " + std::to_string(i);
@@ -215,6 +273,7 @@ int main(int argc, char** argv) {
     uint64_t frame = 1;
     for (int i = 0; i < 3; ++i) Execute(Picture(frame++, 240));  // (the programs link; mode 3 learns the scene's size)
     g_stubMidCalls = 0;
+    mft::g_streamFlushes = 0;
     if (fail) g_stubMidRc = -1;
     mft::g_digest = 1469598103934665603ull; mft::g_draws = 0; mft::g_afterFlushDraws = mft::g_sameAfterFlush = mft::g_diffAfterFlush = 0; mft::g_justFlushed = false;
     mft::g_state = 1469598103934665603ull;
@@ -225,6 +284,12 @@ int main(int argc, char** argv) {
     Execute(Picture(frame++, 240));
     const uint32_t hashB = g_ring.lastHash;
     const unsigned flushes = g_midFlushes - flushesBefore;
+    Check(!mft::g_orderError && mft::g_streamFlushes == flushes + g_midStats.failed, "stream flush precedes each submission");
+#if defined(MFT_NO_STREAM_FLUSH) || defined(MFT_NO_STREAM_CACHE)
+    Check(!g_midFlushEvery && !g_midFlushes && !g_stubMidCalls && !mft::g_streamFlushes, "missing hook disables early submission");
+#else
+    if (!fail) Check(gxm_sc_vstream_valid == 0, "vertex stream cache invalidated after submission");
+#endif
     std::printf("RESULT value=%s digest=%016llx draws=%u flushes=%u stubcalls=%d boundary=%u forced=%u fixed=%u failed=%u reissued=%u after_same=%u after_diff=%u "
                 "streamhash=%08x/%08x on=%u uniform_calls=%u\n", value.c_str(), static_cast<unsigned long long>(mft::g_digest), mft::g_draws, flushes, g_stubMidCalls,
                 g_midStats.atBoundary, g_midStats.forced, g_midStats.fixed, g_midStats.failed, g_midStats.reissued, mft::g_sameAfterFlush, mft::g_diffAfterFlush, hashA, hashB,

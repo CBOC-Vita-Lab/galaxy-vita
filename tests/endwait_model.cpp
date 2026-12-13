@@ -16,8 +16,11 @@ static Pic Mk(uint64_t frame, int64_t s, int64_t e) {
 }
 
 static void TestPic() {
+    CHECK(DecodeDeltaUs(1005421,1000000) == 5421, "texture counter is already in us");
+    CHECK(DecodeDeltaUs(42,71) == 0, "reset cannot wrap");
+    CHECK(DecodeDeltaUs(UINT64_MAX,71) == 0xfffffff0u, "saturates long intervals");
     Pic p = Mk(1, 1000000, 101000000);  // 100 ms
-    p.idleUs = 20000; p.decodeUs = 10000; p.dlUs = 5000; p.joinUs = 8000; p.passUs = 7000; p.gateUs = 0;
+    p.idleUs = 20000; p.decodeUs = DecodeDeltaUs(20000,10000); p.dlUs = 5000; p.joinUs = 8000; p.passUs = 7000; p.gateUs = 0;
     CHECK(p.busyUs() == 80000, "busy %u", p.busyUs());
     CHECK(p.parseUs() == 50000, "parse %u", p.parseUs());
     p.idleUs = 500000;

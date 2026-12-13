@@ -289,6 +289,16 @@ static AreaObj* PortAreaGridFind(const AreaObjMgr* pMgr, const TVec3f& rVec, int
 }
 #endif
 
+#ifdef TARGET_PC
+namespace {
+inline bool PortAreaWalkPf() {
+    return PORT_HOT_KNOB(int, [] {
+        const char* e = getenv("GXV_AREA_PF");
+        return e != nullptr && *e != '\0' ? (atoi(e) != 0 ? 1 : 0) : 1;
+    }()) != 0;
+}
+}  // namespace
+#endif
 AreaObj* AreaObjMgr::find_in(const TVec3f& rVec) const {
 #ifdef TARGET_PC
     PORT_MOVE_SYS(1);
@@ -313,9 +323,39 @@ AreaObj* AreaObjMgr::find_in(const TVec3f& rVec) const {
 #endif
     AreaObj* const* Begin = mArray.begin();
     AreaObj* const* End = mArray.end();
+#ifdef TARGET_PC
+    AreaObj* const* p;
+    if (PortAreaWalkPf() && End - Begin > 2) {
+        // GXV_AREA_PF (gamehot; default 1; exact: cache hints only): the walk below, area by area from the end, with the next areas' objects and their
+        // forms asked for ahead. Each isInVolume is a virtual call on the area and then on its form (two heap objects, mostly cache misses; the plain
+        // walks were ~1.5 % of a Honeyhive game thread in the console sampler). The same calls, in the same order, stopping at the same area.
+        AreaObj* const* q = End - 1;
+        __builtin_prefetch(*q);
+        if (q - 1 >= Begin) {
+            __builtin_prefetch(*(q - 1));
+        }
+        for (; q >= Begin; --q) {
+            if (q - 2 >= Begin) {
+                __builtin_prefetch(*(q - 2));
+            }
+            if (q - 1 >= Begin) {
+                __builtin_prefetch((*(q - 1))->mForm);
+            }
+            if ((*q)->isInVolume(rVec)) {
+                break;
+            }
+        }
+        p = q >= Begin ? q : Begin - 1;
+    } else {
+        p = std::rfind_if(
+            End - 1, Begin - 1,
+            std::binder2nd< std::const_mem_fun1_t< bool, AreaObj, const TVec3f& >, const TVec3f& >(std::mem_func(&AreaObj::isInVolume), rVec));
+    }
+#else
     AreaObj* const* p = std::rfind_if(
         End - 1, Begin - 1,
         std::binder2nd< std::const_mem_fun1_t< bool, AreaObj, const TVec3f& >, const TVec3f& >(std::mem_func(&AreaObj::isInVolume), rVec));
+#endif
 
     p = (p == Begin - 1 ? End : p);
 

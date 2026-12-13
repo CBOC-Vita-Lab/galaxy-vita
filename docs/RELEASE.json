@@ -1,26 +1,26 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.0.4",
-  "version": "3.0.4",
-  "date": "2026-12-01",
+  "releaseId": "galaxy-v3.1.2",
+  "version": "3.1.2",
+  "date": "2026-12-13",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "3e7d8d8c087be4bb41f76c7aee52dc8f4ee6ca11ec06092f273eb1343746d24a",
-    "runtimeSha256": "18988865de8c467e7c52f4ac51cf787d7b9538e61a280c6d74ecb1085d9a870d"
+    "sha256": "071db7f34688addc2f6e00dd3d0c852ba4fb6f20381b90587e2c15b271152c58",
+    "runtimeSha256": "1ac917c4f3756dceeb2c781a50d4b320dd500da56b1ffd2f6aca422c3249c266"
   },
   "source": {
-    "revision": "3.0.4",
+    "revision": "3.1.2",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
-    "driver": "tools/vgx_build stages (source, lto, runtime+link) with CPU PGO profile tools/pgo/smg.profdata.gz and PGO hot-function link ordering",
+    "driver": "tools/vgx_build stages (source, lto, runtime+link) with ARMv7 Clang IR PGO profile tools/pgo/smg.profdata.gz (recorded on the final 3.1.2 code under qemu-arm, 21 routes) and PGO hot-function link ordering",
     "PORT_RUNTIME_DIAGNOSTICS": 0,
     "PORT_LOGGING": 1,
     "PORT_SILENT_STDIO": true,
-    "gameLTO": "ThinLTO + profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO section ordering",
+    "gameLTO": "ThinLTO + ARMv7 Clang IR profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO section ordering",
     "rendererOpt": "-O3",
-    "vitaGL": "cdbba42 + tools/vitagl/patches 0001-0045 (SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE, ring 8 MiB, RAM shader reader, vp34 fast detach/write-copy/intensity, vp35 DMA bounds/FBO null guards/TexSubImage2D full-surface skip/vertex-stream state cache)"
+    "vitaGL": "the 3.1 library source (tools/vitagl/dec9: a226645 + patches 0001-0042 & patches-post 0043-0050, reproduced byte for byte) + patches-post 0051-0052 (Wave 7 FP16FS SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE, ring 8 MiB, RAM shader reader, vp36-vp38 FP16 fragment shader compilation with FP32 vertex precision, scoped AF, lazy shark allocation, per-draw upload optimizations)"
   },
   "toolchain": {
     "clang": "18.1.3",
@@ -33,12 +33,11 @@
     "destination": "ux0:data/smg/game"
   },
   "verification": {
-    "hostTests": "macOS & Linux ARM64 NEON+UBSan Docker + VitaSDK suites (all 0 failures): tests/galaxy304_unit_test (Galaxy Map/3D Dome dragMode 0..4 touch-to-select & hover settle, Launch Guard, 2-strike SceShaccCg sentinel, NEON SwapStereoRL incl. in-place + Catmull-Rom resampler parity, fast_emutls_peek, LwCond), tests/vita_rear_touch (16 tests incl. drag-hold & Galaxy Map), tests/fast_tls_walk, tools/test_fclose_lock.sh (0 locked vs 25k-38k unlocked), tests/free_camera, tests/cutscene_skip_vita (host + __vita__), net/tests/run_online_tests (1,173 checks incl. TURN nonceGen & refresh retry, TLS 1.3 ticket drain, sleep-safe DNS cache, 12 OpenSSL-validated CA roots, Google STUN fallback), server Vitest (746/746 incl. galaxy304-updates: /v1/public/times live badge, TURN SQL clamp, over.hard retryAfterSec), release30_gates.py art (byte-identical), stagetags.py checkvpk --closure (stamp (1, 168, 3)), check_livearea.py, check-files.py (8,234 files), check_weak_links (RESULT: OK), test_player_audit + test_check_weak_links + test_release_metadata (38/38 with VitaSDK ELF), Carbon adversarial review (all P0/P1/P2 findings resolved)",
-    "emulator": "Armhf PGO profile recording across 8 gameplay routes (tools/pgo/smg.profdata.gz; 0 profile warnings on 3.0.4 rebuild; 815 hot functions = 96.0% PGO weight packed at 0x810000d8 via order.ld)",
-    "earlierConsoleRuns": "2.x, 3.0, 3.0.1, 3.0.2, and 3.0.3 PGO builds verified live on PS Vita (498 MHz, CapUnlocker) through 1 Dec 2026 across cold-boot Title, Observatory, Good Egg, Ghostly, Dusty Dune, Honeyhive, Phantom, Bowser Jr.'s Airship, Bowser's Star Reactor, AstroDome, and LiveArea/power-callback BGM resume with 0 crashes",
+    "hostTests": "Host suites for the 3.1.2 changes: tools/test_perf312.sh and the unit tests under tests/.",
+    "emulator": "Compiler profile recorded on the final code under qemu-arm, 21 routes (every galaxy in Performance, six again in Quality), 19,008 functions; shader seed: the 3.1.1 seed + 118 programs from the test console's cache + 24 from the 3.1.2 console harvest (5,651), closure checked by tools/pack24/refill_pack.py.",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "Verified live on retail PS Vita (498 MHz, CapUnlocker 4 cores, eboot.bin 18988865..., param.sfo 03.04) across 3 hardware runs with 0 new crash dumps (149->149) and all saves/settings byte-for-byte identical: (1) FileSelect cold boot confirmed psvshell existing profile preserved, fasttls on (__getreent, pte_osTlsGetValue, __emutls_get_address) at TP-1500, calibrated 498 MHz clocks, Wave 6 RAM shader pack preloaded all 5,401 records (3.57 MiB) in 420-423 ms with 0 cold compiles, launchguard cleared after 300 presented frames (launch_guard.txt=0), FileSelect steady 59.4 fps (297 frames / 5 s, 2.77 ms back-end CPU/frame); (2) Performance 60 (960x544) multi-stage tour across EggStarGalaxy:1 (632/632 programs in 197 ms, 571 visible frames, worst frame 16 ms, 0 cold compiles) and AstroGalaxy:1 (624/624 programs in 29 ms, 559 visible frames, worst frame 24 ms, 0 cold compiles) with NEON audio thread using 23.2-29.5 ms per 10 s (0.23-0.30% core, 0 yields, longest run 0.06-0.10 ms, 0 underruns); (3) AstroDome:1 standalone run (567/567 programs in 172 ms + 153 can-draw in 70 ms, 2,158 frames, 540 pictures/10 s, 41.4 MiB VRAM free, 0 cold compiles, 0 SceKernelLwCond stalls). Live smg-online Worker deployed and verified (GET /v1/info 200, GET /v1/public/times live counts 200, GET /times 200, TURN relay self-check PASS)."
+    "consoleRuns": "12 Dec 2026, PS Vita at 500 MHz with the 4th core, player builds, 5-stage tour, 2 rounds each (pix23 10 s picture counts): Comet Observatory 3.1.1 56.6 -> 3.1.2 57.7 fps, Good Egg 58.4 -> 59.0, Honey Hive 52.1 -> 52.8, Beach Bowl 41.3 -> 44.1 (41.3-48.5 over three runs), Freezeflame 58.5 -> 58.7; Beach Bowl pictures over the limit 74 -> 56 per visit. Logging-build A/B rounds ab5-ab9, a verify run (DLCACHE/TEXTRUST verify, ocean mesh compare: 0 differences) and the release checks (rc312) on the same console. 13 Dec 2026: console shader harvest of the final code (GXV_SEEDWALK=1 + GXV_STAGE_ENUM=2, every stop of tools/pack24/tour_legs.txt in Performance 131/131, every galaxy in Quality 43/43, domes, library, Multiplayer menus, 2P demo); A/B ab10-ab12 (finisher poll, Honey Hive census and switches, flight 30 / flush prefetch / state-list prefetch): left off; N12 front end and game thread 0.7-0.8 ms lighter in Honey Hive."
   },
   "publicReleaseAccepted": true
 }

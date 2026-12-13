@@ -25,6 +25,10 @@ size_t port_vgx_consume(const uint8_t* data, size_t len);
 // with a synchronisation command (draw done, draw-sync token).
 int port_vgx_player(void);
 void port_vgx_stream_setup(uint8_t* segment0, uint8_t* segment1, size_t size);
+// Standalone request, not a flush: return the same write position on a miss without publishing or waiting.
+// Flag 16 is permission to carry a busy tail, only for capacity exhaustion
+// of the ordinary linked FIFO. A plain full publish still synchronizes.
+enum { PORT_VGX_TRY_DRAW = 8, PORT_VGX_CAN_CARRY = 16 };
 uint8_t* port_vgx_publish(uint8_t* writePosition, int flags);
 // GXV_SEG_IDLE: nonzero when the game's idle points may change segments (port_vgx_publish flag 4; gx_fifo.cpp __PortGXFifoIdlePoint).
 int port_vgx_seg_idle(void);

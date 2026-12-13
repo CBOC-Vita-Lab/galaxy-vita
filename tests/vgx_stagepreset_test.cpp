@@ -136,6 +136,49 @@ bool KeyMeasured(const char* k) {
     return false;
 }
 
+void TestLite() {
+    std::printf("lite312\n");
+    Table* t = NewTable();
+    Diag d;
+    LoadBuiltin(*t, d);
+    Table* strong = NewTable();
+    Diag sd;
+    LoadBuiltin(*strong, sd);
+    Check(LoadLite(*strong, sd, 0) == 0 && LoadLite(*strong, sd, 1) == 0 && strong->nClasses == t->nClasses, "level 0 and 1 add nothing to the table");
+    Check(sd.errors == 0 && LoadLite(*strong, sd, 2) == 1 && sd.errors == 0 && strong->nClasses == t->nClasses && strong->nRows == t->nRows, "level 2 replaces the base class in place: no new class, no new row, no problem");
+    Spec a, b;
+    // the hub row's keys ARE the strong base's drawn cuts: a stage with no row of its own gets the same numbers the hub row names
+    Resolve(*strong, "NoSuchGalaxy", 1, b);
+    Resolve(*t, "AstroGalaxy", 1, a);
+    for (const char* k : {"cpulod", "pb_lod", "pb_decor", "pb_ptcl", "pb_fur", "pb_shadow", "ptcl_thin", "ptcl_thin_d0", "ptcl_thin_d1", "piecethin_dist"})
+        CHECKF(KvOf(a, k) == KvOf(b, k), "strong base key %s equals the hub row's own value", k);
+    Check(b.nkv == a.nkv && b.start == 6 && b.floorR == 6 && b.ceil == 6 && b.size == kSizeFixed && KvOf(b, "clip_skipempty") == 1.0f, "nothing but the drawn cuts differs from base: 960 fixed, clip skip");
+    // Honeyhive 1 / 2 and Good Egg (the CPU-bound heavy views) take it through their classes; Beach Bowl's own keys are unchanged
+    Resolve(*strong, "HoneyBeeKingdomGalaxy", 1, b);
+    Check(!std::strcmp(b.cls, "cpu-gov") && KvOf(b, "pb_lod") == 0.3f && KvOf(b, "pb_fur") == 1500.0f && KvOf(b, "indcap_half") == 2.0f && KvOf(b, "clip_half") == 2.0f && b.cuts == 1, "Honeyhive 1: cpu-gov keeps its capture keys, takes the strong base");
+    Resolve(*strong, "EggStarGalaxy", 1, b);
+    Check(KvOf(b, "pb_decor") == 3000.0f, "Good Egg (class base) takes it");
+    Resolve(*t, "HeavenlyBeachGalaxy", 1, a);
+    Resolve(*strong, "HeavenlyBeachGalaxy", 1, b);
+    Check(a.nkv == b.nkv && KvOf(a, "pb_lod") == KvOf(b, "pb_lod") && KvOf(a, "indcap_half") == KvOf(b, "indcap_half") && KvOf(a, "ptcl_thin_d0") == 2000.0f && KvOf(b, "ptcl_thin_d0") == 1500.0f,
+          "a row's own keys (Beach Bowl: lod, decor, ptcl, fur, shadow, thin, star bits) are unchanged; only the particle thinning's two distances it did not name come from the strong base");
+    // a presets file read after it still wins
+    Diag fd;
+    Parse(*strong, "HoneyBeeKingdomGalaxy:1 class=cpu-gov pb_lod=0.5\n", fd);
+    Resolve(*strong, "HoneyBeeKingdomGalaxy", 1, b);
+    Check(KvOf(b, "pb_lod") == 0.5f, "a file row after the overlay wins");
+    // Quality: the drawn cuts are sacrifices, the Quality resolution drops them with or without the overlay
+    Table* q = NewTable();
+    Diag qd;
+    LoadBuiltin(*q, qd);
+    LoadLite(*q, qd, 2);
+    Spec qa, qb;
+    Resolve(*t, "HoneyBeeKingdomGalaxy", 1, qa, nullptr, 10, 30);
+    Resolve(*q, "HoneyBeeKingdomGalaxy", 1, qb, nullptr, 10, 30);
+    Check(qa.nkv == qb.nkv && KvOf(qb, "pb_lod") == KvOf(qa, "pb_lod"), "Quality (30) resolves the same with or without the overlay");
+    delete t; delete strong; delete q;
+}
+
 void TestResolve() {
     std::printf("resolve\n");
     Table* t = NewTable();
@@ -1463,6 +1506,7 @@ int main() {
     setenv("GXV_WIDE_RUNGS", "1", 1);
     TestParser();
     TestResolve();
+    TestLite();
     TestValidate();
     TestKnobs();
     TestController();

@@ -4,8 +4,8 @@
 // flush 12-15 ms. A file written by the game thread, the front-end thread or the render thread while the player has control is a hitch of that
 // size. The caller hands the bytes to Enqueue (a copy into a fixed pool: no heap, no lock, no card call, never a wait; a full pool or an
 // oversize payload is DROPPED and counted) and a low-priority thread does the file work, in the order the writes were made:
-//   kReplace  the whole file: written to <path>.tmp, then <path> removed and the tmp renamed onto it (a rename onto an existing file fails on
-//             some of the console's file systems; the callers' old code did the same), all on the writer; of two queued replaces of the same
+//   kReplace  the whole file: written to <path>.tmp and fsynced, then renamed onto <path>; where the file system refuses that, <path> is moved to <path>.bak first and put
+//             back if the last rename fails (port/safe_replace.h: the card is never left without the old file), all on the writer; of two queued replaces of the same
 //             path the older is skipped (coalesced);
 //   kAppend   the bytes appended to the file (fopen "ab", fwrite, fclose on the writer).
 // Slots: kSmall x 4 KiB, kMid x 20 KiB, kBig x 64 KiB (a payload goes to the smallest free slot that holds it; 232 KiB of static memory).
@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "port/safe_replace.h"
 
 namespace port {
 namespace card {
@@ -142,8 +143,7 @@ public:
     uint32_t Pending() const { return pending_.load(std::memory_order_relaxed); }
 
     // The file work of one job (the writer's thread). Returns true when the file system took it. Standard C file calls only.
-    static bool Write(const Job& j) {
-        char tmp[kPathMax];
+    static bool Write(const Job& j, const fsafe::Ops& ops = fsafe::Ops()) {
         if (j.mode == kAppend) {
             FILE* f = std::fopen(j.path, "ab");
             if (!f) {
@@ -152,23 +152,7 @@ public:
             const bool ok = std::fwrite(j.data, 1, j.len, f) == j.len;
             return std::fclose(f) == 0 && ok;
         }
-        snprintf(tmp, sizeof tmp, "%s.tmp", j.path);
-        FILE* f = std::fopen(tmp, "wb");
-        if (!f) {
-            return false;
-        }
-        const bool ok = std::fwrite(j.data, 1, j.len, f) == j.len;
-        const bool closed = std::fclose(f) == 0;
-        if (!ok || !closed) {
-            std::remove(tmp);
-            return false;
-        }
-        std::remove(j.path);  // (a rename onto an existing file fails on some of the console's file systems)
-        if (std::rename(tmp, j.path) != 0) {
-            std::remove(tmp);
-            return false;
-        }
-        return true;
+        return fsafe::ReplaceFile(j.path, j.data, j.len, ops);  // (tmp + fsync, then a replace that never leaves the card without the old file: port/safe_replace.h)
     }
 
     // The writer: runs every ready write (the caller holds the writer lock). Returns how many it did.

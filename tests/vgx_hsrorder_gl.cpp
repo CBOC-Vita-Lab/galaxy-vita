@@ -5,9 +5,9 @@
 //   frame 3  a no-depth-write opaque draw among them (a barrier);
 //   frame 4  decal pairs: wall, alpha-tested decal at the wall's depth, opaque on top at the same depth; a LESS opaque draw at the same depth;
 //   frame 5  frame 1 with an EFB copy (a texture capture and its reader) in the middle (a command barrier);
-//   frame 6  alpha-tested draws only (nothing to move).
-// The script tools/test_vgx_hsrorder_gl.sh runs it with the switch off, on (1, ties 1 and 3), 3 (alternating) and 2 (census), and with GXV_HSR_ORDER_TIES=0, and
-// GXV_DROP_CLASS / GXV_DROP_FS, and compares the printed hashes (frame lines) between runs.
+//   frame 6  alpha-tested draws only (nothing to move);
+//   frame 8  full-screen geometry clipped to disjoint scissors, T/B/O/B: the strict planner should emit O/T/B/B.
+// tools/test_vgx_hsrorder_gl.sh compares off/on/census/alternating runs plus GXV_HSR_LAYERED=1 on every frame and requires the disjoint-scissor fixture to move.
 #include "vgx_state.h"
 #include "port/stage_knob.h"
 #include "vgx_prepass.h"
@@ -43,6 +43,11 @@ void Check(bool ok, const char* name) {
 }
 void BP(unsigned reg, unsigned value) { WriteBP(reg << 24 | value); }
 void XF(unsigned reg, unsigned value) { WriteXF(reg, 1, &value); }
+void Scissor(int x0, int y0, int x1, int y1) {
+    constexpr int offset = 171;
+    BP(0x20, static_cast<unsigned>(y0 + offset) | (static_cast<unsigned>(x0 + offset) << 12));
+    BP(0x21, static_cast<unsigned>(y1 - 1 + offset) | (static_cast<unsigned>(x1 - 1 + offset) << 12));
+}
 void Viewport() {
     const uint32_t w[] = {f2u(32), f2u(-32), f2u(16777215.0f + 1), f2u(374), f2u(374), f2u(16777215.0f + 1)};
     WriteXF(0x101A, 6, w);
@@ -202,6 +207,13 @@ std::vector<uint8_t> Frame(int f, unsigned& scenes) {
         T(1, -0.6f, 0.9f, -0.6f, 0.9f, 0.4f, 20, 250, 20);
         O(0.2f, 0.9f, -0.9f, 0.3f, 0.4f, 250, 20, 20);
         break;
+    case 8: // each scissor is a separate, actual coverage bound; only disjoint pairs may cross
+        Scissor(0, 0, 12, 64); T(0, -1, 1, -1, 1, 0.6f, 20, 250, 20);
+        Scissor(16, 0, 28, 64); B(-1, 1, -1, 1, 0.5f, 250, 20, 250, 128);
+        Scissor(32, 0, 44, 64); O(-1, 1, -1, 1, 0.4f, 20, 20, 250);
+        Scissor(48, 0, 60, 64); B(-1, 1, -1, 1, 0.3f, 250, 250, 20, 128);
+        Scissor(0, 0, 64, 64);
+        break;
     case 6:
         T(0, -1, 1, -1, 1, 0.6f, 250, 20, 20);
         T(1, -1, 1, -1, 1, 0.5f, 20, 250, 20);
@@ -243,7 +255,7 @@ int main() {
     if (!late) applyKnob();
     for (int r = 0; r < rounds; ++r) {
         if (late && r == 1) applyKnob();
-        for (int f = 1; f <= 7; ++f) {
+        for (int f = 1; f <= 8; ++f) {
             unsigned scenes = 0;
             const std::vector<uint8_t> px = Frame(f, scenes);
             if (px.empty()) return 1;

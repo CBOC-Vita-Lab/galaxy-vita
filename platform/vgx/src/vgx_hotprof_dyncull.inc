@@ -6,19 +6,35 @@
 #ifndef HP_BOUND_FACTOR
 #define HP_BOUND_FACTOR 1.00001f // (the test's second negative control builds with a factor below 1: the bound is then no bound)
 #endif
-inline bool HpRigidOutside(const ClipNow& c, const float* const m[3], const uint8_t* v, uint32_t count, uint32_t stride) {
+// GXV_DYN_EARLY: on long draws, visit the two ends and the middle first. The test intersects
+// per-point plane masks, so a permutation can prove "keep" sooner, never "discard" sooner.
+// Use the exact margin directly there: the bound scales even the translation by the largest
+// coordinate, so large world-space vertices can pay for the bound AND the exact calculation.
+inline uint32_t HpEarlyIndex(uint32_t i, uint32_t count) {
+    if (count < 6) return i;
+    const uint32_t last = count - 1, mid = count >> 1;
+    if (i == 1) return last;
+    if (i == 2) return mid;
+    if (i == last) return 1;
+    if (i == mid) return 2;
+    return i;
+}
+template <bool Early = false>
+inline bool HpRigidOutside(const ClipNow& c, const float* const m[3], const uint8_t* v, uint32_t count, uint32_t stride, uint32_t* visited = nullptr) {
     using F = ::fpb::Active; // (neonbox40: the compares without vcmp / vmrs, port/fpbits.h; exact for every input)
     uint32_t all = 31u;
-    // The matrix rows' absolute values and the largest absolute row sum, once.
-    float am[3][4], R = 0.0f;
-    for (int r = 0; r < 3; ++r) {
-        for (int k = 0; k < 4; ++k) am[r][k] = std::fabs(m[r][k]);
-        R = F::Max(R, am[r][0] + am[r][1] + am[r][2] + am[r][3]);
-    }
+    // The matrix rows' absolute values and the largest absolute row sum, computed lazily after vertex 0 survives margin-0.
+    bool haveAm = false;
+    float am[3][4];
+    float R = 0.0f;
     const uint32_t sideBits = c.sides ? 15u : 0u;
-    for (uint32_t i = 0; i < count; ++i, v += stride) {
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t index = Early ? HpEarlyIndex(i, count) : i;
+        if constexpr (Early) {
+            if (visited) *visited = i + 1;
+        }
         float q[3];
-        std::memcpy(q, v, sizeof q);
+        std::memcpy(q, v + static_cast<size_t>(index) * stride, sizeof q);
         const float x = q[0], y = q[1], z = q[2];
         // (PointOutMask's expressions, a perspective projection)
         const float* const p = c.p;
@@ -31,9 +47,16 @@ inline bool HpRigidOutside(const ClipNow& c, const float* const m[3], const uint
         const uint32_t m0 = (((F::GtZ(tx) ? 1u : 0u) | (F::GtZ(nx) ? 2u : 0u) | (F::GtZ(ty) ? 4u : 0u) | (F::GtZ(ny) ? 8u : 0u)) & sideBits) | (F::GtZ(-cw) ? 16u : 0u);
         const uint32_t cand = all & m0;
         if (cand == 0) return false;
+        if (!haveAm) {
+            haveAm = true;
+            for (int r = 0; r < 3; ++r) {
+                for (int k = 0; k < 4; ++k) am[r][k] = std::fabs(m[r][k]);
+                if constexpr (!Early) R = F::Max(R, am[r][0] + am[r][1] + am[r][2] + am[r][3]);
+            }
+        }
         const float a = std::fabs(p[0] * ex) + std::fabs(p[1] * ez) + std::fabs(p[2] * ey) + std::fabs(p[3] * ez) + std::fabs(ez);
         const float ax = std::fabs(x), ay = std::fabs(y), az = std::fabs(z);
-        {
+        if constexpr (!Early) {
             // (the bound: beyond every plane in question by more than it, the exact margin changes nothing)
             const float mx = std::max(std::max(std::max(1.0f, ax), ay), az);
             const float bound = 2.0f * ((1e-4f * (R * mx * HP_BOUND_FACTOR) + 1e-6f) * c.pSum + 1e-4f * a) + 1e-6f;

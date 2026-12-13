@@ -97,6 +97,8 @@
 #include "vgx_guestmem.h"
 #include "vgx_hle.h"
 #include "vgx_workload.h"
+#include "vgx_framecap_fe.h" // (FEW_FRAMECAP / FEW_FRAMEREPLAY: the frame laboratory, platform/vgx/src/vgx_framecap.h)
+namespace fcx { uint64_t CanonHash(const vgx::CmdBuf& b); } // (FEW_FRAMECAP: below)
 #define PORT_GXDD_TEST_MUTANTS 1
 #include "../platform/include/port/gx_dedup_core.h"  // (relative: the suites that build this fixture do not all pass -Iplatform/include)
 
@@ -114,6 +116,7 @@ namespace vgx { void RtReasonCounters(uint64_t out[20]); void RtNoneListText(cha
 #include <time.h>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <sched.h>
@@ -1614,6 +1617,7 @@ void Observe(vgx::CmdBuf& b) {
             for (const vgx::DrawRec& d : b.draws) { nab += d.ab != 0; nw += d.rs.alphaWrite != 0; nbl += d.rs.blend != 0; }
             std::fprintf(stderr, "ab frame %u: %zu records with alpha bounds, %zu write alpha, %zu blended\n", g_frame, nab, nw, nbl);
         }
+        if (std::getenv("FEW_FRAMECAP")) std::printf("canon %u: %016llx\n", g_frame, static_cast<unsigned long long>(fcx::CanonHash(b)));
         std::printf("frame %u: %016llx  %zu cmds %zu draws %zu vtx %zu idx %zu uni %zu uploads\n", g_frame, static_cast<unsigned long long>(g_h), b.cmds.size(),
                     b.draws.size(), b.vtx.size(), b.idx.size(), b.uni.size(), b.bufUploads.size());
     }
@@ -2070,7 +2074,107 @@ extern "C" void port_vgx2_boost(int on) {
     pthread_setschedparam(on ? fewgame::g_bThread : pthread_self(), SCHED_FIFO, &sp);
 }
 
+
+// ---- FEW_FRAMECAP=<picture> FEW_FRAMECAP_FILE=<file>: the picture's complete front-end input is written to <file> (platform/vgx/src/vgx_framecap.h).
+// ---- FEW_FRAMEREPLAY=<file> [FEW_RUNS=<n>, default 6]: the file's picture goes through a fresh front end n times (guest memory only from the file; the
+// ---- fixture's own RAM is never read). One "replay N: <hash> ..." line a run on stdout, the hash being canonical (ids by first appearance), so that
+// ---- two settings (GXV_SPLIT=0 / 1 ...) can be compared line by line. tools/test_vgx_framecap.sh.
+namespace fcx {
+uint64_t g_h = 14695981039346656037ull;
+void Mix(const void* p, size_t n) { const uint8_t* b = static_cast<const uint8_t*>(p); for (size_t i = 0; i < n; ++i) g_h = (g_h ^ b[i]) * 1099511628211ull; }
+template <class T> void M(const T& v) { Mix(&v, sizeof v); }
+struct Canon {
+    std::vector<uint64_t> seen;
+    uint32_t Id(uint64_t v) {
+        for (size_t i = 0; i < seen.size(); ++i) if (seen[i] == v) return static_cast<uint32_t>(i);
+        seen.push_back(v);
+        return static_cast<uint32_t>(seen.size() - 1);
+    }
+};
+// The command buffer without the numbers the front end hands out (shader and texture ids, buffer ids): by first appearance
+uint64_t CanonHash(const vgx::CmdBuf& b) {
+    g_h = 14695981039346656037ull;
+    Canon vs, fs, tex, buf;
+    for (const vgx::Cmd& c : b.cmds) { M(c.type); }
+    for (const vgx::DrawRec& d : b.draws) {
+        const uint32_t v[14] = {vs.Id(d.vsId), fs.Id(d.fsId), d.prim, d.texMask, d.cover, static_cast<uint32_t>(d.exX), static_cast<uint32_t>(d.exY), static_cast<uint32_t>(d.exW),
+                                static_cast<uint32_t>(d.exH), d.layoutMask, buf.Id(d.vbuf), d.vtxCount, d.idxCount, d.vtxFirst};
+        M(v);
+        Mix(d.ublock, sizeof d.ublock);
+        Mix(&d.rs, sizeof d.rs);
+        for (const vgx::TexBind& t : d.tex) { const uint32_t w[6] = {tex.Id(t.texId), t.wrapS, t.wrapT, t.minFilter, t.magFilter, static_cast<uint32_t>(t.lodSteps)}; M(w); }
+    }
+    Mix(b.vtx.data(), b.vtx.size());
+    Mix(b.idx.data(), b.idx.size() * 2);
+    Mix(b.uni.data(), b.uni.size() * 4);
+    for (const vgx::BufUpload& u : b.bufUploads) { Mix(u.vtx.data(), u.vtx.size()); Mix(u.idx.data(), u.idx.size() * 2); }
+    for (const vgx::TexUpload& u : b.uploads) { M(u.width); M(u.height); for (const auto& l : u.levels) Mix(l.data(), l.size()); }
+    return g_h;
+}
+vgx::framecap::AddrMap* g_map = nullptr;
+const uint8_t* ReplayResolve(uint32_t addr, uint32_t* avail) { return g_map->Resolve(addr, avail); }
+unsigned g_run = 0;
+void ReplayObserve(vgx::CmdBuf& b) {
+    std::printf("replay %u: %016llx  %zu cmds %zu draws %zu vtx %zu idx %zu uni %zu uploads %zu texuploads\n", g_run, static_cast<unsigned long long>(CanonHash(b)), b.cmds.size(),
+                b.draws.size(), b.vtx.size(), b.idx.size(), b.uni.size(), b.bufUploads.size(), b.uploads.size());
+}
+alignas(4096) uint8_t g_arena[96u << 20];
+struct ArenaState { size_t used = 0; } g_ar;
+uint8_t* ArenaAlloc(void*, uint32_t, uint32_t len) {
+    const size_t at = (g_ar.used + 63) & ~static_cast<size_t>(63);
+    if (at + len > sizeof g_arena) return nullptr;
+    g_ar.used = at + len;
+    return g_arena + at;
+}
+int Replay(const char* path, int runs) {
+    namespace fc = vgx::framecap;
+    fc::Replay rp;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) { std::fprintf(stderr, "replay: cannot open %s\n", path); return 2; }
+    fc::FileReader fr(f);
+    const std::string why = fc::Read(rp.cap, fr, &ArenaAlloc, nullptr);
+    std::fclose(f);
+    if (!why.empty()) { std::fprintf(stderr, "replay: %s\n", why.c_str()); return 2; }
+    vgx::hle::RegisterGuestRam(g_arena, sizeof g_arena);
+    rp.Prepare();
+    g_map = &rp.map;
+    vgx::GuestHooks hooks{};
+    hooks.resolve = ReplayResolve;
+    vgx::SetGuestHooks(hooks);
+    vgx::ResetState();
+    vgx::SetFrameSink(&ReplayObserve);
+    vgx::g.efbW = static_cast<uint16_t>(rp.cap.state.efbW);
+    vgx::g.efbH = static_cast<uint16_t>(rp.cap.state.efbH);
+    vgx::QueueSetTarget();
+    auto process = [](const uint8_t* p, uint32_t n) -> uint32_t { return vgx::ProcessStream(p, n, false); };
+    auto timed = [](bool) {};
+    vgx::stats::Frame last{};
+    for (g_run = 1; g_run <= static_cast<unsigned>(runs); ++g_run) {
+        if (!rp.Run(process, timed)) { std::fprintf(stderr, "replay: a command was cut at the end of the stream\n"); return 2; }
+        vgx::g.dispCopySrc = vgx::EfbRect{0, 0, 640, 456};
+        vgx::QueueCopyDisp(true);
+        last = vgx::stats::Cur();
+        vgx::FrontPresent(false, nullptr);
+    }
+    auto num = [&](const char* k) { return std::strtoull(rp.cap.Meta(k, "0").c_str(), nullptr, 10); };
+    std::fprintf(stderr, "replay: %s picture %s: %zu stream bytes in %zu chunks, %zu ranges; last run %u draws %u prims %u verts %u tris; live was %llu draws %llu prims %llu verts %llu tris: %s\n",
+                 path, rp.cap.Meta("picture").c_str(), rp.cap.stream.size(), rp.cap.chunkLen.size(), rp.cap.mem.size(), last.drawCalls, last.prims, last.verts, last.tris, num("live_draws"),
+                 num("live_prims"), num("live_verts"), num("live_tris"), last.prims == num("live_prims") && last.verts == num("live_verts") && last.tris == num("live_tris") ? "SAME" : "DIFFERENT");
+    return 0;
+}
+} // namespace fcx
+
 int main(int argc, char** argv) {
+    if (const char* rf = std::getenv("FEW_FRAMEREPLAY")) {
+        for (const char* kv : {"GXV_FIX_TEVIN=1", "GXV_FS_HALF=1", "GXV_FIX_LODBIAS=1", "GXV_FOGVTX=2", "GXV_RIGIDMERGE=1", "GXV_STATICCULL=1", "GXV_SOFTXFORM=32",
+                               "GXV_TEXBAKE=1", "GXV_PALROWS=1", "GXV_LTMERGE=1", "GXV_FIX_DSTA=1", "GXV_FIX_INDPREV=1", "GXV_FIX_LOGICOP=1", "GXV_FIX_TEXOFF=1",
+                               "GXV_TEVWRAP=2", "GXV_DSTALPHA_ZERO=1", "GXV_NODISCARD=1"}) {
+            std::string s(kv);
+            const size_t eq = s.find('=');
+            setenv(s.substr(0, eq).c_str(), s.substr(eq + 1).c_str(), 0);
+        }
+        return fcx::Replay(rf, std::getenv("FEW_RUNS") ? std::atoi(std::getenv("FEW_RUNS")) : 6);
+    }
     const unsigned frames = argc > 1 ? static_cast<unsigned>(std::atoi(argv[1])) : 60;
     if (argc > 2) g_rng ^= static_cast<uint64_t>(std::atoll(argv[2])) * 0x9E3779B97F4A7C15ull;
     g_quiet = std::getenv("FEW_PROFILE") != nullptr;
@@ -2156,20 +2260,43 @@ int main(int argc, char** argv) {
         // (GXV_FE_TWOCORE: the picture is all there for the second worker, as on the console, where the player is behind the game)
         if (&vgx::two::PublishedUpTo) vgx::two::PublishedUpTo(f.data() + f.size());
         const int64_t feCpu0 = RealTime() ? port_thread_cpu_us() : 0;
+        static const long capFrame = std::getenv("FEW_FRAMECAP") ? std::atol(std::getenv("FEW_FRAMECAP")) : 0;
+        std::unique_ptr<vgx::framecap::Recorder> rec;
+        if (capFrame > 0 && static_cast<long>(g_frame) == capFrame) { rec.reset(new vgx::framecap::Recorder(256ull << 20, 1u << 20)); rec->Begin(); }
         if (g_dd >= 0) { DdFeed(f); rd = f.size(); } // (FEW_GXDEDUP: through the decision core, in step)
         while (rd < f.size()) { // (as the player gets it: in pieces)
             pub = std::min(f.size(), pub + 2048 + pieceRn(4096));
+            const size_t rd0 = rd;
             rd += vgx::ProcessStream(f.data() + rd, static_cast<uint32_t>(pub - rd), false);
+            if (rec) rec->Chunk(f.data() + rd0, static_cast<uint32_t>(rd - rd0));
             if (rd > pub) pub = rd; // (GXV_FE_TWOCORE: the player took a segment the second worker made, which may end past what it was handed)
             if (pub == f.size() && rd < f.size()) {
                 const uint32_t n = vgx::ProcessStream(f.data() + rd, static_cast<uint32_t>(f.size() - rd), false);
                 if (!n) { std::fprintf(stderr, "fixture: stream stuck\n"); return 2; }
+                if (rec) rec->Chunk(f.data() + rd, n);
                 rd += n;
             }
         }
         bytes += f.size();
         vgx::g.dispCopySrc = vgx::EfbRect{0, 0, 640, 456};
         vgx::QueueCopyDisp(true);
+        if (rec) { // (the picture's end, as the front end's display-copy hook sees it)
+            const vgx::stats::Frame fs = vgx::stats::Cur();
+            vgx::framecap::Capture& c = rec->Finish();
+            c.SetMeta("format", "1"); c.SetMeta("platform", "host-fixture"); c.SetMeta("picture", std::to_string(g_frame));
+            c.SetMeta("live_draws", std::to_string(fs.drawCalls)); c.SetMeta("live_prims", std::to_string(fs.prims));
+            c.SetMeta("live_verts", std::to_string(fs.verts)); c.SetMeta("live_tris", std::to_string(fs.tris));
+            const char* path = std::getenv("FEW_FRAMECAP_FILE");
+            FILE* o = path ? std::fopen(path, "wb") : nullptr;
+            if (!o) { std::fprintf(stderr, "fixture: FEW_FRAMECAP_FILE not writable\n"); return 2; }
+            vgx::framecap::FileWriter w(o);
+            const bool ok = vgx::framecap::Write(c, w);
+            std::fclose(o);
+            std::fprintf(stderr, "fixture: picture %u captured to %s (%s): %s stream bytes, %s ranges, %s bytes of memory; live %llu draws %llu prims %llu verts\n", g_frame, path, ok ? "ok" : "FAILED",
+                         c.Meta("stream_bytes").c_str(), c.Meta("ranges").c_str(), c.Meta("memory_bytes").c_str(), static_cast<unsigned long long>(fs.drawCalls),
+                         static_cast<unsigned long long>(fs.prims), static_cast<unsigned long long>(fs.verts));
+            rec.reset();
+        }
         vgx::FrontPresent(false, nullptr);
         if (RealTime()) { g_feCpuUs += port_thread_cpu_us() - feCpu0; if (g_frame > frames / 4) { g_feCpuLate += port_thread_cpu_us() - feCpu0; ++g_feLateN; } }
         Mutate(g_frame);

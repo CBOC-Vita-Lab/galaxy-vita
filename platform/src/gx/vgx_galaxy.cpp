@@ -4,9 +4,10 @@
 
 #include <pthread.h>
 #if defined(__vita__)
-#include <psp2/kernel/threadmgr/thread.h> // (sceKernelGetThreadCpuAffinityMask: GXV_FE_TWOCORE's placement)
+#include <psp2/kernel/threadmgr.h>
 #endif
 
+#include "port/vita_fastclock.h" // (port::SteadyNow, port::NapUs: the console's timed sleeps and clock calls are slow)
 #include "port/core3_budget.h" // (core3-38: the core-3 yield cap and meter)
 #include <algorithm>
 #include <atomic>
@@ -30,6 +31,7 @@
 #include "port/heap_routing.h"
 #include "port/host_vector.h"  // (crash36: the job queue and its pools are host memory whichever thread grows them)
 #include "port/queue_depth.h"
+#include "port/hiccup_credit.h"
 #include "port/port.h"
 #include "port/diagnostics.h"
 #include "port/hot_knob.h"
@@ -57,9 +59,13 @@
 #include "port/lockstep.h"   // (mp30: port::lockstep::On(), the session flag read once a turn)
 #include "port/mario_time.h"  // (mariolag31: GXV_HRW_MARIOTIME)
 #include "vgx_cmd.h"
+
+namespace vgx { int GpuPriceMode(); }
 #include "vgx_indcap_peek.h" // (GXV_INDCAP_PEEK)
 #include "vgx_hrw.h" // (hrw26: GXV_HRW)
 #include "vgx_workload.h"
+#include "vgx_framecap_fe.h" // (GXV_FRAMECAP / GXV_FRAMEREPLAY, diagnostic builds)
+#include "vgx_autoq.h"
 #include "vgx_twocore.h"
 #include "../../vgx/vita/vgx_boot_watch.h"
 
@@ -72,8 +78,14 @@ extern "C" void port_gx_use_recorder_backend(void);
 extern "C" int port_native_window(const void* p, void** base, size_t* bytes);
 extern "C" int port_memory_region(unsigned index, void** base, void** alias, uint32_t* physical, uint32_t* size, int* kind);
 extern "C" int64_t port_thread_cpu_us(void); // CPU time of the calling thread
+#ifdef __vita__
+extern "C" void port_vita_rend_arena_register_player(void) __attribute__((weak));
+extern "C" void port_vita_rend_arena_register_render(void) __attribute__((weak));
+extern "C" void port_vita_rend_arena_unregister_current(void) __attribute__((weak));
+#endif
 extern "C" void port_perf_game_totals(int64_t* workNs, uint32_t* frames, int64_t* cpuUs, int64_t* maxWorkNs); // port/perf.cpp
 extern "C" uint32_t port_frameskip_count(void);
+extern "C" uint32_t port_frameskip_forgiven(void);
 extern "C" int port_screen_quiet(void) __attribute__((weak));
 extern "C" uint32_t port_scene_key(void) __attribute__((weak));  // (endwait26: the stage's key, platform/src/port/perf.cpp)
 extern "C" uint64_t vgx_tex_decode_us(void) __attribute__((weak));  // (vgx_texcache.cpp: the front end's texture decode time, endwait26's per-picture record)
@@ -373,8 +385,10 @@ void PerfFrame(int64_t execNs, uint32_t drawCalls) {
 #if defined(GXV_DRAW_REJECT_COUNTERS) && GXV_DRAW_REJECT_COUNTERS
             vgx::backend::DrawRejectReport();
 #endif
+#if PORT_RUNTIME_DIAGNOSTICS
             static unsigned windows = 0;
             if (++windows % 6 == 0 && port_host_heap_summary) { port_host_heap_summary(); port_vgx_census_log("every 30 s"); }  // (every 30 s: the C heap's use, so a slow growth shows before it runs out)
+#endif
         }
         sPerf = w;
         return;
@@ -573,6 +587,9 @@ void PeToken(uint16_t token, bool interrupt) {
 // Owns the GL context. Frames (command buffers) are handed over through a short queue: the
 // front end blocks only when `sMaxInFlight` frames are waiting, which is what paces a game
 // that produces frames faster than they can be drawn.
+#if PORT_RUNTIME_DIAGNOSTICS
+#include "vgx_galaxy_fcap_a.inc"  // (GXV_FRAMECAP / GXV_FRAMEREPLAY: shared state and the back end's hooks)
+#endif
 port::LwMutex& sMtx = *new port::LwMutex("smg_gx_m");
 port::LwCond& sCv = *new port::LwCond(sMtx, "smg_gx_c");
 // crash36 (15 Nov): these were std::vector. The global operator new (JKRHeap.cpp gameAlloc) serves a game thread outside a PortHostAllocScope from the game's CURRENT heap,
@@ -611,6 +628,24 @@ unsigned sQueueLimit = 1;
 bool sAdaptDepth = false;
 std::atomic<uint64_t> sGateWaitN{0}, sGateWaitUs{0}, sGateWaitMaxUs{0};  // FrameSink waits (GXV_WAITLOG)
 std::atomic<uint64_t> sGatePeekMaxUs{0};  // (smooth25) the longest FrameSink wait since port_vgx_gate_peek_take
+bool sHiccupCreditEnabled = false;
+vgx::CmdBuf* sBorrowedJob = nullptr; // sMtx; always one of the normal command buffers
+std::atomic<int> sHiccupStage{0};
+std::atomic<int64_t> sHiccupSinceNs{0};
+std::atomic<uint64_t> sHiccupWaitStartUs{0};
+port::hiccup::Credit sHiccupCredit; // sMtx
+
+void HiccupCreditLogMaybe() {
+    if (!sHiccupCreditEnabled) return;
+    static int64_t nextLogNs = 0;
+    const int64_t now = port_host_time_ns();
+    if (now < nextLogNs) return;
+    nextLogNs = now + 10000000000ll;
+    const port::hiccup::Stats& s = sHiccupCredit.GetStats();
+    port_log("hiccup-credit: eligible %llu, granted %llu, queue high-water %u, debt %u",
+             static_cast<unsigned long long>(s.eligible), static_cast<unsigned long long>(s.granted), s.highWater,
+             sHiccupCredit.HasDebt() ? 1u : 0u);
+}
 
 // ---- endwait26 (GXV_ENDWAIT_LOG=1, default 0; vgx_endwait.h). The front end's record of each picture (the player thread writes one at the picture's end) and the
 // report of a long game-thread wait at the end of the frame (port_vgx_endwait_line, below). Off: one flag read a picture and one a player sleep.
@@ -645,40 +680,52 @@ inline uint32_t EwUsD(uint64_t a, uint64_t b) { return a >= b ? EwUs(a - b) : 0u
 // ---- pace33 PATCH4: GXV_FE_LANE (default 1; 0 = off; port/fe_lane.h): the "fe-lane:" line, every 5 s. The game thread notes each drawn turn's start under its stamp (LaneTurn); the player
 // times its picture (first byte, last sleep's end, display copy, join, hand-over, the queue wait inside it, its own CPU time). Off: one flag read at each of those points.
 bool LaneOn() {
-    static const bool on = vgx::EnvInt("GXV_FE_LANE", 1) != 0;
+    static const bool on = vgx::EnvInt("GXV_FE_LANE", PORT_RUNTIME_DIAGNOSTICS ? 1 : 0) != 0;
     return on;
 }
-struct LaneTurnNote { std::atomic<uint32_t> tag{0}; std::atomic<int64_t> ns{0}; std::atomic<uint32_t> gapUs{0}; };
+struct alignas(64) LaneTurnNote {
+    std::atomic<uint32_t> tag{0}, gapUs{0}, targetUs{0};
+    std::atomic<int64_t> ns{0}, endNs{0};
+};
 LaneTurnNote sLaneTurn[8];
-std::atomic<int64_t> sLaneDrawEndNs{0};   // (PATCH5) the game's draw of the current picture ended (the thread that draws writes it)
-int64_t sLaneFirstNs = 0, sLaneBusyFromNs = 0, sLaneIdleNs = 0, sLaneGateNs = 0, sLaneCpuUs = 0, sLaneWindowNs = 0;   // player thread
+uint32_t sLaneActiveStamp = 0; // Game thread only; asynchronous drawpipe samples are excluded.
+int64_t sLaneFirstNs = 0, sLaneIdleNs = 0, sLaneGateNs = 0, sLaneCpuUs = 0, sLaneWindowNs = 0;   // player thread
 port::felane::Census sLane;
+extern "C" int port_drawpipe_mode(void) __attribute__((weak));
+extern "C" int port_hrw_plain60(void);
+extern "C" int port_hrw_even30_noassist(void);
+bool LaneDrawEndReliable() { return !port_drawpipe_mode || port_drawpipe_mode() < 3; }
 // game thread, a drawn turn's start
 void LaneTurn(uint32_t stamp16, int64_t nowNs) {
+    if (!LaneDrawEndReliable()) return;
     static int64_t last = 0;
     LaneTurnNote& n = sLaneTurn[stamp16 & 7u];
     n.tag.store(0, std::memory_order_relaxed);
-    n.ns.store(nowNs, std::memory_order_relaxed);
+    n.ns.store(nowNs, std::memory_order_release);
     const int64_t gap = last ? nowNs - last : 0;
-    n.gapUs.store(gap > 0 && gap < 1000000000ll ? static_cast<uint32_t>(gap / 1000) : 0u, std::memory_order_relaxed);
-    n.tag.store(0x10000u | (stamp16 & 0xFFFFu), std::memory_order_release);
+    n.gapUs.store(gap > 0 && gap < 1000000000ll ? static_cast<uint32_t>(gap / 1000) : 0u, std::memory_order_release);
+    const bool half = (PaceMode() && sPaceDivisor.load(std::memory_order_relaxed) >= 2) ||
+                      port_hrw_even30_noassist() || (port::pace::Hrw5Pacing() && !port_hrw_plain60());
+    n.targetUs.store(half ? 33367u : 16683u, std::memory_order_release);
+    sLaneActiveStamp = 0x10000u | (stamp16 & 0xFFFFu);
     last = nowNs;
 }
 // player thread, at the end of a picture's FrontPresent. stamp: the picture's present stamp (0: none, not counted).
 void LanePictureDone(uint32_t stamp, int64_t tDisp, int64_t tList) {
     const int64_t now = port_host_time_ns();
     const int64_t cpu = port_thread_cpu_us();
-    if ((stamp & 0xC0000000u) == 0x80000000u && sLaneFirstNs && (!port_screen_quiet || port_screen_quiet() == 0)) {
+    if ((stamp & 0xC0000000u) == 0x80000000u && sLaneFirstNs && LaneDrawEndReliable() && (!port_screen_quiet || port_screen_quiet() == 0)) {
         const LaneTurnNote& n = sLaneTurn[stamp & 7u];
-        const int64_t t0 = n.ns.load(std::memory_order_relaxed);
-        if (n.tag.load(std::memory_order_acquire) == (0x10000u | (stamp & 0xFFFFu)) && t0 > 0 && tDisp >= t0 && now - t0 < 500000000ll) {
+        const uint32_t tag = n.tag.load(std::memory_order_acquire);
+        const int64_t t0 = n.ns.load(std::memory_order_acquire);
+        const int64_t drawEnd = n.endNs.load(std::memory_order_acquire);
+        if (tag == (0x10000u | (stamp & 0xFFFFu)) && t0 > 0 && drawEnd >= t0 && tDisp >= t0 && now - t0 < 500000000ll) {
             auto us = [](int64_t ns) { return ns > 0 ? static_cast<uint32_t>(ns / 1000) : 0u; };
             port::felane::Pic p;
             // (PATCH5: the split of PATCH4 took "the player's last sleep" as the end of the game's part, but the player does not sleep again once the draw's bytes flow (console 2730:
             //  "game 3.9 ms, backlog 9.1" with a 6.5 ms draw): the backlog held the game's own draw. The game thread now notes when its draw ended (port_vgx_lane_draw_end, from
             //  GameSystem::portDrawEnd): game = turn start -> draw end; front end behind = draw end -> the player reaches the display copy.)
-            const int64_t drawEnd = sLaneDrawEndNs.load(std::memory_order_relaxed);
-            const int64_t busyFrom = drawEnd > t0 && drawEnd < tDisp ? drawEnd : (drawEnd >= tDisp ? tDisp : (sLaneBusyFromNs > t0 ? sLaneBusyFromNs : t0));
+            const int64_t busyFrom = std::min(drawEnd, tDisp);
             const int64_t gate = sLaneGateNs > 0 ? sLaneGateNs : 0;
             const int64_t tail = tDisp > busyFrom ? tDisp - busyFrom : 0;
             p.us[port::felane::kGame] = us(tDisp - tail - t0);
@@ -688,11 +735,12 @@ void LanePictureDone(uint32_t stamp, int64_t tDisp, int64_t tList) {
             p.us[port::felane::kQueue] = us(gate);
             const int64_t wall = now - sLaneFirstNs - sLaneIdleNs, onCpu = (cpu - sLaneCpuUs) * 1000;
             p.lostUs = us(wall - onCpu);
-            p.turnGapUs = n.gapUs.load(std::memory_order_relaxed);
-            sLane.Add(p);
+            p.turnGapUs = n.gapUs.load(std::memory_order_acquire);
+            p.targetGapUs = n.targetUs.load(std::memory_order_acquire);
+            if (n.tag.load(std::memory_order_acquire) == tag) sLane.Add(p);
         }
     }
-    sLaneFirstNs = 0; sLaneBusyFromNs = now; sLaneIdleNs = 0; sLaneGateNs = 0; sLaneCpuUs = cpu;
+    sLaneFirstNs = 0; sLaneIdleNs = 0; sLaneGateNs = 0; sLaneCpuUs = cpu;
     if (!sLaneWindowNs) sLaneWindowNs = now;
     if (now - sLaneWindowNs >= 5000000000ll) {
         if (sLane.Count() >= 20 && port_log_summary) {
@@ -713,7 +761,7 @@ void EwPictureDone(int64_t tDisp, int64_t tList, uint64_t frame, const vgx::stat
         p.startNs = sEwStart;
         p.endNs = now;
         p.idleUs = EwUs(static_cast<uint64_t>(sEwIdleNs > 0 ? sEwIdleNs : 0));
-        p.decodeUs = EwUsD(b.decUs, sEwBase.decUs);
+        p.decodeUs = vgx::endwait::DecodeDeltaUs(b.decUs, sEwBase.decUs);
         p.decodeN = static_cast<uint32_t>(b.decN - sEwBase.decN);
         p.decodeKiB = static_cast<uint32_t>((b.decBytes - sEwBase.decBytes) / 1024u);
         p.dlUs = EwUs(b.dlNs >= sEwBase.dlNs ? b.dlNs - sEwBase.dlNs : 0);
@@ -798,7 +846,7 @@ uint32_t sHrwQueued = 0;                // the pair number of the last picture F
 struct HrwAsk { bool valid = false; uint32_t id = 0, stamp = 0; float d[12] = {}; } sHrwAsk;  // an ask that came before its picture's job (sMtx)
 // render-side counters, read by the game thread's log: 0 asks queued, 1 replays run, 2..9 drops by vgx::hrw::WhyName, 10 verify runs, 11 verify bad, 12 kept pictures, 13 kept but unusable
 // (hrwfeel36) a pair's second picture lost: game side (the pair was opened and the second picture not asked for) or render side (dropped on its way)
-static double HrwFeelNowMs() { return static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) / 1000.0; }
+static double HrwFeelNowMs() { return static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(port::SteadyNow().time_since_epoch()).count()) / 1000.0; }
 static void HrwFeelLost(int side) {
     std::lock_guard<std::mutex> lk(port::hrwfeel::GlobalMutex());
     port::hrwfeel::Global().Lost(HrwFeelNowMs(), side);
@@ -1178,6 +1226,9 @@ unsigned long long CompleteJob() {
 void RenderMain() {
     PORT_QEMU_THREAD("vgx-render");
     port_thread_class(3);
+#ifdef __vita__
+    if (port_vita_rend_arena_register_render) port_vita_rend_arena_register_render();
+#endif
     bool ok;
 #if defined(__vita__)
     ok = port_vgx_vita_start() != 0;
@@ -1198,7 +1249,13 @@ void RenderMain() {
         sStartOk = ok;
         sCv.notify_all();
     }
-    if (!ok) return;
+    if (!ok) {
+#ifdef __vita__
+        // triage-5 bug 16: this thread owned an arena slot (registered above) and ends here; its TLS block can be reused by a later thread, so the slot is handed back first.
+        if (port_vita_rend_arena_unregister_current) port_vita_rend_arena_unregister_current();
+#endif
+        return;
+    }
 #if defined(__vita__)
     port_vgx_vita_ready();
 #endif
@@ -1286,7 +1343,13 @@ void RenderMain() {
                 }
             }
         }
-        const bool cap = sCapWanted;
+        const bool pngCap = sCapWanted;
+#if PORT_RUNTIME_DIAGNOSTICS
+        const bool fcHash = fcap::TakeHash();  // (GXV_FRAMEREPLAY: this picture's pixels are hashed)
+#else
+        const bool fcHash = false;
+#endif
+        const bool cap = pngCap || fcHash;
         // Desktop harness (software GL): when frames pile up, the older ones only have their
         // uploads, shaders, copies and clears executed, so that the game keeps its pace and
         // scripted input (which is timed by the clock) arrives at the same moments as in a
@@ -1319,6 +1382,8 @@ void RenderMain() {
         }
         vgx::backend::SetSkipDraws(skip);
         vgx::backend::RequestCapture(cap);
+        int64_t hiccupStartNs = 0;
+        uint64_t hiccupWaitStartUs = 0;
         const int64_t tExec = PORT_RUNTIME_DIAGNOSTICS && sPerfSeconds > 0 ? port_host_time_ns() : 0;
         const int64_t tAdapt = sAdaptDepth ? port_host_time_ns() : 0;
         const int64_t cpuAdaptBefore = sAdaptDepth && sFixedDepth ? port_thread_cpu_us() : 0;
@@ -1328,18 +1393,42 @@ void RenderMain() {
             sBackSince.store(port_host_time_ns(), std::memory_order_relaxed);
             sBackStage.store(1, std::memory_order_relaxed);
         }
+        if (sHiccupCreditEnabled) {
+            hiccupStartNs = port_host_time_ns();
+            hiccupWaitStartUs = sPaceWaitUs.load(std::memory_order_relaxed);
+            sHiccupSinceNs.store(hiccupStartNs, std::memory_order_relaxed);
+            sHiccupWaitStartUs.store(hiccupWaitStartUs, std::memory_order_relaxed);
+            sHiccupStage.store(1, std::memory_order_release);
+        }
+#if PORT_RUNTIME_DIAGNOSTICS
+        int64_t fcCpu0 = 0;
+        const int64_t fcT0 = fcap::BackBegin(&fcCpu0);  // (GXV_FRAMEREPLAY: the back end's time for this frame)
+#endif
         {
             vgx::workload::Scope execution(vgx::workload::BackendExecute);
             if (!hrwSkip) ExecuteJob(*exec, PaceMode() == 3, hrwAsk);
         }
+#if PORT_RUNTIME_DIAGNOSTICS
+        if (!hrwSkip) fcap::BackEnd(fcT0, fcCpu0);
+#endif
         if (hrwAsk) { if (!hrwSkip) hrwrt::FinishReplay(); }
         else if (hrwKeep) { vgx::backend::HrwRetainRun(false); hrwrt::Retain(*job); }
+        if (sHiccupCreditEnabled) sHiccupStage.store(0, std::memory_order_release);
         if (tPace) {
             const int64_t cpuNow = port_thread_cpu_us();
             const uint64_t elapsed = static_cast<uint64_t>(port_host_time_ns() - tPace) / 1000;
             // Display-callback waiting runs on another thread and can overlap this work; never subtract it.
             sPaceBackendUs.store(paceCpuBefore > 0 && cpuNow >= paceCpuBefore ? static_cast<uint64_t>(cpuNow - paceCpuBefore) : elapsed,
                                  std::memory_order_relaxed);
+        }
+        uint32_t hiccupServiceUs = 0;
+        if (sHiccupCreditEnabled && !hrwSkip && hiccupStartNs > 0) {
+            const int64_t elapsedNs = port_host_time_ns() - hiccupStartNs;
+            const uint64_t waitNowUs = sPaceWaitUs.load(std::memory_order_relaxed);
+            const uint64_t excludedUs = waitNowUs >= hiccupWaitStartUs ? waitNowUs - hiccupWaitStartUs : 0;
+            const uint64_t elapsedUs = elapsedNs > 0 ? static_cast<uint64_t>(elapsedNs) / 1000 : 0;
+            const uint64_t serviceUs = elapsedUs > excludedUs ? elapsedUs - excludedUs : 0;
+            hiccupServiceUs = static_cast<uint32_t>(std::min<uint64_t>(serviceUs, 0xFFFFFFFFu));
         }
         vgx::workload::Report();
         if (PORT_RUNTIME_DIAGNOSTICS) {
@@ -1395,7 +1484,11 @@ void RenderMain() {
         if (cap && !hrwAsk) {
             int w = 0, h = 0;
             const std::vector<uint8_t>& px = vgx::backend::LastDisplayCopy(w, h);
-            if (w > 0 && h > 0) {
+#if PORT_RUNTIME_DIAGNOSTICS
+            if (fcHash && w > 0 && h > 0 && px.size() >= static_cast<size_t>(w) * h * 4) fcap::OnPixels(px, w, h);
+            else if (fcHash) fcap::OnPixels(px, 0, 0);
+#endif
+            if (pngCap && w > 0 && h > 0) {
                 // The copy is top row first; the PNG writer takes GL order (bottom row first).
                 std::vector<uint8_t> flipped(px.size());
                 const size_t row = static_cast<size_t>(w) * 4;
@@ -1422,9 +1515,15 @@ void RenderMain() {
             if (jobWasFresh && sHrwFreshSpare.size() >= 3) { delete job; --sHrwFreshExtra; }  // (hrw29: an extra job is let go once the pool is back to its size)
             else (jobWasFresh ? sHrwFreshSpare : sHrwSpare).push_back(job);
             if (sHrwTiny) --sHrwTiny;
+        } else sFree.push_back(job);
+        if (sHiccupCreditEnabled) {
+            if (job == sBorrowedJob) sBorrowedJob = nullptr;
+            const unsigned pending = static_cast<unsigned>(sJobs.size() - sHrwTiny);
+            const unsigned limit = sDepthCap && sDepthCap < sQueueLimit ? sDepthCap : sQueueLimit;
+            sHiccupCredit.Completed(hiccupServiceUs, pending, limit, sBorrowedJob != nullptr);
+            HiccupCreditLogMaybe();
         }
-        else sFree.push_back(job);
-        if (cap && !hrwAsk) { sCapWanted = false; sCapDone = true; sCapFrame = shown; }
+        if (pngCap && !hrwAsk) { sCapWanted = false; sCapDone = true; sCapFrame = shown; }
         sCv.notify_all();
         lk.unlock();
     }
@@ -1478,6 +1577,9 @@ bool EnsureThread(bool wait = true) {
             vgx::arena::Reserve(*sFree.back(), floors);
         }
         vgx::arena::Reserve(vgx::Pending(), floors);
+        // A fourth arena took 7.1 MiB away from stage loading. Borrow a
+        // temporarily idle slot instead; never allocate another CmdBuf.
+        if (sHiccupCreditEnabled) sJobs.reserve(sMaxInFlight + 1);
         if (vgx::HrwMode() == vgx::hrw::kWarp) {  // hrw31: the tiny jobs; the kept buffer only for the stills' true redraw
             for (int i = 0; i < 4; ++i) sHrwSpare.push_back(new vgx::CmdBuf());
             if (vgx::EnvInt("GXV_HRW_WARP_FRESH", 0) != 0) {  // (warp32 PATCH15: the player's partial draw on the second picture: the partial-draw jobs, as the other modes make them)
@@ -1661,6 +1763,7 @@ void FrameSink(vgx::CmdBuf& buf) {
                              sFif.Off() ? " (off now)" : "");
         }
     }
+    bool useHiccupSpare = false;
     {
         vgx::workload::Scope observation(vgx::workload::FrontQueue);
         const double limit = GraphicsWaitLimitSeconds();
@@ -1685,8 +1788,30 @@ void FrameSink(vgx::CmdBuf& buf) {
                 while (us > seen && !sGateWaitMaxUs.compare_exchange_weak(seen, us, std::memory_order_relaxed)) {}
             }
         } census{sWaitLog ? waitStart : 0, waitStart};
-        while (!sCv.wait_for(lk, std::chrono::milliseconds(20), [] {
-            return !sFree.empty() && sJobs.size() - sHrwTiny < (sDepthCap && sDepthCap < sQueueLimit ? sDepthCap : sQueueLimit);
+        while (!sCv.wait_for(lk, std::chrono::milliseconds(20), [&] {
+            const unsigned pending = static_cast<unsigned>(sJobs.size() - sHrwTiny);
+            const unsigned limit = sDepthCap && sDepthCap < sQueueLimit ? sDepthCap : sQueueLimit;
+            if (!sHiccupCreditEnabled) return !sFree.empty() && pending < limit;
+            if (!sFree.empty() && pending < limit) return true;
+            if (useHiccupSpare || sBorrowedJob || sJobs.size() >= sJobs.capacity() ||
+                !port::hiccup::CanBorrow(pending, sQueueLimit, sDepthCap, sMaxInFlight + 1, !sFree.empty()) ||
+                buf.hrwId != 0 || buf.hrwFresh ||
+                port::lockstep::On() ||
+                vgx::HrwMode() != 0 || !port_scene_loading_active || port_scene_loading_active() != 0 || !port_screen_quiet || port_screen_quiet() != 0)
+                return false;
+            if (sHiccupStage.load(std::memory_order_acquire) != 1) return false;
+            const int64_t since = sHiccupSinceNs.load(std::memory_order_relaxed);
+            const int64_t now = port_host_time_ns();
+            if (since <= 0 || now <= since) return false;
+            const uint64_t wallUs = static_cast<uint64_t>(now - since) / 1000;
+            const uint64_t waitNowUs = sPaceWaitUs.load(std::memory_order_relaxed);
+            const uint64_t waitStartUs = sHiccupWaitStartUs.load(std::memory_order_relaxed);
+            const uint64_t displayWaitUs = waitNowUs >= waitStartUs ? waitNowUs - waitStartUs : 0;
+            const uint64_t serviceUs = wallUs > displayWaitUs ? wallUs - displayWaitUs : 0;
+            const uint32_t boundedServiceUs = static_cast<uint32_t>(std::min<uint64_t>(serviceUs, 0xFFFFFFFFu));
+            if (!sHiccupCredit.TryGrant(port::hiccup::Request{true, true, true, true, true, boundedServiceUs})) return false;
+            useHiccupSpare = true;
+            return true;
         })) {
             // (time limit: see RenderMain)
             if (sStarted && !sStartOk) {
@@ -1703,6 +1828,7 @@ void FrameSink(vgx::CmdBuf& buf) {
     }
     vgx::CmdBuf* b = sFree.back();
     sFree.pop_back();
+    if (useHiccupSpare) sBorrowedJob = b;
     std::swap(*b, buf);
     Jc36PushLocked();
     sJobs.push_back(b);
@@ -1712,6 +1838,10 @@ void FrameSink(vgx::CmdBuf& buf) {
         if (sHrwAsk.valid) { hrwrt::PushAskLocked(sHrwAsk.id, sHrwAsk.stamp, sHrwAsk.d); sHrwAsk.valid = false; }
     }
     if (sJobs.size() - sHrwTiny > sQueueMax.load(std::memory_order_relaxed)) sQueueMax.store(static_cast<unsigned>(sJobs.size() - sHrwTiny), std::memory_order_relaxed);
+    if (sHiccupCreditEnabled) {
+        sHiccupCredit.ObserveQueue(static_cast<unsigned>(sJobs.size() - sHrwTiny));
+        HiccupCreditLogMaybe();
+    }
     sFramesQueued.fetch_add(1);
     sCv.notify_all();
     lk.unlock();
@@ -1727,6 +1857,10 @@ void DisplayCopy() {
     vgx::split::FinishFrame(vgx::Pending()); // (front-end split: the frame's records join it, and count in the statistics read here)
     const int64_t ewList = ew || lane ? port_host_time_ns() : 0;
     const vgx::stats::Frame fs = vgx::stats::Cur();  // (FrontPresent resets it)
+#if PORT_RUNTIME_DIAGNOSTICS
+    fcap::OnCopy(fs);
+    fcap::g_pictures.fetch_add(1, std::memory_order_relaxed);  // (GXV_FRAMECAP: the picture number)
+#endif
     vgx::FrontPresent(false, nullptr);
     if (ew) EwPictureDone(ewDisp, ewList, ewFrame, fs);
     if (lane) LanePictureDone(laneStamp, ewDisp, ewList);
@@ -1992,15 +2126,27 @@ extern "C" void port_vgx_marker(uint32_t kind) {
         __PortGXFifo_u32((0xFFu << 24) | (kind & 0xFFFFFFu));
         return;
     }
-    if ((kind & 0xFFu) == 11u) { // (PORT_GX_MARK_PHASE + the phase in bits 8-15: only with GXV_GEOPASS, vgx_geopass.inc)
+    if ((kind & 0xFFu) == 11u) { // (PORT_GX_MARK_PHASE: ordinary phases for GXV_GEOPASS or GPU pricing; 17..31 are pricing-only)
+        const uint32_t phase = (kind >> 8) & 0xFFu;
         const bool geo = PORT_HOT_KNOB(bool, vgx::GeoPassMode() != 0);
-        if (!geo) return;
+#if PORT_RUNTIME_DIAGNOSTICS
+        const bool price = PORT_HOT_KNOB(bool, vgx::GpuPriceMode() != 0);
+#else
+        const bool price = false;
+#endif
+        if (phase <= 16u ? (!geo && !price) : (!price || phase > 31u)) return;
         __PortGXFifo_u8(0x61);
         __PortGXFifo_u32((0xFFu << 24) | (kind & 0xFFFFu));
         return;
     }
     if ((kind & 0xFFu) == 33u) { // (PORT_GX_MARK_STAGE_ENUM_DRAW + its arg in bits 8-23, precomp26: only with GXV_STAGE_ENUM on, vgx_draw.cpp StageEnumDrawMarker)
         if (!PORT_HOT_KNOB(bool, vgx::StageEnumMode() != 0)) return;
+        __PortGXFifo_u8(0x61);
+        __PortGXFifo_u32((0xFFu << 24) | (kind & 0xFFFFFFu));
+        return;
+    }
+    if ((kind & 0xFFu) >= 43u && (kind & 0xFFu) <= 46u) { // (PORT_GX_MARK_PREWARM312_* + 16 bits of a list's address or size in bits 8-23: only with GXV_PREWARM312 on, vgx_dlcache.cpp DlPrewarm312Marker)
+        if (!PORT_HOT_KNOB(bool, vgx::Prewarm312Mode() != 0)) return;
         __PortGXFifo_u8(0x61);
         __PortGXFifo_u32((0xFFu << 24) | (kind & 0xFFFFFFu));
         return;
@@ -2028,6 +2174,12 @@ extern "C" void port_vgx_marker(uint32_t kind) {
         if (!PORT_HOT_KNOB(bool, (vgx::BloomBracketMode() != 0 || vgx::TailFoldMode() == 3) && vgx::HrwMode() == 0)) return; // (GXV_TAILFOLD=3 needs the put-back's tag)
         __PortGXFifo_u8(0x61);
         __PortGXFifo_u32((0xFFu << 24) | (kind & 0xFFFFFFu));
+        return;
+    }
+    if ((kind & 0xFFu) == 41u) { // (PORT_GX_MARK_TILE_SAVE, gpu-beach: only with GXV_TILESAVE on, vgx_draw.cpp TileSaveMarker; the game does not write it while a 60 Assist pair is open)
+        if (!PORT_HOT_KNOB(bool, vgx::TileSaveMode() != 0)) return;
+        __PortGXFifo_u8(0x61);
+        __PortGXFifo_u32((0xFFu << 24) | 41u);
         return;
     }
     if ((kind & 0xFFu) == 7u) { // PORT_GX_MARK_SCENE_DEPTH, before the game clears its 3D depth
@@ -2155,6 +2307,8 @@ extern "C" void port_player_look(float heightFrac, float camDist, float zoom, in
 // The front end's CPU time at its last display copy (perf.cpp's slow-turn line compares it across a turn).
 extern "C" int64_t port_vgx_player_cpu_us(void) { return sPlCpuUs.load(std::memory_order_relaxed); }
 extern "C" int port_vgx_active(void) { return sActive.load(std::memory_order_relaxed) ? 1 : 0; }
+// (port/soft_limit.h: the front end's CPU-transform limit, for the game-side writers that size their primitives by it)
+extern "C" unsigned port_vgx_softxform_limit(void) { return vgx::SoftXformLimit(); }
 // Pictures the front end has handed to the back end that it has not finished drawing (the one being
 // drawn included): the frame-skip rule in port/perf.cpp reads it.
 extern "C" unsigned port_vgx_backend_pending(void) {
@@ -2358,6 +2512,8 @@ struct HrwGame {
     uint32_t rotBin[5] = {};           // < 0.1, < 0.5, < 1, < 2, >= 2 degrees
     uint32_t pictures = 0;             // (the second's) drawn turns
     double secDrawn = 0, secUndrawn = 0;
+    double secMaxDrawn = 0, lastSecMaxDrawn = 0;   // (pace312b: the longest drawn turn of the 1 Hz window, and of the window just closed, for the deadline model's isolated-spike test)
+    uint32_t lastSecDrawnN = 0;
     uint32_t secDrawnN = 0, secUndrawnN = 0, secFeCpu = 0, secFePic = 0;
     uint32_t secPairsN = 0;            // (gov77) pairs opened in the governor's second (the denominator of the second pictures shown)
     uint32_t feCpu0 = 0, fePic0 = 0;
@@ -2390,6 +2546,8 @@ struct HrwGame {
     int lastStatus = -1;
     bool qBlocked = false;
     bool secNonPlay = false;           // (even60: any turn in this 1 Hz window was in a load, opening camera, starter, movie or demo)
+    bool secNonFlight = false;         // (flight30: any turn in this 1 Hz window was NOT in a non-interactive flight)
+    uint32_t secFlightN = 0;           // (flight30: turns of this window that were)
     vgx::hrw::Costs lastCosts;
     bool haveCosts = false;
 } sHg;
@@ -2454,6 +2612,17 @@ bool Even60Play() {
     const int flowTurns = port_flow_play_turns ? port_flow_play_turns() : -2;
     return port::hrwmp::PlayActive(HrwPlay(), loading, skipKind, flight, flowTurns);
 }
+// flight30 (GXV_FLIGHT30, default 0; 1 = on, 2 = census only): a non-interactive flight (opening camera, starter fly-in, demo; port::hrwmp::FlightActive).
+bool Even60Flight() {
+    const bool loading = port_scene_loading_active && port_scene_loading_active() != 0;
+    const int skipKind = port_skip_context_kind ? port_skip_context_kind() : 0;
+    const int flight = port_popin_flight ? port_popin_flight() : 0;
+    return port::hrwmp::FlightActive(HrwPlay(), loading, skipKind, flight);
+}
+int Flight30Wanted() {
+    static const int v = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_FLIGHT30", 0), 0, 2));
+    return v;
+}
 // hrw29: "in play": a real stage (not the title's FileSelect), the screen open, no scene being loaded, and GXV_HRW_SETTLE (default 90) drawn turns since the stage, the pause or the wipe began.
 // Everything else (menus, loading, scene changes, pause, wipes, cut-scenes the game draws as a movie) runs with HRW out of the way: no pair, no marker, no partial draw, no ask.
 // Called by the game thread once per drawn turn (draw_begin: it advances the count) and by the undrawn turn (undrawn_begin: it only tests, so a scene change between the pair's two turns drops the pair).
@@ -2511,9 +2680,95 @@ static port::hrwmp::Params MpParams() {
     p.trialFps = static_cast<double>(vgx::EnvInt("GXV_HRW_EVEN60_TRIAL_FPS", 56));
     p.holdsFastReturn = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_HRW_EVEN60_FAST_S", 3), 0, 60));
     p.assist = vgx::EnvInt("GXV_HRW_EVEN60_ASSIST", 0) != 0;   // (mp31: plain 60 <-> an even 30 only, by default)
+    // pace312b (port/hrw_mp.h, the deadline model; the switch itself is applied per tick in TickPacing): tenths of a ms / seconds
+    p.dlCpuFitMs = static_cast<double>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_CPU_MS10", 155), 100, 167)) / 10.0;
+    p.dlGpuFitMs = static_cast<double>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_GPU_MS10", 185), 100, 220)) / 10.0;
+    p.dlSpikeMs = static_cast<double>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_SPIKE_MS", 40), 25, 500));
+    p.dlDropSecs = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_DROP_S", 4), 0, 10));
+    p.dlTrialExtra = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_TRIAL_EXTRA", 2), 0, 4));
     return p;
 }
 static port::hrwmp::Policy sMp;       // game thread
+static bool TrialRecheck() {
+    static const bool enabled = vgx::EnvInt("GXV_TRIAL_RECHECK", 0) == 1;
+    return enabled && !port::lockstep::On() && !port::stageknob::Quality();
+}
+static port::hrwmp::Out TickPacing(double now, port::hrwmp::Sec& sample, double gameMs, double feMs, double gpuMs, double pipeMs) {
+    static const bool stall = vgx::EnvInt("GXV_TRIAL_STALL", 0) == 1;
+    sample.stallRecheck = stall && sample.recheck && !sMp.AssistEnabled();
+    if (sample.stallRecheck) {
+        static uint32_t previous = 0;
+        const uint32_t current = port_frameskip_forgiven();
+        sample.forgiven = current - previous;
+        previous = current;
+    }
+    // pace312b (GXV_EVEN60_DEADLINE, default 0; port/hrw_mp.h): the measured stage costs decide 60 or 30 and an isolated event (first use, a stall, one long turn) is no evidence.
+    // Never in Quality mode or a lockstep session. The second's figures: the costs the callers measured, the longest drawn turn, stalls the skip rule forgave, a texture-upload burst
+    // (this second's uploaded bytes over twice the running mean + GXV_EVEN60_DEADLINE_TEX_KIB, 256: steady re-uploads are the mean, not a burst).
+    static const bool dlWanted = vgx::EnvInt("GXV_EVEN60_DEADLINE", 0) == 1;
+    const bool dl = dlWanted && !port::lockstep::On() && !port::stageknob::Quality();
+    sMp.SetDeadline(dl);
+    // flight30 (GXV_FLIGHT30, default 0; 1 on, 2 census only; port/hrw_mp.h FlightTick): never in Quality mode or a lockstep session. Its second needs the costs, so they are filled below as for the deadline model.
+    const int flightLevel = port::hrwmp::Flight30Level(Flight30Wanted(), port::lockstep::On(), port::stageknob::Quality());
+    if (flightLevel != 0) {
+        static const int need = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_FLIGHT30_NEED", 2), 1, 8));
+        static const int credit = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_FLIGHT30_CREDIT", 3), 0, 8));
+        sMp.SetFlightParams(need, credit);
+    }
+    sMp.SetFlight30(flightLevel);
+    if (dlWanted || flightLevel != 0) {
+        static uint32_t previous = 0;
+        static uint64_t texLast = 0;
+        static double texMean = 0;
+        static const double texBurst = static_cast<double>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_TEX_KIB", 256), 16, 65536)) * 1024.0;
+        const uint32_t current = port_frameskip_forgiven();
+        if (!sample.stallRecheck) sample.forgiven = current - previous;
+        previous = current;
+        const uint64_t tex = vgx::backend::GetStats().textureBytes;
+        const double texNow = texLast ? static_cast<double>(tex - texLast) : 0.0;
+        texLast = tex;
+        sample.firstUse = texNow > 2.0 * texMean + texBurst;
+        texMean += (texNow - texMean) / 8.0;
+        sample.gameMs = gameMs; sample.feMs = feMs; sample.gpuMs = gpuMs;
+        sample.maxTurnMs = sHg.lastSecMaxDrawn; sample.drawnN = static_cast<int>(sHg.lastSecDrawnN);
+        if (!dl) sample.forgiven = sample.stallRecheck ? sample.forgiven : 0;
+    }
+    const auto mo = sMp.Tick(now, sample);
+    if (flightLevel != 0 || sMp.FlightHeld()) {   // (flight30: the policy's note, logged here once)
+        const port::hrwmp::FlightNote fn = sMp.TakeFlightNote();
+        const uint32_t fkey = port_scene_key ? port_scene_key() : 0;
+        if (fn.kind != 0 && port_log_summary) {
+            switch (fn.kind) {
+            case 1: port_log_summary("flight30: stage %08x: flight second %d: plain 60 cannot hold here (game thread %.1f ms, front end %.1f, GPU %.1f ms a picture): the even 30 for the rest of the flight (GXV_FLIGHT30=1)", fkey, fn.flightSecs, fn.gameMs, fn.feMs, fn.gpuMs); break;
+            case 2: port_log_summary("flight30: stage %08x: control after a flight of %d s (%d s of it at the even 30; costs there: game thread %.1f ms, front end %.1f, GPU %.1f ms): the even 30 stays until the costs fit, then the trial of plain 60", fkey, fn.flightSecs, fn.heldSecs, fn.gameMs, fn.feMs, fn.gpuMs); break;
+            case 3: port_log_summary("flight30: stage %08x: flight %d s at the even 30 (costs: game %.1f ms, FE %.1f ms, GPU %.1f ms), back to 60 after %d s of control", fkey, fn.flightSecs, fn.gameMs, fn.feMs, fn.gpuMs, fn.ctrlSecs); break;
+            case 4: port_log_summary("flight30 (census, GXV_FLIGHT30=2): stage %08x: flight second %d: would go to the even 30 now (game thread %.1f ms, front end %.1f, GPU %.1f ms a picture); nothing changed", fkey, fn.flightSecs, fn.gameMs, fn.feMs, fn.gpuMs); break;
+            case 5: port_log_summary("flight30 (census, GXV_FLIGHT30=2): stage %08x: the flight ended after %d s; it would have been at the even 30 for %d s (costs: game %.1f ms, FE %.1f ms, GPU %.1f ms); nothing changed", fkey, fn.flightSecs, fn.heldSecs, fn.gameMs, fn.feMs, fn.gpuMs); break;
+            default: port_log_summary("flight30: the stage ended %d s into the flight's even 30, before the return to 60 (costs: game %.1f ms, FE %.1f ms)", fn.heldSecs, fn.gameMs, fn.feMs); break;
+            }
+        }
+    }
+    if (dl && PORT_LOGGING && port_log_summary) {   // (one line every 10 play seconds)
+        static unsigned ticks = 0, events0 = 0, drops0 = 0, returns0 = 0;
+        if (sMp.Events() < events0) { events0 = drops0 = returns0 = 0; }   // (a new scene: the policy's counters began again)
+        if (sample.play && ++ticks >= 10) {
+            ticks = 0;
+            port_log_summary("even60-deadline: GXV_EVEN60_DEADLINE=1, 10 s of play: now %s%s; this second: game thread %.1f ms (longest drawn turn %.1f), front end %.1f, GPU %.1f ms a picture, native %.1f fps: %s; "
+                             "seconds classed as an isolated event %u (first use, a stall, one long turn), drops to 30 by the costs %u, trials of 60 by the costs %u (since the scene began: %u / %u / %u)",
+                             port::hrwmp::ModeName(sMp.Mode()), sMp.Trialing() ? " (trial)" : "", gameMs, sample.maxTurnMs, feMs, gpuMs, sample.nativeFps,
+                             port::hrwmp::IsolatedEvent(sample) ? "isolated event" : port::hrwmp::DeadlineFits60(gameMs, feMs, gpuMs, MpParams().dlCpuFitMs, MpParams().dlGpuFitMs) ? "fits the 60 deadline"
+                                 : port::hrwmp::PlainCostsHopeless(gameMs, feMs, gpuMs) ? "cannot hold 60" : "between (no verdict)",
+                             sMp.Events() - events0, sMp.DeadlineDrops() - drops0, sMp.DeadlineReturns() - returns0, sMp.Events(), sMp.DeadlineDrops(), sMp.DeadlineReturns());
+            events0 = sMp.Events(); drops0 = sMp.DeadlineDrops(); returns0 = sMp.DeadlineReturns();
+        }
+    }
+    if ((sample.stallRecheck || (PORT_RUNTIME_DIAGNOSTICS && sample.recheck)) &&
+        mo.trial != 1 && (sMp.Trialing() || mo.trial) && port_log_summary)
+        port_log_summary("trial-sample: tick %d native %.3f play %d quiet %d recent %x result %d forgiven %u game %.1f fe %.1f gpu %.1f pipe %.1f ms",
+                         sMp.TrialTickCount(), sample.nativeFps, sample.play, sample.quiet, sMp.RecentPasses(), mo.trial,
+                         sample.forgiven, gameMs, feMs, gpuMs, pipeMs);
+    return mo;
+}
 static bool sMpActive = false;        // the policy is in force (a session, mode 5 under the governor, Performance)
 // even60 without 60 Assist (GXV_HRW=0, Performance, single player; GXV_HRW_EVEN60_NOASSIST default 1):
 // runs plain 60 <-> even 30 via perf.cpp's 2-of-4 SkipPattern when 60 Assist is turned off in Settings.
@@ -2522,7 +2777,7 @@ static std::atomic<int> sEven60NoAssist30{0};
 // pairs can never engage here, so GXV_HRW_GOV5_EXACT must not deadlock GXV_INDCAP_HALFRATE=2 on <57 fps stages.
 static std::atomic<int32_t> sEven60PlainNoAssist{0};
 static inline void SyncIndcapPlainNoAssist() {
-    sEven60PlainNoAssist.store(sMpActive && (!MpParams().assist || port::lockstep::On()) && sMp.Mode() == port::hrwmp::kPlain60 ? 1 : 0, std::memory_order_relaxed);
+    sEven60PlainNoAssist.store(sMpActive && (!MpParams().assist || port::lockstep::On()) ? 1 : 0, std::memory_order_relaxed);
 }
 static bool Even60NoAssistEligible(int m) {
     static const bool sw = vgx::EnvInt("GXV_HRW_EVEN60_NOASSIST", 1) != 0;
@@ -2601,7 +2856,12 @@ extern "C" float port_hrw_clip_pad(void) {
 extern "C" void port_hrw_camera_cut(void) { sHrwCut.fetch_add(1, std::memory_order_relaxed); }
 // pace33 PATCH5: the game's draw of this turn's picture is over (GameSystem::portDrawEnd, whichever thread draws): the "fe-lane:" line's border between the game's part and the front end's.
 extern "C" void port_vgx_lane_draw_end(void) {
-    if (LaneOn()) sLaneDrawEndNs.store(port_host_time_ns(), std::memory_order_relaxed);
+    if (LaneOn() && LaneDrawEndReliable() && sLaneActiveStamp) {
+        LaneTurnNote& n = sLaneTurn[sLaneActiveStamp & 7u];
+        n.endNs.store(port_host_time_ns(), std::memory_order_release);
+        n.tag.store(sLaneActiveStamp, std::memory_order_release);
+        sLaneActiveStamp = 0;
+    }
 }
 extern "C" int port_hrw_mode(void) { return HrwEff(); }
 // vram24 (GXV_S68_PAIR_LAZY, default 0): seam68 makes the 60 Assist pair targets (~8-12 MiB of video memory) only once the governor has decided to engage (the latch below, set at the decision,
@@ -3108,9 +3368,10 @@ extern "C" void port_hrw_turn_end(int drawn) {
         HrwGame& g = sHg;
         const int64_t now = port_host_time_ns();
         const double ms = g.turnT0 ? (now - g.turnT0) / 1e6 : 0.0;
-        g.secDrawn += drawn ? ms : 0; g.secDrawnN += drawn ? 1 : 0;
+        g.secDrawn += drawn ? ms : 0; g.secDrawnN += drawn ? 1 : 0; if (drawn && ms > g.secMaxDrawn) g.secMaxDrawn = ms;
         g.secUndrawn += drawn ? 0 : ms; g.secUndrawnN += drawn ? 0 : 1;
         if (sMpActive && !Even60Play()) g.secNonPlay = true;
+        if (Flight30Wanted() != 0 && sMpActive) { if (Even60Flight()) ++g.secFlightN; else g.secNonFlight = true; }
         if (!g.secT0) g.secT0 = now;
         if (now - g.secT0 >= 1000000000ll) {
             const double secs = (now - g.secT0) / 1e9;
@@ -3124,19 +3385,25 @@ extern "C" void port_hrw_turn_end(int drawn) {
             if (port_autoq_stages && port_autoq_stages(&gpuUs, &pipeUs, &low)) { gpuMs = gpuUs / 1000.0; pipeMs = pipeUs / 1000.0; }
             const bool secNonPlay = g.secNonPlay;
             g.secNonPlay = false;
+            const bool secFlight = g.secFlightN > 0 && !g.secNonFlight;
+            g.secFlightN = 0; g.secNonFlight = false;
+            g.lastSecDrawnN = g.secDrawnN; g.lastSecMaxDrawn = g.secMaxDrawn; g.secMaxDrawn = 0;
             g.secT0 = now; g.secDrawn = g.secUndrawn = 0; g.secDrawnN = g.secUndrawnN = 0;
             if (sMpActive) {
                 port::hrwmp::Sec ps;
                 ps.play = Even60Play() && !secNonPlay;
+                ps.flight = secFlight && !ps.play;
                 ps.nativeFps = nativeFps;
+                ps.recheck = TrialRecheck();
                 ps.holdsVerdict = (sMp.Mode() == port::hrwmp::kEven30) && port::hrwmp::PlainCostsHold60(gameDrawnMs, feMs, gpuMs, pipeMs);
+                ps.hopeless = (sMp.Mode() == port::hrwmp::kEven30) && port::hrwmp::PlainCostsHopeless(gameDrawnMs, feMs, gpuMs, pipeMs);   // (pace31)
                 static uint32_t lastC = 0, lastL = 0;
                 static double lastShaderMs = 0.0;
                 const vgx::backend::Stats bs = vgx::backend::GetStats();
                 ps.quiet = port::hrwmp::ShaderQuiet(bs.shaderCompiles, lastC, bs.programLinks, lastL, bs.shaderWorkMs, lastShaderMs);
                 lastC = bs.shaderCompiles; lastL = bs.programLinks; lastShaderMs = bs.shaderWorkMs;
                 const int before = sMp.Mode();
-                const port::hrwmp::Out mo = sMp.Tick(now / 1e9, ps);
+                const port::hrwmp::Out mo = TickPacing(now / 1e9, ps, gameDrawnMs, feMs, gpuMs, pipeMs);
                 sEven60NoAssist30.store(sMp.Mode() == port::hrwmp::kEven30 ? 1 : 0, std::memory_order_relaxed);
                 SyncIndcapPlainNoAssist();
                 if (mo.trial == 1 && port_log_summary)
@@ -3145,6 +3412,8 @@ extern "C" void port_hrw_turn_end(int drawn) {
                     port_log_summary("even60 (no-assist): stage %08x: trial plain 60 kept (native %.1f fps)", key, nativeFps);
                 else if (mo.trial == 3 && port_log_summary)
                     port_log_summary("even60 (no-assist): stage %08x: trial plain 60 back to 30 (native %.1f fps), next trial in %d s", key, nativeFps, mo.nextTrialSec);
+                else if (mo.trial == 4 && port_log_summary)
+                    port_log_summary("even60 (no-assist): stage %08x: recheck at %.3f native fps; %s", key, nativeFps, mo.why);
                 else if (mo.changed && port_log_summary)
                     port_log_summary("even60 (no-assist): stage %08x: %s -> %s because %s (native %.1f fps)", key, port::hrwmp::ModeName(before), port::hrwmp::ModeName(mo.mode), mo.why, nativeFps);
             }
@@ -3154,15 +3423,17 @@ extern "C" void port_hrw_turn_end(int drawn) {
     HrwGame& g = sHg;
     const int64_t now = port_host_time_ns();
     const double ms = g.turnT0 ? (now - g.turnT0) / 1e6 : 0.0;
-    g.secDrawn += drawn ? ms : 0; g.secDrawnN += drawn ? 1 : 0;
+    g.secDrawn += drawn ? ms : 0; g.secDrawnN += drawn ? 1 : 0; if (drawn && ms > g.secMaxDrawn) g.secMaxDrawn = ms;
     g.secUndrawn += drawn ? 0 : ms; g.secUndrawnN += drawn ? 0 : 1;
     if (sMpActive && !Even60Play()) g.secNonPlay = true;
+    if (Flight30Wanted() != 0 && sMpActive) { if (Even60Flight()) ++g.secFlightN; else g.secNonFlight = true; }
     if (drawn) g.drawnMs = ms;
     else if (g.drawnMs > 0 && g.pairLive) {  // (hrw29: only a pair that was opened counts: the sums and the denominator are the same pairs)
         g.pairLive = false;
         ++g.pairsDone;
-        const double pair = g.drawnMs + ms;
-        g.sumDrawn += g.drawnMs; g.sumUndrawn += ms; g.sumPair += pair;
+        const double drawnMs = g.drawnMs;
+        const double pair = drawnMs + ms;
+        g.sumDrawn += drawnMs; g.sumUndrawn += ms; g.sumPair += pair;
         if (pair > g.maxPair) g.maxPair = pair;
         if (pair <= 1000.0 / 30.0 * 0.97) ++g.fit;
         g.drawnMs = 0;
@@ -3188,7 +3459,7 @@ extern "C" void port_hrw_turn_end(int drawn) {
                 // (the pair's WORK: GXV_LATE_TURN's sleep inside the undrawn turn is idle time it planned from the room the pair had, not a cost; the old rule counts it. Console
                 //  r2-601 K0a, Honeyhive, while the old rule had the fresh player off: every undrawn turn slept 2.4-3.9 ms on purpose and still had 4.0-5.7 ms idle before its retrace)
                 const double slept = port_late_turn_slept_us ? port_late_turn_slept_us() / 1000.0 : 0.0;
-                const double work = g.drawnMs + std::max(0.0, ms - slept);
+                const double work = drawnMs + std::max(0.0, ms - slept);
                 sCost.Pair(work, g.pairFreshDrawn, g.pairFreshMs);
                 if (sCost.Off() != g.freshAutoOff) {
                     g.freshAutoOff = sCost.Off();
@@ -3246,7 +3517,10 @@ extern "C" void port_hrw_turn_end(int drawn) {
         g.lastCosts = sm.costs; g.haveCosts = true;
         const bool secNonPlay = g.secNonPlay;
         g.secNonPlay = false;
-        g.secT0 = now; g.secDrawn = g.secUndrawn = 0; g.secDrawnN = g.secUndrawnN = 0;
+        const bool secFlight = g.secFlightN > 0 && !g.secNonFlight;
+        g.secFlightN = 0; g.secNonFlight = false;
+        g.lastSecDrawnN = g.secDrawnN; g.lastSecMaxDrawn = g.secMaxDrawn; g.secMaxDrawn = 0;
+            g.secT0 = now; g.secDrawn = g.secUndrawn = 0; g.secDrawnN = g.secUndrawnN = 0;
         const uint32_t key = port_scene_key ? port_scene_key() : 0;
         if (key != g.govKey) { g.govKey = key; g.gov.StageBegin(now / 1e9); g.engaged = g.wantEngaged = (m != 1 && !Gov5(m)) || HrwForceOn() ? true : false; if (Gov5(m)) { g.gov.Configure(Gov5Params()); g.lastStatus = -1;
                 static bool fixLogged = false;
@@ -3287,7 +3561,9 @@ extern "C" void port_hrw_turn_end(int drawn) {
             port::hrwmp::Sec ps;
             if (sMpActive) {   // (mp30) compute play & shader-quiet before governor tick so opening cameras / shader loads never trip g.gov either
                 ps.play = Even60Play() && !secNonPlay && !g.qBlocked;
+                ps.flight = secFlight && !ps.play;
                 ps.nativeFps = sm.nativeFps;
+                ps.recheck = TrialRecheck();
                 static uint32_t lastC = 0, lastL = 0;
                 static double lastShaderMs = 0.0;
                 const vgx::backend::Stats bs = vgx::backend::GetStats();
@@ -3295,11 +3571,13 @@ extern "C" void port_hrw_turn_end(int drawn) {
                 lastC = bs.shaderCompiles; lastL = bs.programLinks; lastShaderMs = bs.shaderWorkMs;
             }
             const bool mpEven = sMpActive && sMp.Mode() == port::hrwmp::kEven30;   // (mp30: at the even 30 the policy decides, from the costs measured there; the governor's window would read a native 30)
+            const bool mpNoAssist = sMpActive && (!MpParams().assist || port::lockstep::On());
             vgx::hrw::GovSample govSm = sm;
             if (sMpActive) {
                 govSm.play = ps.play && ps.quiet && !sMp.Trialing() && (sMp.Mode() == port::hrwmp::kAssist || sMp.Settled());
             }
-            const vgx::hrw::GovAction a = govDeferred || mpEven ? vgx::hrw::kGovNone : g.gov.Tick(now / 1e9, govSm);
+            const vgx::hrw::GovAction a = govDeferred || mpEven || mpNoAssist ? vgx::hrw::kGovNone : g.gov.Tick(now / 1e9, govSm);
+            bool aApplied = a != vgx::hrw::kGovNone;
             if (!sMpActive) {
                 if (a == vgx::hrw::kGovEngage) { g.wantEngaged = true; sPairKey.store(key, std::memory_order_relaxed); }
                 else if (a == vgx::hrw::kGovLeave) g.wantEngaged = false;
@@ -3312,11 +3590,12 @@ extern "C" void port_hrw_turn_end(int drawn) {
                 // At kEven30 g.gov.Tick() is paused so VerdictCode() is stale; use measured single-picture costs (every drawn picture is full-cost at kEven30), including pipeMs (backend/front/gpu bottleneck).
                 ps.holdsVerdict = mpEven ? port::hrwmp::PlainCostsHold60(sm.costs.gameDrawnMs, sm.costs.feMs, sm.costs.gpuMs, pipeMs)
                                          : (g.gov.VerdictCode() == vgx::hrw::Governor::kVHolds);
+                ps.hopeless = mpEven && port::hrwmp::PlainCostsHopeless(sm.costs.gameDrawnMs, sm.costs.feMs, sm.costs.gpuMs, pipeMs);   // (pace31)
                 ps.blocked = g.gov.Blocked();
                 ps.ev = a == vgx::hrw::kGovEngage ? port::hrwmp::kGovEngaged
                       : a == vgx::hrw::kGovLeave ? (g.gov.LeftBecausePlainHolds() ? port::hrwmp::kGovLeftPlainHolds : port::hrwmp::kGovLeftOther) : port::hrwmp::kGovNothing;
                 const int before = sMp.Mode();
-                const port::hrwmp::Out mo = sMp.Tick(now / 1e9, ps);
+                const port::hrwmp::Out mo = TickPacing(now / 1e9, ps, sm.costs.gameDrawnMs, sm.costs.feMs, sm.costs.gpuMs, pipeMs);
                 SyncIndcapPlainNoAssist();
                 if (mo.trial == 1 && port_log_summary)
                     port_log_summary("even60: stage %08x: trial plain 60 starts after %d s at an even 30 (%s; native %.1f fps there; the first second is ignored, then 3 of 4 seconds at %.0f or more keep it)",
@@ -3325,6 +3604,8 @@ extern "C" void port_hrw_turn_end(int drawn) {
                     port_log_summary("even60: stage %08x: trial plain 60 kept (native %.1f fps; game thread drawn %.1f ms, front end %.1f, GPU %.1f ms a picture)", key, sm.nativeFps, sm.costs.gameDrawnMs, sm.costs.feMs, sm.costs.gpuMs);
                 else if (mo.trial == 3 && port_log_summary)
                     port_log_summary("even60: stage %08x: trial plain 60 back to 30 (native %.1f fps), next trial in %d s", key, sm.nativeFps, mo.nextTrialSec);
+                else if (mo.trial == 4 && port_log_summary)
+                    port_log_summary("even60: stage %08x: recheck at %.3f native fps; %s", key, sm.nativeFps, mo.why);
                 if (mo.unblock) {
                     g.gov.Unblock();
                     if (port_log_summary) port_log_summary("even60: stage %08x: %s", key, mo.why);
@@ -3332,6 +3613,7 @@ extern "C" void port_hrw_turn_end(int drawn) {
                 if (mo.changed) {
                     if (!mo.byGovernor) {   // (the policy's own: the governor is told, so that its engaged flag, window and gap agree with what is drawn)
                         g.gov.External(now / 1e9, mo.mode == port::hrwmp::kAssist, mo.why);
+                        aApplied = false;
                     }
                     g.wantEngaged = mo.mode == port::hrwmp::kAssist;
                     if (g.wantEngaged) sPairKey.store(key, std::memory_order_relaxed);
@@ -3341,13 +3623,14 @@ extern "C" void port_hrw_turn_end(int drawn) {
                                          port::hrwmp::ModeName(mo.mode), mo.why, sm.nativeFps, sm.costs.gameDrawnMs, sm.costs.gameUndrawnMs, sm.costs.feMs, sm.costs.gpuMs, ps.fits ? "fits" : "does not fit");
                 } else if (a != vgx::hrw::kGovNone) {
                     // Defensive sync: if the policy ignored a governor event (e.g. !ps.play / unsettled / trialing), keep governor and wantEngaged aligned with sMp.Mode().
+                    aApplied = false;
                     g.gov.External(now / 1e9, sMp.Mode() == port::hrwmp::kAssist, "even60 keeps current mode");
                     g.wantEngaged = sMp.Mode() == port::hrwmp::kAssist;
                 }
             }
             DdMirror(g);   // (dd24)
             // hrw28: one decision line per change: "hrw: stage X: engaged because ..." / "disengaged because ..."
-            if (a != vgx::hrw::kGovNone && port_log_summary) port_log_summary("hrw: stage %08x: %s because %s", key, a == vgx::hrw::kGovEngage ? "engaged" : "disengaged", g.gov.Why());
+            if (aApplied && port_log_summary) port_log_summary("hrw: stage %08x: %s because %s", key, a == vgx::hrw::kGovEngage ? "engaged" : "disengaged", g.gov.Why());
             {   // (gov77) one line for every reason the governor stays where it is, at each change of the reason (and every 30 s while it stands): the decisions themselves are the engaged / disengaged lines above
                 static int lastVerdict = -1;
                 static int64_t lastVerdictAt = 0;
@@ -3590,29 +3873,39 @@ extern "C" unsigned long long port_vgx_frames(void) { return sFramesShown.load()
 // material's display list is recorded with the FIFO pointed elsewhere, and re-pointing it
 // flushes). The player is only woken through the kernel when a synchronisation command or a
 // good amount of bytes waits for it. There are two segments: the game moves to the other one
-// when the player has caught up, so the positions never have to be changed under its feet.
+// when the player has caught up. A hard overflow can also copy the unprocessed
+// suffix to the other bank and leave the player to translate its own cursor.
 namespace {
 constexpr size_t kWakeBytes = 16u << 10;
 std::atomic<bool> sPlayerOn{false};
 uint8_t* sSegBase[2] = {nullptr, nullptr};
 size_t sSegSize = 0;
 // epoch << 32 | bytes published in segment (epoch & 1). Written by the game thread.
-std::atomic<uint64_t> sPubState{0};
+alignas(64) std::atomic<uint64_t> sPubState{0};
+// The producer writes the translation before publishing a new epoch and
+// cannot reuse the old bank until the reader has consumed the translation
+// and retired all decoder references. The read cursor is NOT a fence.
+uint32_t sCarryFrom = 0;
+alignas(64) std::atomic<uint32_t> sReaderEpoch{0};
 // Written by the player: the bytes it has consumed, then epoch << 32 | the published position
 // it has worked up to. When the second equals sPubState the player has nothing to do, and the
 // first is stable.
-std::atomic<uint32_t> sPlRd{0};
-std::atomic<uint64_t> sPlDone{0};
-std::atomic<bool> sPlSleeping{false};
-std::mutex sPlMtx;
-std::condition_variable sPlCv;
+alignas(64) std::atomic<uint32_t> sPlRd{0};
+alignas(64) std::atomic<uint64_t> sPlDone{0};
+alignas(64) std::atomic<bool> sPlSleeping{false};
+// (Never destroyed: PlayerMain is detached and may still wait on them when the process exits.)
+port::LwMutex& sPlMtx = *new port::LwMutex("smg_pl_m");
+port::LwCond& sPlCv = *new port::LwCond(sPlMtx, "smg_pl_c");
+#ifdef __vita__
+SceUID sPlSem = -1;
+#endif
 pthread_t sPlThread;
 // polish23 (8 Nov): GXV_COPY_DROP (read once; default 0 until the console check; the count line is written either way). A scene's
 // destruction (GameSystemSceneController::exeDestroyScene, game thread, after the front end has drawn the scene's last picture) hands
 // over its heaps' ranges; the front end, before the first command published after that, counts the EFB-copy textures made into them
 // (vgx_texcache.cpp CopyTexturesInRange) and with the switch frees them. The request is stored before anything of the next scene is
 // published, and the publication's release / acquire orders it before the commands that follow.
-std::mutex sCopyDropMtx;
+port::LwMutex& sCopyDropMtx = *new port::LwMutex("smg_cd_m");
 std::atomic<unsigned> sCopyDropSeq{0};
 unsigned sCopyDropDone = 0;  // (front-end thread)
 const void* sCopyDropRange[2][2] = {};
@@ -3635,7 +3928,7 @@ inline void CopyDropService() {
     if (__builtin_expect(seq == sCopyDropDone, 1)) return;
     const void* r[2][2];
     {
-        std::lock_guard<std::mutex> lk(sCopyDropMtx);
+        std::lock_guard<port::LwMutex> lk(sCopyDropMtx);
         std::memcpy(r, sCopyDropRange, sizeof r);
         sCopyDropDone = sCopyDropSeq.load(std::memory_order_relaxed);
     }
@@ -3697,16 +3990,32 @@ size_t sGmPubOff = 0, sGmWakeOff = 0;
 // with the game thread's time in those waits; reported on the basic log every ~10 s. Game thread only.
 struct SegCounters { uint32_t idle = 0, full = 0; int64_t fullNs = 0; uint32_t pre = 0, preMiss = 0; int64_t preNs = 0, preMaxNs = 0; };  // (pre*: pace33 PATCH9, port/seg_prewait.h)
 port::segpre::State sSegPre;
-std::atomic<uint64_t> sPlProg{0};   // (pace33 PATCH9) the player's read position after its last batch: epoch << 32 | offset; read by the game thread's pre-wait rule only
+alignas(64) std::atomic<uint64_t> sPlProg{0};   // after each batch: epoch << 32 | consumed offset, a lower bound only
 SegCounters sSeg, sSegReported;
 int64_t sSegReportAt = 0;
+struct TryDrawWindow {
+    unsigned probes = 0, eligible = 0, moved = 0;
+    unsigned carried = 0, declined = 0, checked = 0, bad = 0;
+    uint64_t carryBytes = 0, carryNs = 0;
+    int64_t longestFullNs = 0;
+};
+TryDrawWindow sTryDraw;
+
+#if PORT_RUNTIME_DIAGNOSTICS
+#include "vgx_galaxy_fcap_b.inc"  // (GXV_FRAMECAP / GXV_FRAMEREPLAY: the capture trigger and writer, the replay laboratory)
+#endif
 
 void* PlayerMain(void*) {
     PORT_THREAD_NAME("vgx-player");  // (the "cores-5s:" lines name it)
 #if defined(__vita__)
     port_vita_pin_core(2);
+    if (port_vita_rend_arena_register_player) port_vita_rend_arena_register_player();
 #endif
     port_thread_class(3);
+#if PORT_RUNTIME_DIAGNOSTICS
+    if (fcap::ReplayWanted()) fcap::ReplayMain();  // (GXV_FRAMEREPLAY: never returns; the game does not run)
+    fcap::CaptureInit();                           // (GXV_FRAMECAP)
+#endif
     uint32_t epoch = 0;
     size_t rd = 0, seen = 0;
     for (;;) {
@@ -3717,8 +4026,18 @@ void* PlayerMain(void*) {
             // (GXV_FE_PARALLEL, vgx_fepar.h: decodes the finishing thread has still to make may read the segment the game left; it writes
             // that one again only after it has moved back to it, which needs this thread to have caught up with the new one first)
             vgx::fepar::SettleSources();
+            // A batch may have finished after the producer copied the tail.
+            // Keep its effects: skip those bytes in the copy using the actual
+            // read position here, never the producer's stale estimate.
+            const uint32_t pivot = sCarryFrom;
+            if (pivot && (pivot > rd || rd - pivot > pub)) {
+                if (port_log_summary) port_log_summary("FATAL: invalid GX segment translation");
+                std::abort();
+            }
+            rd = pivot ? rd - pivot : 0;
+            seen = rd;
             epoch = e;
-            rd = seen = 0;
+            sReaderEpoch.store(epoch, std::memory_order_release);
         }
         if (pub == seen) {
             sPlRd.store(static_cast<uint32_t>(rd), std::memory_order_release);
@@ -3730,24 +4049,36 @@ void* PlayerMain(void*) {
             // More usually follows at once while the game is drawing: look again a few
             // times before going to sleep (a wake-up costs the game thread a kernel call).
             bool more = false;
-            for (int i = 0; i < 400 && !more; ++i) more = sPubState.load(std::memory_order_acquire) != st;
-            if (more) continue;
-            sPlSleeping.store(true);
-            if (sPubState.load() != st) { sPlSleeping.store(false); continue; }
+            for (int i = 0; i < 400 && !more; ++i) more = sPubState.load(std::memory_order_relaxed) != st;
+            if (more) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                continue;
+            }
+            sPlSleeping.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (sPubState.load(std::memory_order_acquire) != st) {
+                sPlSleeping.store(false, std::memory_order_relaxed);
+                continue;
+            }
             const int64_t ewSleep0 = EwOn() && sEwStart ? port_host_time_ns() : 0;  // (endwait26: sleeping inside a picture is idle time, not the picture's work)
             const int64_t laneSleep0 = LaneOn() ? port_host_time_ns() : 0;
+#ifdef __vita__
+            if (sPlSem >= 0) {
+                SceUInt to = 2000;
+                sceKernelWaitSema(sPlSem, 1, &to);
+            } else
+#endif
             {
-                std::unique_lock<std::mutex> lk(sPlMtx);
+                std::unique_lock<port::LwMutex> lk(sPlMtx);
                 // (the time limit bounds how long bytes that were published without a wake-up can wait)
-                sPlCv.wait_for(lk, std::chrono::milliseconds(2), [&] { return sPubState.load() != st; });
+                sPlCv.wait_for(lk, std::chrono::milliseconds(2), [&] { return sPubState.load(std::memory_order_acquire) != st; });
             }
             if (ewSleep0) sEwIdleNs += port_host_time_ns() - ewSleep0;
             if (laneSleep0) {   // (pace33 PATCH4: the picture's idle time; the front end is busy again from here)
                 const int64_t t = port_host_time_ns();
                 if (sLaneFirstNs) sLaneIdleNs += t - laneSleep0;
-                sLaneBusyFromNs = t;
             }
-            sPlSleeping.store(false);
+            sPlSleeping.store(false, std::memory_order_relaxed);
             continue;
         }
         seen = pub;
@@ -3756,7 +4087,14 @@ void* PlayerMain(void*) {
         if (LaneOn() && !sLaneFirstNs) sLaneFirstNs = port_host_time_ns();  // (pace33 PATCH4)
         {
             vgx::workload::Scope observation(vgx::workload::FrontSample, vgx::workload::SampleProcess());
+#if PORT_RUNTIME_DIAGNOSTICS
+            fcap::Before();
+            const size_t used = vgx::ProcessStream(sSegBase[epoch & 1] + rd, static_cast<uint32_t>(pub - rd), false);
+            fcap::After(sSegBase[epoch & 1] + rd, static_cast<uint32_t>(used));
+            rd += used;
+#else
             rd += vgx::ProcessStream(sSegBase[epoch & 1] + rd, static_cast<uint32_t>(pub - rd), false);
+#endif
         }
         sPlProg.store((static_cast<uint64_t>(epoch) << 32) | rd, std::memory_order_relaxed);
     }
@@ -3767,14 +4105,24 @@ inline void WakePlayer() {
     // Pair with the player's sleeping-store/publication-load: release publication
     // alone does not order this store-to-load handshake on ARM.
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (sPlSleeping.load()) {
-        std::lock_guard<std::mutex> lk(sPlMtx);
-        sPlCv.notify_one();
+    if (sPlSleeping.load(std::memory_order_relaxed)) {
+#ifdef __vita__
+        if (sPlSem >= 0) {
+            sceKernelSignalSema(sPlSem, 1);
+        } else
+#endif
+        {
+            std::lock_guard<port::LwMutex> lk(sPlMtx);
+            sPlCv.notify_one();
+        }
     }
 }
 } // namespace
 
 extern "C" int port_vgx_player(void) { return sPlayerOn.load(std::memory_order_relaxed) ? 1 : 0; }
+#if PORT_RUNTIME_DIAGNOSTICS
+extern "C" int port_vgx_replay_active(void) { return fcap::ReplayWanted() ? 1 : 0; }  // (boot.cpp: GXV_FRAMEREPLAY: the guest does not start)
+#endif
 
 #if defined(__vita__)
 extern "C" void __PortGXFifoFlush(void);
@@ -3789,7 +4137,7 @@ extern "C" int port_vgx_settings_hold(unsigned generation, unsigned timeoutMs) {
     const int64_t deadline = port_host_time_ns() + int64_t(timeoutMs) * 1000000;
     __PortGXFifoFlush();
     const uint64_t published = sPubState.load(std::memory_order_acquire);
-    while (sPlayerOn.load() && sPlDone.load(std::memory_order_acquire) != published) {
+    while (sPlayerOn.load(std::memory_order_acquire) && sPlDone.load(std::memory_order_acquire) != published) {
         if (port_host_time_ns() >= deadline) return 0;
         WakePlayer();
         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -3840,22 +4188,70 @@ static size_t SegIdleBytes() {
     }());
 }
 extern "C" int port_vgx_seg_idle(void) { return SegIdleBytes() != 0 && sPlayerOn.load(std::memory_order_relaxed) ? 1 : 0; }
+static bool SegTryDrawOn() {
+    return PORT_HOT_KNOB(bool, vgx::EnvInt("GXV_SEG_TRYDRAW", 0) == 1);
+}
 // Moves on to the other segment, the player being idle with its read position at sPlRd; returns where writing continues.
-static uint8_t* SegSwitch(uint8_t* base, size_t off) {
+static uint8_t* SegSwitch(uint8_t* base, size_t off, size_t privateTail = 0) {
     const size_t rd = sPlRd.load(std::memory_order_acquire);
     const size_t left = off - rd;
     uint8_t* const next = sSegBase[(sGmEpoch + 1) & 1];
     if (left) memcpy(next, base + rd, left);
+    sCarryFrom = 0;
+    ++sGmEpoch;
+    // A try-draw move can carry the new turn's BP stamp. It must stay
+    // private until the next normal GX publish, even if it completes a packet.
+    sGmPubOff = sGmWakeOff = left - privateTail;
+    if (sGmPubOff) FeHold();
+    sPubState.store((static_cast<uint64_t>(sGmEpoch) << 32) | sGmPubOff, std::memory_order_release);
+    return next + left;
+}
+
+// One outstanding move at most. The reader may still be parsing the old
+// bytes, which are immutable. It must already have retired the destination
+// bank; otherwise the original full wait is mandatory. No new allocations.
+static uint8_t* CarryBusyTail(uint8_t* base, size_t off) {
+    static const long mode = vgx::EnvInt("GXV_SEG_CARRY", 0);
+    static const bool enabled = (mode == 1 || mode == 2) &&
+        !vgx::EnvInt("GXV_FE_TWOCORE", 0) && !vgx::EnvInt("GXV_PIPE25", 0) &&
+        !vgx::EnvInt("GXV_GXCAPTURE", 0) && !vgx::EnvInt("GXV_DRAWPIPE", 0) &&
+        !vgx::EnvInt("GXV_REPLAY25", 0);
+    if (!enabled) return nullptr;
+    ++sTryDraw.declined;
+    if (sReaderEpoch.load(std::memory_order_acquire) != sGmEpoch || off < sSegSize ||
+        off - sSegSize >= 64) return nullptr; // hard limit plus the FIFO's reserved scalar-write slack
+    const uint64_t progress = sPlProg.load(std::memory_order_relaxed);
+    const uint32_t pivot = static_cast<uint32_t>(progress);
+    if (static_cast<uint32_t>(progress >> 32) != sGmEpoch || !pivot || pivot > sGmPubOff ||
+        off < sGmPubOff || off - pivot > sSegSize / 4) return nullptr;
+    uint8_t* const next = sSegBase[(sGmEpoch + 1) & 1];
+    if (!next || next == base) return nullptr;
+    const int64_t start = port_host_time_ns();
+    const size_t left = off - pivot;
+    if (left) memcpy(next, base + pivot, left);
+    if (mode == 2) {
+        ++sTryDraw.checked;
+        if (std::memcmp(next, base + pivot, left) != 0) {
+            ++sTryDraw.bad;
+            return nullptr; // The copy has not been published, use the original wait.
+        }
+    }
+    sCarryFrom = pivot;
     ++sGmEpoch;
     sGmPubOff = sGmWakeOff = left;
     if (left) FeHold();
     sPubState.store((static_cast<uint64_t>(sGmEpoch) << 32) | left, std::memory_order_release);
+    WakePlayer();
+    --sTryDraw.declined;
+    ++sTryDraw.carried;
+    sTryDraw.carryBytes += left;
+    sTryDraw.carryNs += port_host_time_ns() - start;
     return next + left;
 }
 static void SegReport() {
     if (!PORT_LOGGING || !port_log_summary) return;
     const int64_t now = port_host_time_ns();
-    if (!sSegReportAt) { sSegReportAt = now; sSegReported = sSeg; return; }
+    if (!sSegReportAt) { sSegReportAt = now; sSegReported = sSeg; sTryDraw = {}; return; }
     if (now - sSegReportAt < 10000000000ll) return;
     const SegCounters d{sSeg.idle - sSegReported.idle, sSeg.full - sSegReported.full, sSeg.fullNs - sSegReported.fullNs};
     if (d.idle || d.full)
@@ -3864,6 +4260,16 @@ static void SegReport() {
     if (sSeg.pre != sSegReported.pre || sSeg.preMiss != sSegReported.preMiss)   // (pace33 PATCH9)
         port_log_summary("stream: pre-wait (GXV_SEG_PREWAIT_US=%ld): %u segment changes after a short wait at a turn start, %u waits given up; the game waited %.1f ms in all, %.1f ms at most",
                          vgx::EnvInt("GXV_SEG_PREWAIT_US", 4000), sSeg.pre - sSegReported.pre, sSeg.preMiss - sSegReported.preMiss, (sSeg.preNs - sSegReported.preNs) / 1e6, sSeg.preMaxNs / 1e6);
+    if (SegTryDrawOn()) {
+        if (sTryDraw.carried || sTryDraw.declined)
+            port_log_summary("seg-carry: %u moved, %u full fallbacks, %llu bytes, %.2f ms copying and publishing, %u checked, %u differ",
+                             sTryDraw.carried, sTryDraw.declined, static_cast<unsigned long long>(sTryDraw.carryBytes), sTryDraw.carryNs / 1e6,
+                             sTryDraw.checked, sTryDraw.bad);
+        port_log_summary("seg-trydraw: GXV_SEG_TRYDRAW=1 %.1f s: probes %u eligible %u moved %u; full waits %u total %.2f ms max %.2f ms; pre-wait %.2f ms",
+                         (now - sSegReportAt) / 1e9, sTryDraw.probes, sTryDraw.eligible, sTryDraw.moved, d.full, d.fullNs / 1e6,
+                         sTryDraw.longestFullNs / 1e6, (sSeg.preNs - sSegReported.preNs) / 1e6);
+        sTryDraw = {};
+    }
     sSeg.preMaxNs = 0;
     sSegReportAt = now;
     sSegReported = sSeg;
@@ -3932,6 +4338,23 @@ extern "C" size_t port_vgx_endwait_line(int64_t t0, int64_t t1, int where, char*
 extern "C" uint8_t* port_vgx_publish(uint8_t* wr, int flags) {
     uint8_t* const base = sSegBase[sGmEpoch & 1];
     const size_t off = static_cast<size_t>(wr - base);
+    if ((flags & ~2) == (1 | PORT_VGX_CAN_CARRY)) {
+        if (uint8_t* at = CarryBusyTail(base, off)) return at;
+    }
+    if (flags == PORT_VGX_TRY_DRAW) {
+        // No turn-history update, nap, or fresh publication. On a hit SegSwitch carries any
+        // incomplete command from sPlRd and keeps the usual epoch/source-settlement protocol.
+        if (!SegTryDrawOn()) return wr;
+        ++sTryDraw.probes;
+        const size_t limit = SegIdleBytes();
+        if (!limit || sGmPubOff < limit || off >= sSegSize || off < sGmPubOff) return wr;
+        ++sTryDraw.eligible;
+        if (sPlDone.load(std::memory_order_acquire) != ((static_cast<uint64_t>(sGmEpoch) << 32) | sGmPubOff)) return wr;
+        ++sTryDraw.moved;
+        uint8_t* const at = SegSwitch(base, off, off - sGmPubOff);
+        if (sGmPubOff) WakePlayer();
+        return at;
+    }
     if ((flags & 4) && !(flags & 1)) {
         SegReport();
         const size_t limit = SegIdleBytes();
@@ -3965,7 +4388,7 @@ extern "C" uint8_t* port_vgx_publish(uint8_t* wr, int flags) {
                     if (sPlDone.load(std::memory_order_acquire) == want) { done = true; break; }
                     if (port_host_time_ns() - t0 >= pc.waitNs) break;
                     WakePlayer();
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    port::NapUs(50); // (the console's sleep_for(50 us) sleeps ~378 us; this waits for the player)
                 }
                 const int64_t dt = port_host_time_ns() - t0;
                 sSeg.preNs += dt;
@@ -3998,12 +4421,14 @@ extern "C" uint8_t* port_vgx_publish(uint8_t* wr, int flags) {
             WakePlayer();
             // (real time, not port_host_sleep_ns: under the ARM harness's virtual clock that one
             // only returns when every game thread is idle, and this is a game thread waiting)
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            port::NapUs(50); // (the console's sleep_for(50 us) sleeps ~378 us: the game thread idled up to 0.33 ms a picture past the player's finish)
         }
         if (PORT_RUNTIME_DIAGNOSTICS && sPerfSeconds > 0) sGmWaitNs.fetch_add(port_host_time_ns() - t0, std::memory_order_relaxed);
         if (tSeg) {
             ++sSeg.full;
-            sSeg.fullNs += port_host_time_ns() - tSeg;
+            const int64_t dt = port_host_time_ns() - tSeg;
+            sSeg.fullNs += dt;
+            sTryDraw.longestFullNs = std::max(sTryDraw.longestFullNs, dt);
         }
     }
     // Move to the other segment when the player has caught up and this one is half used.
@@ -4047,7 +4472,7 @@ extern "C" void port_vgx_census_log(const char* when) {
 // A stall report: the hand-over state between the game thread, the player and the back end.
 extern "C" void port_vgx_debug_dump(void) {
     if (!PORT_RUNTIME_DIAGNOSTICS) return;
-    const uint64_t pub = sPubState.load(), done = sPlDone.load();
+    const uint64_t pub = sPubState.load(std::memory_order_relaxed), done = sPlDone.load(std::memory_order_relaxed);
     size_t jobs = 0, freeBufs = 0;
     {
         std::lock_guard<port::LwMutex> lk(sMtx);
@@ -4058,8 +4483,8 @@ extern "C" void port_vgx_debug_dump(void) {
     const int stage = sBackStage.load();
     const double stageMs = (port_host_time_ns() - sBackSince.load()) / 1e6;
     port_log("vgx: published epoch %u offset %u; player done epoch %u offset %u, read %u, %s; frames queued %llu, shown %llu; back end: %u job(s) waiting, %u free buffer(s), queue limit %u, %s for %.0f ms",
-             static_cast<unsigned>(pub >> 32), static_cast<unsigned>(pub), static_cast<unsigned>(done >> 32), static_cast<unsigned>(done), sPlRd.load(),
-             sPlSleeping.load() ? "asleep" : "awake", sFramesQueued.load(), sFramesShown.load(), static_cast<unsigned>(jobs), static_cast<unsigned>(freeBufs),
+             static_cast<unsigned>(pub >> 32), static_cast<unsigned>(pub), static_cast<unsigned>(done >> 32), static_cast<unsigned>(done), sPlRd.load(std::memory_order_relaxed),
+             sPlSleeping.load(std::memory_order_relaxed) ? "asleep" : "awake", sFramesQueued.load(), sFramesShown.load(), static_cast<unsigned>(jobs), static_cast<unsigned>(freeBufs),
              sQueueLimit, kStage[stage >= 0 && stage < 3 ? stage : 3], stageMs);
 }
 
@@ -4092,7 +4517,7 @@ extern "C" void port_vgx_scene_heaps_gone(const void* lo0, const void* hi0, cons
                                                    "the game's heap: %u so far, %u since the last scene (each was a crash waiting for the next stage change)", size, cap, game, game - was);
         }
     }
-    std::lock_guard<std::mutex> lk(sCopyDropMtx);
+    std::lock_guard<port::LwMutex> lk(sCopyDropMtx);
     sCopyDropRange[0][0] = lo0;
     sCopyDropRange[0][1] = hi0;
     sCopyDropRange[1][0] = lo1;
@@ -4137,6 +4562,11 @@ extern "C" void port_gx_select_backend(void) {
     if (sMaxInFlight < 1) sMaxInFlight = 1;
     if (sMaxInFlight > 16) sMaxInFlight = 16;
     sQueueLimit = sMaxInFlight + 1;
+#if PORT_RUNTIME_DIAGNOSTICS
+    sHiccupCreditEnabled = vgx::EnvInt("GXV_HICCUP_CREDIT", 0) == 1;
+    if (sHiccupCreditEnabled)
+        port_log("hiccup-credit: GXV_HICCUP_CREDIT=1; one temporary enqueue after a 25 ms non-display render hitch, no steady queue change");
+#endif
 #if defined(__vita__)
     // (GXV_INFLIGHT set by hand: that number is kept; GXV_ADAPT_DEPTH=0 turns the adaptation off)
     sAdaptDepth = !getenv("GXV_INFLIGHT") && vgx::EnvInt("GXV_ADAPT_DEPTH", 1) != 0;
@@ -4212,15 +4642,26 @@ extern "C" void port_gx_select_backend(void) {
     // GXV_PLAYER=0: the front end runs on the game thread, inside the GX flush (to tell a fault
     // of the hand-over from one of the renderer).
     if (vgx::EnvInt("GXV_PLAYER", 1)) {
+#ifdef __vita__
+        if (sPlSem < 0) sPlSem = sceKernelCreateSema("smg_pl", 0, 0, 1, nullptr);
+#endif
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 1u << 20);
-        if (pthread_create(&sPlThread, &attr, &PlayerMain, nullptr) == 0) sPlayerOn.store(true);
+        if (pthread_create(&sPlThread, &attr, &PlayerMain, nullptr) == 0) {
+            sPlayerOn.store(true, std::memory_order_release);
+        }
+#ifdef __vita__
+        else if (sPlSem >= 0) {
+            sceKernelDeleteSema(sPlSem);
+            sPlSem = -1;
+        }
+#endif
         pthread_attr_destroy(&attr);
     }
     sActive.store(true);
     port_log("gx: vgx renderer selected (EFB %ux%u, %u frame(s) in flight%s, front end on %s)", vgx::g.efbW, vgx::g.efbH, sMaxInFlight,
-             sAdaptDepth ? ", cut to one while the back end is the bottleneck" : "", sPlayerOn.load() ? "its own thread" : "the game thread");
+             sAdaptDepth ? ", cut to one while the back end is the bottleneck" : "", sPlayerOn.load(std::memory_order_relaxed) ? "its own thread" : "the game thread");
 }
 
 #else // !PORT_GX_VGX

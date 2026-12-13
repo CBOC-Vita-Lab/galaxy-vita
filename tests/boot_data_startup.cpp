@@ -29,7 +29,7 @@ extern "C" void port_gx_init() { events.emplace_back("graphics-init"); }
 extern "C" void port_gx_select_backend() { events.emplace_back("graphics-backend"); }
 extern "C" void port_os_boot(void (*entry)()) { require(entry != nullptr, "guest entry retained"); events.emplace_back("guest-start"); }
 extern "C" int port_boot_data_report(const char* text) {
-    require(std::string(text).find("saves unchanged") != std::string::npos, "visible error gives action and save boundary");
+    require(std::string(text).find("Game files not found") != std::string::npos && std::string(text).find("install guide") != std::string::npos, "visible error names the problem and the action");
     events.emplace_back("report"); return visible;
 }
 void port_game_main() { std::abort(); }

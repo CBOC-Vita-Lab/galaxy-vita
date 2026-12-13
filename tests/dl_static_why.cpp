@@ -63,7 +63,9 @@ struct MSys {
     void setModel(J3DModel* m) { model = m; } void onFlag(u32 f) { flags |= f; } void offFlag(u32 f) { flags &= ~f; }
     bool checkFlag(u32 f) const { return (flags & f) != 0; } void setTexture(void* t) { tex = t; } void setMatPacket(Packet* p) { pkt = p; }
 } g_sys;
-#define J3D_MSYS g_sys
+constexpr u32 J3DSysFlag_PostTexMtx = 0x40000000;
+static MSys* g_material = &g_sys;
+#define J3D_MSYS (*g_material)
 void J3DModelData::syncJ3DSysFlags() const { if (checkFlag(0x20)) g_sys.onFlag(0x40000000); else g_sys.offFlag(0x40000000); }
 struct DisplayListMaker {}; struct Player {};
 struct LiveActor { const char* getName() const { return "actor"; } };
@@ -154,6 +156,22 @@ static void Flush(Scene& s, const std::vector<unsigned>& order, int mode, unsign
 static const bool NEG = std::getenv("PORT_DLS_NEG") != nullptr;
 struct NegInit { NegInit() { g_hideTex = NEG; } } g_negInit;
 int main(int argc, char** argv) {
+    {
+        J3DModelData data;
+        J3DModel model;
+        model.data = &data;
+        MSys worker;
+        g_material = &worker;
+        data.flags = 0x20;
+        DlStaticSysState(&model);
+        if (g_sys.flags || g_sys.model || worker.model != &model || !worker.checkFlag(J3DSysFlag_PostTexMtx)) return 1;
+        data.flags = 0;
+        g_sys.onFlag(J3DSysFlag_PostTexMtx);
+        DlStaticSysState(&model);
+        if (!g_sys.checkFlag(J3DSysFlag_PostTexMtx) || worker.checkFlag(J3DSysFlag_PostTexMtx)) return 1;
+        g_material = &g_sys;
+        g_sys = MSys{};
+    }
     g_xanim = std::getenv("PORT_DLS_XANIM0") == nullptr;  // (PORT_DLS_XANIM0=1: the switch off: animated managers must never be left out)
     const unsigned rounds = argc > 1 ? static_cast<unsigned>(atoi(argv[1])) : 200;
     unsigned fails = 0, leftFix = 0, leftOld = 0, listed = 0, whySum = 0, leftTotal = 0;

@@ -208,23 +208,56 @@ bool NetworkUp() {
     return sceNetCtlInetGetState(&state) >= 0 && state == SCE_NETCTL_STATE_CONNECTED;
 }
 
-static volatile int g_resolverId = -1;
+static SpinLock g_resolverLock;
+static int g_resolverId = -1;
+static int g_resolverAbortUsers = 0;
+static bool g_resolverDestroying = false;
 void ResolveAbort() {
-    const int rid = g_resolverId;
-    if (rid >= 0) sceNetResolverAbort(rid, 0);
+    int rid = -1;
+    g_resolverLock.lock();
+    if (g_resolverId >= 0 && !g_resolverDestroying) {
+        rid = g_resolverId;
+        ++g_resolverAbortUsers;
+    }
+    g_resolverLock.unlock();
+    if (rid >= 0) {
+        sceNetResolverAbort(rid, 0);
+        g_resolverLock.lock();
+        --g_resolverAbortUsers;
+        g_resolverLock.unlock();
+    }
 }
 
 int Resolve(const char* host, uint32_t* ip, uint32_t timeout_ms, const volatile int* cancel, int* sys) {
     if (!EnsureNet()) { *sys = -1; return NET_FAIL; }
     if (*cancel) return NET_CANCELLED;
     const int rid = sceNetResolverCreate("np_https", nullptr, 0);
-    if (rid < 0) { *sys = rid; return NET_FAIL; }
+    if (rid < 0) {
+        *sys = rid;
+        return NET_FAIL;
+    }
+    g_resolverLock.lock();
+    if (*cancel) {
+        g_resolverLock.unlock();
+        sceNetResolverDestroy(rid);
+        return NET_CANCELLED;
+    }
     g_resolverId = rid;
+    g_resolverDestroying = false;
+    g_resolverLock.unlock();
     SceNetInAddr addr;
     memset(&addr, 0, sizeof addr);
     // microseconds; one retry of the name servers
     const int rc = sceNetResolverStartNtoa(rid, host, &addr, (int)(timeout_ms * 1000u), 1, 0);
+    g_resolverLock.lock();
     g_resolverId = -1;
+    g_resolverDestroying = true;
+    while (g_resolverAbortUsers > 0) {
+        g_resolverLock.unlock();
+        sceKernelDelayThread(50);
+        g_resolverLock.lock();
+    }
+    g_resolverLock.unlock();
     sceNetResolverDestroy(rid);
     if (*cancel) return NET_CANCELLED;
     if (rc < 0) {

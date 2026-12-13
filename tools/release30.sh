@@ -1,22 +1,23 @@
 #!/bin/bash
 # release30.sh <frozen-ref> <out-dir> --seed <seed VPK or shadercache folder> [--skip-wformat] [--dry-run]
 #
-# The Galaxy Vita 3.0 release build, package and gates in one go, from a FROZEN ref (release31). Galaxy ships as 3.0: VPK 03.00, SMG_APP_VERSION 3.0.0,
-# multiplayer build id 3.0.0, build label 3.0. "3.1" is only the internal branch name and the test builds' label (build id 3.1-dev): this script
-# refuses a test id and cannot be told another one (LABEL / BUILD_ID in the environment are ignored on purpose).
+# The Galaxy Vita release build, package and gates in one go, from a FROZEN ref (release31). The release version is the ref's cboc-release.json "version" (3.1 now:
+# VPK 03.10, build label 3.1; tools/release30_gates.py info derives them, nothing here hardcodes it). The multiplayer build id is ALWAYS 3.0.0 (so 3.1 plays with
+# 3.0 - 3.0.4 consoles) and so is SMG_APP_VERSION (the service's allow lists name it; see COMPAT_APP_VERSION in release30_gates.py). The test builds' ids (3.1-dev, dev) are
+# never released: this script refuses a test id and cannot be told another one (LABEL / BUILD_ID in the environment are ignored on purpose).
 #
 # Order (the coordinator's, docs/RELEASE-3.0-CHECKLIST.md section 4d):
-#   1. pre-flight: the frozen ref's tree says 3.0 (tools/release30_gates.py tree) and carries the five approved contributor PNGs; the seed exists
-#   2. build:      LABEL=3.0 BUILD_ID=3.0.0 REPRO=1 /home/claude/w/build31.sh <ref> <out>      (ThinLTO + PGO + TLS; ~35 min cold, the ONE build slot)
+#   1. pre-flight: the frozen ref's tree is consistent for its release version (tools/release30_gates.py tree) and carries the five approved contributor PNGs; the seed exists
+#   2. build:      LABEL=<version> BUILD_ID=3.0.0 REPRO=1 /home/claude/w/build31.sh <ref> <out>      (ThinLTO + PGO + TLS; ~35 min cold, the ONE build slot)
 #                  build31.sh itself runs the 15-symbol multiplayer check, tools/check_weak_links.py with vita_must_define.txt and the TLS check
-#   3. package:    cmake target smg-vgx.vpk (the base VPK: eboot, param.sfo VERSION 03.00, the contributor art), then
+#   3. package:    cmake target smg-vgx.vpk (the base VPK: eboot, param.sfo VERSION 03.10 for 3.1, the contributor art), then
 #                  tools/seedrun/stagetags.py package <base> <seed> <out>/Galaxy-Vita.vpk   (compact seed: one v3/seed.c182, the stage list tagged),
 #                  then stagetags.py checkvpk. The VPK is made only here; it is never copied together by hand.
 #   4. gates (each one is logged to <out>/logs/gate-<name>.log; all of them run, then the verdict):
 #        tree  buildid  links  mp15  tls  stack  wformat(3 databases)  art  vpk  checkvpk  strings  pgo
 #   5. <out>/RELEASE-INFO.txt: ref, commit, sha256 of the eboot and of the VPK, build id, label, profile, the gates passed / failed / skipped.
 # Exit 0 only when every gate ran and passed. 1 = a gate failed. 3 = all that ran passed but a gate was skipped (--skip-wformat): not a release.
-# Other exits: 2 = usage / refused (test id, no seed, tree is not 3.0, a build is running), 5 = the build or the package step failed.
+# Other exits: 2 = usage / refused (test id, no seed, tree is inconsistent, a build is running), 5 = the build or the package step failed.
 #
 # --dry-run: no build, no package; <out-dir> is an EXISTING build's output (BUILD-INFO.txt, eboot.bin, galaxy_native). Runs the gates against it and
 #   the cache build tree as they are, wformat on 5 units only, a scratch VPK made from that eboot (nothing is written into <out-dir>; the result goes to
@@ -26,7 +27,6 @@
 # Environment (optional): REPO=/home/claude/w/galaxy  CACHE=/home/claude/w/cache/b31  KIT=/home/claude/w/kit/c181kit  JOBS=2  TLS=/tls/mbedtls/vita (the mbedTLS the build links; the tls gate checks the same path)
 # Needs root (unshare -m), /opt/vitasdk, clang-18. Disk: the build cache stays under ~2 GB over the ThinLTO cache; wformat keeps nothing.
 set -uo pipefail
-RELEASE_ID=3.0.0; RELEASE_LABEL=3.0; VPK_VERSION=03.00
 REPO=${REPO:-/home/claude/w/galaxy}; CACHE=${CACHE:-/home/claude/w/cache/b31}; KIT=${KIT:-/home/claude/w/kit/c181kit}; JOBS=${JOBS:-2}
 BUILD31=${BUILD31:-/home/claude/w/build31.sh}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -37,12 +37,6 @@ while [ $# -gt 0 ]; do case "$1" in
   -h|--help) sed -n 2,34p "$0"; exit 0;; -*) echo "unknown option $1"; exit 2;;
   *) if [ -z "$REF" ]; then REF=$1; elif [ -z "$OUT" ]; then OUT=$1; else echo "too many arguments"; exit 2; fi; shift;; esac; done
 [ -n "$REF" ] && [ -n "$OUT" ] || { sed -n 2,6p "$0"; exit 2; }
-# the release id is fixed here; refuse anything that tries to change it
-for v in LABEL BUILD_ID; do
-  eval "cur=\${$v:-}"; want=$RELEASE_LABEL; [ "$v" = BUILD_ID ] && want=$RELEASE_ID
-  [ -z "$cur" ] || [ "$cur" = "$want" ] || { echo "REFUSED: $v=$cur in the environment; a release is LABEL=$RELEASE_LABEL BUILD_ID=$RELEASE_ID (test ids such as 3.1-dev are never released)"; exit 2; }
-done
-unset LABEL BUILD_ID
 SHA=$(git -C "$REPO" rev-parse --verify "$REF^{commit}") || { echo "unknown ref $REF"; exit 2; }
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 [ -n "$SEED" ] && SEED=$(realpath "$SEED")
@@ -66,10 +60,20 @@ skip() { GATES_SKIP+=("$1"); say "gate $1: SKIPPED ($2)"; }
 # ---- 1. pre-flight (on the ref itself, before any build)
 PRE=$(mktemp -d "${TMPDIR:-/tmp}/release30-pre.XXXXXX"); trap 'rm -rf "$PRE"' EXIT
 git -C "$REPO" archive "$SHA" platform/src/mp/mp_service.cpp net/src/online/np_app_version.h vita/vgx-game/CMakeLists.txt cboc-release.json \
-    server/wrangler.smg.toml vita/vgx-game/sce_sys tools/release_gates.py tools/release30_gates.py 2>/dev/null | tar -x -C "$PRE"
+    server/wrangler.smg.toml docs/RELEASE.json vita/vgx-game/sce_sys tools/release_gates.py tools/release30_gates.py 2>/dev/null | tar -x -C "$PRE"
+# the release values come from the ref's own metadata (cboc-release.json), never from this script: RELEASE_ID is the multiplayer build id (always 3.0.0, COMPAT_APP_VERSION)
+if [ -f "$PRE/tools/release30_gates.py" ]; then GI="python3 -I $PRE/tools/release30_gates.py"; else GI="python3 -I $HERE/release30_gates.py"; fi
+RELEASE_LABEL=$($GI info --root "$PRE" --field label) && RELEASE_ID=$($GI info --root "$PRE" --field id) && VPK_VERSION=$($GI info --root "$PRE" --field vpk) \
+  || { echo "REFUSED: cannot read the release version from $REF's cboc-release.json"; exit 2; }
+# the release id is fixed here; refuse anything that tries to change it
+for v in LABEL BUILD_ID; do
+  eval "cur=\${$v:-}"; want=$RELEASE_LABEL; [ "$v" = BUILD_ID ] && want=$RELEASE_ID
+  [ -z "$cur" ] || [ "$cur" = "$want" ] || { echo "REFUSED: $v=$cur in the environment; a release is LABEL=$RELEASE_LABEL BUILD_ID=$RELEASE_ID (test ids such as 3.1-dev are never released)"; exit 2; }
+done
+unset LABEL BUILD_ID
 if [ "$DRY" = 0 ]; then
   [ -f "$PRE/tools/release30_gates.py" ] || { echo "REFUSED: $REF does not carry tools/release30_gates.py (run this script from a checkout of the frozen ref)"; exit 2; }
-  python3 -I "$PRE/tools/release30_gates.py" tree --root "$PRE" || { echo "REFUSED: the tree of $REF is not a 3.0 tree"; exit 2; }
+  python3 -I "$PRE/tools/release30_gates.py" tree --root "$PRE" || { echo "REFUSED: the version strings of the tree of $REF disagree"; exit 2; }
   python3 -I "$PRE/tools/release30_gates.py" art --root "$PRE" || { echo "REFUSED: the contributor artwork of $REF is not the approved set"; exit 2; }
   [ -n "$SEED" ] && [ -e "$SEED" ] || { echo "REFUSED: --seed <seed VPK or shadercache folder> is required (the merged, tagged seed: checklist 4)"; exit 2; }
   [ "$(git -C "$HERE" rev-parse HEAD 2>/dev/null)" = "$SHA" ] || say "NOTE: this checkout is not at $SHA; the gates below use the frozen tree that build31.sh exports, not this checkout"
@@ -145,7 +149,7 @@ fi
 gate strings "$G strings --elf $OUT/galaxy_native"
 if [ -n "$VPK" ] && [ -f "$VPK" ]; then
   gate art "$G art --root $ROOT --vpk $VPK"
-  gate vpk "$G vpk --vpk $VPK --eboot $OUT/eboot.bin"
+  gate vpk "$G vpk --vpk $VPK --eboot $OUT/eboot.bin --root $ROOT"
   gate checkvpk "python3 -I $TOOLS/tools/seedrun/stagetags.py checkvpk $VPK"
 else skip art "no VPK"; skip vpk "no VPK"; skip checkvpk "no VPK"; fi
 # the profile of the release: the kit's copy (what the build read) is the tree's own tools/pgo/smg.profdata.gz
@@ -157,7 +161,7 @@ MISM=$(grep -c "hash mismatch" "$OUT/logs/lto-compile.log" 2>/dev/null || true)
 VPKSHA=""; [ -n "$VPK" ] && [ -f "$VPK" ] && VPKSHA=$(sha256sum "$VPK" | cut -d' ' -f1)
 if [ ${#GATES_FAIL[@]} -gt 0 ]; then VERDICT="FAILED"; RC=1; elif [ ${#GATES_SKIP[@]} -gt 0 ]; then VERDICT="INCOMPLETE (a gate was skipped: not a release)"; RC=3; else VERDICT="PASSED"; RC=0; fi
 INFOOUT=$OUT/RELEASE-INFO.txt; [ "$DRY" = 1 ] && INFOOUT=$LOGD/RELEASE-INFO.DRYRUN.txt
-{ echo "release 3.0 (VPK $VPK_VERSION, SMG_APP_VERSION 3.0.0)"; echo "ref $REF"; echo "commit $SHA"; echo "build_id $(kv build_id)"; echo "label $(kv label)"
+{ echo "release $RELEASE_LABEL (VPK $VPK_VERSION, SMG_APP_VERSION 3.0.0, multiplayer build id $RELEASE_ID)"; echo "ref $REF"; echo "commit $SHA"; echo "build_id $(kv build_id)"; echo "label $(kv label)"
   echo "eboot_sha256 $EBOOT_SHA"; echo "vpk_sha256 ${VPKSHA:-none}"; echo "vpk_file Galaxy-Vita.vpk"; echo "elf_sha256 $(sha256sum "$OUT/galaxy_native" | cut -d' ' -f1)"
   echo "pgo_profile_sha256 $KPSHA"; echo "pgo_hash_mismatch_warnings_this_run ${MISM:-n/a}"; echo "source_date_epoch $(kv source_date_epoch)"
   echo "mode $([ $DRY = 1 ] && echo DRY-RUN || echo release)"; echo "gates_passed ${GATES_PASS[*]:-none}"; echo "gates_failed ${GATES_FAIL[*]:-none}"; echo "gates_skipped ${GATES_SKIP[*]:-none}"

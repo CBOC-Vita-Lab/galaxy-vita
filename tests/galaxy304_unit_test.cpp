@@ -250,6 +250,15 @@ static void testLaunchGuard() {
     assert(NextCount(kMaxCount) == kMaxCount);
     assert(!IsStable(kClearFrames - 1));
     assert(IsStable(kClearFrames));
+    bool hasArena = false, hasSmallcopy = false, hasStream = false, hasCrash = false, hasCtrlExt = false;
+    for (const char* k : kSafeDisableKeys) {
+        if (std::strcmp(k, "GXV_MALLOC_ARENA") == 0) hasArena = true;
+        if (std::strcmp(k, "GXV_SMALLCOPY") == 0) hasSmallcopy = true;
+        if (std::strcmp(k, "GXV_VGL_STREAM_CACHED") == 0) hasStream = true;
+        if (std::strcmp(k, "GXV_CRASH_HANDLER") == 0) hasCrash = true;
+        if (std::strcmp(k, "GXV_CTRL_EXT") == 0) hasCtrlExt = true;
+    }
+    assert(hasArena && hasSmallcopy && hasStream && hasCrash && hasCtrlExt);
 }
 
 static void testShaderSentinel() {

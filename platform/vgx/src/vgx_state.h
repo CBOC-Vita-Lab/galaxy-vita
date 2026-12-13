@@ -444,6 +444,14 @@ void FePrefetchCounters(uint64_t out[2]); // (since the start) top-level CALL_DL
 void VarFrontCounters(uint64_t out[2]);   // GXV_VARFRONT (vgx_draw.cpp NoteVariant): variants found in front of the seen-sets, not found
 void DlCacheReport(FILE* f);
 void DlBuildCounters(uint64_t out[2]); // (endwait26, GXV_ENDWAIT_LOG) display-list builds so far: time in ns, count (vgx_dlcache.cpp; zero with the switch off)
+void DlColdFrame(uint64_t frame);
+// prewarm312 (GXV_PREWARM312; vgx_dlcache.cpp "prewarm312", port/prewarm312.h): a geometry list the game named ahead of its first draw is built and promoted into the
+// display-list cache under the registers the stream holds (inside a warm-up scope); the markers that name it; the per-picture step (the stage's tally and lines).
+uint8_t DlPrewarm312List(const uint8_t* list, uint32_t nbytes);
+void DlPrewarm312Marker(uint32_t kind, uint32_t payload);
+void DlPrewarm312Frame(uint64_t frame);
+void DlPrewarm312Counters(uint64_t out[12]);
+int Prewarm312Mode(); // 0 off, 1 on, 2 verify (read once)
 uint64_t DlCacheLiveBytes();   // decoded vertices the front end keeps for cached lists (a count the player thread updates; readable elsewhere for logs)
 uint64_t DlCacheStaticBytes(); // bytes of the static buffers the back end holds for promoted lists
 void DlCacheListCounts(size_t& lists, size_t& bypassed); // (heap23b) lists with cache entries, lists in the bypass table (front-end thread)
@@ -455,6 +463,22 @@ struct ArraySpans {
 };
 const Plan& CurrentPlan(int fmt); // the player's plan for a vertex format under the current descriptor
 ArraySpans MeasureArraySpans(const Plan& p, const uint8_t* src, uint32_t count, bool* complete = nullptr);
+inline int DecodeX4Mode() {
+    return VGX_KNOB([] {
+        const long mode = EnvInt("GXV_DECODE_X4", 0);
+        return mode == 1 || mode == 2 ? static_cast<int>(mode) : 0;
+    }());
+}
+// Valid only during Build of one pure, single-format list. The player owns
+// the array bindings for the whole call; the index bytes still need checks.
+class DlX4Decoder {
+    const Plan* plan;
+    uint32_t limit[4];
+    bool verify;
+public:
+    bool Prepare(const Plan& p, int mode);
+    void Decode(const uint8_t* src, uint32_t count, uint8_t* out) const;
+};
 void DecodeVertices(const Plan& p, const uint8_t* src, uint32_t count, uint8_t* out, ArraySpans* spans);
 uint32_t StreamVertexSize(int fmt);
 void DrawDecoded(uint8_t prim, uint32_t layoutMask, const uint8_t* verts, uint32_t count); // vertices already in the decoded layout
@@ -468,7 +492,9 @@ uint8_t* BeginVertices(uint32_t layoutMask, uint32_t count);
 // arena is as it was before BeginVertices; the result is false then, and the caller decodes again, plainly.
 // `copyFrom` (GXV_SPLIT_COPY): the vertices are not written yet but are a copy of these bytes (split::CopiesVertices), which stay as
 // they are until split::Settle(split::Issued()) after the call returns.
-bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t foldedFrom = 0xFFFFFFFFu, const uint8_t* copyFrom = nullptr);
+bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t foldedFrom = 0xFFFFFFFFu,
+              const uint8_t* copyFrom = nullptr, uint32_t stripEnds = 0);
+bool TryColdStrips(const uint8_t* vertices, uint32_t layoutMask, uint32_t stride, uint32_t ends);
 // (GXV_DYN_CENSUS, cpu34d: 1 while the draw being emitted is a cached display list's segment replayed from the frame arena - a J3D shape
 // under the static-buffer limits, any other small cached list - and 0 for one decoded from the stream: a particle's quad, 2D, immediate
 // geometry. Written by vgx_dlcache.cpp around its EmitDraw; read by the census only.)
@@ -497,7 +523,9 @@ bool AbsoluteIndices(); // indices count from the start of a buffer (default) / 
 void SetPendingPosMtxMax(uint32_t row);
 // GXV_DLVCACHE (ta23, vgx_dlcache.cpp): the next EmitStaticRun may draw `count` indices at `idxOffset` (the run's triangles reordered for
 // the vertex cache) instead of its own, if its render state makes the order of its triangles invisible. Consumed by that call.
-void SetPendingIdxAlt(uint32_t idxOffset, uint32_t count);
+// tieFree (GXV_DLVCACHE_EXACT, vgx_tiefree.h): the run is proven never to cover a sample twice under a culling draw: its order may then be used in any
+// render state with back- or front-face culling.
+void SetPendingIdxAlt(uint32_t idxOffset, uint32_t count, bool tieFree = false);
 // GXV_FACECULL (farlod32; vgx_facecull.h, vgx_draw.cpp "view lists"): 0 off (default), 1 on, 2 census (the lists are worked out and counted,
 // every run is drawn whole, nothing is uploaded), 3 test picture (only the triangles a list leaves out are drawn: the runs must vanish).
 // SetPendingFace: the next EmitStaticRun's run has this view-list record (consumed by that call). The Dl* services are the cache's side.
@@ -600,6 +628,9 @@ silhocc::Params SilhOccParams();
 void SilhHintMarker(uint32_t v); // PORT_GX_MARK_SILH_HINT (BP 0xFF kind 32, the hint in bits 8-15)
 int TailFoldMode(); // GXV_TAILFOLD (0 off, 1 / 2 count, 3 apply; read once): vgx_draw.cpp
 int BloomBracketMode(); // GXV_BLOOM_BRACKET (0 off, 1 on, 2 count only; read once)
+int TileSaveMode(); // GXV_TILESAVE (gpu-beach; 0 off, 1 on, 2 count only; read once): vgx_draw.cpp TileSavePass, vgx_tilesave.h
+void TileSaveMarker(); // PORT_GX_MARK_TILE_SAVE (BP 0xFF kind 41): the next EFB copy is a tile save (vgx_draw.cpp)
+void TileSaveCounters(uint64_t out[4]); // (tests) pictures with a marked save, saves, left out (=2: would be), stale reads
 int CornerPassMode(); // GXV_CORNERPASS (imp45; 0 off, 1 on, 2 count only; read once): vgx_draw.cpp marks the copy, vgx_backend_gl.cpp PlanCornerPass makes it
 void CornerPassAutoOff(int off); // (cp50) 1: the stage's marked copies were all left alone: the front end stops marking and works no alpha bounds for it; 0 at a stage load
 void CornerPassFeFill(uint64_t out[2]); // (fix47) copies marked on a stencil window's fill certificate, certified fills met
@@ -760,7 +791,7 @@ void EdgeCounters(uint64_t out[5]);
 struct RowBox {
     float mn[3], mx[3];
     uint32_t row;
-    float c[3] = {}, r = 0; // the bounding sphere of mn..mx (what the projection uses: RowBoxesOf keeps it up to date)
+    float c[3] = {}, r = 0; // the bounding sphere of mn..mx (finalized by RowBounds)
     uint32_t drawn = 0;     // ([0] only, GXV_STATICCULL) the list has been drawn once since it was built (its first use is never culled)
 };
 // Before EmitStaticRun / EmitDraw of a cached list: its bounds (n boxes; the next emitter call consumes them).
@@ -782,7 +813,6 @@ void Ta27BuildNote(uint32_t runs, uint32_t clusters, uint32_t bad);
 uint32_t ClusterTris();
 uint32_t ClusterMinRun();
 void ClusterBuildNote(uint32_t runs, uint32_t clusters, uint32_t boxBad);
-void RowBoxesOf(const uint8_t* verts, uint32_t count, uint32_t stride, std::vector<RowBox>& out); // (appends; out[0] = all)
 // GXV_STATICCULL (vgx_draw.cpp, "static runs outside the view"): a static run whose list's bounds are outside the clip volume is
 // not drawn. Enabled: the display-list cache works the bounds out for every list it builds. Counters since the start: static
 // runs tested, culled, and the vertices of the culled ones.

@@ -59,7 +59,7 @@ namespace {
 #endif
         MpEnteredLogic::Inputs in;
         in.sessionActive = MpGame::sessionHeld();
-        in.uiSettled = MpUi::settledQuiet();
+        in.uiSettled = MpUi::settledQuiet() && !mp_dialog_active();
         in.saveSettled = MpSaveGame::settled();
         in.returnPending = MpGameInternal::returnPending();
         in.demoOrAutopilot = demoOrAuto;
@@ -181,7 +181,10 @@ namespace MpGameInternal {
         MP_PROF_SCOPE(MP_PROF_TOTAL);
         MpSaveGame::tick();   // MP3 integration: recovery checkpoints / session start-end (one bool read without a session)
         const bool active = mp_active();
-        if (!active && !MpGame::sessionHeld()) return;
+        if (!active && !MpGame::sessionHeld()) {
+            if (mp_entered()) MpChat::sessionTick();
+            return;
+        }
         if (MpGameInternal::testStalled()) return;   // starfix: a modelled load pumps nothing
         if (sSceneTurnsSincePump > 0) {   // a game scene already pumped this frame
             sSceneTurnsSincePump = 0;
@@ -193,6 +196,7 @@ namespace MpGameInternal {
         }
         mp_tick_game(sTurn);
         drainEvents();
+        MpChat::sessionTick();
     }
     bool sceneExists() { return sSceneExists; }
     int sceneState() { return sSceneState; }
@@ -289,7 +293,6 @@ namespace MpGame {
                 MpFlow::update();
                 MpBubble::update();   // (holds local bubble while reconnecting; releases if session ended)
                 MpSpectate::update();   // MP3 spectate: the view returns to the player's own
-                MpChat::sessionTick();   // MP3 chat: the ring lets Select go
                 if (!held) {             // immediate non-reconnect session end: finish cleanup in the same frame
                     sWasHeld = false;
                     sHeldMode = MP_MODE_NONE;
@@ -304,8 +307,8 @@ namespace MpGame {
                 MpPuppets::update();  // clear held roster snapshot immediately
                 MpBubble::update();
                 MpStarBits::update();
-                MpChat::sessionTick();
             }
+            MpChat::sessionTick();   // keep ring closed and poll any open chat keyboard until closed
             if (held) sWasHeld = true;
             // MP3 integration: the session layer's idle tick (menus' lobby / scans, the desktop autopilot SMG_MP_AUTO); a few
             // loads and a null test when multiplayer was never used. Then the flow's "back to the title" after a session.

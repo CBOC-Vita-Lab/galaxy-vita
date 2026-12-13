@@ -99,7 +99,8 @@ void BuildConfig(OnlineConfig* cfg) {
     if (const char* t = getenv("SMG_NET_TURN_ADDR")) {   // tests: relay servers by address instead of the credentials' URLs ("ip:port,ip:port")
         char copy[160];
         snprintf(copy, sizeof copy, "%s", t);
-        for (char* item = strtok(copy, ","); item && cfg->nTurnAddrs < 4; item = strtok(0, ","))
+        char* save = nullptr;
+        for (char* item = strtok_r(copy, ",", &save); item && cfg->nTurnAddrs < 4; item = strtok_r(nullptr, ",", &save))
             if (ParseAddr(item, 3478, &cfg->turnAddrs[cfg->nTurnAddrs])) ++cfg->nTurnAddrs;
     }
     cfg->punch.hopelessTimeoutMs = uint32_t(EnvInt("SMG_NET_HOPELESS_MS", int(cfg->punch.hopelessTimeoutMs)));

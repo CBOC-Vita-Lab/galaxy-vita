@@ -423,10 +423,10 @@ inline int FormatSpeedLine(char* out, unsigned cap, const char* what, const Spee
 // PASS for a run = every in-play window at least 98 %, worst 1 s at least 97 % (tools in REPORT.txt: one awk line). `what` is the stage's name with " (stage end)" for a total.
 inline int FormatSpeedLine2(char* out, unsigned cap, const char* stage, const char* what, const SpeedGuard::Census& c, bool guardOn, int64_t budgetNs) {
     if (c.wallNs < 500000000)
-        return snprintf(out, cap, "speed: %s%s: no counted game time (%.1f s left out: loading, covered screen, the first 3 s after those, gaps over 80 ms); %u pictures; guard %s",
+        return snprintf(out, cap, "speed: %s%s: no counted game time (%.1f s left out: loading, covered screen, post-load grace, gaps over 80 ms); %u pictures; guard %s",
                         stage, what, c.exclNs / 1e9, static_cast<unsigned>(c.pictures), guardOn ? "on" : "off");
     return snprintf(out, cap, "speed: %s%s: game speed %.1f %% (worst 1 s %.1f %%), lost %.0f ms, pictures dropped by the guard %u (longest run %u), cuts taken because of drops %u; "
-                              "%u pictures, %.1f a second, %u extra turns, %.1f s counted, budget %.0f ms, left out %.1f s (loading, covered screen, the first 3 s after those, gaps over 80 ms); guard %s",
+                              "%u pictures, %.1f a second, %u extra turns, %.1f s counted, budget %.0f ms, left out %.1f s (loading, covered screen, post-load grace, gaps over 80 ms); guard %s",
                     stage, what, c.speedPct(), c.worst1s, c.lostNs() / 1e6, static_cast<unsigned>(c.droppedPics), static_cast<unsigned>(c.longestRun), static_cast<unsigned>(c.cuts),
                     static_cast<unsigned>(c.pictures), c.pictures * 1e9 / c.wallNs, static_cast<unsigned>(c.extras), c.wallNs / 1e9, budgetNs / 1e6, c.exclNs / 1e9, guardOn ? "on" : "off");
 }

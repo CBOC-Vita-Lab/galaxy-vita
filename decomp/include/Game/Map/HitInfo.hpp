@@ -9,7 +9,18 @@ class HitSensor;
 
 class Triangle {
 public:
-    Triangle();
+    inline Triangle() {
+        mParts = nullptr;
+        mIdx = 0xFFFFFFFF;
+        mSensor = nullptr;
+        mNormals[0].zero();
+        mNormals[1].zero();
+        mNormals[2].zero();
+        mNormals[3].zero();
+        mPos[0].zero();
+        mPos[1].zero();
+        mPos[2].zero();
+    }
 
     void fillData(CollisionParts*, u32, HitSensor*);
     const char* getHostName() const;
@@ -42,7 +53,9 @@ public:
 
 class HitInfo {
 public:
-    HitInfo();
+    inline HitInfo() : mParentTriangle(), _60(0.0f), mHitPos(0, 0, 0), _70(0, 0, 0), _7C(0, 0, 0) {
+        _88 = 0;
+    }
 
     bool isCollisionAtFace() const;
     bool isCollisionAtEdge() const;

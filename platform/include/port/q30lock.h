@@ -112,6 +112,7 @@ struct Meter {
 
 struct Config {
     bool memory = true;
+    bool retryBeachNative = false; // trial: ignore one stale resolution choice, never the stage's explicit settings
     float p95Ms = 31.5f;       // game-thread pair and front-end limit (33.3 less 1.8 ms)
     float gpuMs = 31.0f;       // GPU limit (33.3 less the present's margin)
     float bandMs = 0.5f;       // a resource is calm under its limit less this
@@ -164,11 +165,12 @@ struct Config {
     StepMask allowed = 0x7FFF;    // steps the build/env permits (bit s); a step without an actuator is cleared by the glue
 };
 
-constexpr int kRing = 48;
+constexpr int kRing = 64;
+static_assert((kRing & (kRing - 1)) == 0, "kRing must be a power of two");
 class Ring {
 public:
     void Clear() { n_ = 0; head_ = 0; }
-    void Push(float v) { v_[head_] = v; head_ = (head_ + 1) % kRing; if (n_ < kRing) ++n_; }
+    void Push(float v) { v_[head_] = v; head_ = (head_ + 1) & (kRing - 1); if (n_ < kRing) ++n_; }
     int Count() const { return n_; }
     float Mean() const { if (!n_) return 0.0f; double s = 0; for (int i = 0; i < n_; ++i) s += v_[i]; return static_cast<float>(s / n_); }
     float P95() const {
@@ -326,7 +328,7 @@ public:
         if (!active_ || menu_) return 0;
         for (int oi = 0; oi < kStepN && n > 0; ++oi) {
             const int s = kOrder[oi];
-            if ((mask_ >> s & 1u) || !(c_.allowed >> s & 1u) || s == k4 || s == k5 || s == k6) continue;
+            if ((mask_ >> s & 1u) || !(c_.allowed >> s & 1u) || !StepReady(s) || s == k4 || s == k5 || s == k6) continue;
             set |= 1u << s;
             --n;
         }
@@ -350,14 +352,30 @@ public:
             const int i = mem->Find(key_);
             if (i >= 0) { start = static_cast<StepMask>(mem->e[i].mask & c_.allowed); remembered = true; }
         }
-        if (!menu_) { baseStart_ = StartFor(key_) & c_.allowed; start = static_cast<StepMask>(start | baseStart_ | (SpecFor(c_.openSpec, key_) & c_.allowed)); } else baseStart_ = 0;
+        nativeTrial_ = false;
+        if (!menu_) {
+            baseStart_ = StartFor(key_) & c_.allowed;
+            const StepMask explicitSteps = static_cast<StepMask>(baseStart_ | (SpecFor(c_.openSpec, key_) & c_.allowed));
+            constexpr StepMask mid = 1u << k6;
+            // A previous version could leave the stage at 896x512 forever:
+            // normal recovery needs a second natural cover that may never
+            // appear during play. Retry at load; a failed trial cannot
+            // repeat in this process.
+            if (c_.retryBeachNative && !nativeTried_ && (start & mid) && !(explicitSteps & mid) &&
+                std::strcmp(key_, "HeavenlyBeachGalaxy:1") == 0) {
+                start = static_cast<StepMask>(start & ~mid);
+                nativeTrial_ = nativeTried_ = true;
+            }
+            start = static_cast<StepMask>(start | explicitSteps);
+        } else baseStart_ = 0;
         ResetStage(now, start);
         if (c_.memory && mem && !menu_) {   // (recover30: the gains learned in earlier visits)
             const int gi = mem->Find(key_);
             if (gi >= 0) for (int s = 0; s < kStepN; ++s) if (mem->e[gi].gain[s] >= 0) { gain_[s] = static_cast<float>(mem->e[gi].gain[s]) * 0.01f; gainKnown_[s] = true; }
         }
         Publish();
-        if (start) Logf("q30lock: stage %s: starts with steps %s (remembered from the card: %s held there last time)", key_, MaskText(start), MaskText(start));
+        if (nativeTrial_) Logf("q30lock: stage %s: native retry at load, steps %s; card resolution history preserved", key_, MaskText(start));
+        else if (start) Logf("q30lock: stage %s: starts with steps %s (remembered from the card: %s held there last time)", key_, MaskText(start), MaskText(start));
         else if (remembered) Logf("q30lock: stage %s: starts at best quality (the card remembers nothing needed)", key_);
         (void)remembered;
     }
@@ -485,7 +503,12 @@ public:
     bool Exhausted() const { return exhaustedLogged_; }
 
 private:
-    bool StepReady(int) const { return true; }   // (q30fin26: step 6's readiness gates its TAKING at a cover, not its being wanted)
+    bool StepReady(int s) const {
+        // The trial cannot pay for native resolution by cutting additional
+        // effects or distant detail. The ordinary 896 fallback still needs
+        // both sustained pressure and a natural cover before it can apply.
+        return !nativeTrial_ || s == k6 || ((startMask_ >> s) & 1u);
+    }
     // step 6 taken now (a cover is open)
     void Take6(uint64_t now) {
         Accrue(now);
@@ -587,8 +610,14 @@ private:
         if (exhaustCount_ || want6_)
             Logf("q30lock: stage %s: exhausted %u time%s (worst: still over by %.1f ms on the %s)%s", key_, exhaustCount_, exhaustCount_ == 1 ? "" : "s", static_cast<double>(exhaustWorst_), ResName(exhaustRes_),
                  want6_ ? "; step 6 (896x512) was wanted and not taken (no cover): the card starts the next visit at it" : "");
+        // Only a sustained, clean visit can earn the same starting size
+        // again in this process. Never write a trial result to the card.
+        if (nativeTrial_ && secs >= 30.0 && pictures_ >= 900 && onCadence_ == pictures_ &&
+            !pending6_ && !want6_ && !(mask_ & (1u << k6)) && !exhaustCount_ &&
+            gpu_.Count() >= static_cast<int>(c_.minSamples) && gpu_.P95() <= c_.gpuMs - c_.bandMs)
+            nativeTried_ = false;
         // memory: the lowest set that held; a stage that held with no change at its start set is tried one step lighter next time (the decay)
-        if (c_.memory && mem && secs >= 26.0 && !menu_) {
+        if (c_.memory && mem && secs >= 26.0 && !menu_ && !nativeTrial_) {
             StepMask store;
             if (heldConfirmed_) {
                 store = heldMask_;
@@ -643,8 +672,9 @@ private:
     void PeakNote(uint64_t now, const View& v) {
         if (trans_.on || v.n < static_cast<int>(c_.minSamples)) return;
         const int64_t bin = static_cast<int64_t>(now / 500000u);
-        float* b = peakV_[bin % kPeakBins];
-        if (peakBin_[bin % kPeakBins] != bin) { peakBin_[bin % kPeakBins] = bin; b[0] = b[1] = b[2] = 0; }
+        const size_t slot = static_cast<size_t>(bin) & (kPeakBins - 1);
+        float* b = peakV_[slot];
+        if (peakBin_[slot] != bin) { peakBin_[slot] = bin; b[0] = b[1] = b[2] = 0; }
         if (!peakFirst_) peakFirst_ = now;
         for (uint8_t r : {kGame, kFront, kGpu}) b[ResIndex(r)] = std::max(b[ResIndex(r)], P95Of(r, v) + GainsOf(mask_, r));
     }
@@ -654,8 +684,10 @@ private:
         if (!c_.recover || !peakFirst_ || now - peakFirst_ < static_cast<uint64_t>(c_.peakMinSec * 1e6)) return false;
         const int64_t nb = static_cast<int64_t>(now / 500000u), span = static_cast<int64_t>(c_.peakSec * 2.0f);
         for (int64_t k = nb - span; k <= nb; ++k) {
-            if (k < 0 || peakBin_[k % kPeakBins] != k) continue;
-            for (int i = 0; i < 3; ++i) out[i] = std::max(out[i], peakV_[k % kPeakBins][i]);
+            if (k < 0) continue;
+            const size_t slot = static_cast<size_t>(k) & (kPeakBins - 1);
+            if (peakBin_[slot] != k) continue;
+            for (int i = 0; i < 3; ++i) out[i] = std::max(out[i], peakV_[slot][i]);
         }
         return true;
     }
@@ -701,7 +733,7 @@ private:
         if (now >= nextCensusAt_) {
             nextCensusAt_ = now + static_cast<uint64_t>(c_.logSec * 1e6);
             // the set that held so far is put in the card's table at every census line (a run that is stopped, not left, still leaves it); the stage's end replaces it (with the decay)
-            if (c_.memory && mem_ && heldConfirmed_ && totalUs_ >= 26000000u) { mem_->Store(key_, heldMask_, false); mem_->StoreGains(key_, gain_, gainKnown_); }
+            if (c_.memory && mem_ && !nativeTrial_ && heldConfirmed_ && totalUs_ >= 26000000u) { mem_->Store(key_, heldMask_, false); mem_->StoreGains(key_, gain_, gainKnown_); }
             const double secs = static_cast<double>(totalUs_) / 1e6;
             Logf("q30lock: stage %s: running: pictures %u, on cadence %.1f %%, misses %u, steps now %s, time at best quality %.1f %% of %.0f s; p95 game pair %.1f ms, front end %.1f, GPU %.1f (without the display wait when the back end says so); %s; headroom %s",
                  key_, pictures_, pictures_ ? 100.0 * onCadence_ / pictures_ : 0.0, misses_, MaskText(mask_), totalUs_ ? 100.0 * static_cast<double>(bestUs_) / static_cast<double>(totalUs_) : 100.0, secs,
@@ -894,6 +926,7 @@ private:
         int drop = -1;
         for (int oi = 0; oi < kStepN; ++oi) {
             const int s = kOrder[oi];
+            if (nativeTrial_ && (baseStart_ >> s & 1u)) continue;
             if ((mask_ >> s & 1u) && noGain_[s] && now - takenAt_[s] >= static_cast<uint64_t>(c_.holdSec * 1e6)) { drop = s; break; }
         }
         int pick = -1;
@@ -1088,6 +1121,7 @@ private:
     uint32_t tickN_ = 0, pictures_ = 0, onCadence_ = 0, misses_ = 0, stalls_ = 0, short_ = 0, recentMisses_ = 0, changes_ = 0;
     struct Trans { bool on = false; StepMask from = 0, to = 0; uint64_t at = 0, until = 0; float worst = 0; } trans_;
     bool ready6_ = false, cover_ = false, pending6_ = false, want6_ = false;
+    bool nativeTrial_ = false, nativeTried_ = false;
     bool msaaActive_ = false;
     uint64_t pend6At_ = 0;
     uint32_t exhaustCount_ = 0;
@@ -1104,8 +1138,9 @@ private:
     float margin_ = 0, speedPct_ = 100.0f;
     double spdA_ = 0, spdB_ = 0;
     uint64_t slipSince_ = 0, lastSlipAt_ = 0;
-    // recover30: the load WITHOUT the ladder's steps (p95 + the learned gains of the steps in force), the largest in each half second, for the last 24 s
-    static constexpr int kPeakBins = 48;
+    // recover30: the load WITHOUT the ladder's steps (p95 + the learned gains of the steps in force), the largest in each half second, for the last 32 s
+    static constexpr int kPeakBins = 64;
+    static_assert((kPeakBins & (kPeakBins - 1)) == 0, "kPeakBins must be a power of two");
     float peakV_[kPeakBins][3] = {};
     int64_t peakBin_[kPeakBins];
     uint64_t peakFirst_ = 0;

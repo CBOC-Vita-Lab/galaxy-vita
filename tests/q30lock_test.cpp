@@ -41,8 +41,11 @@ struct Run {
         }
         const float w = wob();
         g += w; p += w; f += w * 0.5f;
-        L.NoteTurn(now, static_cast<uint32_t>((p - 9.0f) * 1000), true);
-        L.NoteTurn(now, 9000, false);
+        // Very light synthetic pairs can cost less than the assumed
+        // undrawn turn. Keep the pair total without unsigned underflow.
+        const float undrawn = std::min(9.0f, std::max(p, 0.0f));
+        L.NoteTurn(now, static_cast<uint32_t>(std::max(p - undrawn, 0.0f) * 1000), true);
+        L.NoteTurn(now, static_cast<uint32_t>(undrawn * 1000), false);
         L.NotePicture(now, static_cast<uint32_t>(g * 1000), true, static_cast<uint32_t>(f * 1000), true, true);
         const bool miss = p > 33.3f || g > 33.3f || f > 33.3f;
         L.NoteShown(now, miss ? 3 : 2, true);
@@ -54,6 +57,56 @@ struct Run {
     void Drain() { char b[400]; while (L.PopLog(b, sizeof b)) std::printf("    | %s\n", b); }
 };
 
+static void TestNativeRetry() {
+    constexpr auto key = "HeavenlyBeachGalaxy:1";
+    constexpr uint16_t mid = 1u << q30lock::k6;
+    constexpr uint16_t saved = 0x6fbf;
+    Run r;
+    auto cfg = r.L.config();
+    cfg.retryBeachNative = true;
+    r.L.Configure(cfg);
+    r.mem.Store(key, saved);
+    r.mem.Store("HeavenlyBeachGalaxy:2", saved);
+    r.Begin("HeavenlyBeachGalaxy:2");
+    CHECK(r.L.mask() == saved);
+    r.Begin(key);
+    CHECK(r.L.mask() == (saved & ~mid));
+    auto before = r.mem.e[r.mem.Find(key)];
+    r.Seconds(90);
+    r.L.Shutdown(r.now, &r.mem);
+    CHECK(!std::memcmp(&before, &r.mem.e[r.mem.Find(key)], sizeof(before)));
+    r.Begin(key);
+    CHECK(r.L.mask() == (saved & ~mid));
+    // An inconclusive short visit cannot carry forward the native size.
+    r.Seconds(2);
+    r.Begin(key);
+    CHECK(r.L.mask() == saved);
+    Run baseline;
+    baseline.mem.Store(key, saved);
+    baseline.Begin(key);
+    CHECK(baseline.L.mask() == saved);
+    for (bool forcedStart : {false, true}) {
+        Run forced;
+        forced.mem.Store(key, saved);
+        auto explicitCfg = cfg;
+        std::strcpy(forcedStart ? explicitCfg.startSpec : explicitCfg.openSpec, "HeavenlyBeachGalaxy=80");
+        forced.L.Configure(explicitCfg);
+        forced.L.StageBegin(forced.now, key, &forced.mem);
+        CHECK(forced.L.mask() & mid);
+    }
+    Run hot;
+    hot.L.Configure(cfg);
+    hot.mem.Store(key, mid);
+    hot.st.gpu = 38;
+    hot.Begin(key);
+    CHECK(hot.L.NextSteps(8) == 0);
+    hot.Seconds(25);
+    CHECK(hot.L.Step6Pending() && hot.L.mask() == 0);
+    hot.L.NoteCover(hot.now, true);
+    CHECK(hot.L.mask() == mid);
+    hot.Begin(key);
+    CHECK(hot.L.mask() == mid);
+}
 static void TestLight() {
     Run r;
     r.st.pair = 24; r.st.gpu = 25; r.st.front = 14;
@@ -672,6 +725,7 @@ static void TestStartSet() {
 }
 
 int main() {
+    TestNativeRetry();
     TestStartSet();
     TestPairAccounting();
     TestLoneMiss();

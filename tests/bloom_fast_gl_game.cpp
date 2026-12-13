@@ -18,6 +18,7 @@
 #include "JSystem/JUtility/JUTTexture.hpp"
 #include "JSystem/JUtility/JUTVideo.hpp"
 #include <revolution/gx.h>
+#include "port/gx_fifo.h"  // (GXV_TILESAVE's marker, below)
 #include <revolution/mtx.h>
 #include <cmath>
 #include <cstdio>
@@ -30,7 +31,13 @@ void hx_fifo_init(void);
 void hx_fifo_flush(void);
 void hx_mark(int which);  // (bloom_fast_gl_main.cpp: the command count at the chain's start / end)
 u32 port_gx_draw_serial(void);
-void port_gx_marker(unsigned int) {}  // (the draw-bracket markers: not recorded here)
+// (the draw-bracket markers: not recorded here. GXV_TILESAVE's marker, PORT_GX_MARK_TILE_SAVE = 41, is written as the game's port_vgx_marker writes it; the game
+// sends it only with the switch on, so every other test's stream is as it was)
+void port_gx_marker(unsigned int kind) {
+    if ((kind & 0xFFu) != 41u) return;
+    __PortGXFifo_u8(0x61);
+    __PortGXFifo_u32((0xFFu << 24) | 41u);
+}
 }
 
 namespace {

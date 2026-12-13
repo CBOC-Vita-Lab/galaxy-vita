@@ -25,7 +25,7 @@ srcs=(tests/vgx_fe_work.cpp platform/vgx/src/vgx_state.cpp platform/vgx/src/vgx_
       platform/vgx/src/vgx_dlcache.cpp platform/vgx/src/vgx_guestmem.cpp platform/vgx/src/vgx_bpsync.cpp platform/vgx/src/vgx_shadergen.cpp
       platform/vgx/src/vgx_texcache.cpp platform/vgx/src/vgx_texdecode.cpp platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp platform/vgx/src/vgx_texcomp.cpp)
 cd "$root"
-common=(-std=c++17 -g -Iplatform/vgx/src -Iplatform/vgx/third_party -pthread)
+common=(-std=c++17 -g -Iplatform/vgx/src -Iplatform/include -Iplatform/vgx/third_party -pthread)
 nice -n 15 $cxx "${common[@]}" -O2 "${srcs[@]}" -o "$out/few"
 if [ "${ASAN:-1}" != 0 ]; then nice -n 15 $cxx "${common[@]}" -O1 -fsanitize=address,undefined -fno-omit-frame-pointer "${srcs[@]}" -o "$out/few-asan"; fi
 export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1

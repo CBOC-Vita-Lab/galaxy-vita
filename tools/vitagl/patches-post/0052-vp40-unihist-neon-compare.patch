@@ -1,0 +1,51 @@
+Subject: [PATCH] vp40: uni_hist_eq compares in NEON (uniform-history lookup of the default uniform buffers)
+
+The draw call's uniform-history lookup (patch 0047, VGL_DRAWCACHE_UNIHIST; 0049 added a 3-word tag) compares the program's default uniform buffer with each of its 4 history
+copies whose tag matches, 8 words a step in scalar code: 219 of the 751 samples in _glDrawElements_CustomShadersIMPL in a Honey Hive console profile of the back end
+(2.8 % of the render thread's running samples). The compare is now 16 words (64 bytes) a step in NEON, then 4 words, then the old loops for the tail. A compare is a
+bitwise equality of the same words in the same order with an early exit: the answer, the history, the ring pointers and every draw are unchanged. Host check:
+tools/test_vgl_unihist_eq.sh (this patch's function, built on x86 with a NEON stand-in, against memcmp for all sizes and every single-word difference).
+
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -24,6 +24,9 @@
+ #define _GNU_SOURCE
+ #include <string.h>
+ #include "shared.h"
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#endif
+ #include "utils/glsl_utils.h"
+ #include "utils/shacccg_paramquery.h"
+ #if defined(HAVE_SHADER_CACHE) || defined(HAVE_TEX_CACHE)
+@@ -594,6 +597,30 @@
+ static inline __attribute__((always_inline)) int uni_hist_eq(const void *a, const void *b, uint32_t n) {
+ 	const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+ 	uint32_t w = n >> 2;
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++	// patch 0052: 64 bytes a step in NEON (a Honey Hive console profile put 29 % of the draw call's own samples in the 8-word scalar loop below: it runs for
++	// every history entry whose tag matches). The same answer: equal words in every position, bitwise.
++	while (w >= 16) {
++		const uint32x4_t d0 = veorq_u32(vld1q_u32(x), vld1q_u32(y)), d1 = veorq_u32(vld1q_u32(x + 4), vld1q_u32(y + 4));
++		const uint32x4_t d2 = veorq_u32(vld1q_u32(x + 8), vld1q_u32(y + 8)), d3 = veorq_u32(vld1q_u32(x + 12), vld1q_u32(y + 12));
++		const uint32x4_t d = vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3));
++		const uint32x2_t m = vorr_u32(vget_low_u32(d), vget_high_u32(d));
++		if (vget_lane_u32(m, 0) | vget_lane_u32(m, 1))
++			return 0;
++		x += 16;
++		y += 16;
++		w -= 16;
++	}
++	while (w >= 4) {
++		const uint32x4_t d = veorq_u32(vld1q_u32(x), vld1q_u32(y));
++		const uint32x2_t m = vorr_u32(vget_low_u32(d), vget_high_u32(d));
++		if (vget_lane_u32(m, 0) | vget_lane_u32(m, 1))
++			return 0;
++		x += 4;
++		y += 4;
++		w -= 4;
++	}
++#endif
+ 	while (w >= 8) {
+ 		if ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) | (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]))
+ 			return 0;

@@ -29,8 +29,18 @@ extern "C" void vgxvita_packNoteCompile_v1(uint64_t us) __attribute__((weak));
 // (3.0.4) entry.cpp: Boot-to-Title Launch Guard frame tick & summary logging
 extern "C" void port_launch_guard_frame(void) __attribute__((weak));
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+extern "C" void port_vita_arena_bypass_push(void) __attribute__((weak));
+extern "C" void port_vita_arena_bypass_pop(void) __attribute__((weak));
 
 namespace {
+struct SharkArenaBypass {
+    SharkArenaBypass() noexcept {
+        if (port_vita_arena_bypass_push) port_vita_arena_bypass_push();
+    }
+    ~SharkArenaBypass() {
+        if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop();
+    }
+};
 port::shadersentinel::Sentinel g_sentinel;
 enum : unsigned {
     kCompiles, kCompileUs, kFinishes, kFinishUs, kSceneUs, kSlowScenes, kFenceUs, kFences, // (v1: out[8])
@@ -62,6 +72,68 @@ inline void NoteSlow(unsigned k, uint64_t us) {
 }
 inline bool Mine() { return g_on.load(std::memory_order_relaxed) != 0 && sceKernelGetThreadId() == g_thread.load(std::memory_order_relaxed); }
 inline uint64_t NowUs() { return sceKernelGetProcessTimeWide(); }
+
+const char* CanonicalShaderSource(const char* src, uint32_t len, uint32_t& outLen) {
+    uint32_t off = 0;
+    while (off < len) {
+        uint32_t lineStart = off;
+        while (lineStart < len && (src[lineStart] == ' ' || src[lineStart] == '\t')) {
+            ++lineStart;
+        }
+        constexpr const char kPragma[] = "#pragma";
+        constexpr uint32_t kPragmaLen = sizeof(kPragma) - 1;
+        if (len - lineStart < kPragmaLen || std::memcmp(src + lineStart, kPragma, kPragmaLen) != 0) {
+            break;
+        }
+        if (lineStart + kPragmaLen < len) {
+            const char c = src[lineStart + kPragmaLen];
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+        }
+        uint32_t lineEnd = lineStart + kPragmaLen;
+        while (lineEnd < len && src[lineEnd] != '\n') {
+            ++lineEnd;
+        }
+        if (lineEnd < len && src[lineEnd] == '\n') {
+            ++lineEnd;
+        }
+        off = lineEnd;
+    }
+    outLen = len - off;
+    return src + off;
+}
+
+struct SentinelCompileGuard {
+    bool armed = false;
+    bool blocked = false;
+
+    SentinelCompileGuard(const char* src, uint32_t* size, shark_type type) {
+        if (!g_sentinel.Enabled() || !src) return;
+        const uint32_t rawLen = (size && *size) ? *size : static_cast<uint32_t>(std::strlen(src));
+        if (rawLen == 0) return;
+        uint32_t canonLen = rawLen;
+        const char* canonSrc = CanonicalShaderSource(src, rawLen, canonLen);
+        if (canonLen == 0) {
+            canonSrc = src;
+            canonLen = rawLen;
+        }
+        const uint64_t shKey = port::shadersentinel::HashSource(static_cast<int>(type), canonSrc, canonLen);
+        if (!g_sentinel.BeginCompile(shKey)) {
+            if (size) *size = 0;
+            if (port_log_summary) {
+                port_log_summary("sentinel: skipped blacklisted %s shader %016llx",
+                                 type == SHARK_FRAGMENT_SHADER ? "frag" : "vert",
+                                 static_cast<unsigned long long>(shKey));
+            }
+            blocked = true;
+            return;
+        }
+        armed = true;
+    }
+
+    ~SentinelCompileGuard() {
+        if (armed) g_sentinel.EndCompile();
+    }
+};
 } // namespace
 
 extern "C" {
@@ -73,7 +145,8 @@ void port_shader_sentinel_init(const char* cacheDir) {
         const size_t bad = g_sentinel.BadCount();
         const unsigned promoted = g_sentinel.PromotedOnBoot();
         if (bad || promoted)
-            port_log_summary("sentinel: active (%zu blacklisted shader(s), %u newly promoted from previous crash)", bad, promoted);
+            port_log_summary("sentinel: active (%u blacklisted shader(s), %u newly promoted from previous crash)",
+                             static_cast<unsigned>(bad), promoted);
     }
 }
 void vgxvita_waitStatsStart_v1(int on) {
@@ -184,39 +257,30 @@ int __wrap_sceKernelDelayThread(SceUInt usec) {
 }
 
 decltype(shark_compile_shader_extended) __real_shark_compile_shader_extended;
+decltype(shark_compile_shader) __real_shark_compile_shader;
 decltype(sceGxmFinish) __real_sceGxmFinish;
 decltype(sceGxmBeginScene) __real_sceGxmBeginScene;
 decltype(sceGxmNotificationWait) __real_sceGxmNotificationWait;
 
+SceGxmProgram* __wrap_shark_compile_shader(const char* src, uint32_t* size, shark_type type) {
+    SharkArenaBypass arenaBypass;
+    SentinelCompileGuard sentinel(src, size, type);
+    if (sentinel.blocked) return nullptr;
+    return __real_shark_compile_shader(src, size, type);
+}
+
 SceGxmProgram* __wrap_shark_compile_shader_extended(const char* src, uint32_t* size, shark_type type, shark_opt opt, int32_t fastmath, int32_t fastprecision,
                                                     int32_t fastint) {
-    bool sentinelArmed = false;
-    if (g_sentinel.Enabled() && src) {
-        const uint32_t srcLen = (size && *size) ? *size : static_cast<uint32_t>(std::strlen(src));
-        if (srcLen > 0) {
-            const uint64_t shKey = port::shadersentinel::HashSource(static_cast<int>(type), src, srcLen);
-            if (!g_sentinel.BeginCompile(shKey)) {
-                if (size) *size = 0;
-                if (port_log_summary) {
-                    port_log_summary("sentinel: skipped blacklisted %s shader %016llx",
-                                     type == SHARK_FRAGMENT_SHADER ? "frag" : "vert",
-                                     static_cast<unsigned long long>(shKey));
-                }
-                return nullptr;
-            }
-            sentinelArmed = true;
-        }
-    }
+    SharkArenaBypass arenaBypass;
+    SentinelCompileGuard sentinel(src, size, type);
+    if (sentinel.blocked) return nullptr;
     const bool counting = g_on.load(std::memory_order_relaxed) != 0;
     if (!counting && !vgxvita_packNoteCompile_v1) {
-        SceGxmProgram* const result = __real_shark_compile_shader_extended(src, size, type, opt, fastmath, fastprecision, fastint);
-        if (sentinelArmed) g_sentinel.EndCompile();
-        return result;
+        return __real_shark_compile_shader_extended(src, size, type, opt, fastmath, fastprecision, fastint);
     }
     const uint64_t t0 = NowUs();
     SceGxmProgram* const result = __real_shark_compile_shader_extended(src, size, type, opt, fastmath, fastprecision, fastint);
     const uint64_t us = NowUs() - t0;
-    if (sentinelArmed) g_sentinel.EndCompile();
     if (counting) {
         Add(kCompiles, 1);
         Add(kCompileUs, us);
@@ -253,6 +317,7 @@ int __wrap_sceGxmNotificationWait(const SceGxmNotification* notification) {
 }
 
 static_assert(std::is_same_v<decltype(&__wrap_shark_compile_shader_extended), decltype(&shark_compile_shader_extended)>);
+static_assert(std::is_same_v<decltype(&__wrap_shark_compile_shader), decltype(&shark_compile_shader)>);
 static_assert(std::is_same_v<decltype(&__wrap_sceGxmFinish), decltype(&sceGxmFinish)>);
 static_assert(std::is_same_v<decltype(&__wrap_sceGxmBeginScene), decltype(&sceGxmBeginScene)>);
 static_assert(std::is_same_v<decltype(&__wrap_sceGxmNotificationWait), decltype(&sceGxmNotificationWait)>);

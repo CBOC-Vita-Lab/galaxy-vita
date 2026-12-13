@@ -1,4 +1,5 @@
 #include "settings_runtime.h"
+#include "title_scanout.h"
 #include "../runtime/input.h"
 #include "../runtime/audio.h"
 #include "port/heap_routing.h"
@@ -43,6 +44,7 @@ extern "C" void port_input_settings_rearm(void);
 extern "C" void port_log_summary(const char*, ...) __attribute__((format(printf, 1, 2)));
 extern "C" int sceAppMgrReceiveEvent(SceAppMgrEvent*);  // (in the SceAppMgr stub; the SDK header only declares the underscore form)
 extern "C" const char* port_dvd_root(void);
+extern "C" const char* port_vita_asset_root(void) __attribute__((weak));
 extern "C" int native_apputil_init(void* init, void* boot) __asm__("sceAppUtilInit") __attribute__((weak));
 extern "C" int native_sys_param_int(int id, int* value) __asm__("sceAppUtilSystemParamGetInt") __attribute__((weak));
 // MP3: the multiplayer toast (ui module, decomp/src/Game/MP; game thread). 0x0306 = MP_TXT_NO_SETTINGS (Game/MP/MpFlow.hpp).
@@ -70,6 +72,7 @@ std::atomic<unsigned> sRequestSeq{0};
 // (polish23, GXV_SETTINGS_EVENTS) the system has handed over a new parameter (SCE_APP_EVENT_PARAM_NOTIFY): the next read takes a Settings
 // parameter as a new press even when its text is the one already acted on (a second tap in one run, or a run started from the tile)
 bool sFreshParameter = false;
+bool sStartupNativeActive = false;
 
 bool Enabled() {
     // GXV_SETTINGS=1 enables the native launch/running menu; default off for A/B.
@@ -252,6 +255,9 @@ bool HdPackInstalled() {
 //     (GXV_SETTINGS_FRONTBUF=0: not this one; the open then waits for memory).
 // The drawing buffer comes from the C heap, or else from a main-memory block outside it (free main memory is ~40 MiB in play).
 // The memory is taken BEFORE the lease (Reserve), so a shortage costs the game no hold at all; the open is tried again later.
+// The menu's display buffer is video memory the title-art capture (title_art_runtime.cpp) can be copying from (the display's NEXTFRAME base) on its own
+// thread for tens of ms. Keep the reader gate closed until retirement is complete.
+static TitleScanout g_titleScanout;
 struct Screen {
     SceUID memory = -1, pixelsBlock = -1;
     void* base = nullptr;
@@ -304,6 +310,7 @@ struct Screen {
             return false;
         }
         reserved = true;
+        g_titleScanout.MenuBegin();
         return true;
     }
     bool Acquire(bool running) {
@@ -355,16 +362,27 @@ struct Screen {
         return true;
     }
     void FreeMemory() {
+        if (reserved) {
+            for (int i = 0; i < 200 && g_titleScanout.reading.load(); ++i) sceKernelDelayThread(250);
+        }
         if (memory >= 0) sceKernelFreeMemBlock(memory);
         memory = -1; base = nullptr; frames = 0;
         if (pixelsBlock >= 0) sceKernelFreeMemBlock(pixelsBlock);
         else std::free(pixels);
         pixelsBlock = -1; pixels = nullptr;
+        if (reserved) g_titleScanout.MenuEnd();
         reserved = false;
     }
     bool Release() {
         if (published) {
-            if (sceDisplaySetFrameBuf(previous.base ? &previous : nullptr, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0) return false;
+            if (previous.base) {
+                if (sceDisplaySetFrameBuf(&previous, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0) return false;
+            } else {
+                // On cold start before GL there is no previous framebuffer. Clear scanout where
+                // supported (host test fixture) and ignore SCE_DISPLAY_ERROR_INVALID_ADDR on Vita
+                // so MenuAndRetire() never loops infinitely retrying a non-existent restore.
+                (void)sceDisplaySetFrameBuf(nullptr, SCE_DISPLAY_SETBUF_NEXTFRAME);
+            }
             pendingFrame = true;
             if (sceDisplayWaitVblankStart() < 0) return false;
         }
@@ -610,7 +628,9 @@ extern "C" int port_settings_startup(int argc, char** argv) {
         if (!port::controls::SetActiveMapping(sActiveConfig.profiles[profile], sActiveConfig.profile, port::controls::NominalCaps(sActiveConfig.profile), error))
             port_log_summary("settings: active mapping rejected: %s", error.c_str());
     }
+    sStartupNativeActive = true;
     port::settings::NativeStartup(sActiveConfig);  // settingsnative: recovery marker, Safe Saves on (the hidden rows keep the file's values), env snapshot (before ApplyStartup: env.txt still wins)
+    sStartupNativeActive = false;
     sOverrides = ApplyStartup(sActiveConfig, true);
     {
         // The Picture mode and what it set (the basic log: a console run shows which mode it is and what env.txt changed of it).
@@ -629,8 +649,13 @@ extern "C" int port_settings_startup(int argc, char** argv) {
     }
     if (request == LaunchRequest::Settings && port_settings_native_request && port_settings_native_request(1)) return 0;  // settingsnative: a stale tile opens the native Settings at the entry screen
     if (request != LaunchRequest::Settings) return 0;
-    port_dvd_set_root("ux0:data/smg/game");
-    if (!port_vita_input_raw_init()) return 1;
+    port_dvd_set_root(port_vita_asset_root ? port_vita_asset_root() : "ux0:data/smg/game");
+    if (!port_vita_input_raw_init()) {
+        // (robust-io: 1 here meant "exit", and a return from main is a clean exit that clears the launch guard: a start that failed this early counted as a good one. The game starts
+        // instead, as for a failed screen allocation below; the guard keeps counting until the game has presented its frames.)
+        port_log_summary("settings: raw input did not start; starting the game instead");
+        return 0;
+    }
     for (;;) {
         Screen screen;
         // (polish23: never a closed game for want of memory: the game starts instead; at a cold start the video memory is all free)
@@ -824,9 +849,24 @@ const char* NativeSystemLanguage() {   // SCE_SYSTEM_PARAM_ID_LANG = 1; the ids 
 namespace port::settings {
 const NativeHost* NativeHostPlatform() {
     static NativeHost host;
-    host = {kPath, &kFiles, &sActiveConfig, &sOverrides, NativeRelaunch, Enabled(), port_vgx_vita_fixed_cap_supported() != 0, port::controls::ActiveCapabilities().motion,
+    // Do not call ActiveCapabilities() during port_settings_startup() before port_vita_input_init() runs,
+    // or control_bindings.cpp permanently freezes NominalCaps before real hardware caps are probed.
+    const bool motionCap = sStartupNativeActive
+        ? port::controls::NominalCaps(sActiveConfig.profile).motion
+        : port::controls::ActiveCapabilities().motion;
+    host = {kPath, &kFiles, &sActiveConfig, &sOverrides, NativeRelaunch, Enabled(), port_vgx_vita_fixed_cap_supported() != 0, motionCap,
             NativeLiveOpsPort(), NativeRelaunchReady, NativeSystemLanguage, NativeEnvWasPresent, port_vita_input_external_pad() != 0,
             NativeSaveProgress, NativeSaveFailures, NativeRelaunchSafe};
     return &host;
 }
 }
+extern "C" void port_settings_refresh_capabilities(void) {
+    (void)port::settings::NativeHostPlatform();
+}
+
+// The title-art capture's side of the above: Enter returns 0 (and leaves nothing raised) when the menu owns or has just changed its buffers
+// since the generation the capture started with (pass 0 in *gen to start), else raises the busy flag; Leave lowers it.
+extern "C" int port_settings_scanout_enter(unsigned* gen) {
+    return g_titleScanout.Enter(*gen);
+}
+extern "C" void port_settings_scanout_leave(void) { g_titleScanout.Leave(); }

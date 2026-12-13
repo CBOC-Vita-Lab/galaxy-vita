@@ -201,6 +201,9 @@ struct Scratch {
     KeySet setXf, setModel;
     std::vector<uint32_t> segStart;
     std::vector<uint64_t> xfs;          // (TIES=4) per draw of the segment
+    std::vector<Cmd> layers;             // strict O/T/B candidate segment, reused by PlanLayered
+    std::vector<uint32_t> layerOrigin;
+    std::vector<uint8_t> layerClass;     // 0 opaque, 1 cutout, 2 blended
     bool traceOn = false;               // (TIES=4) fill `trace`
     std::vector<PinTrace> trace;
 };
@@ -406,6 +409,147 @@ inline bool Plan(const CmdBuf& buf, int (*discard)(uint16_t), unsigned ties, boo
     flushSeg();
     flushScene();
     return any;
+}
+
+// GXV_HSR_LAYERED candidate classes. Unlike Plan, this path admits only the plain O/T draws and
+// independently bounded blended triangles. Every movement is a checked adjacent commutation.
+enum : uint8_t { kLayerOpaque = 0, kLayerCutout = 1, kLayerBlend = 2, kLayerBarrier = 0xFF };
+constexpr int kLayerRectMargin = 1;
+
+inline bool LayerRectKnown(const DrawRec& d) { return d.exW > 0 && d.exH > 0; }
+inline bool LayerRectDisjoint(const DrawRec& a, const DrawRec& b) {
+    if (!LayerRectKnown(a) || !LayerRectKnown(b)) return false;
+    const int ax0 = a.exX, ay0 = a.exY, ax1 = ax0 + a.exW, ay1 = ay0 + a.exH;
+    const int bx0 = b.exX, by0 = b.exY, bx1 = bx0 + b.exW, by1 = by0 + b.exH;
+    return ax1 + kLayerRectMargin <= bx0 || bx1 + kLayerRectMargin <= ax0 ||
+           ay1 + kLayerRectMargin <= by0 || by1 + kLayerRectMargin <= ay0;
+}
+
+inline uint8_t LayerClassify(const DrawRec& d, int discard, bool inPass) {
+    if (inPass || d.prim != PRIM_TRIANGLES || d.idxCount == 0 || d.cover || d.coverCull || d.stOp || d.occ || d.hud) return kLayerBarrier;
+    if (discard != 0 && discard != 1) return kLayerBarrier;
+    const RenderState& rs = d.rs;
+    if (rs.blend) return LayerRectKnown(d) ? kLayerBlend : kLayerBarrier;
+    if (!rs.depthTest || !rs.depthWrite || (rs.depthFunc != CMP_LESS && rs.depthFunc != CMP_LEQUAL) || !rs.colorWrite || !rs.alphaWrite)
+        return kLayerBarrier;
+    return discard == 1 ? kLayerCutout : kLayerOpaque;
+}
+
+inline bool LayerSameTransform(const CmdBuf& buf, const DrawRec& a, const DrawRec& b) {
+    if (a.rs.vpX != b.rs.vpX || a.rs.vpY != b.rs.vpY || a.rs.vpW != b.rs.vpW || a.rs.vpH != b.rs.vpH ||
+        a.rs.zNear != b.rs.zNear || a.rs.zFar != b.rs.zFar) return false;
+    static const int blocks[2] = {UB_PROJ, UB_MV};
+    for (int block : blocks) {
+        const uint32_t ao = a.ublock[block], bo = b.ublock[block];
+        const size_t words = static_cast<size_t>(kUbSize[block] > 24 ? 24 : kUbSize[block]);
+        if (ao == kNoBlock || bo == kNoBlock || ao > buf.uni.size() || bo > buf.uni.size() ||
+            buf.uni.size() - ao < words || buf.uni.size() - bo < words ||
+            std::memcmp(buf.uni.data() + ao, buf.uni.data() + bo, words * sizeof(float)) != 0) return false;
+    }
+    return true;
+}
+
+inline bool LayerCanSwap(const CmdBuf& buf, const DrawRec& a, uint8_t ca, const DrawRec& b, uint8_t cb, TieOracle* oracle, bool rectProofSafe) {
+    if (ca <= cb) return false;
+    if (ca == kLayerBlend || cb == kLayerBlend) return rectProofSafe && LayerRectDisjoint(a, b);
+    if (rectProofSafe && LayerRectDisjoint(a, b)) return true;
+    if (a.rs.depthFunc != b.rs.depthFunc) return true; // LESS / LEQUAL have the same winner at equal depth.
+    if (!oracle || !LayerSameTransform(buf, a, b)) return false;
+    PairInfo pi;
+    oracle->Pair(buf, a, b, pi); // a is the cutout, b the later opaque draw in this inversion.
+    return pi.why == kTFree;
+}
+
+// Strict stable partial ordering: O before T before B whenever each crossed pair is proven to
+// commute. Blended draws retain their relative order; unknown extents and unresolved O/T ties pin.
+// Work-budget exhaustion rejects that whole segment, never a partial plan.
+inline bool PlanLayered(const CmdBuf& buf, int (*discard)(uint16_t), bool apply, Scratch& s, TieOracle* oracle = nullptr,
+                        uint64_t maxWork = kMaxScan, bool rectProofSafe = true, FrameStat* stats = nullptr,
+                        uint16_t proofEfbW = 0, uint16_t proofEfbH = 0) {
+    if (apply) s.out.assign(buf.cmds.begin(), buf.cmds.end());
+    if (stats) *stats = FrameStat{};
+    if (oracle) oracle->BeginPicture(buf);
+    bool moved = false, inPass = false;
+    size_t segA = 0;
+    s.layers.clear();
+    s.layerClass.clear();
+    auto flush = [&]() {
+        const size_t n = s.layers.size();
+        if (n < 2) { s.layers.clear(); s.layerClass.clear(); return; }
+        if (stats) {
+            ++stats->segments;
+            bool haveT = false, tBeforeO = false;
+            for (uint8_t cl : s.layerClass) {
+                haveT |= cl == kLayerCutout;
+                if (cl == kLayerOpaque && haveT) tBeforeO = true;
+            }
+            if (tBeforeO) ++stats->segmentsWithT;
+        }
+        if (stats) {
+            s.layerOrigin.resize(n);
+            for (size_t i = 0; i < n; ++i) s.layerOrigin[i] = static_cast<uint32_t>(i);
+        }
+        uint64_t work = 0;
+        bool changed = false, exhausted = false;
+        // Insert one draw at a time. A pinned pair doesn't need retesting
+        // for each unrelated swap elsewhere in the segment.
+        for (size_t rightmost = 1; rightmost < n && !exhausted; ++rightmost) {
+            for (size_t i = rightmost; i && s.layerClass[i - 1] > s.layerClass[i]; --i) {
+                if (work++ >= maxWork) { exhausted = true; break; }
+                const DrawRec& left = buf.draws[s.layers[i - 1].arg];
+                const DrawRec& right = buf.draws[s.layers[i].arg];
+                if (!LayerCanSwap(buf, left, s.layerClass[i - 1], right, s.layerClass[i], oracle, rectProofSafe)) break;
+                std::swap(s.layers[i - 1], s.layers[i]);
+                std::swap(s.layerClass[i - 1], s.layerClass[i]);
+                if (stats) std::swap(s.layerOrigin[i - 1], s.layerOrigin[i]);
+                changed = true;
+            }
+        }
+        if (changed && !exhausted) {
+            moved = true;
+            if (apply) for (size_t i = 0; i < n; ++i) s.out[segA + i] = s.layers[i];
+            if (stats) for (size_t dst = 0; dst < n; ++dst) {
+                const size_t i = s.layerOrigin[dst];
+                if (s.layerClass[dst] == kLayerCutout && dst > i) { ++stats->tMoved; stats->tMovedPos += dst - i; }
+                if (s.layerClass[dst] == kLayerOpaque && dst < i) ++stats->oMoved;
+            }
+        }
+        s.layers.clear();
+        s.layerClass.clear();
+    };
+    for (size_t i = 0; i < buf.cmds.size(); ++i) {
+        const Cmd& c = buf.cmds[i];
+        if (c.type != CMD_DRAW) {
+            flush();
+            if (c.type == CMD_PASS_BEGIN) { inPass = true; rectProofSafe = false; }
+            else if (c.type == CMD_SET_TARGET) {
+                inPass = false;
+                if (c.arg >= buf.targets.size() || !proofEfbW || !proofEfbH || buf.targets[c.arg].efbW != proofEfbW || buf.targets[c.arg].efbH != proofEfbH)
+                    rectProofSafe = false;
+            }
+            else if (c.type == CMD_COPY_DISP || c.type == CMD_PRESENT) inPass = false;
+            else if (c.type == CMD_COPY_TEX) {
+                const CopyTexCmd& t = buf.copyTex[c.arg];
+                if (t.skip ? t.fromPass : !(t.srcTex || (t.passMore && t.fromPass))) inPass = false;
+            }
+            continue;
+        }
+        const DrawRec& d = buf.draws[c.arg];
+        const uint8_t cl = LayerClassify(d, discard(d.fsId), inPass);
+        if (stats) {
+            ++stats->draws;
+            if (d.rs.blend) ++stats->cls[2];
+            else if (!d.rs.colorWrite && !d.rs.alphaWrite) ++stats->cls[3];
+            else if (discard(d.fsId) == 1) ++stats->cls[1];
+            else ++stats->cls[0];
+        }
+        if (cl == kLayerBarrier) { flush(); continue; }
+        if (s.layers.empty()) segA = i;
+        s.layers.push_back(c);
+        s.layerClass.push_back(cl);
+    }
+    flush();
+    return moved;
 }
 
 } // namespace hsr

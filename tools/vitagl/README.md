@@ -179,6 +179,13 @@ variant for A/B builds. What was checked against how the Galaxy back end calls v
    LINEAR_STRIDED one; the swap's pitch uses the same. New `vglGetDisplayFailure(uint32_t out[10])`: the reason of the last refusal of `vglMakeDisplayTexture` (1-5) or
    `vglSetNextFlip` (6-8) with the texture's name, status, data pointer, format and type words, stride, size and the display textures made; returns the refusal count.
 
+## Patch 0051 (patches-post, vp39)
+
+Three hardening fixes taken from the Strikers port's own vitaGL series (its 0014, 0019 and 0032); no option, no new call, shaders and draws unchanged:
+a texture-unit gap (a sampler the compiler optimised out) holds a dummy sampler record instead of a null pointer under `SAMPLERS_SPEEDHACK`; a failed
+`sceGxmCreateRenderTarget` ends the scene entry by its result, not by the pointer; `glDeleteFramebuffers` ignores a framebuffer that is not active and clears
+the pointers it handed to the collector. Host check: `tools/test_vitagl_hardening.sh --vitagl-source <patched tree>`.
+
 ## Licence
 
 vitaGL is GPL-3.0 ([licenses/GPL-3.0.txt](../../licenses/GPL-3.0.txt)); the patches and scripts here

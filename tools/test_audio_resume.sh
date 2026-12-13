@@ -12,4 +12,4 @@ cxx="${CXX:-clang++}"
   -DPORT_RUNTIME_DIAGNOSTICS=0 -DPORT_LOGGING=1 -DPORT_ARMHF_HARNESS -include tests/std_headers_first.h -include platform/include/port/compat.h \
   -Wno-ignored-qualifiers -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Wno-unknown-pragmas -Wno-unused-function \
   -Wno-frame-address -Iplatform/include -Idecomp/libs/RVL_SDK/include tests/audio_reopen.cpp -pthread -o "$out/reopen"
-for mode in retry single resume; do "$out/reopen" "$mode"; done
+for mode in retry single resume rate; do "$out/reopen" "$mode"; done

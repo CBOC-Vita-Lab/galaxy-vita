@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
 
 // settingsnative: the host heap scope (platform/src/port/heap_routing.h); weak: the unit tests link no heap routing
@@ -120,6 +121,7 @@ struct HostScope {
     HostScope() { if (port_host_alloc_scope_enter) port_host_alloc_scope_enter(); }
     ~HostScope() { if (port_host_alloc_scope_leave) port_host_alloc_scope_leave(); }
 };
+std::mutex g_stateMu;
 ControllerCaps activeCaps;
 bool capsSet = false;
 }
@@ -162,6 +164,7 @@ const ButtonInfo* PrimaryButton(const CompiledMapping& map, Action action) {
     return &buttons[map.primary[a]];
 }
 bool SetActiveMapping(const ProfileMapping& map, ProfileId id, const ControllerCaps& caps, std::string& error) {
+    std::lock_guard<std::mutex> lk(g_stateMu);
     if (activeSet) { error = "Active controls are immutable until restart"; return false; }
     if (!Compile(map, id, caps, active, error)) return false;
     activeSet = true;
@@ -170,6 +173,9 @@ bool SetActiveMapping(const ProfileMapping& map, ProfileId id, const ControllerC
 }
 const CompiledMapping& ActiveMapping() {
     const CompiledMapping* p = activePtr.load(std::memory_order_acquire);
+    if (p) return *p;
+    std::lock_guard<std::mutex> lk(g_stateMu);
+    p = activePtr.load(std::memory_order_acquire);
     if (p) return *p;
     if (!activeSet) { active = makeCompiledDefaults(); activeSet = true; }
     activePtr.store(&active, std::memory_order_release);
@@ -200,11 +206,18 @@ bool CommitStagedMapping() {
 }
 uint32_t MappingGeneration() { return mappingGeneration.load(std::memory_order_acquire); }
 void FreezeActiveCapabilities(const ControllerCaps& caps) {
+    std::lock_guard<std::mutex> lk(g_stateMu);
     if (!capsSet) { activeCaps = caps; capsSet = true; }
 }
-const ControllerCaps& ActiveCapabilities() {
-    if (!capsSet) FreezeActiveCapabilities(NominalCaps(ActiveMapping().profile));
-    return activeCaps;
+ControllerCaps ActiveCapabilities() {
+    // Do not latch capsSet here: startup Settings may query nominal caps before
+    // port_vita_input_init() probes real touch/motion/controller hardware and calls
+    // FreezeActiveCapabilities(launch.caps).
+    {
+        std::lock_guard<std::mutex> lk(g_stateMu);
+        if (capsSet) return activeCaps;
+    }
+    return NominalCaps(ActiveMapping().profile);
 }
 bool PadDefaultsEnabled() {
     static const bool enabled = [] { const char* e = std::getenv("GXV_PAD_DEFAULTS"); return e && std::strcmp(e, "1") == 0; }();

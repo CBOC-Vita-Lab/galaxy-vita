@@ -7,8 +7,11 @@
 #include "vgx_texcomp.h"
 #include "vgx_texwarm.h"
 #include "vgx_texwarm_id.h" // (texwarm30: GXV_TEXWARM_KEY)
+#include "port/safe_replace.h" // (robust-io)
+#include "port/vita_fastclock.h" // (port::SteadyNow)
 #include "port/smoothstart.h" // (openstall26: GXV_SMOOTHSTART, the replay governor)
 #include "vgx_texdecode.h"
+#include "vgx_texproof.h"
 #include "vgx_twocore.h"
 #include "vgx_arena.h" // (heap36: arena::HostAllocScope)
 
@@ -55,6 +58,7 @@ extern "C" int vgx_smooth_hold_active(void) __attribute__((weak));
 extern "C" int vgx_be_tex_totals(uint64_t* kib, double* ms) __attribute__((weak));
 
 #include "vgx_la88_gate.h"
+#include "vgx_greyla.h"
 
 namespace vgx {
 
@@ -252,6 +256,15 @@ std::chrono::steady_clock::time_point g_popinLastTime;
 uint64_t g_dxtUploads = 0, g_dxtBytes = 0, g_rgbaUploads = 0, g_rgbaBytes = 0, g_cmprDecoded = 0, g_cmprRgbaBytes = 0;
 uint64_t g_laUploads = 0, g_laBytes = 0, g_i8Uploads = 0, g_i8Bytes = 0;
 uint64_t g_dxt5Uploads = 0, g_dxt5Bytes = 0, g_t16Uploads = 0, g_t16Bytes = 0; // GXV_CMPRA, GXV_TEX16
+// GXV_GREY_LA88 (default 0 here; the Vita default is set in port/perf312.h): 0 off, 1 grey RGBA8 textures go as LA88, 2 the same and each one is
+// checked (the LA88 bytes expanded must equal the RGBA8 bytes, else it stays RGBA8 and is counted). GXV_TEXFMT_RESIDUE=1: the RGBA8 uploads
+// left, by what level 0 would still allow (the "tex-residue:" line, per window).
+long GreyMode() { static const long v = EnvInt("GXV_GREY_LA88", 0); return v == 1 || v == 2 ? v : 0; }
+bool ResidueOn() { static const bool v = EnvInt("GXV_TEXFMT_RESIDUE", 0) != 0; return v; }
+uint64_t g_greyUploads = 0, g_greyBytesSaved = 0, g_greyMismatch = 0;
+struct ResidueCount { uint64_t n = 0, bytes = 0; };
+ResidueCount g_resTotal, g_resGrey, g_resOpaque565, g_resUniform, g_resMips;
+ResidueCount g_resTotalLast, g_resGreyLast, g_res565Last, g_resUniformLast, g_resMipsLast;
 uint64_t g_fmtUploads[16] = {}, g_fmtBytes[16] = {};                           // by GX format: uploads and the bytes the back end was given
 // GXV_TEXFMT_LOG=<seconds> (default 0 = off; GXV_TEX16 or GXV_CMPRA alone make it 30): at most that often, and only after an upload, one basic-log
 // line "texture uploads by GX format:" with the totals so far per GX format (uploads, MB handed to the back end) and per upload format, and the MB
@@ -259,11 +272,11 @@ uint64_t g_fmtUploads[16] = {}, g_fmtBytes[16] = {};                           /
 inline void TexFormatLogMaybe() {
     static const long every = [] {
         const long v = EnvInt("GXV_TEXFMT_LOG", 0);
-        return v > 0 ? v : ((EnvInt("GXV_TEX16", 0) != 0 || EnvInt("GXV_CMPRA", 0) != 0) ? 30L : 0L);
+        return v > 0 ? v : ((EnvInt("GXV_TEX16", 0) != 0 || EnvInt("GXV_CMPRA", 0) != 0 || EnvInt("GXV_TEXFMT_RESIDUE", 0) != 0) ? 30L : 0L);
     }();
     if (every <= 0 || !port_log_summary) return;
-    static auto last = std::chrono::steady_clock::now() - std::chrono::hours(1);
-    const auto now = std::chrono::steady_clock::now();
+    static auto last = port::SteadyNow() - std::chrono::hours(1);
+    const auto now = port::SteadyNow();
     if (now - last < std::chrono::seconds(every)) return;
     last = now;
     static const char* const kFmt[16] = {"I4", "I8", "IA4", "IA8", "RGB565", "RGB5A3", "RGBA8", "?7", "C4", "C8", "C14X2", "?B", "?C", "?D", "CMPR", "?F"};
@@ -282,6 +295,19 @@ inline void TexFormatLogMaybe() {
                       static_cast<unsigned long long>(g_dxt5Uploads), g_dxt5Bytes / 1048576.0, static_cast<unsigned long long>(g_t16Uploads),
                       g_t16Bytes / 1048576.0, g_liveBytes / 1048576.0);
     port_log_summary("%s", line);
+    if (g_greyUploads || g_greyMismatch)
+        port_log_summary("tex-grey: GXV_GREY_LA88=%ld: %llu grey RGBA8 textures stored as LA88 (%.2f MB saved), %llu failed the check", GreyMode(),
+                         static_cast<unsigned long long>(g_greyUploads), g_greyBytesSaved / 1048576.0, static_cast<unsigned long long>(g_greyMismatch));
+    if (ResidueOn()) {
+        auto d = [](const ResidueCount& a, ResidueCount& last) { ResidueCount r{a.n - last.n, a.bytes - last.bytes}; last = a; return r; };
+        const ResidueCount t = d(g_resTotal, g_resTotalLast), g = d(g_resGrey, g_resGreyLast), o = d(g_resOpaque565, g_res565Last),
+                           u = d(g_resUniform, g_resUniformLast), m = d(g_resMips, g_resMipsLast);
+        port_log_summary("tex-residue: since the last line, RGBA8 uploads %llu (%.2f MB): grey (LA88 would halve) %llu (%.2f MB), opaque 565-replica (RGB565, within one step) %llu (%.2f MB), "
+                         "one value only %llu (%.2f MB), with their own levels %llu (%.2f MB)",
+                         static_cast<unsigned long long>(t.n), t.bytes / 1048576.0, static_cast<unsigned long long>(g.n), g.bytes / 1048576.0,
+                         static_cast<unsigned long long>(o.n), o.bytes / 1048576.0, static_cast<unsigned long long>(u.n), u.bytes / 1048576.0,
+                         static_cast<unsigned long long>(m.n), m.bytes / 1048576.0);
+    }
 }
 // The textures of the HD pack's list, by texture id (IsCharaTexture; ids are handed out in order and never reused).
 std::vector<uint8_t> g_charaTex;
@@ -456,8 +482,7 @@ int PlayerTexFacts(PlayerTexFact* out, int max) {
     return n;
 }
 bool PlayerMipVisOn() {
-    static const bool on = EnvInt("GXV_PLAYER_MIPVIS", 0) != 0;
-    return on;
+    return VGX_KNOB(EnvInt("GXV_PLAYER_MIPVIS", 0) != 0) != 0; // (a texture bind asks: no guard barrier)
 }
 
 // GXInvalidateTexAll. On the console it empties the texture cache in front of
@@ -563,6 +588,7 @@ void ForgetGuestTexId(uint32_t id) {
     texcomp::UsageReset(id);
 }
 void ReleaseGuestTexId(uint32_t id) {
+    texproof::Forget(id);
     if (!TexIdReuseOn()) return; // (off: the id is simply never used again, as before)
     ForgetGuestTexId(id);
     g_quarIds.push_back(QuarId{id, CurrentFrame()});
@@ -766,7 +792,7 @@ int Mode() {
     static const int m = [] { const long v = EnvInt("GXV_TEXWARM", 0); return v < 0 ? 0 : (v > 2 ? 2 : static_cast<int>(v)); }();
     return m;
 }
-double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+double NowMs() { return std::chrono::duration<double, std::milli>(port::SteadyNow().time_since_epoch()).count(); }
 texwarm::Book g_book;
 texwarm::Replay g_replay;
 texwarm::Census g_cen;
@@ -798,6 +824,9 @@ double g_picMs = 0;   // first-use decode+upload ms in the current picture (in p
 // GXV_TEXWARM_ENUM (default 0): also upload the candidates no book item named, behind the closed screen only, GXV_TEXWARM_ENUM_MAX (160) textures and GXV_TEXWARM_ENUM_MIB (8) a stage.
 // GXV_TEXWARM_OPEN_S (3) seconds, _OPEN_US (1500) microseconds, _OPEN_KIB (256), _OPEN_ITEMS (3): what the open screen's share of the replay may spend a picture (GXV_TEXWARM=2).
 int KeyMode() { static const int m = EnvInt("GXV_TEXWARM_KEY", 1) != 0 ? 1 : 0; return m; }
+// prewarm312 (GXV_PREWARM312, port/prewarm312.h): the book notes a texture first used in play at ANY time of the visit, not only in its first 15 s (TwinFallLakePlanet's 18-19
+// textures are first bound 24-48 s in: R15-R18), and the replay's pending count is kept for the opening hold without GXV_SMOOTHSTART. The replay itself is unchanged.
+bool Pw312Whole() { static const bool on = EnvInt("GXV_PREWARM312", 0) > 0; return on; }
 int EnumMode() { static const int m = EnvInt("GXV_TEXWARM_ENUM", 0) != 0 ? 1 : 0; return m; }
 texid::Book g_ib;
 texid::CandIndex g_ci;
@@ -875,13 +904,7 @@ void IdSave() {  // one file a stage, each <= ~18 KiB: the card queue's 20 KiB s
         if (queueOn && text.size() <= (64u << 10)) {
             done = port_card_write_async(path.c_str(), 0, text.data(), static_cast<unsigned>(text.size())) != 0;  // (a full queue: still dirty, asked again at the next picture)
         } else {
-            const std::string tmp = path + ".tmp";
-            FILE* f = std::fopen(tmp.c_str(), "wb");
-            if (f) {
-                const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-                std::fclose(f);
-                if (ok) std::rename(tmp.c_str(), path.c_str());
-            }
+            port::fsafe::ReplaceFile(path.c_str(), text.data(), text.size());  // (robust-io: fsync, and never a rename that loses the old file)
             done = true;
         }
         if (!done) return;
@@ -897,7 +920,7 @@ void NoteDirty(uint32_t stage) {
 void RecordId(const TexObj& o, uint32_t fmt, uint32_t levels, uint32_t size, uint64_t hash) {
     const uint32_t addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o.data));
     if (g_ci.Key() == g_stage && g_ci.HasAddr(addr)) ++g_icen.firstEnumerable; else ++g_icen.firstNotEnumerable;
-    if (!texwarm::InWindow(NowMs(), g_openMs)) return;
+    if (!texwarm::InWindow(NowMs(), g_openMs) && !(Pw312Whole() && g_openMs > 0.0)) return; // (prewarm312: the whole visit)
     texid::Item it;
     it.hash = hash;
     it.size = size;
@@ -941,12 +964,7 @@ void Save() {
         if (port_card_write_async(path, 0, text.data(), static_cast<unsigned>(text.size()))) g_book.Clean();  // (a full queue: still dirty, asked again at the next picture)
         return;
     }
-    const std::string tmp = std::string(path) + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) { g_book.Clean(); return; }
-    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    std::fclose(f);
-    if (ok) std::rename(tmp.c_str(), path);
+    port::fsafe::ReplaceFile(path, text.data(), text.size());  // (robust-io: fsync, and never a rename that loses the old file)
     g_book.Clean();
 }
 void LogCensus(const char* when) {
@@ -1070,6 +1088,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         // Cheap path: the runtime's write-generation counters say nothing in the range changed.
         const uint64_t gen = Generation(o.data, size);
         std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t prevEpoch = e.checkedEpoch;
         e.checkedEpoch = gen != ~0ull ? epoch : ~0ull;
         if (g_texVerify && gen != ~0ull && gen == e.generation && XXH3_64bits(o.data, size) != e.contentHash) {
             ++g_texStale;
@@ -1077,16 +1096,26 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
             e.generation = ~0ull;
         }
         if (gen == ~0ull || gen != e.generation) {
-            const uint64_t h = XXH3_64bits(o.data, size);
-            ++stats::Cur().texHashes;
-            stats::Cur().texHashBytes += size;
-            if (gen == ~0ull) ++stats::Cur().texUntracked;
-            if (h != e.contentHash) { e.contentHash = h; upload = true; }
-            e.generation = gen;
+            const HostRange texRange{o.data, size};
+            if (!g_texVerify && gen != ~0ull && e.generation != ~0ull && epoch != ~0ull && prevEpoch != ~0ull &&
+                epoch > prevEpoch && (epoch - prevEpoch) <= 1024 && !GuestWritesTouch(prevEpoch, epoch, &texRange, 1) &&
+                GuestWriteStarted() == epoch && GuestWriteEpoch() == epoch) {
+                // Page-sharing false positive: another range on the same 4 KiB page was flushed, not [o.data, o.data + size).
+                e.generation = gen;
+                e.checkedEpoch = epoch;
+            } else {
+                const uint64_t h = XXH3_64bits(o.data, size);
+                ++stats::Cur().texHashes;
+                stats::Cur().texHashBytes += size;
+                if (gen == ~0ull) ++stats::Cur().texUntracked;
+                if (h != e.contentHash) { e.contentHash = h; upload = true; }
+                e.generation = gen;
+            }
         }
     } else if (upload) {
         e.generation = Generation(o.data, size);
         std::atomic_thread_fence(std::memory_order_acquire);
+        e.checkedEpoch = e.generation != ~0ull ? epoch : ~0ull;
         e.contentHash = XXH3_64bits(o.data, size);
         CensusNewEntry(key, e.contentHash); // (texage24: was a texture like this freed before?)
         if (TexAdoptOn() && TexAdopt(e, e.contentHash, key)) upload = false; // (GXV_TEX_ADOPT: a live texture of the same bytes)
@@ -1103,7 +1132,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
     // g30 Wave 7: a tiny single-level POT texture first uploaded with CLAMP/REPEAT (or pre-warmed/adopted)
     // may have been left linear by GXV_TEXUP_TINY_BYTES (<= 1024 B); re-upload once with mirrorWrap=true so SGX543 swizzles it.
     const bool wantMirror = (out.wrapS == WRAP_MIRROR || out.wrapT == WRAP_MIRROR);
-    if (!upload && wantMirror && !e.everMirror && !o.mipmap && IsPow2(o.width) && IsPow2(o.height) &&
+    if (!upload && wantMirror && !e.everMirror && !wantMips && IsPow2(o.width) && IsPow2(o.height) &&
         o.width >= 8 && o.height >= 8 && static_cast<uint64_t>(o.width) * o.height <= 512u) {
         upload = true;
     }
@@ -1117,11 +1146,11 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         uint8_t tcCls = texcomp::kClsNone;
         // (GXV_STUTTER_LOG) the decode and conversion below, timed
         struct DecodeTimer {
-            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point t0 = port::SteadyNow();
             uint32_t fmt = 0, w = 0, h = 0, bytes = 0; // (handover26)
             uint32_t texId = 0;                         // (endwait26)
             ~DecodeTimer() {
-                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(port::SteadyNow() - t0).count();
                 if (us > 0) g_texDecodeUs.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
                 g_texDecodeN.fetch_add(1, std::memory_order_relaxed);        // (endwait26)
                 g_texDecodeBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -1150,7 +1179,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         uint32_t authored = levels;
         // A replacement image (vgx_hdtex.cpp: HD textures), asked only here, at upload.
         if (e.hd) { g_hdLive -= e.bytes; ++g_hdFreed; g_hdFreedBytes += e.bytes; e.hd = false; } // (rewritten: its replacement goes)
-        bool hd = false, inPack = false, player = false;
+        bool hd = false, inPack = false, player = false, decodedI8 = false;
         if (g_replaceHook && !(g_texPatchHook && (!g_texPatchNeedsRgba || g_texPatchNeedsRgba(e.contentHash, o.width, o.height)))) {
             TexReplaceQuery q{data, fmt, o.width, o.height, tlut, tlut ? (tlutEntries == 0xFFFF ? 32768u : tlutEntries * 2u) : 0u, caps.mipClamp, g_hdLive};
             q.inPack = &inPack;
@@ -1248,7 +1277,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
                 // samples identically as (I,I,I,I) at half the VRAM, decode writes, and fetch bandwidth of TF_LA88.
                 up.format = TF_I8;
                 up.levels.emplace_back(static_cast<size_t>(o.width) * o.height);
-                DecodeTextureI8(data, o.width, o.height, fmt, up.levels.back().data());
+                decodedI8 = DecodeTextureI8(data, o.width, o.height, fmt, up.levels.back().data());
                 if (wantRange) { RangeI8(up.levels.back(), rLo, rHi); rKnown = true; }
             } else {
                 up.format = TF_LA88;
@@ -1330,8 +1359,42 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
             // makes the levels; its generated levels then round to the same bits). The GPU expands 5 bits to c / 31, not to the 8-bit replica
             // over 255: under half a step of 255, so an output can differ by one level at most. Not for the authored I4 chain (its own upload).
             if (wantRange) { RangeRgba8(up.levels, rLo, rHi); rKnown = true; }
+            if (up.format == TF_RGBA8 && !up.levels.empty() && up.levels[0].size() == static_cast<size_t>(o.width) * o.height * 4) {
+                const size_t n = static_cast<size_t>(o.width) * o.height;
+                const bool single = up.levels.size() == 1 && !up.genMips && !up.preserveI4Mips;
+                const bool patched = g_texPatchHook && (!g_texPatchNeedsRgba || g_texPatchNeedsRgba(e.contentHash, o.width, o.height));
+                if (ResidueOn()) {
+                    const greyla::Residue rs = greyla::Classify(up.levels[0].data(), n);
+                    const uint64_t b = static_cast<uint64_t>(n) * 4;
+                    ++g_resTotal.n; g_resTotal.bytes += b;
+                    if (rs.grey) { ++g_resGrey.n; g_resGrey.bytes += b; }
+                    if (rs.fits565) { ++g_resOpaque565.n; g_resOpaque565.bytes += b; }
+                    if (rs.uniform) { ++g_resUniform.n; g_resUniform.bytes += b; }
+                    if (!single) { ++g_resMips.n; g_resMips.bytes += b; }
+                }
+                // GXV_GREY_LA88 (vgx_greyla.h): the same (L, L, L, A) the sampler returns for LA88; not mipmapped (the back end's levels would be made
+                // from U8U8: GXV_LA88_MIPS' probe), not patched / HD / the player's / the characters' textures, not with GXV_TEX_COMPRESS (its own route).
+                if (GreyMode() && single && !wantMips && !tcMode && !patched && !hd && !player && caps.la88 && !IsCharaTexture(e.texId) &&
+                    greyla::IsGrey(up.levels[0].data(), n)) {
+                    std::vector<uint8_t> la(n * 2);
+                    greyla::PackLA(up.levels[0].data(), n, la.data());
+                    bool same = true;
+                    if (GreyMode() == 2) {
+                        std::vector<uint8_t> back(n * 4);
+                        greyla::ExpandLA(la.data(), n, back.data());
+                        same = back == up.levels[0];
+                        if (!same) ++g_greyMismatch;
+                    }
+                    if (same) {
+                        up.levels[0].swap(la);
+                        up.format = TF_LA88;
+                        ++g_greyUploads;
+                        g_greyBytesSaved += static_cast<uint64_t>(n) * 2;
+                    }
+                }
+            }
             const long tex16 = static_cast<long>(VGX_KNOB(EnvInt("GXV_TEX16", 0)));
-            if (tex16 && (tex16 >= 2 || !wantMips) && !up.preserveI4Mips && caps.tex16) {
+            if (tex16 && (tex16 >= 2 || !wantMips) && !up.preserveI4Mips && caps.tex16 && up.format == TF_RGBA8) {
                 const uint8_t f16 = Rgba16Format(up.levels, !up.genMips);
                 if (f16) {
                     for (std::vector<uint8_t>& lv : up.levels) PackRgba16(lv, f16);
@@ -1397,6 +1460,9 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         // Diagnostic hook of the host layer (GXV_TEXDUMP on the desktop harness): sees every uploaded texture.
         g_lastUploadHash = e.contentHash;
         if (g_texDumpHook) g_texDumpHook(up, fmt, CurrentFrame());
+        // Only the final U8_RRRR upload proves equality, not the GX format.
+        // A pending asynchronous conversion can change the same id later.
+        texproof::Record(up, decodedI8 && !hd && !tcMode);
         CmdBuf& buf = Pending();
         buf.uploads.push_back(std::move(up));
         buf.cmds.push_back(Cmd{CMD_TEX_UPLOAD, static_cast<uint32_t>(buf.uploads.size() - 1)});
@@ -1458,10 +1524,14 @@ inline bool TexMemoHit(const TexMemo& t, int m, const uint32_t r[5], TexBind& ou
     if (t.e) {
         // ResolveTextureFull's check of the contents, without an upload
         Entry& e = *t.e;
-        const uint64_t epoch = HaveGuestRam() ? GuestWriteEpoch() : ~0ull;
+        // (GXV_GEN_RELAX, vgx_guestmem.h: the epoch without a barrier of its own, one fence before the counter it vouches for, none after: a memo hit reads no
+        // guest byte after the counter, the full path reads the epoch and the counter again and fences before it hashes)
+        const bool relax = HaveGuestRam() && GenRelax();
+        const uint64_t epoch = HaveGuestRam() ? GuestWriteEpochFe() : ~0ull;
         if (!(epoch != ~0ull && e.checkedEpoch == epoch)) {
-            const uint64_t gen = Generation(t.data, t.size);
-            std::atomic_thread_fence(std::memory_order_acquire);
+            if (relax) std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t gen = relax ? GuestWriteGenerationRelaxed(t.data, t.size) : Generation(t.data, t.size);
+            if (!relax) std::atomic_thread_fence(std::memory_order_acquire);
             if (gen == ~0ull || gen != e.generation) return false; // (hashed and maybe uploaded by the full path)
             e.checkedEpoch = epoch;
         }
@@ -1629,13 +1699,14 @@ std::mutex g_amMtx;                         // (g_amInfo: the front end writes a
 std::unordered_map<uint32_t, AmInfo> g_amInfo;
 std::vector<AmWatch> g_amWatch;             // (front end thread) textures given a chain whose use is still being watched
 std::vector<AmApplied> g_amApplied;
-std::unordered_set<Key, KeyHash> g_amBan;   // textures taken back: plain from now on
+std::unordered_map<Key, uint64_t, KeyHash> g_amBan; // textures taken back: plain from now on (the key: the guest address with dims / format; the value: the content hash it had when taken back, so a different texture later loaded at the same address is not banned with it)
+constexpr size_t kAmBanMax = 2048;          // (a table that grows with every texture taken back over a long session: past this it starts over, the ban is only an optimisation)
 struct AmCounters {
     uint64_t applied = 0, extraBytes = 0, confirmed = 0, taken2D = 0, takenInd = 0, expired = 0, us = 0, usMax = 0;
     uint64_t left[kAmReasons] = {};
     uint64_t lastLog = ~0ull;
 } g_am;
-std::chrono::steady_clock::time_point g_amLogT = std::chrono::steady_clock::now();
+std::chrono::steady_clock::time_point g_amLogT = port::SteadyNow();
 
 uint64_t AmLiveExtra() { // (the live applied textures; a freed or replaced one leaves the list)
     uint64_t live = 0;
@@ -1652,8 +1723,8 @@ uint64_t AmLiveExtra() { // (the live applied textures; a freed or replaced one 
 
 // An ordinary upload (decoded, not yet pushed): the census and, in mode 1, the chain.
 void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload& up, uint8_t minF, bool hd, bool player) {
+    if (automip::Mode() == 0) return; // (the cheap read first: no guard barrier per upload while the switch is off)
     const automip::Cfg& c = automip::Config();
-    if (c.mode == 0) return;
     e.amApplied = false; // (an upload by the ordinary path: whatever chain the texture had is gone)
     AmInfo in;
     in.w = o.width; in.h = o.height; in.fmt = static_cast<uint8_t>(fmt); in.hash = e.contentHash;
@@ -1681,7 +1752,7 @@ void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload
     else if (dxt && static_cast<uint64_t>(o.width) * o.height > c.dxtTexels) r = kAmTooBig;
     else if (dxt && !c.dxtPlay && PlayNow()) r = kAmInPlay; // (its levels are encoded on the CPU: not while the picture is live)
     else if (rgba && !(opaque = automip::Opaque(up.levels[0])) && (!c.alpha || PixTexRangesOn())) r = kAmAlpha; // (pix23's alpha range would have to be re-proved)
-    else if (g_amBan.count(key)) r = kAmBanned;
+    else if (auto bn = g_amBan.find(key); bn != g_amBan.end() && bn->second == e.contentHash) r = kAmBanned;
     uint32_t extraBytes = 0;
     if (c.mode == 1 && r == kAmCandidate) {
         // the chain
@@ -1704,7 +1775,12 @@ void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload
         } else {
             std::vector<std::vector<uint8_t>> all(1, up.levels[0]);
             uint32_t lw = o.width, lh = o.height;
+#if defined(__VGX_VITA__)
+            // Vita linear sceGxm mip chains stop when either dimension reaches 1 (matches vitaGL gpu_alloc_mipmaps_ex).
+            while (lw > 1 && lh > 1) {
+#else
             while (lw > 1 || lh > 1) {
+#endif
                 std::vector<uint8_t> next;
                 uint32_t nw, nh;
                 Downsample(all.back().data(), lw, lh, next, nw, nh);
@@ -1753,7 +1829,8 @@ void AmFrameEnd() {
             if (use & (texcomp::kUse2D | texcomp::kUseInd)) {
                 // taken back: the entry is freed as the budget's eviction frees it; the next bind decodes the texture the plain way
                 (use & texcomp::kUse2D ? g_am.taken2D : g_am.takenInd) += 1;
-                g_amBan.insert(w.key);
+                if (g_amBan.size() >= kAmBanMax) g_amBan.clear();
+                g_amBan[w.key] = it->second.contentHash;
                 Entry& e = it->second;
                 CmdBuf& buf = Pending();
                 two::Bump(VGX2_EP_TEX);
@@ -1774,7 +1851,7 @@ void AmFrameEnd() {
         }
         g_amWatch.resize(keep);
     }
-    const auto t = std::chrono::steady_clock::now();
+    const auto t = port::SteadyNow();
     const uint64_t sig = g_am.applied * 1000003ull + g_am.taken2D * 31ull + g_am.takenInd;
     if (port_log_summary && t - g_amLogT >= std::chrono::seconds(c.sec) && sig != g_am.lastLog) {
         g_amLogT = t;
@@ -1800,7 +1877,7 @@ namespace {
 struct Acc { double px = 0; uint32_t draws = 0; uint8_t use = 0; bool rt = false; };
 std::unordered_map<uint32_t, Acc> g_acc; // (render thread)
 uint32_t g_pics = 0;
-std::chrono::steady_clock::time_point g_t0 = std::chrono::steady_clock::now();
+std::chrono::steady_clock::time_point g_t0 = port::SteadyNow();
 } // namespace
 void NoteDraw(uint32_t texId, float px, uint8_t use, bool renderTarget) {
     if (!texId) return;
@@ -1813,7 +1890,7 @@ void NoteDraw(uint32_t texId, float px, uint8_t use, bool renderTarget) {
 void Picture() {
     ++g_pics;
     const automip::Cfg& c = automip::Config();
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = port::SteadyNow();
     if (now - g_t0 < std::chrono::seconds(c.sec) || !port_log_summary) return;
     const double secs = std::chrono::duration<double>(now - g_t0).count();
     g_t0 = now;
@@ -1918,6 +1995,7 @@ texcomp::Verdict TexCompApply(texcomp::Result& r, void*) {
     g_liveBytes += bytes;
     g_liveBytes -= e.bytes;
     e.bytes = bytes;
+    texproof::Forget(e.texId);
     CmdBuf& buf = Pending();
     buf.uploads.push_back(std::move(up));
     buf.cmds.push_back(Cmd{CMD_TEX_UPLOAD, static_cast<uint32_t>(buf.uploads.size() - 1)});
@@ -2233,7 +2311,7 @@ static void StepId() {
         b.maxKiB = kibCap;
     }
     unsigned pend = 0;
-    if (SmoothLevel() > 0 && !loading && !(governed && g_gov.Exhausted())) {
+    if ((SmoothLevel() > 0 || Pw312Whole()) && !loading && !(governed && g_gov.Exhausted())) { // (prewarm312: the opening hold asks too)
         const bool walkSeen = g_ci.Key() == g_stage && (g_ci.WalkDone() || g_ci.Size() > 0);
         if (g_sch.Active() && (walkSeen || g_stagePics < 120)) pend += static_cast<unsigned>(g_sch.Due(g_pic + 1));   // (no walk after 120 pictures: nothing to wait for)
         if (enumOn && g_enumBuilt && g_enumPos < g_enumList.size()) pend += static_cast<unsigned>(g_enumList.size() - g_enumPos);
@@ -2351,7 +2429,7 @@ void TexCacheEndFrame() {
     static const bool popinTex = EnvInt("GXV_POPIN_LOG", 0) != 0;
     g_popinTex = popinTex;
     if (popinTex && port_log_summary && (CurrentFrame() & 127u) == 0) {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = port::SteadyNow();
         if (g_popinLastFrame == 0) {
             g_popinLastTime = now;
             g_popinLastFrame = CurrentFrame();

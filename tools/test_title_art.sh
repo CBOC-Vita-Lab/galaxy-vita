@@ -14,8 +14,9 @@ flags=(-std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno
 mkdir -p "$out/syn"
 "$out/title_art" synthetic "$out/syn"
 # the worker, with the console's headers (types only) and a fake console
+if [[ $(uname -s) == Darwin ]]; then flags+=("-I$root/tests/macos_title_art"); fi
 "$cxx" "${flags[@]}" -Wno-deprecated-declarations -I"$root/platform/vgx/src" -idirafter "$VITASDK/arm-vita-eabi/include" "$root/tests/title_art_runtime.cpp" -o "$out/runtime"
-for mode in contributor-default disabled enabled-start titleart-off-in-worker first-run write-once package-update old-bubble-version force unsettled not-a-title \
+for mode in scanout contributor-default disabled enabled-start titleart-off-in-worker first-run write-once package-update old-bubble-version force unsettled not-a-title \
             unsupported-format tear appmeta-denied app-denied both-denied low-heap title-id title-id-invalid title-id-failed corrupt-capture livearea-meta livearea-meta-off \
             same-size-update old-stamp; do
   "$out/runtime" "$mode" | tail -1

@@ -169,7 +169,9 @@ void* operator new(size_t n, JKRHeap*, int) {
 // plain `new` made by the game thread inside world P's calcNormal outside a host scope is counted as a game-heap allocation: there must be
 // none (build with -DPORT_PTCL_NEG_HEAP, tools/test_par_ptcl.sh negheap: PortParMake without its scope, the check must FAIL).
 static thread_local int tHostDepth = 0;
-static bool gEmuGameCalc = false;  // (set on the main thread around world P's calcNormal)
+// Match the console's per-thread heap routing. The detached worker can
+// initialise its host core meter while the main thread is inside calc.
+static thread_local bool gEmuGameCalc = false;
 static unsigned long long gGameHeapNews = 0;
 extern "C" void port_host_alloc_scope_enter(void) {
     ++tHostDepth;

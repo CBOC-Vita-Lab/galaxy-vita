@@ -102,7 +102,7 @@ b). Hence:
 ### Adding ISRG Root YE / YR (prepared; do NOT type certificates by hand)
 
 1. **Get the PEMs** from Let's Encrypt's own certificates page (letsencrypt.org/certificates, the self-signed "ISRG Root YE" and "ISRG
-   Root YR", not a cross-signed version) and put them in `/home/claude/g3/share/tls/` as `isrg-root-ye.pem`, `isrg-root-yr.pem`
+   Root YR", not a cross-signed version) and put them in `<work>/share/tls/` as `isrg-root-ye.pem`, `isrg-root-yr.pem`
    (the coordinator), plus `served-chain.pem` (`openssl s_client -showcerts -connect galaxy.psvita.dev:443 -servername
    galaxy.psvita.dev`, run by a person on a machine allowed to contact it).
 2. **Check the SHA-256 of each DER against two independent sources**, both of which must agree with the file:

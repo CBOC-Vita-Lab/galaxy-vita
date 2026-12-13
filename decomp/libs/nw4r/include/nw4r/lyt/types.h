@@ -3,6 +3,9 @@
 #include "nw4r/math/types.h"
 #include "nw4r/ut/LinkList.h"
 #include <cstddef>
+#ifdef TARGET_PC
+#include <cstdlib>
+#endif
 #include <mem.h>
 #include <revolution.h>
 
@@ -611,7 +614,18 @@ namespace nw4r {
             void Set(AnimTransform* pTrans, u16 idx) {
                 mAnimTrans = pTrans;
                 mIdx = idx;
+#ifdef TARGET_PC
+                mPortState = 0;  // (GXV_HUDRETAIN: a link bound anew has no history; the op buffer stays for reuse and is freed with its transform)
+#endif
             }
+
+#ifdef TARGET_PC
+            void SetPortOpsStorage(void* pOps, u16 cap) {
+                mPortOps = pOps;
+                mPortOpCap = cap;
+                mPortState = 0;
+            }
+#endif
 
             bool IsEnable() const {
                 return !mbDisable;
@@ -632,6 +646,18 @@ namespace nw4r {
             AnimTransform* mAnimTrans;
             u16 mIdx;
             bool mbDisable;
+#ifdef TARGET_PC
+            // GXV_HUDRETAIN (hudretain, 11 Dec; lyt_animation.cpp PortAnimateLink): what this link wrote the last time its transform
+            // stood at mPortFrameBits. mPortState 0: nothing known, 1: one evaluation seen at that frame, 2: the writes are in
+            // mPortOps (mPortOpN of them), 3: this link's evaluation cannot be replayed (a texture pattern, or too many writes).
+            const void* mPortRes = nullptr;
+            // Points inside the trailing storage of the owning link array; never separately allocated or freed.
+            void* mPortOps = nullptr;
+            u32 mPortFrameBits = 0;
+            u16 mPortOpN = 0;
+            u16 mPortOpCap = 0;
+            u8 mPortState = 0;
+#endif
         };
 
         typedef ut::LinkList< AnimationLink, offsetof(AnimationLink, mLink) > AnimationList;

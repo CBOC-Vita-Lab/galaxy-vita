@@ -70,6 +70,195 @@ start), 720x480, 800x504, 880x520, 960x544, then 960x544 with the EFB multisampl
 
 The package has no LiveArea Settings tile (`template.xml` has no `liveitem`, content-rev 4; `settings.png` stays in the tree but is not in the VPK; `tools/handheld/check_livearea.py` requires the tile to be absent). Settings open inside the game: a **Settings** choice on the Single Player / Multiplayer screen and **△ Settings** in the pause menu. An updated console keeps the old tile (the Vita does not refresh LiveArea); its `psla:-settings` request opens the in-game Settings. Rows that were removed are forced to their defaults for the run (file lines kept) and env.txt still wins: [TESTER-SWITCHES.md](TESTER-SWITCHES.md). Safe saves is always on (`SMG_ATOMIC_SAVES=0` still turns it off for a test).
 
+## Version 3.1.2 changes
+
+3.1.2 = 3.1.1 + Beach Bowl work + a second round of exact front-end and game-thread savings + crash fixes. Everything below is for developers and testers; players get the plain version in the [changelog](../CHANGELOG.md). Put test switches one per line in `ux0:data/smg/env.txt`; a line there always wins over the default, including a `0`. The shipped behaviour is the `GXV_PERF312=1` bundle (`platform/include/port/perf312.h`, applied from `vita/vgx-game/entry.cpp` after `env.txt` is read). `GXV_PERF312=0` turns the whole bundle off (the structural fixes below stay); `GXV_PERF312=2` is the compare bundle: every exact shortcut also runs the original path and counts differences (diagnostic builds, zero differences expected). Each log line named below appears in the basic log.
+
+### New default-on switches (the 3.1.2 bundle; all exact, `NAME=0` turns one off)
+
+Animation and game thread
+- `GXV_BCK_ACTIVE`: a steady tick skips animation-effect emitters that cannot fire (a remembered prefix of up to 16 ordered emitters; any change to animation, bindings or array size takes the full walk). Also off with `PETARI_BCK_MEMO=0`.
+- `GXV_BCK_SHARE`: key-animation joint transforms answered from a per-turn table keyed by animation, frame and joint. A window with under 1 repeat in 10 pauses the table. `bck-share:` line every 600 turns.
+- `GXV_HUDRETAIN`: stopped HUD animation links retain up to six writes inside the link array's own allocation (largest extra 13 KiB per transform), so nothing can leak across a scene change. This is the 3.1.1 leak, fixed; unsupported curves and allocation pressure use normal evaluation.
+- `GXV_SHAPECULL_COHERE` (not in the bundle, default 1): the last failing plane is tested first for a rigid shape. Same decision, fewer plane tests.
+
+Front end
+- `GXV_SEG_TRYDRAW`, `GXV_SEG_CARRY`: roll the draw FIFO over at once when the reader has caught up, and at a hard overflow move the pending suffix to the other bank instead of waiting for every published byte. `GXV_SEG_CARRY=2` compares the copied bytes before publication.
+- `GXV_STATE_BURST`, `GXV_SL_BANK`, `GXV_DECODE_X4`, `GXV_DYN_EARLY`, `GXV_UNI_SMALL`, `GXV_MERGE_FAST`, `GXV_MSAA_CORNER_GUARD`: repeated BP writes consumed in pairs; one fixed 29-register pattern replayed as a bank; indexed decode with a range scan; a cheaper order of the rigid-draw intersection tests; fixed-size copies for the common six-row and nine-row uniform blocks; early rejection of impossible draw merges; no corner-pass copy where MSAA would waste it.
+- `GXV_DL_STRIP_RUN`: first use of a display list joins cold rigid strips that share state (never above the 32-vertex CPU-transform limit).
+- `GXV_TALLY_REUSE`: stage shader tally reused when no unrelated key appeared (affects which shaders are warmed, never the picture).
+- `GXV_SPLIT_PHASED`: finishing-thread wake plan (timing only).
+- `GXV_GEN_RELAX` (default 1, not in the bundle): the per-call hit paths of the state lists, retained calls, display-list cache and texture memo read the guest-memory write epoch and counters without an acquire barrier each (a `dmb` on ARMv7), with one acquire fence only when the epoch moved. The writes the front end must see are already ordered by the game thread's publish of the command stream (release) and the player's take (acquire). Reviewed for the C++ and ARMv7 memory models; console A/B: about 0.1-0.3 ms less front end a picture. The guest-memory counters and the bank table also sit on cache lines of their own now (no false sharing with the game thread's write counters).
+- Back end: the plan's per-record loop reads its six switches once a picture instead of a guarded static per record; the overscan test compares bit patterns; `GXV_UNI_SMALL` copies every multiple-of-4 uniform size with the NEON word copy (about 0.2 ms a picture by the console profile).
+- Game thread: `GXV_COLL_PF`, `GXV_AREA_PF` (prefetch of the next collision part / area in the hot walks) and a two-way 128-entry area-manager memo (was 64 direct-mapped; hit rate 22 % -> 78 % on a Honey Hive load). Exact.
+- `GXV_TILESAVE` (Performance picture only, set by `ApplyPicture`): bloom tile saves that are never read are left out on the render thread.
+
+Pacing (Performance only)
+- `GXV_EVEN60_DEADLINE` (set by `ApplyPicture` in Performance): the 60 <-> even-30 choice follows the measured stage costs, and an isolated event (first use, a stall, one long turn) is no evidence. The picture is still only a plain 60 or an even 30, but a failed return trial no longer waits out a 20 s back-off when the costs fit. Console (ab7, 2 rounds): Beach Bowl 42.5 -> 47.8 fps, other stages unchanged. `even60-deadline:` line every 10 s. Never in Quality or multiplayer; `=0` restores the 3.1.1 rules.
+- `GXV_SIM_EXACT=1` and `GXV_SPIKE_ABSORB=2` (both set by `ApplyPicture` in Performance): the skip rule's late test uses the exact retrace count, so a turn is left out only when a refresh was really lost, and a front-end spike that costs no picture gets one more slot in the back end's queue instead of a dropped turn (credit only; `=1` adds a display guard that can raise the latency by one picture, not used). With both, Beach Bowl held about 48-50 fps in 4 of 4 console runs; without them 2 of 8 runs did, the rest sat at the even 30 for 10-20 s after a failed return. Never in Quality, at an even 30 or in a lockstep session; `sim-exact:` and `spike-absorb:` lines; `=0` in `env.txt` turns either off.
+
+Beach Bowl (water and underwater snow)
+- `GXV_OCEAN_MESH` (and `GXV_OCEAN_MESH_FE`, default 1): the ocean's 625 wave points are sent once per picture as one grid-ordered triangle strip packet; the front end decodes each point once and emits the original strips' triangles in the original order. `GXV_OCEAN_MESH_FE=2` compares with the strip path.
+- `GXV_OCEAN_GRID`, `GXV_OCEAN_ROWS` (4 in Performance, 24 in Quality and the compare bundle), `GXV_OCEAN_PACK`: complete, identical water rows (surface, submerged and bloom variants) are joined into one grid job; strips are packed straight into the FIFO when the layout matches.
+- `GXV_MARINE_CULL`: underwater snow quads wholly outside one clip plane are not sent (the first quad of a cell is always kept).
+- `GXV_MARINE_BATCH`: the quads of a snow cell go out as one primitive (never above the CPU-transform limit). On in mode 1, off in the compare bundle so the single quads can be checked.
+- `GXV_TEXUP_WC`: texture upload copies with a write-combining NEON writer (same bytes; `texup-wc:` line shows `differ 0` in the compare bundle).
+
+Textures and memory
+- `GXV_GREY_LA88`: a grey RGBA8 texture (IA8-palette C4/C8/C14X2, or grey RGB565, RGB5A3, RGBA8) is stored as LA88 and samples `(L, L, L, A)`. Half the bytes. `GXV_TEXFMT_RESIDUE` is a census of the formats still left.
+- Out-of-memory paths (no switch): the over-aligned and `nothrow` forms of `operator new` are replaced, so a full heap fails with a log line or reaches the caller's fallback instead of an uncaught `std::bad_alloc`; a per-stage heap high-water line is logged.
+
+Fixes without a switch
+- Core-3 meter: its 64-bit atomics (`ldrexd`) faulted when the meter was created through the game's 4-byte-aligned `operator new`. It is now static 8-aligned storage (`platform/include/port/core3_budget.h`, test `tests/core3_budget_test.cpp`). This is the start-up crash some setups saw.
+- Bee Mario and the other body swaps (reports #31, #32, #38, #39): `MarioActor` has one model manager, display-list maker and material-animation buffer, built for the 9-material normal body, for six bodies. The bee body has 10 materials, so everything indexed by material number read one past the end. `MaterialAnmBuffer::getDiffFlag` is bounds-checked, `DisplayListMaker` flag arrays grow to the largest body (one `dlmaker: flag arrays grown` line), and a differed display list longer than its buffer is regrown instead of dropped. Test: `tests/` bee and lazy-retarget cases.
+- Cold-water and raster-scroll copy (issue #50): the effect is skipped when the scene heap cannot hold its copy (`docs/WATER-COPY-ALLOC-GUARD.md`). Test pins the one-copy-plus-one-quad-batch fast path.
+- Core probe at start-up: a low first CPU-share reading gets one yield and a re-read; six completed low samples get a 500 ms settling interval and need two successful probes (50% threshold, placement checks and post-resume path unchanged).
+- Title-art capture before Settings has opened; display sampling guarded during menu changes.
+- Front-end source structure: cold paths of state-list replay, `GetProgram` and the stage note moved out of line, per-draw switch reads latched without a guard barrier. Behaviour-preserving, no switch.
+- Game draw and front-end layout (no switch): the drawn turn's material flush and shape-draw code split into hot and cold parts, and the front end's state-list entry keeps its hot fields on one cache line. On the console (ab12, 2 rounds, logging builds) Honey Hive's game thread is 0.8 ms lighter a turn and its front end 0.7 ms lighter a picture; other stages unchanged.
+- vitaGL: patch 0051 from the Strikers series (texture-unit gap sampler, failed render-target create by result, framebuffer deleted once) and 0052 (the uniform-history compare of patch 0047 in NEON, same bitwise answer). The library is built from the 9 Dec 2026 source of 3.1/3.1.1, which was reproduced byte for byte first (`tools/vitagl/dec9/`). Shader cache key unchanged.
+- PGO: the profile was recorded again on the final 3.1.2 code (`tools/pgo/smg.profdata.gz`): 21 routes in the armhf harness, every galaxy of the stage table reached at least once in Performance and six of them again in Quality (`tourq`), 19,008 functions (3.1.1's profile: 16,936). Routes and how they were played: `tools/pgo/README.md`. The section order of the hot code follows it.
+- Compiled-shader seed (`8ab5b3ee`, pack ABI `36a1ddf20df1d2e6`): 5,651 programs (3.1.1: 5,506). 118 came from the test console's own cache (3.1.x play and testing); 27 from a console harvest of the final code (24 from the harvest walk, 3 from a last sweep played like a player with the owner's settings and with default settings, in both picture modes): `GXV_SEEDWALK=1` + `GXV_STAGE_ENUM=2` (every material of every loaded model is resolved and its program compiled behind the screen), the compiled programs in a tagged card folder (`GXV_SHADER_CACHE_TAG=hv312`), every stop of `tools/pack24/tour_legs.txt` in Performance (131 of 131 reached), every galaxy in Quality (43 of 43), the domes and the library, the Multiplayer menus (screen on: with the screen switched off by the test relay the menu's network start-up waits for ever, on 3.1.1 as well) and the 2P demo; the power-up cycle and the start-point survey in every stop. Merged with `tools/pack24/refill_pack.py`: stage lists 22,776 records (most of the new ones can-draw records from the enumeration; 3.1.1: 16,401), key list 7,180 programs, every name the list makes present; six records whose key no list holds were taken out, so the closure is complete. Two card-learned keys whose texts no console ever compiled were left out of the key list.
+
+### Measured on the console and left off
+- `GXV_PERF_LITE=1|2` (Performance only; the "barely noticeable" set: specks under 2 px^2 left out, fur shells closer than 0.75 px merged, the underwater filter's capture at half size; level 2 also the hub's draw distances as the stages' base): no gain in Honey Hive or the other stages over 2 rounds (ab8), so it stays an option.
+- `GXV_CACHE24=1` (front-end prefetch of the next delta), `GXV_HSR_ORDER=1 GXV_HSR_ORDER_TIES=4` (opaque before cut-out draws): no gain; the reorder costs 0.4-0.8 ms of back end.
+- `GXV_HORIZON=2` census: planets as occluders would cull almost nothing in the tour stages.
+- `GXV_FLIGHT30=1` (an even 30 during non-interactive flights that cannot hold 60, back to 60 with control): Honey Hive's fly-in turns into 30 as designed, but the switch-back cost a 100 ms picture and more missed refreshes (ab12), so it stays a tester option.
+- `GXV_FLUSH_PF2=1` (staged prefetch of the drawn turn's material flush), `GXV_FESM_PASSPF=1` (prefetch hints for the picture-end pass walks), `GXV_SPLIT_POLL_US=100` (finisher poll): within noise over 2 rounds (ab10, ab12).
+- Honey Hive (ab11, 2 rounds): `GXV_TINYRUN=1` with `GXV_TINYRUN_PX=8` or `16`, and `GXV_STATIC_INST=1 GXV_DL_DEDUP=1`, within noise. `GXV_PB_DEMO=0` (the far-detail budget also during flights) gave +3 fps there, but brings back the port-made pop-ins in the fly-ins that `GXV_PB_DEMO=2` was made to stop (Honey Hive 45 -> 4), so it stays 2.
+
+### Left off by default (testers)
+
+Each is `NAME=1` (or the value shown) in `env.txt`. None changes a player setting.
+
+Pacing and speed (logging builds read the matching lines)
+- `GXV_REALTIME312=1`: the speed guard's grace after a screen opens drops from 3000 to 750 ms (pictures are left out during first-use work).
+- `GXV_TRIAL_RECHECK`, `GXV_TRIAL_STALL`: 60/30 recheck rules. `GXV_PTCL_RESUME`: particle worker resume back-off. `GXV_PTCL_LOOKPAR`: particle look on the worker in Quality (moves game callbacks to another thread; off under lockstep).
+- `GXV_PREWARM312=1` (or `2`, compare): fills in a fan-out of stage prewarm switches before a stage opens (display lists built, opening wipe held up to `GXV_PREWARM312_HOLD_MS`, 2500 ms; budgets `_DL_KIB` 6144, `_DL_MAX` 4096, `_FRAME_KIB` 256). `prewarm312:` lines show what was prewarmed; with 2, `N checked, M differ` must have `M = 0`.
+
+Picture and renderer
+- `GXV_RG_ZCLEAR=1` (2 counts only, with `GXV_RGRAPH=1` census): the game's constant depth clears count as whole-depth overwrites in the EFB depth plan, with a fallback clear when the quad is not drawn. `rgraph:` census line.
+- `GXV_DEPTH_ONLY_KILL=1`: depth-only clear removal. Never fired on the console (0 accepted clears in 22 windows).
+- `GXV_FLAT_MIP=1` (Performance): flat mip filter for uniform-level textures.
+- `GXV_FS_MIXFOLD=1` (2 adds a fusable product): literal-selector folds of the TEV combine `D +/- mix(A, B, C)`. New shader text: compiles at first use, in `VGX_TEXT_SWITCHES_OPT`.
+- `GXV_WATER_TAIL=1` (2 also writes the literal-zero mixes as products): the projected-water tail with scalar sampling. New shader text.
+- `GXV_MARINE_FOLD=1`: underwater snow with no colour channel (one record per cell; pictures equal on Mesa, another shader pair). The best A/B candidate for Beach Bowl.
+- `GXV_OCEAN_VIS=1` (2 counts): cut of unseen grid columns. Exact, but the test costs more than it saves on the host.
+- `GXV_OCEAN_DEFER=1`: Quality water wave-update deferral.
+- `GXV_ATOC=1` (2 also covers draws that write alpha): alpha-to-coverage for one-sided alpha-tested cut-outs under Quality's 2x MSAA, with `GXV_ATOC_WIDTH` (48 levels). The first use probes the GL state and logs `atoc: ... probe accepted / REFUSED`. New shader text.
+- `GXV_HUD_NATIVE=1` (2 plans and counts): the 2D layer is drawn at the panel's 960x544 over the upscaled 3D picture. `hud-native:` line every 600 pictures, with the reasons a picture fell back.
+- `GXV_DLVCACHE_EXACT=1` (needs `GXV_DLVCACHE=1`, `GXV_DLWELD=1`; 2 is a census): vertex-cache order only for runs proven never to cover a sample twice.
+
+Memory
+- `GXV_HOSTNEW_ARENA=1`: small 16-aligned host `new` blocks from the calling thread's slab instead of newlib's `memalign` (fewer holes, no global lock). Slab statistics are logged.
+- `GXV_SLPOOL=1`: state-list entries from a fixed pool instead of one over-aligned `new` each.
+
+Good Egg glass (issue #43, under investigation)
+- `GXV_LENSFLARE` (default 1): `0` leaves the three flare models (ring, glow, line) hidden everywhere.
+- `GXV_BRIGHT_GLASS` (default 1): `0` makes glass and ice-glass floors count as walls in the sun-visibility raycast, so a light behind a glass shell is hidden from inside it. A `glare:` line is logged about every 10 s while a flare area is on. One run with each at `0` separates the lens flare, the bloom and the glass material as the cause.
+
+Diagnostics (diagnostic builds)
+- Frame replay lab: `GXV_FRAMECAP=<picture>` (or `GXV_FRAMECAP_COMBO=1`, L+R+Triangle+Circle) captures one picture's draw stream to `ux0:data/smg/framecap/<name>/frame.gxfc` (`GXV_FRAMECAP_NAME`, `_DIR`, `_MB`). `GXV_FRAMEREPLAY=<folder or file>` runs that picture through the renderer by itself (the game does not start, pacing is off) and reports per-picture time, GPU wait and a determinism hash over `GXV_FRAMEREPLAY_DETERM` warm runs (`STABLE` expected). `tools/framelab/compare.py` compares two runs.
+- `GXV_Q60_PROBE=1` (full Quality image at a 60 target for measuring) is compiled only into diagnostic builds.
+- `GXV_FEEL_LOG` (default 1, logging builds): `feel:` frame-time consistency every 5 s. `python3 tools/tourstat.py log.txt` totals per stage. `GXV_STICK_RANGE=1` samples stick deflection.
+
+### Not shipped
+
+- The Beach Bowl GPU displacement and bounded water capture were investigated and cannot be made exact. `GXV_HORIZON` (planet horizon culling) exists but has never been measured on the console.
+- Honey Hive's front end (about 4 ms plus 30 us a draw) is almost all cache misses on static J3D geometry; the host model finds no further exact saving worth 3 ms, so the next step is a console profile.
+
+### How the pieces were built (engineering notes)
+
+- Ocean: each 50-vertex strip is written in a checked reservation (original GX begin/end, byte order and overflow fallback). The surface and bloom strips are decoded in one traversal after the 50-index patterns and contiguous, in-range UV arrays are proven (four range checks instead of 200 per-vertex ones). The old decoder remains the fallback for any other layout.
+- Skinning: position rows are compared in place and shader palettes are built directly in the uniform arena (three normal components and a positive zero per four-word row), with no 1,536-byte temporary palette.
+- Shadow and silhouette: classification is limited to the final candidate capture or target transition. Look-ahead, stale-texture checks and reader hazards still span the full buffer.
+- State lists: a small second lookup table protects recently displaced same-slot entries and is cleared with the primary table. A hit still passes the byte, generation and validity checks.
+- Finisher: after two similar large frames the wake-ups are coalesced and work is requested more often near the predicted tail; it backs off for eight pictures after an expensive final drain.
+- Uniform and matrix uploads keep the bitwise compare and dirty-stage handling; only the copy is fixed-length.
+- Not exact by construction, and therefore off: anything that changes shader text or the draw order (see the list above).
+
+### Offline checks
+
+`bash tools/test_perf312.sh`, `bash tools/test_core_layout.sh`, `bash tools/test_loading_artwork.sh`, `bash tools/test_bck_share.sh`, `bash tools/test_ocean_mesh.sh`, `bash tools/test_marine_clip.sh`. For one hardware log at a time: `python3 -I tools/check_perf312.py LOG` (add `--verify` on a full comparison tour that reaches both water passes). Missing or zero comparisons are not passes. Compare unique presentations and missed vblanks, frame p95/p99 and game turns per second rather than the target rate.
+
+## Version 3.1.1 changes
+
+3.1.1 = 3.1 + launch-crash fixes + hardening + more speed. Everything below is for developers; players get the plain version in the [changelog](../CHANGELOG.md).
+
+### New default-on switches (all exact)
+
+Each can be turned off with `NAME=0` in `ux0:data/smg/env.txt`. All are bit-exact: the picture and the game state are unchanged.
+
+- `GXV_CPULOD_PTR`
+- `GXV_OCEAN_PF`
+- `GXV_MEMOKEY_PF`
+- `GXV_MEMEQ`
+- `GXV_ENVCACHE`: `getenv` answered from a table while the environment is unchanged (about 2 us per lookup before, thousands per second).
+- `GXV_FEHOT`
+- `GXV_DECODE_NEON`
+- `GXV_DL_STATIC` (plus `GXV_DL_STATIC_TM` and `GXV_DL_STATIC_XANIM`): material cache for models that cannot change.
+
+### Left off, and why
+
+- `GXV_PIPE25`: only 0.25-0.58 ms of the draw can leave the game thread, and the pipe's own overhead cost about 2 fps.
+- `GXV_TILESAVE`: the case it targets never triggered on the console.
+- `GXV_FRAMESP`: the stack range is unknown on the console.
+- `GXV_HUDRETAIN`: exact, but its per-link buffers are freed only by `~AnimationLink`, which never runs when a scene's heap is dropped, so it would leak a little at every scene change. (Fixed and on by default in 3.1.2.)
+
+### Review fixes
+
+- A missing game folder now parks the start-up thread with the message on the loading screen (it used to call the DVD thread's park before any OS thread existed: a crash instead of the message).
+- `port/safe_replace.h` on the Vita: newlib's `rename` removes the destination first, so the old file always goes to `.bak` before the new one is renamed in, and the complete `.tmp` is never removed while the file is missing.
+
+### Boot fix
+
+The loading screen's direct video-memory block is freed only when its drawing thread has been idle for 100 ms and is not busy. Before, it could be freed mid-copy. On the test Vita 5 of 13 cold starts of 3.1 crashed; 0 of more than 40 with the fix.
+
+### Log timestamps
+
+The log writes local time without newlib's `tzset` environment walk on every line.
+
+### Fix commits since 3.1 (`c2b7549..HEAD`)
+
+- defaults: exact 3.1 switches on (bundle measured on the Vita: Observatory 55 -> 57 fps)
+- hudretain: GXV_HUDRETAIN replays a stopped HUD animation link's stores without walking the animation resource (0 off, 1 on, 2 verify), host test
+- core0: five exact game-thread overhead cuts, each behind a switch (default 0)
+- front end: GXV_FEHOT (StateRun stream hint, indexed XF loads without a copy), DynCenMode as a knob
+- log: local time stamp without newlib's tzset environment walk on every line
+- envcache: getenv answered from a table while the environment is unchanged (GXV_ENVCACHE)
+- boot: never free the loading screen's video memory while its thread may still copy into it
+- GXV_TILESAVE: leave out the simple bloom's dead corner save and put-back
+- vgx: GXV_DECODE_NEON, NEON decode of 16/8-bit fixed-point attributes and fused position defaults
+- MemoKey joint walk: optional prefetch (GXV_MEMOKEY_PF, default 0)
+- settings: a failed raw input start no longer counts as a clean exit
+- boot: show missing game data on the loading screen
+- JKRDvdRipper: streaming Yaz0 reads must return the full length
+- dvd: retry a transient stat failure in entrySize
+- Stage warm-up and texture cache: retry before giving up for the session
+- Cache fallback writes and stage warm-up header use the safe replace
+- Settings save: never leave the card without the old file
+- diagnostics: the vblank-gap line names what it samples (swap-return, not display flip)
+- release: gates and scripts read the release version from cboc-release.json; release builds default to build id 3.0.0
+- vita host: vglSetCircularPoolSize as a weak reference with a null check
+- nw4r: ResFontBase destructor invalidates the glyph cache when a resource is still attached
+- title art: never copy the display while the Settings menu can free it
+- vgx: CMD_SET_TARGET ends a skipped pass; GXV_GLCACHE=0 also drops lastBind
+- vgx: GXV_TINYLIST=2 verify restores mark the state caches dirty
+- vgx: AutoMip ban table remembers the content it banned and is bounded
+- tests: seed-cache host test derives the shader-cache key from the code under test
+- build: link keeps a shader-reader archive the configure already holds
+- RenderMain: release the arena owner slot when startup fails
+- Core 3: threads pinned there move to their fallback cores when the core is lost
+- vgx: re-apply the scoped aniso-off after the min filter is re-issued
+- vgx: GXV_PX_NOOP must not drop GXV_SILH_OCC query draws
+- Input: MiniVitaTV keeps the built-in pad as P1; PS TV fallback caps
+- Audio: atomic port release, APP_RESUME watchdog, resampler reset on a rate switch
+- build: link refuses to ship without the shader-cache reader; pin weak-only hooks; weak kubridge stub
+- np_udp_vita: serialise NetUp
+- Online: a failed socket reopen after Wi-Fi loss stays LOST and retries
+- LodCtrl: game's own swap distances in a lockstep session
+
 ## Version 2.3 Picture Modes (modes26)
 
 Settings > Display > **Picture mode** has two choices; the older Quality / Performance / Locked 30 rows, Preset, Dynamic resolution, Sharper when possible,

@@ -13,6 +13,11 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "JSystem/JUtility/JUTTexture.hpp"
+#ifdef TARGET_PC
+#include "port/ocean_pending.h"
+#define PORT_OCEAN_MESH_GX 1
+#include "port/ocean_mesh.h"
+#endif
 
 // These are from the debug symbol map
 namespace {
@@ -59,6 +64,9 @@ void OceanBowl::init(const JMapInfoIter& rIter) {
 
     mRadius = 100.0f * mScale.x;
     initPoints();
+#ifdef TARGET_PC
+    port::ocean::MeshInvalidate(this, true);
+#endif
     WaterAreaFunction::entryOceanBowl(this);
 
     mWaterTex = new JUTTexture(MR::loadTexFromArc("WaterWave.arc", "Water.bti"), 0);
@@ -140,6 +148,9 @@ bool OceanBowl::calcWaterInfo(const TVec3f& rPos, const TVec3f& rGravity, WaterI
 #pragma pop
 
 void OceanBowl::movement() {
+#ifdef TARGET_PC
+    port::ocean::MeshInvalidate(this);  // (GXV_OCEAN_MESH: the passes' shared copy of the points is of the last turn)
+#endif
     const TVec3f* pPosition = &getPoint(12, 12)->mPosition;
     f32 distToPlayer = MR::calcDistanceToPlayer(mPosition);
 
@@ -167,7 +178,19 @@ void OceanBowl::movement() {
     mWaveX += ::sWaveSpeed0;
     mWaveZ += ::sWaveSpeed1;
 
+#ifdef TARGET_PC
+    // Only mVertexPosition is derived lazily. Shifts use mPosition, reset()
+    // sets even zero-scale vertices, and calcWaterInfo uses the live waves.
+#if PORT_RUNTIME_DIAGNOSTICS && PORT_LOGGING
+    static unsigned moves = 0, superseded = 0;
+    superseded += mPointsPending;
+    if (!(++moves % 512))
+        port_log_summary("ocean-defer: %u movements, %u vertex updates superseded before any draw", moves, superseded);
+#endif
+    port::ocean::PointsMoved(*this);
+#else
     updatePoints();
+#endif
 
     mTexU0 = MR::repeat2(mTexU0 + ::sTexSpeedU0, 0.0f, 1.0f);
     mTexV0 = MR::repeat2(mTexV0 + ::sTexSpeedV0, 0.0f, 1.0f);
@@ -255,7 +278,37 @@ void OceanBowl::initPoints() {
     }
 }
 
+#ifdef TARGET_PC
+// GXV_OCEAN_PF (core0, 11 Dec; default 0; exact: cache hints only, nothing read here changes a result, and a prefetch of any address does
+// not fault). updatePoints walks the 625 wave points through the pointer grid; each point is its own 32-byte heap block and the whole
+// set (20 KiB and the heap headers) is cold again after a turn of other work, so the walk waits for one line after another: the loop was
+// 1.2 % of the game thread in the Beach Bowl sampling profile of 11 Dec. With the switch on, the point 8 places ahead in the grid's
+// order is asked for while a point is computed (the grid of pointers itself is one contiguous array inside the object). 0: as before.
+#include "port/hot_knob.h"
+#include "port/ocean_pack.h"
+#include <cstdlib>
+static inline int PortOceanPfOn() {
+    return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_OCEAN_PF"); return e != nullptr && *e == '1' ? 1 : 0; }());
+}
+#endif
+
+#ifdef TARGET_PC
+void OceanBowl::updatePoints() const {
+    port::ocean::MeshInvalidate(this);  // (a deferred update runs inside a pass's material load)
+    if (PortOceanPfOn() != 0) {
+        // (the same calls in the same order: x outer, y inner)
+        OceanBowlPoint* const* const flat = &mPoints[0][0];
+        for (s32 i = 0; i < 25 * 25; i++) {
+            if (i + 8 < 25 * 25) {
+                __builtin_prefetch(flat[i + 8], 1);
+            }
+            flat[i]->updatePos(mWaveX, mWaveZ);
+        }
+        return;
+    }
+#else
 void OceanBowl::updatePoints() {
+#endif
     for (s32 x = 0; x < 25; x++) {
         for (s32 y = 0; y < 25; y++) {
             getPoint(x, y)->updatePos(mWaveX, mWaveZ);
@@ -360,33 +413,66 @@ void OceanBowl::draw() const {
         return;
     }
 
+#ifdef TARGET_PC
+    const bool wet = MR::isCameraInWater();
+    loadMaterialForm(wet);
+    port::ocean::Strips<false> strips;
+    const int zeroMode = wet ? 0 : port::ocean::ZeroMode();
+    unsigned zeroStrips = 0, zeroTriangles = 0;
+    // GXV_OCEAN_MESH (port/ocean_mesh.h): the 24 strips below as one grid of the 625 points, each sent once; the same material.
+    if (port::ocean::MeshSubmit<false>(*this, MR::getCameraViewMtx())) return;
+#else
     loadMaterial();
-
-    u16 even = 0;
-    u16 odd = 1;
+#endif
     for (s32 x = 0; x < 24; x++) {
-        GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 50);
+#ifdef TARGET_PC
+        const auto range = zeroMode ? port::ocean::FindZeroRange(*this, x) : port::ocean::ZeroRange{};
+        zeroStrips += range.empty;
+        zeroTriangles += range.removedTriangles;
+        if (zeroMode == 1 && range.empty) continue;
+        const unsigned firstVertex = zeroMode == 1 ? range.first : 0;
+        const unsigned vertexCount = zeroMode == 1 ? range.count : strips.kCount;
+#else
+        const unsigned firstVertex = 0;
+        const unsigned vertexCount = 50;
+#endif
+        GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, vertexCount);
+#ifdef TARGET_PC
+        if (strips.TryWrite(*this, x, firstVertex, vertexCount)) {
+            GXEnd();
+            continue;
+        }
+#endif
 
-        for (s32 y = 0; y < 25; y++) {
-            OceanBowlPoint* pPoint = getPoint(x + 1, y);
-            OceanBowlPoint* pPoint2 = getPoint(x, y);
+        for (unsigned vertex = firstVertex; vertex < firstVertex + vertexCount; vertex++) {
+            const s32 y = vertex / 2;
+            OceanBowlPoint* pPoint = getPoint(x + ((vertex & 1) ? 0 : 1), y);
 
             GXPosition3f32(pPoint->mVertexPosition.x, pPoint->mVertexPosition.y, pPoint->mVertexPosition.z);
-            GXColor4u8(255, 255, 255, getPoint(x + 1, y)->mAlpha);
-            GXTexCoord2s16(even, even);
-            GXTexCoord2s16(even, even);
-
-            GXPosition3f32(pPoint2->mVertexPosition.x, pPoint2->mVertexPosition.y, pPoint2->mVertexPosition.z);
-            GXColor4u8(255, 255, 255, getPoint(x, y)->mAlpha);
-            GXTexCoord2s16(odd, odd);
-            GXTexCoord2s16(odd, odd);
-
-            even += 2;
-            odd += 2;
+            GXColor4u8(255, 255, 255, pPoint->mAlpha);
+            const u16 texIndex = static_cast<u16>(x * 50 + vertex);
+            GXTexCoord2s16(texIndex, texIndex);
+            GXTexCoord2s16(texIndex, texIndex);
         }
 
+#ifdef TARGET_PC
+        if (strips.original) strips.Verify(*this, x, firstVertex, vertexCount);
+#endif
         GXEnd();
     }
+#ifdef TARGET_PC
+    strips.Report();
+    if (zeroMode) {
+#if PORT_LOGGING
+        static unsigned frames = 0, totalStrips = 0, totalTriangles = 0;
+        totalStrips += zeroStrips;
+        totalTriangles += zeroTriangles;
+        if (++frames == 1 || frames % 256 == 0)
+            port_log_summary("ocean-zero: GXV_OCEAN_ZERO=%d %u surfaces, %u empty strips, %u of %u triangles %s",
+                             zeroMode, frames, totalStrips, totalTriangles, frames * 1152, zeroMode == 1 ? "elided" : "eligible");
+#endif
+    }
+#endif
 }
 
 #ifdef TARGET_PC
@@ -402,6 +488,7 @@ void OceanBowl::loadMaterial() const {
 // dive27: loadMaterial's body with the camera's wetness as a parameter: the rehearsal (GXV_REHEARSE) makes the wet form's state (3 TEV stages, no indirect warp, additive blend: a program
 // of its own) while the camera is dry, without a flag the rest of the game could read.
 void OceanBowl::loadMaterialForm(bool wet) const {
+    port::ocean::PointsForDraw(*this);
 #endif
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
@@ -551,6 +638,9 @@ void OceanBowl::rehearse() const {
 #endif
 
 void OceanBowl::loadMaterialBloom() const {
+#ifdef TARGET_PC
+    port::ocean::PointsForDraw(*this);
+#endif
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);

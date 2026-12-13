@@ -187,15 +187,11 @@ static void setLinkedLimit() {
 // The other staging segment (player thread: see vgx_galaxy.cpp).
 static uint8_t* sStagingOther;
 static uint32_t sSegFlips;  // (GXV_PIPE25=2: segment changes, so that a pass's bytes can be told to lie in one segment: port_gx_seg_flips)
-static void publishLinked(bool full, int extraFlags = 0) {
-    uint8_t* const p = __PortGXFifoPtr;
-    int flags = (full ? 1 : 0) | extraFlags;
-    // A flush right after "draw done" or a draw-sync token: the game is about to wait for it.
-    // (GXFlush pads with 32 zero bytes first, as on the console's write-gather pipe.)
-    if (p - sStaging >= 37 && p[-1] == 0 && p[-32] == 0 && p[-37] == 0x61 && (p[-36] == 0x45 || p[-36] == 0x47 || p[-36] == 0x48)) flags |= 2;
-    else if (p - sStaging >= 5 && p[-5] == 0x61 && (p[-4] == 0x45 || p[-4] == 0x47 || p[-4] == 0x48)) flags |= 2;
-    uint8_t* const at = port_vgx_publish(p, flags);
-    if (at < sStaging || at > sStaging + kStagingSize) {  // moved on to the other segment
+static bool inStaging(const uint8_t* p) {
+    return reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(sStaging) < kStagingSize;
+}
+static void adoptPublished(uint8_t* at) {
+    if (!inStaging(at)) {  // moved on to the other segment
         ++sSegFlips;
         uint8_t* const t = sStaging;
         sStaging = sStagingOther;
@@ -204,6 +200,15 @@ static void publishLinked(bool full, int extraFlags = 0) {
     __PortGXFifoPtr = at;
     sLinkedPtr = at;
     setLinkedLimit();
+}
+static void publishLinked(bool full, int extraFlags = 0) {
+    uint8_t* const p = __PortGXFifoPtr;
+    int flags = (full ? 1 : 0) | extraFlags;
+    // A flush right after "draw done" or a draw-sync token: the game is about to wait for it.
+    // (GXFlush pads with 32 zero bytes first, as on the console's write-gather pipe.)
+    if (p - sStaging >= 37 && p[-1] == 0 && p[-32] == 0 && p[-37] == 0x61 && (p[-36] == 0x45 || p[-36] == 0x47 || p[-36] == 0x48)) flags |= 2;
+    else if (p - sStaging >= 5 && p[-5] == 0x61 && (p[-4] == 0x45 || p[-4] == 0x47 || p[-4] == 0x48)) flags |= 2;
+    adoptPublished(port_vgx_publish(p, flags));
 }
 
 static void bindWritePointer() {
@@ -288,6 +293,15 @@ static void fifoIdlePoint() {
     publishLinked(false, 4);
 }
 
+// Unlike an idle point, this is not a flush. Never move a capture, a recorded list or a raw-chain splice.
+extern "C" void __PortGXFifoTryDraw(void) {
+    if (!sLinked || !sStaging || !sStagingOther || sInFlush || __PortGXCapFifo || sRawOpen || rawHolds() || !port_vgx_player()) return;
+    uint8_t* const p = __PortGXFifoPtr;
+    if (!inStaging(p)) return;
+    uint8_t* const at = port_vgx_publish(p, PORT_VGX_TRY_DRAW);
+    if (at != p) adoptPublished(at);
+}
+
 static void fifoOverflow();
 extern "C" void __PortGXFifoOverflow(void) {
     ++__PortGXFifoOverflowSerial;
@@ -322,7 +336,9 @@ static void fifoOverflow() {
     if (sLinked && port_vgx_player()) {
         // A publish step, or the end of the buffer (then the player is waited for).
         const bool full = __PortGXFifoPtr >= sStaging + kStagingSize - kSlack;
-        publishLinked(full);
+        const bool carry = full && sStagingOther && !sRawOpen && !rawHolds() &&
+                           !sInFlush && !__PortGXCapFifo && inStaging(__PortGXFifoPtr);
+        publishLinked(full, carry ? PORT_VGX_CAN_CARRY : 0);
         if (full && __PortGXFifoPtr >= sStaging + kStagingSize - kSlack) {
             port_fatal("gx: command larger than the %lu MiB staging FIFO", (unsigned long)(kStagingSize >> 20));
         }

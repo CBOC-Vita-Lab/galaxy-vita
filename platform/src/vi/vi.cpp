@@ -202,6 +202,7 @@ void VISetBlack(BOOL black) {
 }
 
 u32 VIGetRetraceCount(void) { return sRetraceCount; }
+uint32_t port_vi_retrace_count(void) { return static_cast<uint32_t>(sRetraceCount); }   // (sim312: the same counter for port/perf.cpp, which does not see the SDK types)
 u32 VIGetCurrentLine(void) { return 0; }
 u32 VIGetTvFormat(void) { return VI_EURGB60; }
 u32 VIGetDTVStatus(void) { return 1; }  // component/digital cable: allow progressive

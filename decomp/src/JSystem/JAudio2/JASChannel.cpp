@@ -104,7 +104,7 @@ void JASChannel::effectOsc(u32 oscnum, JASOscillator::EffectParams* i_params) {
         i_params->mVolume *= value;
         break;
     case JASOscillator::TARGET_PAN:
-        value -= 0.5;
+        value -= 0.5f;
         i_params->mPan += value;
         break;
     case JASOscillator::TARGET_FXMIX:
@@ -307,19 +307,26 @@ s32 JASChannel::updateDSPChannel(JASDsp::TChannel* i_channel) {
             return -1;
         }
     } else {
-        f32 inc = 32028.5f / JASDriver::getDacRate();
-        mVibrate.incCounter(inc);
-        mTremolo.incCounter(inc);
+        static f32 sLastDacRate = 0.0f;
+        static f32 sLfoInc = 0.0f;
+        static f32 sOscInc = 0.0f;
+        const f32 dacRate = JASDriver::getDacRate();
+        if (dacRate != sLastDacRate) {
+            sLfoInc = 32028.5f / dacRate;
+            sOscInc = 48000.0f / dacRate;
+            sLastDacRate = dacRate;
+        }
+        mVibrate.incCounter(sLfoInc);
+        mTremolo.incCounter(sLfoInc);
         if (mUpdateTimer != 0) {
             mUpdateTimer--;
             if (mUpdateTimer == 0 && mCallback != nullptr) {
                 mCallback(CB_TIMER, this, i_channel, mCallbackData);
             }
         }
-        inc = 48000.0f / JASDriver::getDacRate();
         for (u32 i = 0; i < 2; i++) {
             if (mOscillators[i].isValid()) {
-                mOscillators[i].incCounter(inc);
+                mOscillators[i].incCounter(sOscInc);
                 effectOsc(i, &effect_params);
                 if (i == 0 && mOscillators[i].isStop()) {
                     mDspCh->free();
@@ -337,8 +344,10 @@ s32 JASChannel::updateDSPChannel(JASDsp::TChannel* i_channel) {
     // let it run on into updateMixer()'s code with dead registers: a crash at the title's first music in every launch, c60p-c64.)
     u16 mixer_volume[6] = {};
     updateEffectorParam(i_channel, mixer_volume, effect_params);
-    for (u8 i = 0; i < 6; i++) {
-        i_channel->setMixerVolume(i, mixer_volume[i]);
+    if (!isDolbyMode()) {
+        for (u8 i = 0; i < 6; i++) {
+            i_channel->setMixerVolume(i, mixer_volume[i]);
+        }
     }
 
     f32 pitch = JASCalc::pow2(mParams._8 + (mKey + mKeySweep) / 12.0f + effect_params._14 * mVibrate.getValue());
@@ -369,6 +378,8 @@ void JASChannel::updateAutoMixer(JASDsp::TChannel* i_channel, f32 param_1, f32 p
 }
 
 void JASChannel::updateMixer(f32 i_volume, f32 i_pan, f32 i_fxmix, f32 i_dolby, u16* i_volumeOut) {
+    const u32 outMode = JASDriver::getOutputMode();
+    const u16 chLevel = JASDriver::getChannelLevel_dsp();
     for (u32 i = 0; i < 6; i++) {
         f32 volume = i_volume;
         MixConfig config = mMixConfig[i];
@@ -405,7 +416,7 @@ void JASChannel::updateMixer(f32 i_volume, f32 i_pan, f32 i_fxmix, f32 i_dolby, 
                     volume *= scale;
                     break;
                 default:
-                    if (JASDriver::getOutputMode() == 0) {
+                    if (outMode == 0) {
                         volume *= scale;
                     } else {
                         volume *= JMASinRadian(scale * JGeometry::TUtil< f32 >::PI() * 0.5f);
@@ -446,7 +457,7 @@ void JASChannel::updateMixer(f32 i_volume, f32 i_pan, f32 i_fxmix, f32 i_dolby, 
                     volume *= scale;
                     break;
                 default:
-                    if (JASDriver::getOutputMode() == 0) {
+                    if (outMode == 0) {
                         volume *= scale;
                     } else {
                         volume *= JMASinRadian(scale * JGeometry::TUtil< f32 >::PI() * 0.5f);
@@ -456,7 +467,7 @@ void JASChannel::updateMixer(f32 i_volume, f32 i_pan, f32 i_fxmix, f32 i_dolby, 
             }
 
             volume = JASCalc::clamp01(volume);
-            i_volumeOut[i] = volume * JASDriver::getChannelLevel_dsp();
+            i_volumeOut[i] = volume * chLevel;
         }
     }
 }

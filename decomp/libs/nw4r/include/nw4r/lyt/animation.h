@@ -125,6 +125,13 @@ namespace nw4r {
             AnimationLink* FindAnimationLink(AnimationList* pAnimList, AnimTransform* pAnimTrans);
             AnimationLink* FindAnimationLink(AnimationList* pAnimList, const AnimResource& animRes);
             void UnbindAnimationLink(AnimationList* pAnimList, AnimTransform* pAnimTrans);
+#ifdef TARGET_PC
+            // GXV_HUDRETAIN (lyt_animation.cpp): Pane::AnimateSelf / Material::Animate call these in place of
+            // pLink->GetAnimTransform()->Animate(pLink->GetIndex(), pTarget) when the switch is on (1 or 2).
+            int PortHudRetainMode();
+            void PortAnimateLink(AnimationLink* pLink, Pane* pPane);
+            void PortAnimateLink(AnimationLink* pLink, Material* pMaterial);
+#endif
         };  // namespace detail
     };  // namespace lyt
 };  // namespace nw4r

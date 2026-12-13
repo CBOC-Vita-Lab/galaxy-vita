@@ -120,6 +120,15 @@ void MarioActor::initDrawAndModel() {
     initTornadoMario();
     initBlur();
 
+#ifdef TARGET_PC
+    // (Bee Mushroom crash: the maker was made for the normal body; its flag arrays are sized for the most materials of any of the bodies
+    // made above, here on the game thread and the actor's heap. A body made later (the late retry) grows them through setModel.)
+    for (u32 i = 1; i < 6; ++i) {
+        if (mModels[i] != nullptr && mModels[i]->mModelData != nullptr && mModelManager->mDisplayListMaker != nullptr) {
+            mModelManager->mDisplayListMaker->reserve(mModels[i]->mModelData->getMaterialNum());
+        }
+    }
+#endif
     mCurrModel = 0;
     _A0B = 0;
     initShadow();
@@ -420,7 +429,11 @@ void MarioActor::changeDisplayMode(u8 mode) {
     mMarioAnim->mXanimePlayer->setModel(mModels[mCurrModel]);
     mMarioAnim->mXanimePlayerUpper->setModel(mModels[mCurrModel]);
 
+#ifdef TARGET_PC
+    mModelManager->mDisplayListMaker->setModel(mModels[mCurrModel]);  // (the flag arrays grow to the body's material count: Bee Mushroom crash)
+#else
     mModelManager->mDisplayListMaker->mModel = mModels[mCurrModel];
+#endif
 
     if (_494 != nullptr) {
         MtxPtr handMtx = MR::getJointMtx(this, "HandR");
@@ -1188,22 +1201,28 @@ void MarioActor::drawModelBlur() const {
         return;
     }
 
+    const u32 jointNum = getModelData()->getDrawMtxNum();
+    if (jointNum > _B14) {
+        return;
+    }
+
     model->mFlags._13 = true;
 
     Mtx inv;
     PSMTXInverse(const_cast< TMtx34f& >(_AB0).toMtxPtr(), inv);
     MR::multMtx(inv, inv, MR::getCameraViewMtx());
+    const u32 count = jointNum <= _B14 ? jointNum : _B14;
     for (u32 i = 1; i < 8; i++) {
         const u32 idx = static_cast< u32 >(i + _B12) & 7;
         model->setDrawViewBuffer(mBlurMatrices[_B10][idx][0]);
 
         if (!_1C1) {
-            for (u32 joint = 0; joint < getModelData()->getDrawMtxNum(); joint++) {
+            for (u32 joint = 0; joint < count; joint++) {
                 MR::multMtx(mBlurMatrices[_B10][idx][joint], mBlurMatrices[1 - _B10][idx][joint], inv);
             }
         }
 
-        DCStoreRange(mBlurMatrices[_B10][idx], getModelData()->getDrawMtxNum() * sizeof(Mtx));
+        DCStoreRange(mBlurMatrices[_B10][idx], count * sizeof(Mtx));
 
         _94[idx + ((i - 1) << 3)]->addDL(model);
         model->directDraw(nullptr);

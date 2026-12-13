@@ -181,6 +181,8 @@ std::vector<uint64_t> vgx2_dbg_a, vgx2_dbg_b;
 int vgx2_dbg = 0;
 }
 
+#include "../../include/port/vita_fastclock.h" // (port::SteadyNow, port::NapUs)
+
 namespace vgx {
 namespace two {
 void HardTimeout(int what, int64_t ns); // (below)
@@ -198,10 +200,10 @@ uint64_t g_lockWaits = 0;      // (the player's) waits for B's lock, and their t
 int64_t g_lockWaitNs = 0, g_lockMaxNs = 0;
 int64_t Vgx2Now() {
     if (port_host_time_ns) return port_host_time_ns();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(port::SteadyNow().time_since_epoch()).count();
 }
 // A real sleep. (std::this_thread::yield() does nothing on the console: see the head of this file)
-inline void Nap(uint32_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); }
+inline void Nap(uint32_t us) { port::NapUs(us); }
 } // namespace
 
 extern "C" void vgx2_lock_a(void) {
@@ -294,7 +296,7 @@ void Log(const char* fmt, ...) {
 }
 int64_t NowNs() {
     if (port_host_time_ns) return port_host_time_ns();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(port::SteadyNow().time_since_epoch()).count();
 }
 int64_t CpuUs() {
     if (port_thread_cpu_us) return port_thread_cpu_us();

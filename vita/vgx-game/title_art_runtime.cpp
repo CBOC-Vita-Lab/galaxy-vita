@@ -28,6 +28,8 @@
 
 extern "C" int port_boot_title_is_visible(void);
 extern "C" int port_vgx_vita_splash_active(void);
+extern "C" int port_settings_scanout_enter(unsigned* gen);  // (settings_runtime.cpp: 0 when the menu owns, or has freed since, its video memory)
+extern "C" void port_settings_scanout_leave(void);
 extern "C" void port_log_summary(const char*, ...) __attribute__((format(printf, 1, 2)));
 extern "C" unsigned int _newlib_heap_size_user;
 
@@ -55,17 +57,36 @@ bool WriteAll(const char* path, const uint8_t* data, size_t size) {
     if (sceIoClose(f) < 0) ok = false;
     return ok && done == size;
 }
-// Written beside the target and renamed over it. The console's rename need not replace an existing file, so the old one is
-// removed first; should the rename then fail, the data (still in memory) is written to the target directly.
+// Written beside the target and renamed over it. The console's rename need not replace an existing file, so an existing file
+// is moved aside to `.bak` only after `.tmp` is completely written; `.bak` is removed after success or restored on rename failure.
 bool ReplaceFile(const char* path, const uint8_t* data, size_t size) {
-    char temporary[112];
-    std::snprintf(temporary, sizeof temporary, "%s.tmp", path);
-    if (!WriteAll(temporary, data, size)) { sceIoRemove(temporary); return false; }
-    sceIoRemove(path);
-    if (sceIoRename(temporary, path) >= 0) return true;
-    const bool ok = WriteAll(path, data, size);
+    char temporary[128], backup[128];
+    const int nTmp = std::snprintf(temporary, sizeof temporary, "%s.tmp", path);
+    const int nBak = std::snprintf(backup, sizeof backup, "%s.bak", path);
+    if (nTmp < 0 || static_cast<size_t>(nTmp) >= sizeof temporary ||
+        nBak < 0 || static_cast<size_t>(nBak) >= sizeof backup) {
+        return false;
+    }
+    if (!WriteAll(temporary, data, size)) {
+        sceIoRemove(temporary);
+        return false;
+    }
+    SceIoStat st{};
+    const bool hadOriginal = sceIoGetstat(path, &st) >= 0;
+    if (hadOriginal) {
+        sceIoRemove(backup);
+        if (sceIoRename(path, backup) < 0) {
+            sceIoRemove(temporary);
+            return false;
+        }
+    }
+    if (sceIoRename(temporary, path) >= 0) {
+        if (hadOriginal) sceIoRemove(backup);
+        return true;
+    }
     sceIoRemove(temporary);
-    return ok;
+    if (hadOriginal) (void)sceIoRename(backup, path);
+    return false;
 }
 bool ReadSmall(const char* path, char* out, size_t size) {
     const SceUID f = sceIoOpen(path, SCE_O_RDONLY, 0);
@@ -127,11 +148,13 @@ struct Display {
         return true;
     }
 };
-bool SampleDisplay(uint8_t* out) {
+bool SampleDisplay(uint8_t* out, unsigned gen = 0) {
+    if (!port_settings_scanout_enter(&gen)) return false;
     Display d;
-    if (!d.Query()) return false;
-    SampleFrame(d.base, d.pitchBytes, out);
-    return true;
+    const bool ok = d.Query();
+    if (ok) SampleFrame(d.base, d.pitchBytes, out);
+    port_settings_scanout_leave();
+    return ok;
 }
 // The presented frame as 960x544 RGBA, in slices with a short pause between them (the video memory is slow to read and the game
 // is drawing into it); checked afterwards against a fresh sample of the display, so that a swap during the copy (a torn frame)
@@ -139,34 +162,62 @@ bool SampleDisplay(uint8_t* out) {
 bool CaptureFrame(uint8_t* rgba) {
     sceDisplayWaitVblankStart();
     Display d;
-    if (!d.Query()) return false;
-    for (int y = 0; y < kH; ++y) {
-        std::memcpy(rgba + static_cast<size_t>(y) * kW * 4, d.base + static_cast<size_t>(y) * d.pitchBytes, static_cast<size_t>(kW) * 4);
-        if ((y & 31) == 31) sceKernelDelayThread(400);
+    // The display's NEXTFRAME buffer can be the Settings menu's own video memory, which it frees on close: each slice of 32 rows is copied only while the
+    // menu has not (re)taken or freed its buffers since the capture began (port_settings_scanout_enter), and the base is read again for it.
+    unsigned gen = 0;
+    if (!port_settings_scanout_enter(&gen)) return false;
+    const bool first = d.Query();
+    port_settings_scanout_leave();
+    if (!first) return false;
+    const uint8_t* const base0 = d.base;
+    for (int y = 0; y < kH; y += 32) {
+        if (!port_settings_scanout_enter(&gen)) return false;
+        const bool same = d.Query() && d.base == base0;
+        if (same) {
+            const int rows = y + 32 <= kH ? 32 : kH - y;
+            for (int r = 0; r < rows; ++r)
+                std::memcpy(rgba + static_cast<size_t>(y + r) * kW * 4, d.base + static_cast<size_t>(y + r) * d.pitchBytes, static_cast<size_t>(kW) * 4);
+        }
+        port_settings_scanout_leave();
+        if (!same) return false;
+        sceKernelDelayThread(400);
     }
     for (size_t i = 3; i < kRgbaBytes; i += 4) rgba[i] = 255;
     uint8_t now[kSampleBytes], mine[kSampleBytes];
-    if (!SampleDisplay(now)) return false;
+    if (!SampleDisplay(now, gen)) return false;
     SampleFrame(rgba, static_cast<size_t>(kW) * 4, mine);
     return MeanAbsDiff(now, mine, kSampleBytes) <= 4.0;
 }
 
 struct SinkContext {
     const char* titleId;
-    int written = 0, wanted = 0;
-    bool liveAreaMeta = false;  // bg.png / startup.png also to the shell's LiveArea copy (Targets)
+    int written = 0, wanted = 0, writableWanted = 0;
+    bool liveAreaMeta = false;      // bg.png / startup.png also to the shell's LiveArea copy (Targets)
+    bool appWritable = false;
+    bool metaWritable = false;
+    bool liveAreaWritable = false;
 };
 bool Sink(void* context, int which, const uint8_t* png, size_t length) {
     auto& c = *static_cast<SinkContext*>(context);
     char targets[2][96];
     const int count = Targets(which, c.titleId, targets, c.liveAreaMeta);
-    bool all = true;
-    for (int i = 0; i < count; ++i) {
-        ++c.wanted;
-        if (ReplaceFile(targets[i], png, length)) ++c.written;
-        else all = false;
+    // Retail Vita mounts ux0:app/<TITLE_ID>/ read-only (EACCES), while ur0:appmeta/<TITLE_ID>/ is writable.
+    // Treat ur0:appmeta/ (targets[1]) as the primary LiveArea target and only touch targets[0] when appDir is writable.
+    c.wanted += count;
+    const bool want1 = count == 2 && ((which == kPic0 || which == kIcon) ? c.metaWritable : c.liveAreaWritable);
+    const bool want0 = c.appWritable;
+    bool ok = want0 || want1;
+    if (want1) {
+        ++c.writableWanted;
+        if (ReplaceFile(targets[1], png, length)) ++c.written;
+        else ok = false;
     }
-    return all;
+    if (want0) {
+        ++c.writableWanted;
+        if (ReplaceFile(targets[0], png, length)) ++c.written;
+        else ok = false;
+    }
+    return ok;
 }
 
 // Can a file be made in `dir` (a test write, removed again)?
@@ -180,16 +231,16 @@ bool Writable(const char* dir) {
     return true;
 }
 
-// Makes the pictures from `rgba`, records the stamp. Returns true when every file was written.
+// Makes the pictures from `rgba`, records the stamp. Returns true when every writable target file was written.
 bool MakePictures(const uint8_t* rgba, const char* titleId) {
     const uint64_t t0 = NowUs();
     SinkContext context{titleId};
     int made = 0;
+    char liveArea[96];
     {
         // GXV_TITLEART_LIVEAREA (default 1; 2.3, issue 7): the LiveArea's two pictures also go to the shell's copy of the LiveArea, which
         // is what the home screen shows; only when the install made that folder (a folder made here would hold a LiveArea without its
         // template). 0: the app folder only, as 2.2.
-        char liveArea[96];
         std::snprintf(liveArea, sizeof liveArea, "ur0:appmeta/%s/livearea/contents", titleId);
         SceIoStat st{};
         context.liveAreaMeta = vgx::EnvInt("GXV_TITLEART_LIVEAREA", 1) != 0 && sceIoGetstat(liveArea, &st) >= 0 && SCE_S_ISDIR(st.st_mode);
@@ -200,20 +251,26 @@ bool MakePictures(const uint8_t* rgba, const char* titleId) {
     char appDir[96], metaDir[96];
     std::snprintf(appDir, sizeof appDir, "ux0:app/%s/sce_sys", titleId);
     std::snprintf(metaDir, sizeof metaDir, "ur0:appmeta/%s", titleId);
+    context.appWritable = Writable(appDir);
+    context.metaWritable = Writable(metaDir);
+    context.liveAreaWritable = context.liveAreaMeta && Writable(liveArea);
     bool built = false;
-    if (!Writable(appDir) && !Writable(metaDir)) {
+    if (!context.appWritable && !context.metaWritable && !context.liveAreaWritable) {
         port_log_summary("title art: the console does not let the game change its home-screen pictures (%s and %s refused a test write); "
                          "the loading screen and Settings use the capture", appDir, metaDir);
         built = true;  // (nothing to try again at the next start)
     } else {
         built = BuildPictures(rgba, Sink, &context, &made);
     }
-    char iconPath[96];
-    std::snprintf(iconPath, sizeof iconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+    char metaIconPath[96], appIconPath[96];
+    std::snprintf(metaIconPath, sizeof metaIconPath, "ur0:appmeta/%s/icon0.png", titleId);
+    std::snprintf(appIconPath, sizeof appIconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+    const long metaIconSize = FileSize(metaIconPath);
     Stamp stamp;
     stamp.capture = kCaptureVersion;
-    stamp.bubble = built ? kBubbleVersion : 0;  // a build that failed is tried again at the next start
-    stamp.icon = FileSize(iconPath);
+    const bool allWritableOk = built && context.written == context.writableWanted;
+    stamp.bubble = allWritableOk ? kBubbleVersion : 0;  // a build that failed on a writable target is tried again at the next start
+    stamp.icon = metaIconSize >= 0 ? metaIconSize : FileSize(appIconPath);
     stamp.sum = CurrentBubbleSum(titleId);  // what is on the card now (also when a folder refused the pictures: then that is not retried)
     stamp.hasSum = true;
     char text[96];
@@ -221,7 +278,7 @@ bool MakePictures(const uint8_t* rgba, const char* titleId) {
     if (length > 0) ReplaceFile(kStampPath, reinterpret_cast<const uint8_t*>(text), static_cast<size_t>(length));
     port_log_summary("title art: %d of %d picture files written (%d of 4 pictures made, ID %s) in %u ms", context.written, context.wanted, made, titleId,
                      static_cast<unsigned>((NowUs() - t0) / 1000u));
-    return built && context.written == context.wanted;
+    return allWritableOk;
 }
 
 int Main(SceSize, void*) {
@@ -245,10 +302,13 @@ int Main(SceSize, void*) {
             Stamp stamp;
             char text[96];
             if (!ReadSmall(kStampPath, text, sizeof text) || !ParseStamp(text, stamp)) stamp = Stamp{};
-            char iconPath[96];
-            std::snprintf(iconPath, sizeof iconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+            char metaIconPath[96], appIconPath[96];
+            std::snprintf(metaIconPath, sizeof metaIconPath, "ur0:appmeta/%s/icon0.png", titleId);
+            std::snprintf(appIconPath, sizeof appIconPath, "ux0:app/%s/sce_sys/icon0.png", titleId);
+            const long metaIconSize = FileSize(metaIconPath);
+            const long iconSize = metaIconSize >= 0 ? metaIconSize : FileSize(appIconPath);
             const bool haveTitle = FileSize(kTitlePath) == static_cast<long>(kRgbaBytes);
-            plan = replaceShell ? Decide(static_cast<int>(mode), haveTitle, stamp, FileSize(iconPath),
+            plan = replaceShell ? Decide(static_cast<int>(mode), haveTitle, stamp, iconSize,
                                          stamp.hasSum ? CurrentBubbleSum(titleId) : 0u)
                                 : mode > 0 && (!haveTitle || mode >= 2) ? Plan::kCapture : Plan::kNone;
             if (plan == Plan::kNone) return sceKernelExitDeleteThread(0);

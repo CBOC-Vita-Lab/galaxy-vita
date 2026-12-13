@@ -75,13 +75,15 @@ struct DrawJob {
     uint8_t prevIsDraw = 0; // (split) the command before this draw's placeholder is a draw's
     uint8_t copyable = 0;   // static, GXV_RIGIDMERGE_DLLEARN: the list's vertices are also kept on the CPU (a copy in the arena could join a palette run)
     uint8_t ab = 0;         // GXV_SHADOWFILL_BOUNDS: abX..abH are the draw's pixels (DrawRec::ab)
-    uint8_t pad[1] = {};
+    uint8_t pricePhase = 0; // diagnostic GPU pricing tag; carried in the former pad byte
     uint32_t layoutMask = 0, count = 0, idxCount = 0;
     // dynamic: where the vertices are (absolute indices: chunk and first vertex; else the byte offset) and their stride
     uint32_t chunk = 0, first = 0, vtxStart = 0, stride = 0;
     int16_t exX = 0, exY = 0, exW = 0, exH = 0;
     int16_t abX = 0, abY = 0, abW = 0, abH = 0; // (see ab)
     // static: the record's geometry (and, GXV_STATIC_INST, `chunk` is the list's instance buffer, 0 none; with vsTwin, see FinishStatic)
+    // For dynamic cold strip groups only, idxOffset is the inline strip-end
+    // bit mask. RunTakes already compares this word; jobs retain no pointer.
     uint32_t vbuf = 0, vtxOffset = 0, idxOffset = 0, vtxFirst = 0;
     // dynamic, GXV_RIGIDMERGE: the vertex shader of the draw's key with the matrix palette (0xFFFF: the draw may not join a palette run), and
     // where its vertices are in memory (the arena at the moment: the finishing thread writes the palette slot into their w)

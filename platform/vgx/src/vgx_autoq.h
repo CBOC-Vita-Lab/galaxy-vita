@@ -1360,6 +1360,9 @@ bool Target30Enabled(); // exactly the 30 target (Quality mode)
 // moves. All calls are on the back end's thread except the watcher's own.
 namespace clock {
 bool Start();                                 // false: no GPU clock on this platform / library
+bool ReplayGpuStart();                        // GXV_FRAMEREPLAY: the GPU timers without the controller (false: none here)
+struct ReplaySample { uint32_t busyUs, spanUs, tailUs; uint16_t scenes, timed; };
+bool ReplayGpuTake(ReplaySample* out);        // ... a frame finished since the last call (any, timed or not: the caller judges `timed` against `scenes`)
 void FrameBegin();                            // the back end starts a frame
 void FramePresented();                        // the present (swap) returned
 bool NextDone(FrameTimes& out);               // the oldest frame whose GPU work is known to be done, in order

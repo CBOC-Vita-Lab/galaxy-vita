@@ -30,11 +30,12 @@ docker run --rm --pull=never --platform linux/arm64 --network none --cpus=2 \
     failures=0
     for diagnostic in ${ORDERING_QUIET:-0 1}; do
       $CXX $FLAGS -pthread -DPORT_RUNTIME_DIAGNOSTICS=$diagnostic -DPORT_LOGGING=0 \
-        -Iplatform/vgx/src -Iplatform/vgx/third_party \
+        -DVGX_NATIVE_HOST_HEAP -Iplatform/include -Iplatform/vgx/src -Iplatform/vgx/third_party \
         tests/vgx_cache_ordering.cpp /fixture/guest.cpp /fixture/dl.cpp \
         platform/vgx/src/vgx_state.cpp platform/vgx/src/vgx_draw.cpp platform/vgx/src/vgx_fesplit.cpp platform/vgx/src/vgx_bpsync.cpp \
         platform/vgx/src/vgx_shadergen.cpp /fixture/texture.cpp platform/vgx/src/vgx_texdecode.cpp \
-        platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp -o /tmp/cache-ordering $LIBS
+        platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp platform/vgx/src/vgx_texcomp.cpp \
+        tests/vgx_drawmemo_link_stubs.cpp -o /tmp/cache-ordering $LIBS
       $CXX $FLAGS -pthread -Iplatform/vgx/src tests/vgx_guestmem_concurrent.cpp \
         platform/vgx/src/vgx_guestmem.cpp -o /tmp/guestmem-concurrent $LIBS
       timeout 90s "$@" /tmp/guestmem-concurrent

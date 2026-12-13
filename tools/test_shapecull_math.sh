@@ -8,4 +8,6 @@ for fl in "-ffp-contract=off" "-O3 -ffp-contract=off -fno-fast-math"; do
     "${CXX:-g++}" -std=c++20 -O2 $fl -Wall -Wextra -I"$root/platform/include" "$root/tests/shapecull_math_test.cpp" -o "$out/scm"
     "$out/scm"
 done
+"${CXX:-g++}" -std=c++20 -O2 -ffp-contract=off -I"$root/platform/include" "$root/tests/shapecull_cohere_bench.cpp" -o "$out/scb"
+"$out/scb"
 echo PASS

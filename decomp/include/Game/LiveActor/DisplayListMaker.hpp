@@ -50,6 +50,16 @@ public:
     MarioShadowProjmapMtxSetter* addMarioShadowProjmapMtxSetter();
     void checkTexture();
     static bool isExistDiffMaterial(const J3DModelData*);
+#ifdef TARGET_PC
+    // Bee Mushroom crash (#31 #32 #38 #39, PR #40). One maker serves all the bodies of the player (MarioActor::changeDisplayMode points
+    // mModel at the bee body, which has one material more than the normal one the flag arrays were made for). The flag arrays hold
+    // mMaterialNum entries and grow (cold, once) to the largest model they are asked about; setModel / reserve are the places to do it
+    // on the game thread, curMaterialNum is the safety net for any other way mModel was changed.
+    void setModel(J3DModel*);
+    void reserve(u16 materialNum);
+    u16 curMaterialNum();
+    void growFlags(u16 materialNum);
+#endif
 
     /* 0x00 */ MR::Vector< MR::AssignableArray< MaterialCtrl* > > mMaterialCtrl;
     /* 0x0C */ u32* mPrgFlag;
@@ -57,4 +67,8 @@ public:
     /* 0x14 */ J3DModel* mModel;
     /* 0x18 */ FogCtrl* mFogCtrl;
     /* 0x1C */ const ResourceHolder* mResHolder;
+    /* 0x20 */ u16 mMaterialNum;  // (TARGET_PC: the length of mPrgFlag / mCurFlag)
+#ifdef TARGET_PC
+    bool mFlagsHost;  // the arrays came from the host heap (grown inside the material overlap): never delete[]d
+#endif
 };

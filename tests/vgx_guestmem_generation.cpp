@@ -70,6 +70,10 @@ int main() {
             Probe& p = probes[Next() % probes.size()];
             const uint64_t gen = vgx::GuestWriteGeneration(ram + p.r.off, p.r.n);
             Require(gen != vgx::kNotGuest, "a range inside the bank is tracked");
+            // (GXV_GEN_RELAX: the barrier-free readers give the very value, for the range and for the epoch)
+            Require(vgx::GuestWriteGenerationRelaxed(ram + p.r.off, p.r.n) == gen && vgx::GuestWriteGenerationFe(ram + p.r.off, p.r.n) == gen,
+                    "the relaxed generation is the acquire one");
+            Require(vgx::GuestWriteEpochRelaxed() == vgx::GuestWriteEpoch() && vgx::GuestWriteEpochFe() == vgx::GuestWriteEpoch(), "the relaxed epoch is the acquire one");
             Require((gen != p.gen) == p.written, p.written ? "a write under the range moves its generation"
                                                            : "writes elsewhere leave the generation alone");
             (p.written ? moved : still)++;

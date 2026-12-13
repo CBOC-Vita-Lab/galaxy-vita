@@ -42,9 +42,15 @@ Vita runtime flags, both instrumented; the rest of the platform layer is not):
 | `tour5.txt` (335 s) | HoneyBeeKingdomGalaxy:1 alone for 90 s: with its 45 s in `tour2` the main benchmark carries three times the weight of an ordinary stage |
 | `tour6.txt` (565 s) | EggStarGalaxy:1, CosmosGardenGalaxy, PhantomGalaxy, SandClockGalaxy (45 s each) |
 | `tour7.txt` (685 s) | HellProminenceGalaxy, CannonFleetGalaxy, KoopaBattleVs2Galaxy, OceanPhantomCaveGalaxy, ReverseKingdomGalaxy (45 s each) |
+| `tour8.txt` (780 s) | AstroDome, BeltConveyerExGalaxy, BreakDownPlanetGalaxy, CocoonExGalaxy, CubeBubbleExLv1Galaxy, DarkRoomGalaxy |
+| `tour9.txt` (780 s) | FishTunnelGalaxy, HeavensDoorGalaxy, HoneyBeeExGalaxy, OceanFloaterLandGalaxy, SkullSharkGalaxy, FloaterOtaKingGalaxy |
+| `tour10.txt` (780 s) | SnowCapsuleGalaxy, SurfingLv2Galaxy, TamakoroExLv2Galaxy, TearDropGalaxy, TeresaMario2DGalaxy, TransformationExGalaxy |
+| `tour11.txt` (655 s) | LibraryRoom, PeachCastleGardenGalaxy, CubeBubbleExLv2Galaxy, KoopaJrShipLv1Galaxy, PeachCastleFinalGalaxy (bosses last) |
+| `tour12.txt`-`tour15.txt` (1150 s each) | the galaxies `tour7`-`tour11` did not reach in their time (slow intros, the dome): BreakDownPlanetGalaxy, CocoonExGalaxy, CubeBubbleExLv1Galaxy, DarkRoomGalaxy; OceanFloaterLandGalaxy, SkullSharkGalaxy, TriLegLv1Galaxy, FloaterOtaKingGalaxy; TamakoroExLv2Galaxy, TearDropGalaxy, TeresaMario2DGalaxy, TransformationExGalaxy; OceanPhantomCaveGalaxy, ReverseKingdomGalaxy, PeachCastleFinalGalaxy (a pad script of 1150 s whatever the list) |
+| `tour16.txt`-`tour19.txt` (420 s each) | one galaxy each, entered first: CocoonExGalaxy, CubeBubbleExLv1Galaxy, DarkRoomGalaxy, FloaterOtaKingGalaxy (a stage that never ends its play, BreakDownPlanetGalaxy in `tour12`, holds the rest of a route) |
+| `tourq.txt` (780 s) | Quality picture mode (`gen_vita_env.py --picture-mode 30`): AstroGalaxy, HoneyBeeKingdomGalaxy, HeavenlyBeachGalaxy, EggStarGalaxy, IceVolcanoGalaxy, KoopaBattleVs1Galaxy |
 
-(`tour5` to `tour7` were written on 10 Nov 2026 for the next recording and have not been played yet: the durations are
-76 s + 115 s a stage, the measure of `tour2`/`tour4`; a boss that does not end holds a tour, as `tour3` showed.)
+(The current `smg.profdata.gz` was recorded on 13 Dec 2026 for the final 3.1.2 code from all 21 routes above, played in parallel under qemu-arm in the `codex-galaxy-arm-profile` container on an Apple-silicon Mac: every galaxy of `tools/pack24/tour_legs.txt` reached at least once in Performance, six of them again in Quality; 19,008 functions (16,936 in the first 3.1.2 profile of 12 Dec), no host paths. A stage that never ends its play holds the rest of a route, so the routes that stopped early were followed by shorter ones for what they missed.)
 
 Each tour stage is 45 s of gameplay with a wandering pad script (stick with turns, spin, jump, pointer sweeps and star-bit
 shots). The routes were merged with `--sparse`: a function that never ran has no record, so Clang treats it as unknown
@@ -191,7 +197,7 @@ nap with `std::this_thread` in the harness.
 
 ## Record on the console (instrumented eboot)
 
-The profile above is stale (about 54 % of the renderer weight still matches) and cannot be re-recorded where there is no
+A profile goes stale as the code changes (the 3.1.1 one matched about 54 % of the renderer weight), and it cannot be re-recorded where there is no
 armhf toolchain, qemu or the game data. The other way is to build the console eboot itself with `-fprofile-generate`, play a
 tour on the console and bring the counters back. Nothing changes without the opt-in: the compile commands of every unit
 are identical (checked on all 1835 units of the source stage and on the link stage).

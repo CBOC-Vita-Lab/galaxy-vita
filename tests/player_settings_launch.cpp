@@ -2,6 +2,7 @@
 #include "port/stage_knob.h"
 #include "port/mode_keys.h"
 #include "port/perf_defaults.h"
+#include "port/perf312.h"
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
@@ -250,6 +251,109 @@ int main() {
          assert(std::string(ModeKeysCensus()).find("Quality mode")!=std::string::npos);
          for(int i=0;i<port::modekeys::kRowCount;++i)unsetenv(port::modekeys::kRows[i].key);unsetenv("GXV_FPS_LIMIT");}
         clear();
+        startup();
+        unsetenv("GXV_PERF312");
+        unsetenv("GXV_Q60_PROBE");
+        unsetenv("GXV_STATE_BURST");
+        unsetenv("GXV_SL_BANK"); unsetenv("GXV_DECODE_X4"); unsetenv("GXV_DL_STRIP_RUN");
+        unsetenv("GXV_MARINE_CULL"); unsetenv("GXV_TEXUP_WC");
+        unsetenv("GXV_OCEAN_MESH"); unsetenv("GXV_OCEAN_VIS"); unsetenv("GXV_MARINE_BATCH"); unsetenv("GXV_MARINE_FOLD");
+        unsetenv("GXV_PTCL_LOOKPAR");
+        unsetenv("GXV_OCEAN_DEFER");
+        assert(port::perf312::Bundle() == 1 && !port::perf312::Probe());
+        setenv("GXV_PERF312", "0", 1);
+        port::perf312::Apply(port::perf312::Bundle());
+        assert(!getenv("GXV_STATE_BURST"));
+        assert(!getenv("GXV_SL_BANK") && !getenv("GXV_DECODE_X4") && !getenv("GXV_DL_STRIP_RUN"));
+        assert(!getenv("GXV_MARINE_CULL") && !getenv("GXV_TEXUP_WC"));
+        assert(!getenv("GXV_PTCL_LOOKPAR") && !getenv("GXV_OCEAN_DEFER"));
+        assert(!getenv("GXV_OCEAN_MESH") && !getenv("GXV_OCEAN_VIS") && !getenv("GXV_MARINE_BATCH"));
+        setenv("GXV_PERF312", "2", 1);
+        setenv("GXV_DYN_EARLY", "0", 1);
+        port::perf312::Apply(port::perf312::Bundle());
+        assert(env("GXV_STATE_BURST")=="2" && env("GXV_DYN_EARLY")=="0" && env("GXV_SEG_TRYDRAW")=="1");
+        assert(env("GXV_SL_BANK")=="2" && env("GXV_DECODE_X4")=="2" && env("GXV_DL_STRIP_RUN")=="0");
+        assert(env("GXV_MARINE_CULL")=="2" && env("GXV_TEXUP_WC")=="2");
+        assert(env("GXV_OCEAN_MESH")=="2" && env("GXV_OCEAN_VIS")=="0" && env("GXV_MARINE_BATCH")=="0");
+        unsetenv("GXV_MARINE_CULL"); unsetenv("GXV_TEXUP_WC"); unsetenv("GXV_OCEAN_MESH");
+        unsetenv("GXV_SL_BANK"); unsetenv("GXV_DECODE_X4");
+        port::perf312::Apply(1);
+        assert(env("GXV_SL_BANK")=="1" && env("GXV_DECODE_X4")=="1" && env("GXV_DL_STRIP_RUN")=="0");
+        assert(env("GXV_MARINE_CULL")=="1" && env("GXV_TEXUP_WC")=="1");
+        unsetenv("GXV_MARINE_BATCH");
+        port::perf312::Apply(1);
+        assert(env("GXV_OCEAN_MESH")=="1" && env("GXV_OCEAN_VIS")=="0" && env("GXV_MARINE_BATCH")=="1" && env("GXV_MARINE_FOLD")=="0");
+        assert(!getenv("GXV_MIDFLUSH"));
+        auto picture = [&env](int mode, const char* tiles, const char* recheck) {
+            unsetenv("GXV_TILESAVE"); unsetenv("GXV_TRIAL_RECHECK");
+            unsetenv("GXV_FLAT_MIP"); unsetenv("GXV_PTCL_RESUME");
+            unsetenv("GXV_TRIAL_STALL"); unsetenv("GXV_EVEN60_DEADLINE"); unsetenv("GXV_SIM_EXACT"); unsetenv("GXV_SPIKE_ABSORB");
+            unsetenv("GXV_PTCL_LOOKPAR"); unsetenv("GXV_OCEAN_DEFER"); unsetenv("GXV_OCEAN_ROWS");
+            port::perf312::ApplyPicture(mode);
+            assert(env("GXV_TILESAVE")==tiles && env("GXV_TRIAL_RECHECK")==recheck);
+            assert(env("GXV_EVEN60_DEADLINE")==(std::string(tiles)=="0" ? "0" : "1"));  // (ab7: the deadline model in Performance only)
+            assert(env("GXV_SIM_EXACT")==(std::string(tiles)=="0" ? "0" : "1") && env("GXV_SPIKE_ABSORB")==(std::string(tiles)=="0" ? "0" : "2"));  // (ab9)
+            assert(env("GXV_FLAT_MIP")==recheck && env("GXV_PTCL_RESUME")==recheck);
+            assert(env("GXV_TRIAL_STALL")==recheck);
+        };
+        setenv("GXV_PICTURE_MODE","60",1); setenv("GXV_AUTOQ_TARGET","60",1); unsetenv("GXV_FPS_LIMIT");
+        picture(0,"0","0"); picture(1,"1","0");  // (3.1.2 review: the recheck/flat-mip/resume trials are off by default)
+        assert(env("GXV_PTCL_LOOKPAR")=="0" && env("GXV_OCEAN_DEFER")=="0" && env("GXV_OCEAN_ROWS")=="4");
+        picture(2,"2","0");
+        assert(env("GXV_PTCL_LOOKPAR")=="2" && env("GXV_OCEAN_DEFER")=="0" && env("GXV_OCEAN_ROWS")=="24");
+        setenv("GXV_FPS_LIMIT","30",1); picture(1,"0","0");
+        setenv("GXV_FPS_LIMIT","0",1); port::perf312::ApplyPicture(1);
+        assert(env("GXV_TILESAVE")=="0" && env("GXV_TRIAL_RECHECK")=="0"); // explicit overrides
+        assert(env("GXV_FLAT_MIP")=="0" && env("GXV_PTCL_RESUME")=="0");
+        assert(env("GXV_TRIAL_STALL")=="0");
+        setenv("GXV_AUTOQ_TARGET","30",1); picture(1,"0","0");
+        setenv("GXV_PICTURE_MODE","30",1); picture(1,"0","0");
+        assert(env("GXV_PTCL_LOOKPAR")=="0" && env("GXV_OCEAN_DEFER")=="0" && env("GXV_OCEAN_ROWS")=="24");  // (3.1.2 review: no Quality console result yet)
+        setenv("GXV_OCEAN_ROWS","8",1); setenv("GXV_PTCL_LOOKPAR","0",1);
+        port::perf312::ApplyPicture(1);
+        assert(env("GXV_OCEAN_ROWS")=="8" && env("GXV_PTCL_LOOKPAR")=="0");
+        // lite312: GXV_PERF_LITE. Off by default; 1 / 2 only in the 60 mode; env.txt (a set key, even 0) wins; never in Quality or under a cap.
+        {
+            auto lite = [&](const char* level, int mode) {
+                for (auto k : {"GXV_TINYRUN", "GXV_FUR25", "GXV_WATER_HALFCAP", "GXV_PERF_LITE_EFF"}) unsetenv(k);
+                if (level) setenv("GXV_PERF_LITE", level, 1); else unsetenv("GXV_PERF_LITE");
+                port::perf312::ApplyPicture(mode);
+            };
+            setenv("GXV_PICTURE_MODE","60",1); setenv("GXV_AUTOQ_TARGET","60",1); unsetenv("GXV_FPS_LIMIT");
+            lite(nullptr,1);  assert(!getenv("GXV_TINYRUN") && !getenv("GXV_FUR25") && !getenv("GXV_WATER_HALFCAP") && env("GXV_PERF_LITE_EFF")=="0");   // default off
+            lite("0",1);      assert(!getenv("GXV_TINYRUN") && env("GXV_PERF_LITE_EFF")=="0");
+            lite("1",1);      assert(env("GXV_TINYRUN")=="1" && env("GXV_FUR25")=="1" && env("GXV_WATER_HALFCAP")=="perf" && env("GXV_PERF_LITE_EFF")=="1");
+            lite("2",1);      assert(env("GXV_TINYRUN")=="1" && env("GXV_FUR25")=="1" && env("GXV_WATER_HALFCAP")=="perf" && env("GXV_PERF_LITE_EFF")=="2");
+            lite("2",2);      assert(env("GXV_PERF_LITE_EFF")=="2");                                  // the compare bundle too
+            lite("x",1);      assert(!getenv("GXV_TINYRUN") && env("GXV_PERF_LITE_EFF")=="0");        // not a level: off
+            lite("1",0);      assert(!getenv("GXV_TINYRUN") && env("GXV_PERF_LITE_EFF")=="0");        // no perf312 bundle: nothing
+            // env.txt wins, a key set to 0 too
+            for (auto k : {"GXV_TINYRUN", "GXV_FUR25", "GXV_WATER_HALFCAP", "GXV_PERF_LITE_EFF"}) unsetenv(k);
+            setenv("GXV_TINYRUN","0",1); setenv("GXV_FUR25","2",1); setenv("GXV_WATER_HALFCAP","0",1); setenv("GXV_PERF_LITE","1",1);
+            port::perf312::ApplyPicture(1);
+            assert(env("GXV_TINYRUN")=="0" && env("GXV_FUR25")=="2" && env("GXV_WATER_HALFCAP")=="0" && env("GXV_PERF_LITE_EFF")=="1");
+            // Quality (30 picture, 30 target), a 30 cap and a diagnostic cap of 45: nothing, and the back end sees level 0
+            setenv("GXV_PICTURE_MODE","30",1); lite("2",1);
+            assert(!getenv("GXV_TINYRUN") && !getenv("GXV_FUR25") && !getenv("GXV_WATER_HALFCAP") && env("GXV_PERF_LITE_EFF")=="0");
+            setenv("GXV_PICTURE_MODE","60",1); setenv("GXV_AUTOQ_TARGET","30",1); lite("2",1);
+            assert(!getenv("GXV_TINYRUN") && env("GXV_PERF_LITE_EFF")=="0");
+            setenv("GXV_AUTOQ_TARGET","60",1); setenv("GXV_FPS_LIMIT","30",1); lite("1",1);
+            assert(!getenv("GXV_FUR25") && env("GXV_PERF_LITE_EFF")=="0");
+            setenv("GXV_FPS_LIMIT","60",1); lite("1",1); assert(env("GXV_FUR25")=="1");
+            unsetenv("GXV_PERF_LITE"); for (auto k : {"GXV_TINYRUN", "GXV_FUR25", "GXV_WATER_HALFCAP", "GXV_PERF_LITE_EFF"}) unsetenv(k);
+            unsetenv("GXV_FPS_LIMIT");
+        }
+        setenv("GXV_Q60_PROBE", "1", 1);
+        setenv("GXV_AUTOQ_LEVEL", "4", 1);
+        port::modekeys::Applied()=false;
+        assert(port::perf312::Probe());
+        ApplyStartup(base,true);
+        assert(env("GXV_FPS_LIMIT")=="0" && env("GXV_AUTOQ_TARGET")=="60" && env("GXV_PICTURE_MODE")=="30");
+        picture(1,"0","0");
+        assert(env("GXV_AUTOQ_MAX")=="7" && env("GXV_AUTOQ_MSAA")=="1" && !getenv("GXV_AUTOQ_LEVEL"));
+        assert(env("GXV_Q30_LOCK")=="0" && env("GXV_HRW")=="0" && env("GXV_PERF_BUDGET")=="0");
+        assert(env("GXV_AUTOQ_FXSTEP")=="0" && env("GXV_PASSHALF")=="0" && env("GXV_ANISO")=="4");
+        assert(std::string(ModeKeysCensus()).find("Quality mode")!=std::string::npos);
     }
     std::cout<<"launch: exact dispatch, Play precedence, regional catalogs, gates and overrides passed\n";
 }

@@ -8,7 +8,7 @@ Vita that runs on a PC; it is for crash/alignment/size checks and instruction co
     # needs clang, g++-arm-linux-gnueabihf, qemu-user, cmake, ninja
     # CPATH: the decomp includes headers with the wrong case (JASDSPInterface.hpp vs the file JASDspInterface.hpp, from a
     # case-insensitive Mac); on Linux the desktop case shim resolves them (tools/cc.sh does the same).
-    export CPATH=/home/claude/g3/desk/shim
+    export CPATH=<work>/shim
     cmake -S armhf -B build-armhf -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/armhf/toolchain.cmake -DCMAKE_BUILD_TYPE=
     nice -n 10 ninja -C build-armhf -j2 game        # ~1930 units; about 2 h on the shared 2-core box
 

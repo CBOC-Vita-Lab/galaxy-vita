@@ -1681,7 +1681,9 @@ void GameScene::draw3D() const {
     SceneFunction::executeDrawBufferListNormalOpaBeforeVolumeShadow();
     GXSetAlphaUpdate(GX_TRUE);
     PORT_GEO_PHASE(4);
+    PORT_GEO_PHASE(20);
     PORT_DPART(PORT_DP_SHADOW, PORT_DPART(PORT_DP_SHV, CategoryList::execute(MR::DrawType_ShadowVolume)));
+    PORT_GEO_PHASE(31);
     GXSetColorUpdate(GX_TRUE);
     GXSetDstAlpha(GX_TRUE, 0);
     PORT_GEO_PHASE(5);
@@ -1689,8 +1691,10 @@ void GameScene::draw3D() const {
     CategoryList::execute(MR::DrawType_0x28);
     port_draw_part_begin(PORT_DP_SHADOW);
     PORT_GEO_PHASE(6);
+    PORT_GEO_PHASE(20);
     PORT_DPART(PORT_DP_SIL, SceneFunction::executeDrawSilhouetteAndFillShadow());
     PORT_DPART(PORT_DP_SHA, SceneFunction::executeDrawAlphaShadow());
+    PORT_GEO_PHASE(31);
     port_draw_part_end(PORT_DP_SHADOW);
     PORT_GEO_PHASE(7);
     CategoryList::execute(MR::DrawType_BrightSun);
@@ -1714,11 +1718,15 @@ void GameScene::draw3D() const {
     CategoryList::drawXlu(MR::DrawBufferType_UNK_0x18);
     PORT_D3_LAP(17);
     PORT_GEO_PHASE(11);
+    PORT_GEO_PHASE(20);
     PORT_DPART(PORT_DP_SHADOW, PORT_DPART(PORT_DP_SHS, CategoryList::execute(MR::DrawType_ShadowSurface)));
+    PORT_GEO_PHASE(31);
     PORT_GEO_PHASE(12);
     port_draw_part_begin(PORT_DP_EFFECT);
+    PORT_GEO_PHASE(19);
     CategoryList::execute(MR::DrawType_EffectDraw3D);
     CategoryList::execute(MR::DrawType_EffectDrawForBloomEffect);
+    PORT_GEO_PHASE(31);
     port_draw_part_end(PORT_DP_EFFECT);
     CategoryList::execute(MR::DrawType_CenterScreenBlur);
     CategoryList::execute(MR::DrawType_CaptureScreenIndirect);
@@ -1738,7 +1746,9 @@ void GameScene::draw3D() const {
     GXSetDither(GX_TRUE);
     MR::loadViewMtx();
     MR::loadProjectionMtx();
+    PORT_GEO_PHASE(19);
     PORT_DPART(PORT_DP_EFFECT, CategoryList::execute(MR::DrawType_EffectDrawAfterImageEffect));
+    PORT_GEO_PHASE(31);
     MR::loadViewMtx();
     MR::loadProjectionMtx();
     MR::loadLightPlayer();

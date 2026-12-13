@@ -58,10 +58,14 @@ std::atomic<uint64_t> g_titleSeenUs{0};
 std::mutex g_failLock;
 char g_failText[200] = "";
 int g_thread = 1, g_blackPresents = 0;
+bool g_uploadedDark = false;
 uint32_t* g_pic[2] = {&pixel, &pixel};
 bool g_heldForShaders = false, g_warmAfterTitle = false;
 uint64_t g_holdSinceUs = 0;
 uint64_t g_lastPresentUs = 0, g_freeBlockAtUs = 0;
+std::atomic<bool> g_directBusy{false};
+std::atomic<uint64_t> g_directLastShowUs{0};
+@DIRECT_IDLE@
 void TaskProgress(const char*, int, int, bool = true) {}
 @FAIL@
 @TITLE@
@@ -105,6 +109,7 @@ class BootDataSplashTests(unittest.TestCase):
         # The limits' reader (GXV_WARM_HOLD_MAX_SEC, GXV_BOOT_FINISH_SEC) is compiled as it is, over the harness's EnvLong stub.
         code = code.replace("@SECONDS@", function(host, "long ReadSeconds(const char* name, long fallback)"))
         for tag, signature in (
+            ("DIRECT_IDLE", "bool DirectBlockIdle()"),
             ("FAIL", "void Fail(const char* what)"),
             ("TITLE", "void NoteTitleVisible(const char* how, bool genuineTitle = false)"),
             ("ENDIFDUE", "bool EndIfDue(const char* where)"),

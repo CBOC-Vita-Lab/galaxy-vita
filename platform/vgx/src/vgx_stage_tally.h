@@ -18,6 +18,23 @@
 
 namespace vgx::stagetally {
 
+// Append-only stage records. A false positive costs a refresh, never a stale
+// result. New records invalidate the cache on their own via the record count.
+struct Dependencies {
+    uint32_t bits[2048] = {};
+    static uint32_t Slot(uint64_t hash) {
+        return static_cast<uint16_t>((hash ^ (hash >> 32)) * 2654435761u);
+    }
+    void Note(uint64_t hash) {
+        const uint32_t i = Slot(hash);
+        bits[i >> 5] |= 1u << (i & 31);
+    }
+    bool MayRead(uint64_t hash) const {
+        const uint32_t i = Slot(hash);
+        return (bits[i >> 5] & (1u << (i & 31))) != 0;
+    }
+};
+
 struct Cnt {
     unsigned n = 0;
     uint32_t lb = 0;

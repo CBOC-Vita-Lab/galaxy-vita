@@ -4,6 +4,7 @@
 #include "Game/Util/MapUtil.hpp"
 #include "Game/Util/MathUtil.hpp"
 #include <algorithm>
+#include <new>
 #ifdef TARGET_PC
 #include "port/logic_prof.h"  // (GXV_LOGIC_PROF, logic23: bind() timed as "binder", its collision queries included)
 #endif
@@ -132,11 +133,11 @@ const TVec3f Binder::bind(const TVec3f& rVelocity) {
     }
 
     TVec3f startPosition(position);
-    HitInfo localPlanes[32];
+    alignas(HitInfo) u8 localPlanesBuf[32 * sizeof(HitInfo)];
     u32 capacity = _24;
     HitInfo* planes;
     if (capacity == 0) {
-        planes = localPlanes;
+        planes = reinterpret_cast< HitInfo* >(localPlanesBuf);
         capacity = 32;
     } else {
         planes = mPlane;
@@ -262,7 +263,7 @@ u32 Binder::storeCurrentHitInfo(HitInfo* pPlanes, u32 capacity, bool stopAtFirst
             return stored;
         }
 
-        pPlanes[count + mPlaneNum] = *Collision::getStrikeInfoMap(i);
+        new (&pPlanes[count + mPlaneNum]) HitInfo(*Collision::getStrikeInfoMap(i));
         if (!stopAtFirstHit) {
             pPlanes[i + mPlaneNum]._60 += ::hOverlapAddValue;
         }

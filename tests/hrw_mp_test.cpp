@@ -420,10 +420,21 @@ static void testPlayAndShaderQuiet() {
     // while sub-millisecond timer/slice overhead (< 1.0 ms) MUST stay quiet so GXV_NO_MIDHOLD=1 doesn't stall even60.
     CHECK(ShaderQuiet(10, 10, 5, 5, 120.0, 120.0));
     CHECK(ShaderQuiet(10, 10, 5, 5, 120.5, 120.0));   // sub-ms overhead stays quiet
-    CHECK(!ShaderQuiet(10, 10, 5, 5, 121.0, 120.0));  // >= 1.0 ms shader work is NOT quiet
+    CHECK(ShaderQuiet(10, 10, 5, 5, 121.0, 120.0));   // pace31: 1 ms (one cached link's worth) stays quiet
+    CHECK(!ShaderQuiet(10, 10, 5, 5, 122.0, 120.0));  // >= 2.0 ms shader work is NOT quiet
     CHECK(!ShaderQuiet(10, 10, 5, 5, 486.0, 120.0));  // +366 ms shaderWorkMs, 0 compiles, 0 links
     CHECK(!ShaderQuiet(11, 10, 5, 5, 120.0, 120.0));  // compile without ms
-    CHECK(!ShaderQuiet(10, 10, 6, 5, 120.0, 120.0));  // link without ms
+    CHECK(ShaderQuiet(10, 10, 6, 5, 120.9, 120.0));   // pace31: one or two cached links (~1 ms) are not first-use work
+    CHECK(ShaderQuiet(10, 10, 7, 5, 121.5, 120.0));
+    CHECK(!ShaderQuiet(10, 10, 8, 5, 120.5, 120.0));  // a third link in one second is
+    CHECK(!ShaderQuiet(10, 10, 4, 5, 120.0, 120.0));  // a counter that went back (reset) is never quiet
+
+    // pace31: hopeless costs block only the timed trial, never on unmeasured figures; GPU overlaps CPU work so its limit is 26 ms
+    CHECK(PlainCostsHopeless(32.2, 35.8, 19.2));
+    CHECK(PlainCostsHopeless(12.0, 22.0, 15.0));
+    CHECK(!PlainCostsHopeless(10.5, 8.1, 24.9));     // the 2fc21686 trial that was kept (GPU 24.9 at the drop)
+    CHECK(PlainCostsHopeless(10.5, 8.1, 28.3));
+    CHECK(!PlainCostsHopeless(0.0, 0.0, 0.0));
 
     // Beach Bowl night82 closed-loop replay (Policy + real Governor with vgx_galaxy.cpp govSm.play gate):
     // 15 s opening camera at 45 fps (flowPlayTurns=0, skipKind=2), then 12 s of early play with 366 ms shader work
@@ -485,7 +496,236 @@ static void testPlayAndShaderQuiet() {
     }
 }
 
+
+// ---- pace31: no hopeless timed trials, no drop on a recovered second, trivial cached links do not strand an uneven rate ----
+static void testPace31() {
+    Params pr = P(); pr.assist = false;
+    // (a) at an even 30 with the front end at 35 ms, the timed trial does not run; once the costs could hold 60 for 2 s it does
+    {
+        Policy po; po.Configure(pr); po.Begin(0, kEven30);
+        double t = 0; int trials = 0;
+        for (int i = 0; i < 60; ++i) { Sec s = Play(false, 30); s.hopeless = true; t += 1; if (po.Tick(t, s).trial == 1) ++trials; }
+        CHECK(trials == 0);
+        CHECK(po.Mode() == kEven30);
+        Sec ok = Play(false, 30); ok.hopeless = false;
+        t += 1; CHECK(po.Tick(t, ok).trial == 0);   // one good second is not enough
+        t += 1; CHECK(po.Tick(t, ok).trial == 1);   // two in a row: the trial (the wait has long passed)
+    }
+    // (b) plain 60 at 45 fps with a trivial cached link every other second (quiet now) drops to an even 30 instead of staying uneven
+    {
+        Policy po; po.Configure(pr); po.Begin(0, kPlain60);
+        double t = 0; bool dropped = false;
+        for (int i = 0; i < 40 && !dropped; ++i) {
+            Sec s = Play(false, 45.0);
+            s.quiet = ShaderQuiet(0, 0, (i & 1) ? 1u : 0u, 0, (i & 1) ? 0.9 : 0.0, 0.0);
+            t += 1; const Out o = po.Tick(t, s);
+            dropped = o.changed && o.mode == kEven30;
+        }
+        CHECK(dropped);
+    }
+    // (c) 8 bad seconds of the window then a recovered 57 fps second: no drop on that second
+    {
+        Policy po; po.Configure(pr); po.Begin(0, kPlain60);
+        double t = 0;
+        for (int i = 0; i < 9; ++i) { t += 1; po.Tick(t, Play(false, i < 8 ? 59.0 : 45.0)); }   // settle at 59, then bad seconds begin
+        for (int i = 0; i < 8; ++i) { t += 1; po.Tick(t, Play(false, 45.0)); }
+        // the window holds >= 8 bad seconds now unless the policy already dropped; force the check on a good second
+        if (po.Mode() == kPlain60) {
+            t += 1; const Out o = po.Tick(t, Play(false, 57.0));
+            CHECK(!(o.changed && o.mode == kEven30));
+        }
+    }
+}
+
+static void testBorderlineRecovery() {
+    auto start = [](bool assist = false) {
+        Params q = P();
+        q.assist = assist;
+        Policy p;
+        p.Configure(q);
+        p.Begin(0, kEven30);
+        for (int i = 1; i <= 10; ++i) p.Tick(i, Play(false, 30));
+        CHECK(p.Trialing() && p.Mode() == kPlain60);
+        p.Tick(11, Play(false, 30)); // transition second is not evidence
+        return p;
+    };
+    auto sample = [](double fps) { Sec s = Play(false, fps); s.recheck = true; return s; };
+    // Simulated boundary case, not a replay of an unlogged 1 Hz trace.
+    for (bool enabled : {false, true}) {
+        Policy p = start();
+        p.Tick(12, sample(42)); p.Tick(13, sample(58)); p.Tick(14, sample(59));
+        Sec last = sample(55.98); last.recheck = enabled;
+        const auto o = p.Tick(15, last);
+        CHECK(o.trial == (enabled ? 4 : 3));
+        if (enabled) CHECK(p.Tick(16, sample(58)).trial == 2);
+        else CHECK(p.Mode() == kEven30 && o.nextTrialSec == 20);
+    }
+    for (unsigned kind = 0; kind < 6; ++kind) {
+        Policy p = start(kind == 0);
+        p.Tick(12, sample(58)); p.Tick(13, sample(49)); p.Tick(14, sample(58));
+        Sec last = sample(kind == 1 ? 54.99 : 55.9);
+        if (kind == 2) last.quiet = false;
+        const auto o = p.Tick(15, last);
+        if (kind < 3) { CHECK(o.trial == 3 && o.nextTrialSec == 20); continue; }
+        CHECK(o.trial == 4);
+        Sec extra = sample(kind == 3 ? 55.99 : 58);
+        if (kind == 4) extra.quiet = false;
+        if (kind == 5) extra.recheck = false;
+        CHECK(p.Tick(16, extra).trial == 3);
+    }
+    // All 729 six-second sequences: no extension past the second
+    // extra sample, no stale votes, and no success under three of four.
+    for (unsigned bits = 0; bits < 729; ++bits) {
+        Policy p = start();
+        unsigned b = bits, window = 0;
+        for (int i = 0; i < 6 && p.Trialing(); ++i, b /= 3) {
+            const double fps[] = {45.0, 55.97, 56.0};
+            const Sec s = sample(fps[b%3]);
+            window = (window << 1 | unsigned(s.nativeFps >= 56)) & 15u;
+            Out o = p.Tick(i + 12, s);
+            if (o.trial == 2) CHECK(__builtin_popcount(window) >= 3);
+            if (o.trial == 4) CHECK(i >= 3 && i <= 4 && s.nativeFps >= 55);
+            if (o.trial == 3) CHECK(o.nextTrialSec == 20 && p.Mode() == kEven30);
+        }
+        CHECK(!p.Trialing());
+    }
+    // A pause cannot join two parts of an extended proof.
+    Policy p = start();
+    p.Tick(12,sample(41)); p.Tick(13,sample(59)); p.Tick(14,sample(59));
+    CHECK(p.Tick(15,sample(55.99)).trial == 4);
+    p.Tick(16,Sec{});
+    CHECK(p.Tick(17,sample(59)).trial == 3);
+
+    // Nor can the initial count keep votes from before a pause, or
+    // from a non-quiet second, when SP recovery is enabled.
+    for (bool pause : {false, true}) {
+        Policy q = start();
+        q.Tick(12, sample(59));
+        Sec interrupted = sample(59);
+        interrupted.play = !pause;
+        interrupted.quiet = pause;
+        q.Tick(13, interrupted);
+        CHECK(q.Tick(14, sample(59)).trial == 0);
+        CHECK(q.Tick(15, sample(59)).trial == (pause ? 0 : 2));
+        if (pause) CHECK(q.Tick(16, sample(59)).trial == 2);
+    }
+}
+
+static void testLateStall() {
+    auto sample = [](double fps, uint32_t stalls = 0) {
+        Sec s = Play(false, fps);
+        s.stallRecheck = s.recheck = true;
+        s.forgiven = stalls;
+        return s;
+    };
+    auto start = [&](bool assist = false, double transition = 30) {
+        Params q = P(); q.assist = assist;
+        Policy p; p.Configure(q); p.Begin(0, kEven30);
+        for (int i = 1; i <= 10; ++i) p.Tick(i, sample(30));
+        CHECK(p.Trialing());
+        CHECK(p.Tick(11, sample(transition)).trial == 0);
+        return p;
+    };
+    // Console 20261212r15a-trace, 05:22:45.928 through 05:22:49.975:
+    // the one forgiven gap and the shader work occupy the same second.
+    Policy trace = start(false, 59.770);
+    CHECK(trace.Tick(12, sample(60.077)).trial == 0 && trace.RecentPasses() == 1);
+    CHECK(trace.Tick(13, sample(59.887)).trial == 0 && trace.RecentPasses() == 3);
+    Sec hitch = sample(47.256, 1);
+    hitch.quiet = false;
+    CHECK(trace.Tick(14, hitch).trial == 0 && trace.RecentPasses() == 6);
+    CHECK(trace.Tick(15, sample(49.274)).trial == 4 && trace.RecentPasses() == 0);
+    // Only the five samples above are measured. No old votes survive,
+    // and a marginal miss on even the last new tick must fail.
+    for (bool pass : {false, true}) {
+        Policy p = trace;
+        CHECK(p.Tick(16, sample(59)).trial == 4 && p.RecentPasses() == 1);
+        CHECK(p.Tick(17, sample(58)).trial == 4 && p.RecentPasses() == 3);
+        const Out o = p.Tick(18, sample(pass ? 56.0 : 55.999));
+        if (pass) CHECK(o.trial == 2 && p.Mode() == kPlain60 && p.RecentPasses() == 7);
+        else CHECK(o.trial == 3 && p.Mode() == kEven30 && o.nextTrialSec == 20);
+    }
+    // A forgiven tick cannot be the third passing vote, even at 56+.
+    for (bool quiet : {false, true}) {
+        Policy p = start();
+        p.Tick(12, sample(60)); p.Tick(13, sample(60));
+        Sec gap = sample(56, 1); gap.quiet = quiet;
+        CHECK(p.Tick(14, gap).trial == 0 && p.RecentPasses() == 6);
+        CHECK(p.Tick(15, sample(49)).trial == 4 && p.RecentPasses() == 0);
+    }
+    // A nonquiet final gap also qualifies, but a separate noisy tick
+    // or another gap (even on a quiet second) rules the retry out.
+    for (unsigned i = 0; i < 3; ++i) {
+        Policy p = start();
+        Sec prior = sample(52, i == 2);
+        prior.quiet = i != 1;
+        p.Tick(12, sample(60)); p.Tick(13, sample(60)); p.Tick(14, prior);
+        CHECK(p.Tick(15, hitch).trial == (i == 0 ? 4 : 3));
+    }
+    // A borderline last tick cannot carry pre-gap votes into the
+    // extension, nor can a second gap request a borderline retry.
+    for (bool repeated : {false, true}) {
+        Policy p = start();
+        p.Tick(12, sample(52, repeated));
+        p.Tick(13, sample(60)); p.Tick(14, sample(59));
+        const Out o = p.Tick(15, sample(55.99, 1));
+        if (repeated) CHECK(o.trial == 3 && o.nextTrialSec == 20);
+        else CHECK(o.trial == 4 && p.RecentPasses() == 0);
+    }
+    auto missed = [&](Policy& p, int at) {
+        p.Tick(at, sample(58)); p.Tick(at + 1, sample(59));
+        p.Tick(at + 2, sample(51, 1));
+        return p.Tick(at + 3, sample(48.9));
+    };
+    for (int gap : {4, 5}) {
+        Policy p = start();
+        p.Tick(12, sample(58)); p.Tick(13, sample(59));
+        p.Tick(14, sample(51, gap == 4));
+        CHECK(p.Tick(15, sample(48.9, gap == 5)).trial == 4);
+        CHECK(p.RecentPasses() == 0);
+        CHECK(p.Tick(16, sample(56)).trial == 4);
+        CHECK(p.Tick(17, sample(59)).trial == 4);
+        CHECK(p.Tick(18, sample(56)).trial == 2);
+        CHECK(p.Mode() == kPlain60 && !p.Trialing() && p.RecentPasses() == 7u);
+    }
+    // Missing opt-ins, Assist, early/repeated gaps, no prior pass, shader work, pause.
+    for (unsigned i = 0; i < 10; ++i) {
+        Policy p = start(i == 0);
+        Sec a = sample(i == 1 ? 53 : 59, i == 2);
+        Sec b = sample(51, i == 3 ? 2 : i == 4 ? 0 : 1);
+        b.quiet = false;
+        Sec c = sample(48.9, i == 5);
+        if (i == 6) c.stallRecheck = false;
+        if (i == 7) c.recheck = false;
+        if (i == 8) c.quiet = false;
+        p.Tick(12, a); p.Tick(13, sample(54)); p.Tick(14, b);
+        if (i == 9) p.Tick(14.5, Sec{});
+        const Out o = p.Tick(15, c);
+        CHECK(o.trial == 3 && o.nextTrialSec == 20);
+    }
+    // Any contaminated extra sample ends the proof. Neither a second
+    // stall nor the next backed-off trial gets another extension.
+    for (int at : {16, 17, 18}) for (unsigned i = 0; i < 6; ++i) {
+        Policy p = start();
+        CHECK(missed(p, 12).trial == 4);
+        for (int j = 16; j < at; ++j) CHECK(p.Tick(j, sample(59)).trial == 4);
+        Sec fail = sample(i == 0 ? 55.999 : 59, i == 1);
+        if (i == 2) fail.quiet = false;
+        if (i == 3) fail.stallRecheck = false;
+        if (i == 4) fail.recheck = false;
+        if (i == 5) p.Tick(at - 0.5, Sec{});
+        const Out o = p.Tick(at, fail);
+        CHECK(o.trial == 3 && o.nextTrialSec == 20 && p.Mode() == kEven30);
+        for (int j = 1; j <= 21; ++j) p.Tick(at + j, sample(30));
+        const Out again = missed(p, at + 22);
+        CHECK(again.trial == 3 && again.nextTrialSec == 30);
+    }
+}
+
 int main() {
+    testLateStall();
+    testBorderlineRecovery();
+    testPace31();
     testNoAssist();
     testWave4SpikeAndFastReturn();
     testGate();

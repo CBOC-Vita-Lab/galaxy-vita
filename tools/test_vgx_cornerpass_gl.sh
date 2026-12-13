@@ -146,7 +146,13 @@ for size in "960 544" "720 404" "608 346"; do
     ref=$(pics "$out/cp-$tag-0.log")
     for mode in 1 2; do [[ "$ref" == "$(pics "$out/cp-$tag-$mode.log")" ]] || { echo "FAILED: $tag: pictures or corner textures differ with GXV_CORNERPASS=$mode"; fail=1; }; done
     [[ "$(grep -E '^frame' "$out/cp-$tag-0.log")" == "$(grep -E '^frame' "$out/cp-$tag-2.log")" ]] || { echo "FAILED: $tag: GXV_CORNERPASS=2 changed a frame"; fail=1; }
-    grep -q "^stencil windows=10 taken=7 " "$out/cp-$tag-1.log" || { echo "FAILED: $tag: 7 shadow windows taken expected ($(grep '^stencil ' "$out/cp-$tag-1.log"))"; fail=1; }
+    # ShadowWindowEnd excludes the two trailing RGBA8 copies from normal
+    # classification. Force an exhaustive census too: both must take exactly
+    # seven windows and render the same corner textures and final pictures.
+    run "$out/cp-$tag-all.log" 1 0 0 $1 $2 $swap $console HG_STENCIL=1 GXV_SILH_GATE=2 || continue
+    grep -q "^stencil windows=8 taken=7 " "$out/cp-$tag-1.log" || { echo "FAILED: $tag: expected 7 of 8 bounded windows"; fail=1; }
+    grep -q "^stencil windows=10 taken=7 " "$out/cp-$tag-all.log" || { echo "FAILED: $tag: expected 7 of 10 census windows"; fail=1; }
+    [[ "$(pics "$out/cp-$tag-all.log")" == "$ref" ]] || { echo "FAILED: $tag: exhaustive and bounded pictures differ"; fail=1; }
     cp=$(sed -nE 's/.*cornerpasses=([0-9]+).*/\1/p' "$out/cp-$tag-1.log")
     fm=$(sed -nE 's/^cornerfill marked=([0-9]+) .*/\1/p' "$out/cp-$tag-1.log")
     line="$tag: corner passes $cp (by the fill's certificate: $fm marked);"

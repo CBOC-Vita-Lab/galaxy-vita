@@ -21,6 +21,7 @@
 #include "port/pace25.h"
 #include "port/even26.h"
 #include "port/speed_guard.h"  // (speed30: GXV_SPEED_GUARD, the "speed:" census)
+#include "port/sim_clock.h"    // (sim312: GXV_SIM_EXACT, the "sim-exact:" census)
 #include "port/late_turn.h"    // (pace32: GXV_LATE_TURN)
 #include "port/lockstep.h"     // (fmt32: port_net_session_lockstep, the logic-changing features stand off in a multiplayer session)
 #include "port/lockstep_gate.h"  // (MP3 checks83: no clock-driven logic decision in a lockstep session)
@@ -436,7 +437,9 @@ static void LockstepTurnBegin() {
         }
     }
 }
+static void BckShareTurn();  // (GXV_BCK_SHARE, below)
 void port_perf_frame_begin(void) {
+    BckShareTurn();  // (GXV_BCK_SHARE: the table's epoch moves on; the verdict on a window)
     LockstepTurnBegin();  // (fmt32: first, so that everything this turn decides sees the same answer)
     if (port_io_tick) port_io_tick();  // (disc26) the running "io:" line of a long stage
     Par25Turn();  // (GXV_PAR25: the verdicts take effect at the start of a turn; the 5 s line)
@@ -1563,6 +1566,11 @@ extern "C" int port_anim_memo_on(void) {
 extern "C" int port_live_snap_on(void) {
     return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_LIVE_SNAP"); return e && *e == '0' ? 0 : 1; }());  // (GXV_HOT_KNOBS: read without a barrier, port/hot_knob.h)
 }
+// GXV_MEMOKEY_PF (core0-fast; default 0; decomp/src/Game/LiveActor/ModelManager.cpp MemoKey): the joint walk that qualifies a model for
+// the animation memo prefetches the joints three steps ahead. No value changes (a prefetch is a hint). 1: on.
+extern "C" int port_memokey_pf_on(void) {
+    return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_MEMOKEY_PF"); return e && *e == '1' ? 1 : 0; }());
+}
 // GXV_VIEW_KEEP (draw7, 5 Nov; default 0; decomp/src/Game/LiveActor/ModelManager.cpp PortViewKeepCalc): a model whose view pass
 // inputs (the camera's view matrix, its base matrix and scale, its joint and envelope matrices and scale flags) are those of its last
 // view pass, and whose current draw and normal matrices nobody touched since (J3DMtxBuffer's write serial), keeps them: no swap, no
@@ -2253,6 +2261,7 @@ struct ParPtclWindow {
     uint64_t turns = 0, c[18] = {};
     uint64_t joinUs = 0, joinMax = 0, runs = 0, stalls = 0;
     uint64_t pauses = 0, pausedTurns = 0, pauseTurnsSet = 0;  // (parprio31 census)
+    unsigned retries = 0, shortened = 0;
 } sParPtclWin;
 int sParPtclPause = 0;  // (turns left that run the particle calc serially, see ParPtclPauseTurns)
 }  // namespace
@@ -2300,10 +2309,19 @@ static void ParPtclJoined(uint32_t waitUs) {
     w.joinUs += wait;
     ++w.runs;
     if (wait > w.joinMax) w.joinMax = wait;
+    static port::par::ParticleRecovery recovery;
+    static const bool resume = ParEnvInt("GXV_PTCL_RESUME", 0, 0, 1) != 0;
+    const bool retry = resume && recovery.Observe(waitUs, ParPtclStallUs(), ParPtclPauseMode() == 1 &&
+                                                 sParPtclWorker.Core() == 3 && !port::lockstep::On() && ParPtclRawMode() == 1);
     if (wait > ParPtclStallUs()) {
         ++w.stalls;
-        const unsigned turns = port::par::PauseTurns(ParPtclPauseMode(), waitUs, ParPtclStallUs(), ParPtclPauseTurns(),
+        unsigned turns = port::par::PauseTurns(ParPtclPauseMode(), waitUs, ParPtclStallUs(), ParPtclPauseTurns(),
                                                      static_cast<unsigned>(ParEnvInt("GXV_PAR_PAUSE_SAVE_US", 250, 10, 100000)));
+        if (retry && turns > 1) {
+            ++w.retries;
+            w.shortened += turns / 2;
+            turns -= turns / 2;
+        }
         if (turns) {
             ++w.pauses;
             w.pauseTurnsSet += turns;
@@ -2384,6 +2402,9 @@ extern "C" void port_par_ptcl_note(const unsigned* counts, unsigned n) {
                      static_cast<unsigned long long>(w.joinMax), ParPtclStallUs(), static_cast<unsigned long long>(w.stalls),
                      static_cast<unsigned long long>(w.pauses), static_cast<unsigned long long>(w.pauseTurnsSet),
                      static_cast<unsigned long long>(w.pausedTurns), static_cast<unsigned long long>(w.runs), static_cast<unsigned>(w.turns));
+    if (w.retries)
+        port_log_summary("particle-recovery: %u isolated stalls, %u serial turns removed from scheduled pauses",
+                         w.retries, w.shortened);
     {  // (hitch30) the join's wait for a chain the worker is in: bounded spin, then naps
         char sb[320];
         port::par::SpecWaitCensus().Line("par-ptcl join wait", sb, sizeof sb);
@@ -2854,10 +2875,14 @@ static port::pace::SpeedGuard& SpeedGuardOnce() {
             on = false;
         }
         // (speed31) leak 0.5 % (GXV_SPEED_GUARD_LEAK_PM, per mille; GXV_SPEED_GUARD_LEAK in whole percent still wins when set), budget 20 ms: the model's table (REPORT.txt): 2 % could not reach 98 %
+        // Full speed: begin guarding sooner after the screen opens. Keep
+        // the steady-state thresholds; tighter ones cost a frame on marginal pairs.
+        const bool realtime = vgx::EnvInt("GXV_REALTIME312", 0) == 1 &&
+                              vgx::EnvInt("GXV_SLIP", 0) == 0 && vgx::EnvInt("GXV_SPEED_GUARD_SLIP", 0) == 0;
         long leakPm = vgx::EnvInt("GXV_SPEED_GUARD_LEAK_PM", 5);
         if (vgx::EnvInt("GXV_SPEED_GUARD_LEAK", 0) > 0) leakPm = vgx::EnvInt("GXV_SPEED_GUARD_LEAK", 0) * 10;
         port::pace::SpeedGuard::Config gc = port::pace::MakeSpeedGuardConfigPm(on, vgx::EnvInt("GXV_SPEED_GUARD_MS", 20), vgx::EnvInt("GXV_SPEED_GUARD_MAXSHARE", 100),
-                                                                              vgx::EnvInt("GXV_SPEED_GUARD_EXTRA", 1), vgx::EnvInt("GXV_SPEED_GUARD_GRACE_MS", 3000), leakPm);
+                                                                              vgx::EnvInt("GXV_SPEED_GUARD_EXTRA", 1), vgx::EnvInt("GXV_SPEED_GUARD_GRACE_MS", realtime ? 750 : 3000), leakPm);
         gc.escalate = vgx::EnvInt("GXV_SPEED_GUARD_ESC", 1) != 0;                 // (speed31: 0 = speed30's one extra turn)
         gc.own = vgx::EnvInt("GXV_SPEED_GUARD_OWN", 1) != 0;                      // (0 = the rules' late catch-up keeps running beside the guard)
         gc.snap = vgx::EnvInt("GXV_SPEED_GUARD_SNAP", 1) != 0;                    // (0 = a fractional need is spread over k and k + 1 turns, never locked to one)
@@ -2870,6 +2895,8 @@ static port::pace::SpeedGuard& SpeedGuardOnce() {
         gc.slipMaxNs = static_cast<int64_t>(std::min<long>(120, std::max<long>(1, vgx::EnvInt("GXV_SPEED_GUARD_SLIP_S", 10)))) * 1000000000ll;
         gc.slipRefillDiv = static_cast<unsigned>(std::min<long>(20, std::max<long>(1, vgx::EnvInt("GXV_SPEED_GUARD_SLIP_REFILL_DIV", 3))));
         gg.Configure(gc);
+        port_log_summary("sim-clock: GXV_REALTIME312 active %d, slip %ld, guard %d, grace %.0f ms, drift allowance %u per mille",
+                         realtime ? 1 : 0, vgx::EnvInt("GXV_SLIP", 0), on ? 1 : 0, gc.graceNs / 1e6, gc.refillPermille);
         if (gc.slip)
             port_log_summary("speed: slip band ON (GXV_SPEED_GUARD_SLIP=1): a measured loss of at most %u per mille of game speed is slipped (every picture stays evenly spaced) instead of dropping pictures, "
                              "for at most %.0f s of allowance (it refills at 1/%u of real time), then pictures are dropped as before; a slip is a pressure signal for the cuts",
@@ -2895,8 +2922,10 @@ static void SpeedGuardTurnBegin(int allowed) {
     char line[640];
     static uint32_t lastKey = 0;
     static char stageName[56] = "?";
+    static bool mixedStage = false;
     const uint32_t key = port_scene_key();
     if (key != lastKey) {  // (the stage's end: its total, counted turns only)
+        mixedStage = true;
         if (lastKey != 0 && g.Total().wallNs >= 2000000000ll) {
             port::pace::FormatSpeedLine2(line, sizeof line, stageName, " (stage end)", g.Total(), g.Enabled(), g.Cfg().budgetNs);   // (speed31: one grep, "game speed")
             port_log_summary("%s", line);
@@ -2927,12 +2956,67 @@ static void SpeedGuardTurnBegin(int allowed) {
     if (now - winStart >= 5000000000ll) {
         const port::pace::SpeedGuard::Census& w = g.Window();
         if (w.turns || w.wallNs || w.exclNs > 1000000000ll) {
+            // Kept in the normal log as well. This is simulation, NOT displayed
+            // pictures; preserve the excluded time so a partial window is obvious.
+            if (!mixedStage && w.turns && w.wallNs >= 1000000000ll)
+                port_log_summary("sim-clock: %s %u turns in %.3f s, %.2f turns/s, %.2f%% of real time, worst second %.2f%%, excluded %.3f s",
+                                 stageName, static_cast<unsigned>(w.turns), w.wallNs / 1e9, w.turns * 1e9 / w.wallNs,
+                                 w.speedPct(), w.worst1s, w.exclNs / 1e9);
             port::pace::FormatSpeedLine2(line, sizeof line, stageName, "", w, g.Enabled(), g.Cfg().budgetNs);
             port_log_summary("%s", line);
             if (port::pace::FormatSlipLine(line, sizeof line, stageName, "", w, g) > 0) port_log_summary("%s", line);   // (pace32: only in a window in which the band acted)
         }
         g.ClearWindow();
+        mixedStage = false;
         winStart = now;
+    }
+}
+
+// Both the legacy skip rule and even60's census run on the game thread.
+// Read the lifetime count without draining the render thread's hitch data.
+static uint32_t sFrameskipForgiven = 0;
+extern "C" uint32_t port_frameskip_forgiven(void) { return sFrameskipForgiven; }
+
+// ---- sim312 (GXV_SIM_EXACT, default 0; port/sim_clock.h): the simulation's clock against the display's retrace counter, in whole refreshes. The census runs every turn in every mode
+// (one counter read and a subtraction) and prints "sim-exact:" every 5 s in logging builds: turns against retraces, the turns the game ran AHEAD (a no-wait turn that no lost refresh
+// paid for: game speed over 100 %), what is owed at most, the game time dropped and why, and how many of the legacy rule's half-refresh late skips had no lost refresh behind them.
+// GXV_SIM_EXACT=1: the skip rule's late test is the exact one (frame_pace.h LegacySkip::SetExact): those skips are not taken (the turn draws) and the game cannot run ahead through them.
+// Pacing only: no game state is read or written; which turns draw changes. Ignored in a lockstep session (the legacy rule, turn for turn) and by Quality mode's fixed-30 controller
+// (port_vgx_pace_turn answers before this rule). GXV_SIM_EXACT_CAP (4): the most refreshes kept as owed (the legacy debt cap, 66.7 ms).
+extern "C" uint32_t port_vi_retrace_count(void) __attribute__((weak));   // (platform/src/vi/vi.cpp: VIGetRetraceCount under a name with a fixed type; weak: host tests link this file without the VI)
+static port::pace::SimClock sSimClock;   // game thread
+static bool sSimLegacyBehind = false;
+static bool SimExactWanted() {
+    static const bool on = [] {
+        sSimClock.Configure(static_cast<int>(vgx::EnvInt("GXV_SIM_EXACT_CAP", 4)));
+        const bool v = vgx::EnvInt("GXV_SIM_EXACT", 0) == 1;
+        if (v) port_log_summary("sim-exact: GXV_SIM_EXACT=1: a turn is left out as late only when a refresh was really lost (retraces - turns >= 1), not when it starts half a refresh late; "
+                                "at most %ld refreshes are kept as owed; not in a lockstep session", vgx::EnvInt("GXV_SIM_EXACT_CAP", 4));
+        return v;
+    }();
+    return on;
+}
+static bool SimExactActing() { return port_vi_retrace_count && SimExactWanted() && !port::lockstep::On(); }
+static void SimClockBegin(int allowed) {
+    static int64_t lastNs = 0, winNs = 0;
+    const int64_t now = port_host_time_ns();
+    const bool acting = SimExactActing();   // (configures the clock at the first turn)
+    const bool reset = !allowed || !lastNs || now - lastNs > 15 * port::pace::LegacySkip::kPeriodNs;
+    const int64_t gapNs = lastNs && now > lastNs ? now - lastNs : 0;
+    lastNs = now;
+    sSimLegacyBehind = false;
+    if (!port_vi_retrace_count) return;
+    sSimClock.Begin(port_vi_retrace_count(), reset, reset || gapNs > 2000000000ll ? 0u : static_cast<uint32_t>(gapNs / 1000));
+    if (!PORT_LOGGING) return;
+    if (!winNs) winNs = now;
+    if (now - winNs >= 5000000000ll) {
+        const port::pace::SimClock::Window w = sSimClock.Take();
+        if (w.turns > w.resyncs + 30 && port_log_summary) {   // (not a window of loads)
+            char line[640];
+            port::pace::SimClock::Format(line, sizeof line, w, acting ? 1 : 0, (now - winNs) / 1e9);
+            port_log_summary("%s", line);
+        }
+        winNs = now;
     }
 }
 
@@ -3010,7 +3094,7 @@ static int FrameskipDecide(int allowed) {
     // by design (display buffers, two-entry display queue), so at L 4-5 the rule's limit of 2 found the back end "busy" every turn and left one picture in five out for good: 48.0 fps with
     // the GPU at 15 ms and no late picture (night60 Beach Bowl, Good Egg). While every one of the last 32 pictures was on time at L (frame_pace.h PresentSync::HoldAllowance), L - 3 pictures
     // do not count as pending (limit L - 1). A late picture takes it away at once. Which pictures are drawn changes (pacing only: same game logic, same pixels). Every 5 s a "pace: pending hold" line.
-    static const bool hold25 = vgx::EnvInt("GXV_PENDING_HOLD25", 0) != 0;
+    static const bool hold25 = vgx::EnvInt("GXV_PENDING_HOLD25", 0) != 0 || vgx::EnvInt("GXV_SPIKE_ABSORB", 0) != 0;   // (pace312: the spike credit rides the same allowance)
     if (hold25 && pending && port_vgx_pending_allowance) {
         static uint32_t guard25 = 0, turns25 = 0, applied25 = 0, saved25 = 0, allowSum25 = 0;
         static int64_t since25 = 0;
@@ -3033,9 +3117,13 @@ static int FrameskipDecide(int allowed) {
         }
     }
     if (port::pace::GlobalSpeedGuard().Enabled()) rule.SetOwns(port::pace::GlobalSpeedGuard().Owns());   // (speed31: the guard repays while it is active: no late catch-up beside it)
+    if (SimExactActing()) rule.SetExact(sSimClock.Owed()); else rule.ClearExact();   // (sim312, GXV_SIM_EXACT=1: a late skip only for a refresh that was really lost)
     port::pace::LegacySkip::Verdict v = rule.Turn(port_host_time_ns(), allowed != 0, pending);
+    sSimLegacyBehind = rule.LegacyBehind();
+    if (rule.DebtZeroed()) sSimClock.Forgive(v.forgiven ? port::pace::SimClock::kStall : port::pace::SimClock::kOwned);
     if (port::pace::GlobalSpeedGuard().Enabled()) GuardMissNote(allowed != 0, v.behind || v.gpuBusy);   // (speed31)
     if (v.forgiven) {
+        sFrameskipForgiven = static_cast<uint32_t>(rule.Forgiven());
         static unsigned logged = 0;
         if (logged++ < 20)
             port_log_summary("pace: stall forgiven (GXV_STALL_FORGIVE=%lld ms): a turn started %.0f ms after the one before; the %.0f ms of debt the skip rule would have paid back with turns without a picture is dropped (%llu so far)",
@@ -3211,7 +3299,9 @@ int port_frameskip_turn(int allowed) {
     TurnGapNote();
     SpeedGuardTurnBegin(allowed);
     if (SlipMax()) port::pace::GlobalSlip().Begin(static_cast<uint64_t>(port_host_time_ns() / 1000), allowed != 0);
+    SimClockBegin(allowed);   // (sim312: before the decision, which may read what is owed)
     const int decision = FrameskipDecide(allowed);
+    sSimClock.Decision(sSimLegacyBehind, decision == 2);
     port::pace::GlobalSpeedGuard().EndDecision(decision);
 #if defined(__vita__) && PORT_LOGGING
     vgx::workload::AnimDrawDecision(decision);
@@ -3309,12 +3399,56 @@ static bool lcFrameTid() {
     return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_LC_FRAMETID"); return e && *e ? atoi(e) : 0; }()) != 0;
 }
 #endif
+// GXV_FRAMESP (core0, 11 Dec; default 0; port/frame_sp.h): port_on_frame_thread answered from the caller's stack address: the frame
+// thread's stack range, read from the kernel once when it marks itself, kept as one word. 1 on; 2 verify (both answers, the old one
+// used, "framesp:" line). The word is stored before the flag, as the handle and the id are, and read with a relaxed load for the same
+// reason (the comment above): only the frame thread's own answer can be 1, and it reads its own store.
+#include "port/frame_sp.h"
+#if defined(__vita__)
+extern "C" int port_vita_thread_stack(void** base, uint32_t* size);  // (vita/runtime/memory.cpp)
+#endif
+namespace {
+std::atomic<uintptr_t> sFrameSpWord{0};
+port::framesp::Stats sFrameSpStats;
+int FrameSpMode() {
+    return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_FRAMESP"); return e && *e == '1' ? 1 : e && *e == '2' ? 2 : 0; }());
+}
+// The calling thread's stack range as a packed word, 0 when it is not known (then the old test answers).
+uintptr_t FrameSpSelfWord() {
+#if defined(__vita__)
+    void* base = nullptr;
+    uint32_t size = 0;
+    if (port_vita_thread_stack(&base, &size) < 0) return 0;
+    const uintptr_t w = port::framesp::Pack(reinterpret_cast<uintptr_t>(base), size);
+#elif defined(__GLIBC__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    void* base = nullptr;
+    size_t size = 0;
+    const int rc = pthread_attr_getstack(&attr, &base, &size);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return 0;
+    const uintptr_t w = port::framesp::Pack(reinterpret_cast<uintptr_t>(base), size);
+#else
+    const uintptr_t w = 0;
+#endif
+    // (the caller's own frame must be inside what the kernel reported, or the range is not this thread's stack: not kept)
+    return w != 0 && port::framesp::Inside(w, PORT_FRAMESP_HERE()) ? w : 0;
+}
+}  // namespace
 extern "C" void port_mark_frame_thread(void) {
     if (!sFrameThreadKnown.load(std::memory_order_relaxed)) {
         sFrameThread.store(pthread_self(), std::memory_order_relaxed);
 #if defined(__vita__)
         sFrameThreadId.store(sceKernelGetThreadId(), std::memory_order_relaxed);
 #endif
+        const int spMode = FrameSpMode();
+        if (spMode != 0) {
+            const uintptr_t w = FrameSpSelfWord();
+            sFrameSpWord.store(w, std::memory_order_relaxed);
+            port_log_summary("framesp: GXV_FRAMESP=%d: the frame thread's stack %p + %u KiB%s", spMode, reinterpret_cast<void*>(w & ~port::framesp::kPageMask),
+                             static_cast<unsigned>((w & port::framesp::kPageMask) * 4), w != 0 ? (spMode == 2 ? " (verify: the old test answers)" : " (the stack test answers)") : " (range not usable: the old test answers)");
+        }
         sFrameThreadKnown.store(true, std::memory_order_release);
     }
 }
@@ -3327,6 +3461,7 @@ extern "C" void port_frame_thread_lend(int on) {
 #if defined(__vita__)
     static int sOwnerId;
 #endif
+    static uintptr_t sOwnerSp;  // (GXV_FRAMESP: the lender's range, given back with the handle)
     if (!sFrameThreadKnown.load(std::memory_order_relaxed)) {
         return;
     }
@@ -3337,14 +3472,18 @@ extern "C" void port_frame_thread_lend(int on) {
         sOwnerId = sFrameThreadId.load(std::memory_order_relaxed);
         sFrameThreadId.store(sceKernelGetThreadId(), std::memory_order_relaxed);
 #endif
+        sOwnerSp = sFrameSpWord.load(std::memory_order_relaxed);
+        // (the borrower's own stack; 0, the old test, when the lender had none or the borrower's is not usable)
+        sFrameSpWord.store(sOwnerSp != 0 ? FrameSpSelfWord() : 0, std::memory_order_relaxed);
     } else {
         sFrameThread.store(sOwner, std::memory_order_relaxed);
 #if defined(__vita__)
         sFrameThreadId.store(sOwnerId, std::memory_order_relaxed);
 #endif
+        sFrameSpWord.store(sOwnerSp, std::memory_order_relaxed);
     }
 }
-extern "C" int port_on_frame_thread(void) {
+static int FrameThreadOld(void) {
     const bool known = PORT_HOT_KNOB(bool, port::hotknob::Fenced()) ? sFrameThreadKnown.load(std::memory_order_acquire)
                                                                     : sFrameThreadKnown.load(std::memory_order_relaxed);
 #if defined(__vita__)
@@ -3353,6 +3492,28 @@ extern "C" int port_on_frame_thread(void) {
     }
 #endif
     return known && pthread_equal(sFrameThread.load(std::memory_order_relaxed), pthread_self()) ? 1 : 0;
+}
+// (GXV_FRAMESP=2) the count line, from the frame thread, every 2^20 checks and at the first difference
+static __attribute__((noinline)) int FrameSpVerify(uintptr_t word, uintptr_t here) {
+    const int old = FrameThreadOld();
+    const int now = port::framesp::Inside(word, here) ? 1 : 0;
+    const uint32_t n = sFrameSpStats.checks.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint32_t bad = sFrameSpStats.bad.load(std::memory_order_relaxed);
+    if (old != now) bad = sFrameSpStats.bad.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((old != now && bad <= 8) || (old == 1 && (n & 0xFFFFFu) == 0)) {
+        port_log_summary("framesp: GXV_FRAMESP=2: %u checks, %u differ%s", n, bad, old != now ? (old ? " (MISMATCH: the frame thread outside its range)" : " (MISMATCH: another thread inside the range)") : "");
+    }
+    return old;
+}
+extern "C" int port_on_frame_thread(void) {
+    // (GXV_FRAMESP: the word is 0 until the frame thread has marked itself with the switch on, so off costs one load and a test)
+    const uintptr_t word = sFrameSpWord.load(std::memory_order_relaxed);
+    if (__builtin_expect(word != 0, 0)) {
+        const uintptr_t here = PORT_FRAMESP_HERE();
+        if (__builtin_expect(FrameSpMode() == 2, 0)) return FrameSpVerify(word, here);
+        return port::framesp::Inside(word, here) ? 1 : 0;
+    }
+    return FrameThreadOld();
 }
 
 // GXV_JPA_LOOK (logic12, 5 Nov; default 1; decomp/src/JSystem/JParticle/JPAResource.cpp): a particle's look functions (colour,
@@ -5117,6 +5278,7 @@ extern "C" void port_q30lock_stage(const char* name, int scenario, unsigned allo
         c.holdSec = FeGovKnob("GXV_Q30_LOCK_HOLD_S", c.holdSec, 1.0f, 600.0f);
         c.calmSec = FeGovKnob("GXV_Q30_LOCK_CALM_S", c.calmSec, 1.0f, 600.0f);
         c.memory = FeGovKnob("GXV_Q30_LOCK_MEMORY", 1, 0, 1) != 0;
+        c.retryBeachNative = !port::lockstep::On() && FeGovKnob("GXV_Q30_NATIVE_RETRY", 0, 0, 1) != 0;
         c.guard = FeGovKnob("GXV_Q30_GUARD", 1, 0, 1) != 0 && SpeedGuardSignalOn();   // (speed31: the speed guard's dropped pictures are a threat; 0 = today's rules)
         c.guardConfirmSec = FeGovKnob("GXV_Q30_GUARD_CONFIRM_S", c.guardConfirmSec, 0.05f, 10.0f);
         c.guardMaxSteps = static_cast<int>(FeGovKnob("GXV_Q30_GUARD_STEPS", 4, 1, 8));
@@ -5558,7 +5720,10 @@ extern "C" int port_hr_plantmove_mode(void) { return port::lockstep::On() ? (por
 // GXV_PTCL_LOOKPAR (gamecpu23, 8 Nov; JPAEmitterManager.cpp; acts only in GXV_PAR_PTCL's parallel turns): the parallel chains' emitters run
 // their particles' look functions in the calc (on the particle worker, mostly) when a picture is expected next, instead of leaving them to
 // the game thread's draw (GXV_JPA_LOOK). Exact (the original's calc). 0 / 1 / perf; 2 = on + verify at the draw ("ptcl-lookpar:" line).
-extern "C" int port_ptcl_lookpar_mode(void) { return PORT_HOT_KNOB(int, GpModeKnob("GXV_PTCL_LOOKPAR")); }
+extern "C" int port_ptcl_lookpar_mode(void) {
+    if (port::lockstep::On()) return 0;
+    return PORT_HOT_KNOB(int, GpModeKnob("GXV_PTCL_LOOKPAR"));
+}
 // GXV_JPA_LOOK_PURE (gamecpu23; JPAResource.cpp): GXV_JPA_LOOK also for the emitters whose particle callback does nothing (every MultiEmitter
 // effect's): their look functions run once a picture, at the draw, instead of every turn. 0 / 1 / perf; 2 = verify (as before + compared
 // at the draw, "ptcl-lookpar:" line). Needs GXV_JPA_LOOK (default on).
@@ -6232,16 +6397,48 @@ extern "C" void port_pose_phase_note_flush(int age) { sPp.NoteFlush(age); }
 extern "C" void port_bowl_pose_turn_begin(int drawn) __attribute__((weak));  // (bowl31, GXV_BOWL_POSE: decomp/src/Game/LiveActor/LiveActor.cpp, port/bowl_pose.h; weak: the host tests that link perf.cpp alone)
 extern "C" void port_pose_blendfix_turn_begin(void) __attribute__((weak));  // (blendfix31, GXV_POSE_BLENDFIX: LiveActor.cpp, the "pose-blendfix:" line; weak as above)
 extern "C" void port_pose_ondraw_turn_begin(int drawn) __attribute__((weak));  // (ondraw31, GXV_POSE_ONDRAW: LiveActor.cpp, port/pose_ondraw.h, the "pose-ondraw:" line; weak as above)
+// anim312 (GXV_BCK_SHARE, port/bck_share.h): the epoch, the window's verdict, and every 600 turns while it is on one line.
+#include "port/bck_share.h"
+static void BckShareTurn() {
+    const int mode = port::bckshare::Mode();
+    if (__builtin_expect(mode == 0, 1)) return;
+    port::bckshare::Table& t = port::bckshare::gTable;
+    port::bckshare::TurnBegin(t);
+    static uint32_t sTurns = 0;
+    if (++sTurns % 600u != 0) return;
+    port_log_summary("bck-share: GXV_BCK_SHARE=%d: 600 turns: BCK joint evaluations asked %.1f a turn, answered from the table %.1f (%.0f %%), stored %.1f; "
+                     "table %s (paused %u times, %u turns in all)%s; verify: %u would-be hits recomputed, %u differed",
+                     mode, t.windowLookups / 600.0, t.windowHits / 600.0, t.windowLookups ? 100.0 * t.windowHits / t.windowLookups : 0.0,
+                     (t.stores - t.stores0) / 600.0, t.pause ? "paused (too few repeats)" : "on", static_cast<unsigned>(t.pauses),
+                     static_cast<unsigned>(t.paused), mode == 2 ? "" : " (mode 1 answers from the table; =2 compares)", static_cast<unsigned>(t.checked),
+                     static_cast<unsigned>(t.bad));
+    t.windowLookups = t.windowHits = 0;
+    t.stores0 = t.stores;
+}
 // perf32 (GXV_CPULOD_MEMO=2, port/cpulod.h): the verify counts, every 1,800 turns while the mode is not 0.
 static void CpulodMemoTurn() {
     if (__builtin_expect(port::cpulod::MemoMode() == 0, 1)) return;
     static uint32_t sTurns = 0;
     if (++sTurns % 1800u != 0) return;
-    port_log_summary("cpulod-memo: GXV_CPULOD_MEMO=%d: since the start %u table lookups checked both ways, %u differ", port::cpulod::MemoMode(),
-                     static_cast<unsigned>(port::cpulod::g_memoChecks.load(std::memory_order_relaxed)), static_cast<unsigned>(port::cpulod::g_memoBad.load(std::memory_order_relaxed)));
+    port_log_summary("cpulod-memo: GXV_CPULOD_MEMO=%d: since the start %u table lookups checked both ways, %u differ; GXV_CPULOD_PTR=%d: %u pointer hits, %u confirmed by text, %u searches",
+                     port::cpulod::MemoMode(), static_cast<unsigned>(port::cpulod::g_memoChecks.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(port::cpulod::g_memoBad.load(std::memory_order_relaxed)), port::cpulod::PtrMode(),
+                     static_cast<unsigned>(port::cpulod::g_ptrHits.load(std::memory_order_relaxed)), static_cast<unsigned>(port::cpulod::g_ptrConfirms.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(port::cpulod::g_ptrSearches.load(std::memory_order_relaxed)));
+}
+// core0 (GXV_MEMEQ, port/memeq.h; ModelManager.cpp's memo compares): the switch and, in verify, the counts, every 1,800 turns while it is on.
+#include "port/memeq.h"
+static void MemEqTurn() {
+    const int mode = port::memeq::g_mode.load(std::memory_order_relaxed);
+    if (__builtin_expect(mode <= 0, 1)) return;
+    static uint32_t sTurns = 0;
+    if (++sTurns % 1800u != 1) return;
+    port_log_summary("memeq: GXV_MEMEQ=%d (%s): since the start %u compares checked against memcmp, %u differ", mode, PORT_MEMEQ_NEON ? "NEON" : "8-byte words",
+                     static_cast<unsigned>(port::memeq::g_stats.checks.load(std::memory_order_relaxed)), static_cast<unsigned>(port::memeq::g_stats.bad.load(std::memory_order_relaxed)));
 }
 extern "C" void port_undrawn_turn_begin(int undrawn) {
     CpulodMemoTurn();
+    MemEqTurn();
     PairTurnBegin(undrawn);  // (cpu34g: GXV_PAIRPOSE / GXV_CLIP_PAIR, every turn of every path)
     PosePhaseTurnBegin(undrawn);  // (ratecut31: GXV_POSE_PHASE / _CENSUS, every turn of every path)
     if (port_bowl_pose_turn_begin) port_bowl_pose_turn_begin(undrawn == 0 ? 1 : 0);  // (bowl31: the same phase, the "bowl-pose:" line)

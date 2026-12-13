@@ -15,7 +15,7 @@ out=${1:-$(mktemp -d)}
 mkdir -p "$out"
 src="$root/platform/vgx/src"
 khr=${KHR_INCLUDE:-/work/khr/include}
-sources=(vgx_state vgx_draw vgx_fesplit vgx_dlcache vgx_guestmem vgx_bpsync vgx_shadergen vgx_texcache vgx_texdecode vgx_stats vgx_backend_gl vgx_autoq)
+sources=(vgx_state vgx_draw vgx_fesplit vgx_dlcache vgx_guestmem vgx_bpsync vgx_shadergen vgx_texcache vgx_texdecode vgx_texcomp vgx_stats vgx_backend_gl vgx_autoq)
 args=()
 for unit in "${sources[@]}"; do args+=("$src/$unit.cpp"); done
 if [[ "${GXV_VTXPACK_SKIP_BUILD:-0}" != 1 ]]; then
@@ -29,7 +29,7 @@ run() { # <tag> env assignments...
   env -u GXV_VTXPACK -u GXV_ABSIDX -u GXV_DLWELD -u GXV_SPLIT -u GXV_SOFTXFORM -u GXV_UNIPACK -u GXV_DLVCACHE -u GXV_DRAWREPLAY -u GXV_RIGIDMERGE \
     -u GXV_STATICCULL -u GXV_VSOUT -u GXV_TEXVEC2 -u GXV_VS_TRIM -u GXV_VTXFEED -u GXV_VTXFEED_MS -u GXV_FE_PARALLEL \
     LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 GXV_LOG=0 GXV_AUTOQ=0 GXV_FXHALF=0 GXV_PASSHALF=0 GXV_CROWD=0 GXV_EFBSWAP=0 \
-    "$@" "$out/vgx_vtxpack_gl" "$frames" 2>&1 | grep -v '^libunwind' > "$out/$tag.log" || true
+    "$@" "$out/vgx_vtxpack_gl" "$frames" > "$out/$tag.log" 2>&1 || { tail -10 "$out/$tag.log"; exit 1; }
   grep -q -E "^FAIL|MISMATCH" "$out/$tag.log" && { echo "FAILED: $tag"; grep -E "^FAIL|MISMATCH" "$out/$tag.log" | head -5; exit 1; }
   grep -q '^picture' "$out/$tag.log" || { echo "FAILED: $tag produced no picture"; tail -5 "$out/$tag.log"; exit 1; }
   grep -E '^picture' "$out/$tag.log" | sed 's/.*hash //' > "$out/$tag.hash"
@@ -94,10 +94,10 @@ grep -E '^packing' "$out/feed1.log"
 # GXV_DIRECT_J3D (on by default since 2.3) with packed runs: the J3D-shaped scene of tests/vgx_fe_work.cpp (retained shape handles, the
 # templated resolution that defers the copies of the shader keys) in s16 formats (FEW_S16=1), null back end: the command buffers of every
 # frame must be the same with GXV_DIRECT_J3D=0 / 1 / 2 under the PS Vita's defaults. (2.3 c12: the packed runs read a stale key there.)
-if [[ "${GXV_VTXPACK_SKIP_BUILD:-0}" != 1 ]]; then
-  nice -n 10 "${CXX:-g++}" -std=c++17 -g -O2 -I"$src" -I"$root/platform/vgx/third_party" -pthread "$root/tests/vgx_fe_work.cpp" \
+if [[ "${GXV_VTXPACK_SKIP_BUILD:-0}" != 1 || ! -x "$out/few" ]]; then
+  nice -n 10 "${CXX:-g++}" -std=c++17 -g -O2 -I"$src" -I"$root/platform/include" -I"$root/platform/vgx/third_party" -pthread "$root/tests/vgx_fe_work.cpp" \
     "$src/vgx_state.cpp" "$src/vgx_draw.cpp" "$src/vgx_fesplit.cpp" "$src/vgx_dlcache.cpp" "$src/vgx_guestmem.cpp" "$src/vgx_bpsync.cpp" \
-    "$src/vgx_shadergen.cpp" "$src/vgx_texcache.cpp" "$src/vgx_texdecode.cpp" "$src/vgx_stats.cpp" "$src/vgx_backend_null.cpp" -o "$out/few"
+    "$src/vgx_shadergen.cpp" "$src/vgx_texcache.cpp" "$src/vgx_texdecode.cpp" "$src/vgx_texcomp.cpp" "$src/vgx_stats.cpp" "$src/vgx_backend_null.cpp" -o "$out/few"
 fi
 for split in 0 1 2; do
   for odd in 0 1; do

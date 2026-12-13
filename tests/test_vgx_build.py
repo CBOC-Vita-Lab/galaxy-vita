@@ -240,6 +240,55 @@ class VgxBuildTests(unittest.TestCase):
         inputs = json.loads((TOOLS / "inputs.json").read_text())
         self.assertIn("lib/libvitaGL.a", inputs["dependencies"])
         self.assertIn("share/vita.toolchain.cmake", inputs["sdk"])
+        # the weak kubridge stub is the one vita/vgx-game/CMakeLists.txt links (and refuses to link without)
+        self.assertIn("lib/libkubridge_stub_weak.a", inputs["dependencies"])
+        self.assertNotIn("lib/libkubridge_stub.a", inputs["dependencies"])
+        self.assertIn("libkubridge_stub_weak.a", (ROOT / "vita/vgx-game/CMakeLists.txt").read_text())
+
+    def test_release_build_id(self):
+        # the release VPK (--seed) is built with the 3.0.0 multiplayer id by default and never with a test id; a plain build keeps dev
+        builder = self.load_builder()
+        self.assertEqual(builder.release_build_id(None, True), "3.0.0")
+        self.assertEqual(builder.release_build_id(None, False), "dev")
+        self.assertEqual(builder.release_build_id("3.0.0", True), "3.0.0")
+        self.assertEqual(builder.release_build_id("3.1-dev", False), "3.1-dev")
+        for bad in ("dev", "3.1-dev", "mytest1"):
+            with self.assertRaisesRegex(ValueError, "test id"):
+                builder.release_build_id(bad, True)
+
+    def test_link_never_ships_without_the_shader_reader(self):
+        # the link configure passes -DVGL_SHADER_READER_ARCHIVE (CMake treats it as opt-in: empty = plain libvitaGL.a, no shader-cache read callback)
+        builder = self.load_builder()
+        with tempfile.TemporaryDirectory() as directory:
+            deps = Path(directory)
+            (deps / "lib").mkdir()
+            with self.assertRaisesRegex(ValueError, "No shader-cache reader"):
+                builder.shader_reader_define(None, False, deps)
+            with self.assertRaisesRegex(ValueError, "No shader-cache reader"):
+                builder.shader_reader_define(deps / "missing.a", False, deps)
+            self.assertEqual(builder.shader_reader_define(None, True, deps), "")
+            with self.assertRaisesRegex(ValueError, "exclude each other"):
+                builder.shader_reader_define(deps / "x.a", True, deps)
+            found = deps / "lib" / builder.SHADER_READER_NAME
+            found.write_bytes(b"!<arch>\n")
+            self.assertEqual(builder.shader_reader_define(None, False, deps), f"-DVGL_SHADER_READER_ARCHIVE={found.resolve()}")
+            # a configure that already holds the archive (build_rl.py's own cmake run) is kept
+            game = deps / "game"
+            game.mkdir()
+            kept = deps / "kept.a"
+            kept.write_bytes(b"!<arch>\n")
+            (game / "CMakeCache.txt").write_text(f"A:BOOL=ON\nVGL_SHADER_READER_ARCHIVE:FILEPATH={kept}\n")
+            found.unlink()
+            self.assertEqual(builder.shader_reader_define(None, False, deps, game), f"-DVGL_SHADER_READER_ARCHIVE={kept.resolve()}")
+            (game / "CMakeCache.txt").write_text("VGL_SHADER_READER_ARCHIVE:FILEPATH=\n")
+            with self.assertRaisesRegex(ValueError, "No shader-cache reader"):
+                builder.shader_reader_define(None, False, deps, game)
+            found.write_bytes(b"!<arch>\n")
+            other = deps / "other.a"
+            other.write_bytes(b"!<arch>\n")
+            self.assertEqual(builder.shader_reader_define(other, False, deps), f"-DVGL_SHADER_READER_ARCHIVE={other.resolve()}")
+        text = (TOOLS / "build.py").read_text()
+        self.assertIn("+ order_defs + mp_defs + reader_defs", text)
 
 
 if __name__ == "__main__":

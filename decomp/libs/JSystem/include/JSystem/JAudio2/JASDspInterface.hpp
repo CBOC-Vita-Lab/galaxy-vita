@@ -36,19 +36,37 @@ namespace JASDsp {
         void replyFinishRequest();
         void forceStop();
         bool isActive() const;
-        bool isFinish() const;
+        inline bool isFinish() const {
+            return mIsFinished != 0;
+        }
         void setWaveInfo(JASWaveInfo const&, u32, u32);
         void setOscInfo(u32);
         void initAutoMixer();
         void setAutoMixer(u16, u8, u8, u8, u8);
         void setPitch(u16);
         void setMixerInitVolume(u8, s16);
-        void setMixerVolume(u8, s16);
-        void setPauseFlag(u8);
+        inline void setMixerVolume(u8 param_0, s16 param_1) {
+            if (mForcedStop == 0) {
+                u16* tmp = _10[param_0];
+                tmp[1] = param_1;
+                tmp[3] &= 0xff;
+            }
+        }
+        inline void setPauseFlag(u8 flag) {
+            mPauseFlag = flag;
+        }
+#ifdef TARGET_PC
+        inline void flush() {}
+#else
         void flush();
+#endif
         void initFilter();
         void setFilterMode(u16);
-        void setIIRFilterParam(s16*);
+        inline void setIIRFilterParam(s16* param_0) {
+            for (int i = 0; i < 8; i++) {
+                iir_filter_params[i] = param_0[i];
+            }
+        }
         void setFIR8FilterParam(s16*);
         void setDistFilter(s16);
         void setBusConnect(u8, u8);

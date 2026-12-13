@@ -126,6 +126,29 @@ class BrightOccludeTests(unittest.TestCase):
         self.assertIn("calcBrightInfoByMapCollision", flare)
         self.assertIn("portBrightOccludeEnabled()", flare)
 
+    def test_issue43_ab_switches_default_to_the_shipped_behaviour(self):
+        # GXV_BRIGHT_GLASS and GXV_LENSFLARE are testers' switches: unset (or any value but 0) keeps glass see-through and the flare on.
+        bright = BRIGHT_CPP.read_text()
+        flare = LENSFLARE_CPP.read_text()
+        self.assertIn('getenv("GXV_BRIGHT_GLASS")', bright)
+        self.assertIn("(e && *e && std::atoi(e) == 0) ? 0 : 1", bright)
+        self.assertIn("if (!portBrightGlassThrough())", bright)
+        self.assertIn('getenv("GXV_LENSFLARE")', flare)
+        self.assertIn("(e && *e && std::atoi(e) == 0) ? 0 : 1", flare)
+        self.assertIn('"glare: flare area', flare)
+
+    def test_issue50_cold_water_is_one_copy_and_batched_quads(self):
+        # The cold-water strip loop (115 EFB copies and 456 line draws a picture) must stay out of the port build.
+        src = (ROOT / "decomp/src/Game/Player/MarioActorSpecialDraw.cpp").read_text()
+        start = src.index("void MarioActor::drawColdWaterDamage() const {")
+        end = src.index("void MarioActor::setRasterScroll")
+        body = src[start:end]
+        port = body[:body.index("#else")]
+        self.assertEqual(port.count("GXCopyTex("), 1)
+        self.assertNotIn("GXDrawDone", port)
+        self.assertNotIn("GX_LINES", port)
+        self.assertIn("GX_QUADS", port)
+
 
 if __name__ == "__main__":
     unittest.main()

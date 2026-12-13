@@ -57,5 +57,33 @@ for profile in vita plain; do
     done
   done
 done
+# Strict depth-only rectangle recognition is separate from FIRSTCLEAR and defaults off. The
+# front end marks the full, cull-free depth quad; deliberately partial/cull cases must fail closed.
+depth_run() {
+  local tag=$1; shift
+  env LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 GXV_LOG=0 GXV_SPLIT=0 GXV_AUTOQ=0 GXV_FXHALF=0 GXV_PASSHALF=0 GXV_CROWD=0 \
+    GXV_DEPTHPLAN=1 GXV_FIRSTCLEAR=1 GXV_DEPTHSIM_ALWAYS=1 GXV_DEPTH_ONLY_KILL=0 GXV_SOFTXFORM=128 SF_TRIPLE=1 SF_HOOK=1 \
+    SF_DEPTH_ONLY_CLEAR=1 SF_RW=128 SF_RH=128 "$@" "$out/vgx_shadowfill_gl" > "$out/depthonly-$tag.log" 2>&1
+  grep -E '^frame[0-9]+ hash' "$out/depthonly-$tag.log" > "$out/depthonly-$tag.hash" || true
+  if [[ $(wc -l < "$out/depthonly-$tag.hash") -ne 16 ]]; then echo "FAILED: truncated depth-only $tag"; fail=1; fi
+}
+depth_run ref
+depth_run on GXV_DEPTH_ONLY_KILL=1
+onDiff=$(diff "$out/depthonly-ref.hash" "$out/depthonly-on.hash" | grep -c '^>' || true)
+onCount=$(sed -nE 's/^firstclear: quads taken ([0-9]+).*/\1/p' "$out/depthonly-on.log")
+onFrames=$(wc -l < "$out/depthonly-on.hash")
+saved=$(sed -nE 's/^firstclear: .*depth loads left out ([0-9]+).*/\1/p' "$out/depthonly-on.log")
+echo "depth-only full clear: $onDiff image diffs across $onFrames frames, ${onCount:-0} accepted, ${saved:-0} loads avoided"
+[[ $onDiff -eq 0 && ${onCount:-0} -gt 0 && ${saved:-0} -gt 0 ]] || { echo "FAILED: strict full depth-only clear was not accepted exactly"; fail=1; }
+for bad in "SF_DEPTH_ONLY_CULL=1" "SF_DEPTH_ONLY_PARTIAL_SCISSOR=1" "SF_DEPTH_ONLY_PARTIAL_VIEWPORT=1"; do
+  name=${bad%%=*}
+  depth_run "bad-$name-ref" "$bad"
+  depth_run "bad-$name-on" GXV_DEPTH_ONLY_KILL=1 "$bad"
+  diffN=$(diff "$out/depthonly-bad-$name-ref.hash" "$out/depthonly-bad-$name-on.hash" | grep -c '^>' || true)
+  count=$(sed -nE 's/^firstclear: quads taken ([0-9]+).*/\1/p' "$out/depthonly-bad-$name-on.log")
+  badFrames=$(wc -l < "$out/depthonly-bad-$name-on.hash")
+  echo "depth-only $name: $diffN image diffs across $badFrames frames, ${count:-0} accepted"
+  [[ $diffN -eq 0 && ${count:-1} -eq 0 ]] || { echo "FAILED: unsafe depth-only variant was accepted"; fail=1; }
+done
 [[ $fail == 0 ]] && echo "ok: GXV_FIRSTCLEAR"
 exit $fail

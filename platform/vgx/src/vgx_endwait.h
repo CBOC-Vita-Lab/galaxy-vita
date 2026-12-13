@@ -29,6 +29,14 @@ constexpr unsigned kShow = 3;            // pictures printed in a line
 constexpr int64_t kMinWaitNs = 40000000; // a game-thread wait shorter than this is not reported (GXV_ENDWAIT_MS overrides, 10..2000)
 constexpr unsigned kLinesPerStage = 40;
 
+// vgx_tex_decode_us is already in microseconds. Only the other front-end
+// counters (list builds, drains and settles) require conversion from ns.
+constexpr uint32_t DecodeDeltaUs(uint64_t nowUs, uint64_t baseUs) {
+    if (nowUs <= baseUs) return 0;
+    const uint64_t span = nowUs - baseUs;
+    return span > 0xfffffff0u ? 0xfffffff0u : static_cast<uint32_t>(span);
+}
+
 struct Pic {
     uint64_t frame = 0;                 // the picture's number (the back end's "frame N" in its hitch / stutter lines)
     int64_t startNs = 0, endNs = 0;     // first byte parsed .. handed to the back end (port_host_time_ns clock)

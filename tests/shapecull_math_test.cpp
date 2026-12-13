@@ -16,7 +16,7 @@ static float Odd() {  // an awkward value now and then
     }
 }
 int main() {
-    long n = 0, outs = 0, odd = 0, bad = 0;
+    long n = 0, outs = 0, odd = 0, bad = 0, tried0 = 0, tried1 = 0, hintBad = 0;
     for (long it = 0; it < 12000000; ++it) {
         const bool weird = rng() % 8 == 0;
         float m[3][4], c[3], h[3], ch[3], v[3], pj[7];
@@ -38,10 +38,16 @@ int main() {
         {
             const int a = RefPlane(m, c, h, v, pj, g), b = FastPlane(m, c, h, ch, v, pj, g);
             ++n; outs += a >= 0; odd += weird;
+            for (int hint = -1; hint < 6; ++hint) {  // (cpu: GXV_SHAPECULL_COHERE: any hint, the same decision; the plane reported is the hint's when it fires)
+                int tried = 0;
+                const int hp = FastPlaneHint(m, c, h, ch, v, pj, g, hint, &tried);
+                if ((hp >= 0) != (a >= 0) || (hp >= 0 && hint >= 0 && hint < 5 && b == hint && hp != hint)) { if (++hintBad < 10) printf("HINT MISMATCH ref %d hint %d got %d\n", a, hint, hp); }
+            }
             if (a != b) { if (++bad < 10) { printf("MISMATCH ref %d fast %d (it %ld) weird %d\n", a, b, it, (int)weird); if (bad < 4) { for (int i=0;i<3;++i) printf(" m %g %g %g %g c %g h %g v %g\n", m[i][0],m[i][1],m[i][2],m[i][3],c[i],h[i],v[i]); printf(" pj %g %g %g %g g %g\n", pj[1],pj[2],pj[3],pj[4],g);} } }
         }
     skip:;
     }
+    printf("hint mismatches %ld\n", hintBad);
     printf("%ld boxes (%ld outside, %ld with odd values), %ld mismatches\n", n, outs, odd, bad);
-    return bad != 0;
+    return bad != 0 || hintBad != 0;
 }

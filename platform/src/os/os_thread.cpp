@@ -36,6 +36,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #include "port/heap_routing.h"
@@ -45,7 +46,12 @@
 #include "port/game_progress.h"
 #include "port/qemu_hooks.h"
 #include "port/vclock.h"
+#include "port/vita_lwcond.h"
 #include "revolution/os.h"
+
+#ifdef __vita__
+extern "C" void port_vita_rend_arena_register_game(void) __attribute__((weak));
+#endif
 
 extern "C" {
 OSThread* __OSCurrentThread;
@@ -131,11 +137,16 @@ static OSContext* sCurrentContext;
 // ---------------------------------------------------------------------------
 // Host side of each OSThread
 // ---------------------------------------------------------------------------
+// Immortal storage: detached threads waiting during exit() must never touch destroyed LwMutex/LwCond.
+alignas(port::LwMutex) static unsigned char sCpuMutexBuf[sizeof(port::LwMutex)];
+static port::LwMutex& sCpuMutex = *::new (static_cast<void*>(sCpuMutexBuf)) port::LwMutex("smg_cpu_m");
+static OSThread* sCpuOwner;  // guarded by sCpuMutex
+
 struct HostThread {
     OSThread* thread = nullptr;
     void* (*func)(void*) = nullptr;
     void* param = nullptr;
-    std::condition_variable cv;
+    port::LwCond cv{sCpuMutex, "smg_cpu_c"};
     bool started = false;
     bool cancelled = false;
     bool intEnabled = true;  // saved MSR[EE] while switched out
@@ -145,11 +156,16 @@ struct HostThread {
 };
 
 static constexpr int kMaxThreads = 64;
-static HostThread sHost[kMaxThreads];
+alignas(HostThread) static unsigned char sHostBuf[sizeof(HostThread) * kMaxThreads];
+static HostThread (&InitHostThreads())[kMaxThreads] {
+    HostThread* arr = reinterpret_cast<HostThread*>(sHostBuf);
+    for (int i = 0; i < kMaxThreads; ++i) {
+        ::new (static_cast<void*>(arr + i)) HostThread();
+    }
+    return *reinterpret_cast<HostThread (*)[kMaxThreads]>(arr);
+}
+static HostThread (&sHost)[kMaxThreads] = InitHostThreads();
 static OSThread* sHostOwner[kMaxThreads];
-
-static std::mutex sCpuMutex;
-static OSThread* sCpuOwner;  // guarded by sCpuMutex
 // (tls40) the three per-thread words in ONE thread_local: the console's emulated TLS costs a call of __emutls_get_address per thread_local
 // variable per function (port_use_game_heap, asked by every malloc, read two); one block is one call. The old names stay as macros.
 struct TlsBlock { OSThread* self; int hostAllocDepth; bool deliveringIrqs; };
@@ -185,8 +201,10 @@ static HostThread* hostOf(OSThread* t) {
 static bool sIntEnabled = false;  // MSR[EE] of the running thread
 static bool sInIrq = false;       // running interrupt handlers
 static std::atomic<u32> sPendingIrq{0};
-static std::mutex sIdleMutex;
-static std::condition_variable sIdleCv;
+alignas(port::LwMutex) static unsigned char sIdleMutexBuf[sizeof(port::LwMutex)];
+static port::LwMutex& sIdleMutex = *::new (static_cast<void*>(sIdleMutexBuf)) port::LwMutex("smg_idl_m");
+alignas(port::LwCond) static unsigned char sIdleCvBuf[sizeof(port::LwCond)];
+static port::LwCond& sIdleCv = *::new (static_cast<void*>(sIdleCvBuf)) port::LwCond(sIdleMutex, "smg_idl_c");
 static PortIrqHandler sIrqHandlers[PORT_IRQ_COUNT];
 
 extern "C" void port_irq_set_handler(int irq, PortIrqHandler handler) { sIrqHandlers[irq] = handler; }
@@ -428,7 +446,7 @@ static void cpu0Account(int cls) {  // CPU0 passes to a holder of class `cls`
 static void cpu1Notify() {  // tells the audio host thread (waiting for a dispatch) to look again
     HostThread* h = sAudioHost.load(std::memory_order_acquire);
     if (!h) return;
-    std::lock_guard<std::mutex> lk(sCpuMutex);
+    std::lock_guard<port::LwMutex> lk(sCpuMutex);
     h->cv.notify_one();
 }
 
@@ -555,7 +573,7 @@ extern "C" void port_irq_raise(int irq) {
     if (((1u << irq) & kAudioIrqBits) && sCpu1Mode && sCpu0Gate.load(std::memory_order_seq_cst) && sCpu1Waiting.load(std::memory_order_seq_cst)) cpu1Notify();
     // Skip sIdleMutex lock whenever CPU0 is active (Dekker-ordered against idleUntilRunnable's store sCpu0Idle=true -> load sPendingIrq)
     if (sCpu0Idle.load(std::memory_order_seq_cst)) {
-        std::lock_guard<std::mutex> lk(sIdleMutex);
+        std::lock_guard<port::LwMutex> lk(sIdleMutex);
         sIdleCv.notify_all();
     }
 }
@@ -956,11 +974,11 @@ static void startHostThread(OSThread* t, HostThread* h) {
     h->started = true;
 }
 
-static bool cpu1Wait(std::unique_lock<std::mutex>& lk, OSThread* self, HostThread* h);  // (GXV_AUDIO_CPU1, below)
+static bool cpu1Wait(std::unique_lock<port::LwMutex>& lk, OSThread* self, HostThread* h);  // (GXV_AUDIO_CPU1, below)
 
 // Waits (with sCpuMutex held via lk) until `self` owns the CPU again.  Returns true when the thread was given CPU1 instead
 // (GXV_AUDIO_CPU1: only the audio thread).
-static bool waitForCpu(std::unique_lock<std::mutex>& lk, OSThread* self, HostThread* h) {
+static bool waitForCpu(std::unique_lock<port::LwMutex>& lk, OSThread* self, HostThread* h) {
     if (sCpu1Mode && h == sAudioHost.load(std::memory_order_relaxed)) {
         return cpu1Wait(lk, self, h);
     }
@@ -1015,7 +1033,7 @@ static void switchTo(OSThread* next, bool callerExiting) {
     }
     HostThread* hn = hostOf(next);
     HostThread* hs = (self && !callerExiting) ? hostOf(self) : nullptr;
-    std::unique_lock<std::mutex> lk(sCpuMutex);
+    std::unique_lock<port::LwMutex> lk(sCpuMutex);
     if (hs) {
         hs->intEnabled = sIntEnabled;
     }
@@ -1041,7 +1059,7 @@ static void* hostThreadMain(void* arg) {
     h->hasPt = true;
     PORT_QEMU_OSTHREAD(h->func, h->param);
     {
-        std::unique_lock<std::mutex> lk(sCpuMutex);
+        std::unique_lock<port::LwMutex> lk(sCpuMutex);
         waitForCpu(lk, self, h);
     }
 #if defined(__vita__)
@@ -1079,7 +1097,7 @@ static void idleUntilRunnable() {
             port_vclock_idle_step([]() -> int { return sPendingIrq.load() != 0; });
             sCpu0Idle.store(true, std::memory_order_seq_cst);
             if (sPendingIrq.load(std::memory_order_seq_cst) == 0) {
-                std::unique_lock<std::mutex> lk(sIdleMutex);
+                std::unique_lock<port::LwMutex> lk(sIdleMutex);
                 sIdleCv.wait_for(lk, std::chrono::microseconds(200), [] { return sPendingIrq.load() != 0; });
             }
             sCpu0Idle.store(false, std::memory_order_relaxed);
@@ -1089,7 +1107,7 @@ static void idleUntilRunnable() {
         {
             sCpu0Idle.store(true, std::memory_order_seq_cst);
             if (sPendingIrq.load(std::memory_order_seq_cst) == 0) {
-                std::unique_lock<std::mutex> lk(sIdleMutex);
+                std::unique_lock<port::LwMutex> lk(sIdleMutex);
                 sIdleCv.wait(lk, [] { return sPendingIrq.load() != 0; });
             }
             sCpu0Idle.store(false, std::memory_order_relaxed);
@@ -1203,7 +1221,7 @@ static int cpu1Claim(OSThread* self) {
 
 // waitForCpu for the audio thread: a dispatch on CPU0 (sCpuOwner, as for any thread) or a chance on CPU1 (an audio interrupt is pending
 // and the gate is open: port_irq_raise and cpu0GateOpen tell it, store-load against sCpu1Waiting).
-static bool cpu1Wait(std::unique_lock<std::mutex>& lk, OSThread* self, HostThread* h) {
+static bool cpu1Wait(std::unique_lock<port::LwMutex>& lk, OSThread* self, HostThread* h) {
     const auto chance = [] {
         return (sPendingIrq.load(std::memory_order_seq_cst) & kAudioIrqBits) != 0 && sCpu0Gate.load(std::memory_order_seq_cst);
     };
@@ -1249,7 +1267,7 @@ static OSThread* cpu1Select() {
         sAudioHost.store(nullptr, std::memory_order_relaxed);
         return self;
     }
-    std::unique_lock<std::mutex> lk(sCpuMutex);
+    std::unique_lock<port::LwMutex> lk(sCpuMutex);
     const bool cpu1 = waitForCpu(lk, self, h);
     lk.unlock();
     resumeAfterWait(self, h, cpu1);
@@ -1616,7 +1634,7 @@ void OSCancelThread(OSThread* thread) {
     {
         // Release the host thread parked waiting for the CPU.
         HostThread* h = hostOf(thread);
-        std::lock_guard<std::mutex> lk(sCpuMutex);
+        std::lock_guard<port::LwMutex> lk(sCpuMutex);
         h->cancelled = true;
         h->cv.notify_one();
         for (int i = 0; i < kMaxThreads; i++) {
@@ -1823,7 +1841,7 @@ extern "C" void port_os_lend_main(int on) { tlsSelf = on ? &DefaultThread : null
 extern "C" int port_owns_game_cpu(void) {
     if (!tlsSelf) return 0;
     if (sCpu1Mode && onCpu1()) return 1;  // (GXV_AUDIO_CPU1: the audio thread holds CPU1)
-    std::lock_guard<std::mutex> lock(sCpuMutex);
+    std::lock_guard<port::LwMutex> lock(sCpuMutex);
     return sCpuOwner==tlsSelf;
 }
 extern "C" int port_use_game_heap(void) { return tlsSelf != nullptr && tlsHostAllocDepth == 0; }
@@ -2144,6 +2162,21 @@ void siteDump(const char* when) {
 // the shader compiler's own blocks are taken away). (heap23: the blocks outside the C heap,
 // GXV_HEAP_BIG, are counted in sHostBigLive; "the game's `new`" in the logs is both.)
 static std::atomic<size_t> sHostNewLive{0};
+// mem312 (logging builds only; the quiet build has no code for it): the stage's high-water mark of the game's `new` (C heap and outside blocks together)
+// and how many host `new` calls, and of what size, the stage made. Read and reset at every scene destroy (port_heap_scene_destroyed) and in the
+// 30-second memory line. Races between threads can lose a few bytes of a peak; it is a gauge, not a rule.
+#if PORT_LOGGING
+static std::atomic<size_t> sHostNewPeak{0}, sHostNewCalls{0}, sHostNewBytes{0}, sHostNewBigCalls{0};
+static inline void portHostNewNote(size_t usable, size_t requested) {
+    const size_t live = sHostNewLive.load(std::memory_order_relaxed) + sHostBigLive.load(std::memory_order_relaxed);
+    if (live > sHostNewPeak.load(std::memory_order_relaxed)) sHostNewPeak.store(live, std::memory_order_relaxed);
+    sHostNewCalls.fetch_add(1, std::memory_order_relaxed);
+    sHostNewBytes.fetch_add(requested, std::memory_order_relaxed);
+    (void)usable;
+}
+#else
+static inline void portHostNewNote(size_t, size_t) {}
+#endif
 extern "C" unsigned port_host_new_live_kib(void) {
     return static_cast<unsigned>((sHostNewLive.load(std::memory_order_relaxed) + sHostBigLive.load(std::memory_order_relaxed)) / 1024u);
 }
@@ -2181,6 +2214,27 @@ extern "C" void port_host_heap_summary(void) {
                      hs.freeKiB, hs.pieces, port_host_new_live_kib(), largest, static_cast<unsigned>(bs.liveBytes / 1024u), bs.liveBlocks,
                      static_cast<unsigned>(bs.cacheBytes / 1024u));
 }
+
+// mem312: an uncaught C++ exception (the port builds without exceptions, but the standard library's own throws remain: std::bad_alloc from an
+// allocator asked for more than max_size, std::length_error from vector::reserve / string::append, std::bad_function_call...) reaches
+// std::terminate. The stock handler prints to stderr, which the console does not keep. This one writes the exception's type and the heap's
+// state to the basic log, flushes it, and aborts like the stock handler.
+#include <cxxabi.h>
+#include <exception>
+static void portTerminateLog() {
+    static std::atomic<int> once{0};
+    if (once.exchange(1) == 0) {
+        const std::type_info* t = abi::__cxa_current_exception_type();
+        const PortHeapStats hs = portHeapStats();
+        if (port_log_summary)
+            port_log_summary("FATAL: std::terminate: uncaught C++ exception of type %s (St9bad_alloc / St12length_error / St20bad_array_new_length: a container asked the heap "
+                             "for more than it can give); C heap arena %u KiB, in use %u KiB, free %u KiB in %u pieces; the game's `new` holds %u KiB",
+                             t ? t->name() : "(none: terminate called directly)", hs.arenaKiB, hs.inUseKiB, hs.freeKiB, hs.pieces, port_host_new_live_kib());
+        port_log_flush();
+    }
+    abort();
+}
+extern "C" void port_install_terminate_log(void) { std::set_terminate(portTerminateLog); }
 
 extern "C" void port_host_alloc_failed(size_t size, int align) {
     const PortHeapStats hs = portHeapStats();
@@ -2223,19 +2277,30 @@ static void* portHostLastResort(size_t size, int align) {
     return p;
 }
 
+extern "C" void* port_vita_arena_alloc16(size_t size) __attribute__((weak));  // (vita/vgx-game/vita_rend_arena.cpp)
 extern "C" void* port_host_alloc(size_t size, int align) {
     if (align < 16) {
         align = 16;
     }
     // (heap23, GXV_HEAP_BIG: one relaxed load and a compare for every request; UINT32_MAX until armed)
     if (__builtin_expect(size >= sBigMin.load(std::memory_order_relaxed), 0)) {
-        if (void* b = portBigAlloc(size, align, sBigFloor)) return b;
+        if (void* b = portBigAlloc(size, align, sBigFloor)) { portHostNewNote(size, size); return b; }
     }
 #if defined(__vita__)
     if (align & (align - 1)) return nullptr;
+    // (mem312, GXV_HOSTNEW_ARENA=1, default off: a small 16-aligned block comes from the calling thread's slab, lock-free, instead of newlib's memalign, which
+    // takes a chunk with 16 to 40 bytes to spare and frees the spare as a separate piece: one hole in the C heap per call. Frees go through free() either way.)
+    if (align == 16 && size <= 16384u && port_vita_arena_alloc16) {
+        if (void* a = port_vita_arena_alloc16(size)) {
+            sHostNewLive.fetch_add(malloc_usable_size(a), std::memory_order_relaxed);
+            portHostNewNote(0, size);
+            return a;
+        }
+    }
     void* p = memalign((size_t)align, size ? size : 1);
     if (!p) return portHostLastResort(size, align);
     sHostNewLive.fetch_add(malloc_usable_size(p), std::memory_order_relaxed);
+    portHostNewNote(0, size);
     if (size >= 256u * 1024u) portHeapMark(size);
     return p;
 #else
@@ -2244,6 +2309,7 @@ extern "C" void* port_host_alloc(size_t size, int align) {
         return portHostLastResort(size, align);
     }
     sHostNewLive.fetch_add(malloc_usable_size(p), std::memory_order_relaxed);
+    portHostNewNote(0, size);
     if (size >= 4096u && siteTracking()) siteAlloc(p, malloc_usable_size(p));
     if (size >= 256u * 1024u) portHeapMark(size);
     return p;
@@ -2279,6 +2345,7 @@ extern "C" void port_host_big_boot(void) {
 // The renderer's part (vitaGL's pools, shader / program / texture counts) comes from port_vgx_vita_memory_brief (Vita host).
 // Also arms GXV_HEAP_BIG=1 (at the first call) and gives the cache of freed outside blocks back.
 extern "C" int port_vgx_vita_memory_brief(char* out, unsigned size) __attribute__((weak));
+extern "C" void port_vita_arena_stats_line(char* out, unsigned size) __attribute__((weak));  // (vita/vgx-game/vita_rend_arena.cpp)
 extern "C" void port_heap_scene_destroyed(const char* scene, const char* stage) {
     portBigArm("the first scene change");
     sBig.DropCache();
@@ -2311,6 +2378,17 @@ extern "C" void port_heap_scene_destroyed(const char* scene, const char* stage) 
                          s.pieces, s.pieces - last.pieces, largest, topKiB, sBigLastResort.load(std::memory_order_relaxed),
                          sBigLastResortKiB.load(std::memory_order_relaxed));
         if (gl[0]) port_log_summary("heap: scene %u renderer: %s", n, gl);
+#if PORT_LOGGING
+        // mem312: the stage's high-water mark, which the end-of-scene figures above (taken after the scene's heaps are gone) cannot show.
+        char ar[256] = "";
+        if (port_vita_arena_stats_line) port_vita_arena_stats_line(ar, sizeof ar);
+        const size_t peak = sHostNewPeak.exchange(0, std::memory_order_relaxed), calls = sHostNewCalls.exchange(0, std::memory_order_relaxed),
+                     bytes = sHostNewBytes.exchange(0, std::memory_order_relaxed);
+        port_log_summary("heap: scene %u stage peak: the game's `new` peaked at %lu KiB (now %ld); %lu host `new` calls of %lu KiB in all since the last scene destroyed; "
+                         "C heap arena %u KiB (it never shrinks, so this is its high-water mark); %s",
+                         n, static_cast<unsigned long>(peak / 1024u), s.newIn + s.newOut, static_cast<unsigned long>(calls), static_cast<unsigned long>(bytes / 1024u),
+                         hs.arenaKiB, ar[0] ? ar : "slab arena off");
+#endif
     }
     last = s;
 }
@@ -2414,11 +2492,12 @@ static void* defaultThreadMain(void*) {
     thread->stackEnd = (u32*)stack;
     PORT_LOG("thread: Vita main kernel stack %p+%u", stack, stackSize);
     port_thread_class(3);
+    if (port_vita_rend_arena_register_game) port_vita_rend_arena_register_game();
 #endif
     __OSCurrentThread = thread;
     sCurrentContext = &thread->context;
     {
-        std::lock_guard<std::mutex> lk(sCpuMutex);
+        std::lock_guard<port::LwMutex> lk(sCpuMutex);
         sCpuOwner = thread;
 #if defined(__vita__)
         port_game_progress_cpu_checkpoint(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(thread)));

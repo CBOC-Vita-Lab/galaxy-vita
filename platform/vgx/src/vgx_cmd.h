@@ -13,6 +13,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -108,16 +109,25 @@ enum : uint8_t { BF_ZERO, BF_ONE, BF_SRC_COLOR, BF_INV_SRC_COLOR, BF_SRC_ALPHA, 
 enum : uint8_t { BE_ADD, BE_REVSUB };
 enum : uint8_t { CULL_NONE, CULL_BACK, CULL_FRONT, CULL_ALL }; // GX "front" = clockwise on screen
 enum : uint8_t { CMP_NEVER, CMP_LESS, CMP_EQUAL, CMP_LEQUAL, CMP_GREATER, CMP_NEQUAL, CMP_GEQUAL, CMP_ALWAYS };
+struct DrawRecUninit {};
 struct RenderState {
-    uint8_t blend = 0, blendSrc = BF_ONE, blendDst = BF_ZERO, blendEq = BE_ADD;
-    uint8_t depthTest = 0, depthFunc = CMP_LEQUAL, depthWrite = 0, cull = CULL_NONE;
-    uint8_t colorWrite = 1, alphaWrite = 1;
-    uint8_t dstAlphaZero = 0; // blended RGB with independent alpha factors: 1 ZERO/ZERO, 2 ONE/ZERO (GXV_FIX_DSTA: the shader writes the constant)
-    uint8_t lineWidth6 = 6;   // GX line width / point size in 1/6 pixel
+    uint8_t blend, blendSrc, blendDst, blendEq;
+    uint8_t depthTest, depthFunc, depthWrite, cull;
+    uint8_t colorWrite, alphaWrite;
+    uint8_t dstAlphaZero; // blended RGB with independent alpha factors: 1 ZERO/ZERO, 2 ONE/ZERO (GXV_FIX_DSTA: the shader writes the constant)
+    uint8_t lineWidth6;   // GX line width / point size in 1/6 pixel
     // Scissor and viewport in EFB pixels, origin top-left. The back end scales
     // them to the render target.
-    int16_t scX = 0, scY = 0, scW = 640, scH = 528;
-    float vpX = 0, vpY = 0, vpW = 640, vpH = 528, zNear = 0, zFar = 1;
+    int16_t scX, scY, scW, scH;
+    float vpX, vpY, vpW, vpH, zNear, zFar;
+
+    constexpr RenderState() noexcept
+        : blend(0), blendSrc(BF_ONE), blendDst(BF_ZERO), blendEq(BE_ADD),
+          depthTest(0), depthFunc(CMP_LEQUAL), depthWrite(0), cull(CULL_NONE),
+          colorWrite(1), alphaWrite(1), dstAlphaZero(0), lineWidth6(6),
+          scX(0), scY(0), scW(640), scH(528),
+          vpX(0), vpY(0), vpW(640), vpH(528), zNear(0), zFar(1) {}
+    explicit RenderState(DrawRecUninit) noexcept {}
 };
 
 // What the target GPU's shader patcher keys a fragment program on besides the shaders:
@@ -164,13 +174,18 @@ struct VariantCmd {
 enum : uint8_t { WRAP_CLAMP, WRAP_REPEAT, WRAP_MIRROR };
 enum : uint8_t { FILT_NEAR, FILT_LINEAR, FILT_NEAR_MIP_NEAR, FILT_LIN_MIP_NEAR, FILT_NEAR_MIP_LIN, FILT_LIN_MIP_LIN };
 struct TexBind {
-    uint32_t texId = 0; // 0 = none (back end binds a 1x1 white texture)
-    uint8_t wrapS = WRAP_CLAMP, wrapT = WRAP_CLAMP, minFilter = FILT_LINEAR, magFilter = FILT_LINEAR;
+    uint32_t texId; // 0 = none (back end binds a 1x1 white texture)
+    uint8_t wrapS, wrapT, minFilter, magFilter;
     // GXV_LODBIAS_SAMPLER (vgx_lodsampler.h): the texture unit's GX LOD bias in 1/8 levels when the shader does not apply it (the back end adds it to the
     // sampler bias of the texture it binds); lodWhy: the census's class of the unit (lodsampler::Why; 0 = no bias). Both 0 with the switch off.
-    int8_t lodSteps = 0;
-    uint8_t lodWhy = 0;
-    uint8_t lodPad[2] = {};
+    int8_t lodSteps;
+    uint8_t lodWhy;
+    uint8_t lodPad[2];
+
+    constexpr TexBind() noexcept
+        : texId(0), wrapS(WRAP_CLAMP), wrapT(WRAP_CLAMP), minFilter(FILT_LINEAR), magFilter(FILT_LINEAR),
+          lodSteps(0), lodWhy(0), lodPad{0, 0} {}
+    explicit TexBind(DrawRecUninit) noexcept {}
 };
 
 enum : uint8_t { PRIM_TRIANGLES, PRIM_LINES, PRIM_POINTS };
@@ -198,6 +213,7 @@ struct DrawRec {
     // For the front end's bookkeeping of what the EFB holds (pass isolation), not for drawing.
     int16_t exX = 0, exY = 0, exW = 0, exH = 0;
     int16_t abX = 0, abY = 0, abW = 0, abH = 0; // (see ab)
+    uint8_t pricePhase = 0; // diagnostic GPU pricing tag; zero in non-pricing builds/runs
     uint32_t layoutMask = 0;
     uint32_t vbuf = 0;      // 0: vertices / indices are in the frame's arenas; else a static buffer (BufUpload)
     // Where index value 0 of this draw is: bytes into the static vertex buffer, or into the
@@ -251,7 +267,22 @@ struct DrawRec {
     uint32_t ublock[UB_COUNT] = {kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock};
     RenderState rs;
     TexBind tex[8];
+
+    DrawRec() = default;
+    explicit DrawRec(DrawRecUninit, uint16_t vs, uint16_t fs, uint8_t pr, uint8_t tm, uint32_t lm,
+                     int16_t ex, int16_t ey, int16_t ew, int16_t eh, const uint32_t* ub) noexcept
+        : vsId(vs), fsId(fs), prim(pr), texMask(tm),
+          exX(ex), exY(ey), exW(ew), exH(eh),
+          layoutMask(lm),
+          ublock{ub[0], ub[1], ub[2], ub[3], ub[4], ub[5]},
+          rs(DrawRecUninit{}),
+          tex{TexBind(DrawRecUninit{}), TexBind(DrawRecUninit{}), TexBind(DrawRecUninit{}), TexBind(DrawRecUninit{}),
+              TexBind(DrawRecUninit{}), TexBind(DrawRecUninit{}), TexBind(DrawRecUninit{}), TexBind(DrawRecUninit{})} {}
 };
+static_assert(UB_COUNT == 6, "DrawRec(DrawRecUninit) expects UB_COUNT == 6");
+static_assert(std::is_trivially_copyable_v<RenderState>, "RenderState must remain trivially copyable");
+static_assert(std::is_trivially_copyable_v<TexBind>, "TexBind must remain trivially copyable");
+static_assert(std::is_trivially_copyable_v<DrawRec>, "DrawRec must remain trivially copyable");
 
 // ----------------------------------------------------------------- shaders
 // Generated by the front end (vgx_shadergen.cpp), compiled by the back end.
@@ -271,6 +302,8 @@ struct ShaderSource {
     // Fragment (GXV_FS_REGS, fsregs25): canonical UB_TEV row count of the draw's block, and when tevGather is true,
     // which canonical row (0..31) feeds each compacted u_tev[0..nTev-1] slot (gathered in the back end at upload).
     uint8_t nTevCanon = 28;
+    bool atoc = false;          // fragment (GXV_ATOC, FsKey::atoc): the alpha it writes is a coverage ramp for GL_SAMPLE_ALPHA_TO_COVERAGE
+    uint8_t scalarSampling = 0; // generated: 1 offset, 2 offset + target, 3 projected waves, 4 zero-mask warp, 5 scalar projected tail
     bool tevGather = false;
     uint8_t tevSrc[32] = {};
     // Vertex (GXV_VSOUT, VsKey::setOut): colour varyings left out (bits 0, 1), a colour or alpha part not computed (bit 2), a texgen
@@ -313,6 +346,34 @@ enum : uint8_t {
     // for non-mipmapped GX I4 and I8 textures (halves VRAM + upload/fetch bandwidth vs TF_LA88; vitaGL patch 0042 fast_store).
     TF_I8 = 7,
 };
+
+// For buffers/arenas whose bytes are written immediately after resize(): leave new elements uninitialised
+// instead of zero-filling with memset.
+// strk26 (GXV_ARENA_SOFT, vgx_arena.h): a block the calling code got beforehand, by a request that may fail without
+// ending the program, is what the next allocate() of exactly that size returns; the vector's reserve() then copies into it as always. One writer (the front end
+// builds a frame on one thread); not thread_local (the console's emulated TLS costs a call).
+struct NoInitPending { void* block = nullptr; size_t bytes = 0; };
+inline NoInitPending& NoInitPendingBlock() { static NoInitPending p; return p; }
+template <typename T> struct NoInitAlloc {
+    using value_type = T;
+    NoInitAlloc() = default;
+    template <typename U> NoInitAlloc(const NoInitAlloc<U>&) {}
+    T* allocate(size_t n) {
+        NoInitPending& p = NoInitPendingBlock();
+        if (p.block && p.bytes == n * sizeof(T)) { T* r = static_cast<T*>(p.block); p.block = nullptr; p.bytes = 0; return r; }
+        return static_cast<T*>(::operator new(n * sizeof(T)));
+    }
+    void deallocate(T* p, size_t) { ::operator delete(p); }
+    template <typename U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
+    template <typename U, typename A0, typename... A> void construct(U* p, A0&& a0, A&&... a) {
+        ::new (static_cast<void*>(p)) U(std::forward<A0>(a0), std::forward<A>(a)...);
+    }
+    template <typename U> bool operator==(const NoInitAlloc<U>&) const { return true; }
+    template <typename U> bool operator!=(const NoInitAlloc<U>&) const { return false; }
+};
+using NoInitBytes = std::vector<uint8_t, NoInitAlloc<uint8_t>>;
+using NoInitU16 = std::vector<uint16_t, NoInitAlloc<uint16_t>>;
+
 struct TexUpload {
     uint32_t texId = 0;
     uint16_t width = 0, height = 0;
@@ -335,7 +396,7 @@ struct TexUpload {
 // CMD_BUF_FREE. Ids are small and reused.
 struct BufUpload {
     uint32_t bufId = 0;
-    std::vector<uint8_t> vtx;
+    NoInitBytes vtx;
     std::vector<uint16_t> idx;
 };
 struct EfbRect { int16_t x = 0, y = 0, w = 0, h = 0; };
@@ -430,6 +491,10 @@ struct CopyTexCmd {
     // (fix47) 1: the "0 before cornerFrom" rests on a GXV_SHADOW_STENCIL window's fill (the fill wrote 0 wherever the window's volumes had left alpha: vgx_draw.cpp
     // "the fill's certificate"). The back end then makes the pass only when that window's fill is drawn (not left out by its fallback).
     uint8_t cornerFill = 0;
+    // GXV_TILESAVE (gpu-beach; vgx_tilesave.h, TileSavePass in vgx_draw.cpp): 1 when the game marked this copy as a tile save (PORT_GX_MARK_TILE_SAVE): a 1:1 copy of an EFB
+    // rectangle that this picture puts back with one unblended draw of the copy's texture. The front end leaves the copy and that draw out when nothing drew into
+    // the rectangle in between (the chain between them became an offscreen pass). 0 (always, with the switch off: the marker is not written) changes nothing.
+    uint8_t tileSave = 0;
 };
 // scenes25: the capture classes, told from a copy's shape (what the game's code makes of them is in agents/scenes25/REPORT.txt).
 enum CopyClass : uint8_t {
@@ -539,32 +604,6 @@ struct Cmd {
     uint32_t arg; // index into the matching vector below (texId for CMD_TEX_FREE, bufId for CMD_BUF_FREE)
 };
 
-// For the frame arenas: resize() leaves new elements uninitialised (a std::vector<uint8_t>
-// zero-fills them, and the vertex arena is grown and then written by the decoder for every
-// draw: half a megabyte of memset per frame for nothing).
-// strk26 (GXV_ARENA_SOFT, vgx_arena.h; after the Strikers port's MSC_VGX_ARENA_SOFT): a block the calling code got beforehand, by a request that may fail without
-// ending the program, is what the next allocate() of exactly that size returns; the vector's reserve() then copies into it as always. One writer (the front end
-// builds a frame on one thread); not thread_local (the console's emulated TLS costs a call).
-struct NoInitPending { void* block = nullptr; size_t bytes = 0; };
-inline NoInitPending& NoInitPendingBlock() { static NoInitPending p; return p; }
-template <typename T> struct NoInitAlloc {
-    using value_type = T;
-    NoInitAlloc() = default;
-    template <typename U> NoInitAlloc(const NoInitAlloc<U>&) {}
-    T* allocate(size_t n) {
-        NoInitPending& p = NoInitPendingBlock();
-        if (p.block && p.bytes == n * sizeof(T)) { T* r = static_cast<T*>(p.block); p.block = nullptr; p.bytes = 0; return r; }
-        return static_cast<T*>(::operator new(n * sizeof(T)));
-    }
-    void deallocate(T* p, size_t) { ::operator delete(p); }
-    template <typename U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
-    template <typename U, typename A0, typename... A> void construct(U* p, A0&& a0, A&&... a) {
-        ::new (static_cast<void*>(p)) U(std::forward<A0>(a0), std::forward<A>(a)...);
-    }
-    template <typename U> bool operator==(const NoInitAlloc<U>&) const { return true; }
-    template <typename U> bool operator!=(const NoInitAlloc<U>&) const { return false; }
-};
-
 // The uniform arena: grown by PushBlock and written right after, so not zero-filled (also the front-end split's arenas).
 using UniArena = std::vector<float, NoInitAlloc<float>>;
 
@@ -578,8 +617,8 @@ struct CmdBuf {
     std::vector<SetTargetCmd> targets;
     std::vector<BufUpload> bufUploads;
     std::vector<PassCmd> passes;
-    std::vector<uint8_t, NoInitAlloc<uint8_t>> vtx;
-    std::vector<uint16_t, NoInitAlloc<uint16_t>> idx;
+    NoInitBytes vtx;
+    NoInitU16 idx;
     UniArena uni;
     // Start (byte offset in vtx) of each chunk of the vertex arena, ascending, first 0.
     // A chunk goes into a vertex buffer of its own, and the dynamic draws of a chunk
@@ -930,6 +969,9 @@ void SetProgressPolicy(uint64_t startupFrames, unsigned afterMs);
 // only calls the host's `show` function, which draws the picture. Context state is trusted by nobody
 // afterwards (as after the present hook). ReleasePicture gives the textures back.
 bool SetPicture(const uint32_t* rgba, int width, int height);
+// Boot only: the ticker has positively identified the entire published
+// image as opaque black. Every draw and swap still occurs.
+bool SetBootPicture(const uint32_t* rgba, int width, int height, bool fullyBlack);
 bool DrawPicture();
 void ReleasePicture();
 void SetProgressHostDraws(bool hostDraws);

@@ -46,7 +46,36 @@ stamp "merge ${#raws[@]} raw profile(s)"
 llvm-profdata-18 merge --sparse -o "$W/all.profdata" "${raws[@]}"
 llvm-profdata-18 merge --text -o "$W/all.txt" "$W/all.profdata"
 sed -E -i "s#^$SRC/(decomp|platform|vita)/#/source/\\1/#" "$W/all.txt"
-llvm-profdata-18 merge -o "$W/smg.profdata" "$W/all.txt"
+python3 -I - "$W/all.txt" <<'PY'
+import re, sys
+path = sys.argv[1]
+drop_rx = re.compile(r"(?:^|;)_ZN3vgx6CmdBuf5clearEv$|NoInitAlloc(?:ator)?.*(?:_M_default_append|__append)")
+with open(path, encoding="utf-8", errors="surrogateescape") as f:
+    blocks = f.read().strip("\n").split("\n\n")
+keep = []
+dropped = 0
+for block in blocks:
+    blines = block.split("\n")
+    j = 0
+    while j < len(blines) and (blines[j].startswith("#") or blines[j].startswith(":")):
+        j += 1
+    func = blines[j] if j < len(blines) else ""
+    if func and drop_rx.search(func):
+        dropped += 1
+        if j > 0:
+            keep.append("\n".join(blines[:j]))
+    else:
+        keep.append(block)
+with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+    f.write("\n\n".join(keep) + "\n")
+print(f"{dropped} summary-skewing records dropped")
+PY
+llvm-profdata-18 merge --sparse -o "$W/smg.profdata" "$W/all.txt"
 rm -f "$W/smg.profdata.gz"; gzip -9 -n -k "$W/smg.profdata"
-leaks=$(llvm-profdata-18 merge --text -o - "$W/smg.profdata" | grep -c /home || true)
-stamp "profile: $W/smg.profdata(.gz), $leaks line(s) naming /home (must be 0)"
+leaks=$(llvm-profdata-18 merge --text -o - "$W/smg.profdata" | python3 -I -c '
+import re, sys
+rx = re.compile(r"^/(?!source/).*/(?:decomp|platform|vita)/")
+print(sum(1 for line in sys.stdin if rx.search(line)))
+')
+stamp "profile: $W/smg.profdata(.gz), $leaks line(s) naming a host path (must be 0)"
+[ "$leaks" -eq 0 ] || { echo "$leaks host path(s) left in $W/smg.profdata" >&2; exit 1; }

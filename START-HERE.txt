@@ -1,10 +1,12 @@
-Super Mario Galaxy for PS Vita — Version 3.0
-============================================
+Super Mario Galaxy for PS Vita — Version 3.1.2
+==============================================
 
-Thanks for playing Super Mario Galaxy natively on PlayStation Vita! Version 3.0
+Thanks for playing Super Mario Galaxy natively on PlayStation Vita! Version 3.1.2
 brings full-resolution 60 FPS across most of the game, hardware 2x MSAA in
-Quality 30 mode, instant ~0.4s shader loading (5,401 precompiled shaders), and
-the first-ever Super Mario Galaxy multiplayer for local Wi-Fi and online play.
+Quality 30 mode, instant ~0.41s shader loading (5,506 precompiled Wave 7 FP16
+shaders), stock PS Vita / PS TV compatibility (444 MHz, 3 cores, no PSVshellPlus
+or kubridge required), and Super Mario Galaxy multiplayer for local Wi-Fi and
+online play (MP build id 3.0.0, protocol 5 — cross-compatible with 3.0–3.1.1).
 
 What You Need
 -------------
@@ -29,9 +31,9 @@ Manual Install
 3. Copy Galaxy-Vita.vpk to your Vita.
 4. Install it in VitaShell and launch from the LiveArea.
 
-Updating from 2.x
------------------
-Install the new 3.0 VPK right over your old one. Your saves and settings stay
+Updating from 2.x or any 3.x
+-----------------------------------
+Install the new 3.1.2 VPK right over your old one. Your saves and settings stay
 intact. If LiveArea still shows the old look, run Refresh LiveArea in VitaShell.
 
 Guides & Links

@@ -27,7 +27,8 @@ def cxx_word(env):
 base = {n: "" for n, _ in items}
 for env in ({}, {"GXV_VSOUT": "1"}, {"GXV_VSOUT": "1", "GXV_TEXVEC2": "1", "GXV_FS_TRIM_PARTS": "47"},
             {"GXV_TEVIN_CANON": "2", "GXV_FOG_BIND": "2", "GXV_IND_VS": "1"}, {"GXV_VSOUT": ""},
-            {"GXV_FS_PROJ": "1", "GXV_VS_NOBRANCH": "1", "GXV_FS_HALF_FOG": "1", "GXV_FS_REGS": "1", "GXV_FS_ATEARLY": "1"}):
+            {"GXV_FS_PROJ": "1", "GXV_VS_NOBRANCH": "1", "GXV_FS_HALF_FOG": "1", "GXV_FS_REGS": "1", "GXV_FS_ATEARLY": "1"},
+            {"GXV_WATER_PIPE": "1", "GXV_FS_REGS": "1"}):
     cw, sw = cxx_word({k: v for k, v in env.items()})
     pwd = rp.profile_word(items, dict(env), gen, opt)
     assert cw == pwd, f"C++ {cw} / python {pwd} for {env}"
@@ -35,7 +36,7 @@ for env in ({}, {"GXV_VSOUT": "1"}, {"GXV_VSOUT": "1", "GXV_TEXVEC2": "1", "GXV_
     assert expected_sw == list(sw), (expected_sw, list(sw))
     for k, v in env.items():
         if v: assert sw[k] == v, (k, sw[k], v)
-print("ok: python word == C++ word in 6 environments (including opt switches)")
+print("ok: python word == C++ word in 7 environments (including opt switches)")
 # the release: entry.cpp's defaults. Retail is GXV_VSOUT=1: the word of that environment, not the word of VSOUT=0
 word, values, _, _ = rp.release_profile(root)
 assert values["GXV_VSOUT"] == "1", values["GXV_VSOUT"]

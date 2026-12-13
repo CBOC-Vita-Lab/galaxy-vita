@@ -13,7 +13,12 @@ bash "$root/tools/test_par_ptcl.sh" "$out" > "$out/build.log" 2>&1 || { tail -5 
 fail=0
 run() {
     local r
-    r=$(env "$@" "$out/par_ptcl" | tail -2)
+    if ! env "$@" "$out/par_ptcl" > "$out/last-run.log" 2>&1; then
+        echo "[$*] failed"
+        tail -20 "$out/last-run.log"
+        exit 1
+    fi
+    r=$(tail -3 "$out/last-run.log")
     echo "[$*] $r" | tr '\n' ' '; echo
     case "$r" in *"par_ptcl: PASS"*) ;; *) fail=1 ;; esac
 }

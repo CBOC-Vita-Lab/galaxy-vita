@@ -665,7 +665,7 @@ void ShadowController::updateProjection() {
         } else {
             sMemoStats.casts++;
             sGate.lookups++;
-            const bool timeIt = (sMemoStats.casts & 7) == 1;  // (a sample of the lookups is timed: the gate's overhead)
+            const bool timeIt = (sMemoStats.casts & 31) == 1;  // (a sample of the lookups is timed: the gate's overhead; gamehot: one in 32, was 1 in 8: each timed lookup is two clock reads, ~0.9 us each on the console; a 300-turn window still holds hundreds of samples)
             const int64_t tl = timeIt ? port_host_time_ns() : 0;
             const u32 slot = _62 == 0 ? 0 : 1;
             const void* filterVt = nullptr;
@@ -722,7 +722,7 @@ void ShadowController::updateProjection() {
                     mProjectedSensor = nullptr;
                 }
             } else {
-                const bool sample = !reuse && (sMemoStats.casts & 3) == 0;
+                const bool sample = !reuse && (sMemoStats.casts & 15) == 0;  // (gamehot: one cast in 16 timed, was 1 in 4; the gate's average and the log line only)
                 const int64_t t0 = sample ? port_host_time_ns() : 0;
                 portCast(position, ray);
                 if (sample) {

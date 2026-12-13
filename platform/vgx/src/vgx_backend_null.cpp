@@ -103,6 +103,7 @@ void NoteSceneGone() {}
 void DebugPxCuts(uint64_t& a, uint64_t& b, uint64_t& c, uint64_t& d, uint64_t& e) { a = b = c = d = e = 0; }
 void SetProgressDisplay(unsigned, int, int, ProgressShowHook) {}
 bool SetPicture(const uint32_t*, int, int) { return false; }
+bool SetBootPicture(const uint32_t*, int, int, bool) { return false; }
 bool DrawPicture() { return false; }
 void ReleasePicture() {}
 void SetProgressHostDraws(bool) {}

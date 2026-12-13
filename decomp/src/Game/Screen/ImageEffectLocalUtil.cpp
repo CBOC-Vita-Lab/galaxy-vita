@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "port/stage_knob.h"
+#include "port/lockstep.h"
 #include "port/glow26.h"
 #include "port/compat.h"
 #include <revolution/mtx.h>
@@ -285,6 +286,25 @@ namespace {
         return port_hrw_capfix_pairing && port_hrw_capfix_pairing() != 0;
     }
 }  // namespace
+
+// The executing renderer can omit this save and restore on an exact sample grid.
+void ImageEffectLocalUtil::portTileSaveMark() {
+    static int sOn = -1;
+    if (sOn < 0) {
+        const char* e = getenv("GXV_TILESAVE");
+        sOn = e && *e && atoi(e) != 0 ? 1 : 0;
+    }
+    if (!sOn || port::lockstep::On() || portClipDry()) return;
+    const bool pairing = !sRehearsing && hrwPairing();
+    static unsigned requested = 0, warm = 0, paired = 0;
+    warm += sRehearsing;
+    paired += pairing;
+    if (++requested == 1 || requested % 600 == 0)
+        port_log_summary("tile-path: game requests %u, rehearsals %u, pairing %u, markers %u",
+                         requested, warm, paired, requested - warm - paired);
+    if (sRehearsing || pairing) return;
+    port_gx_marker(PORT_GX_MARK_TILE_SAVE);
+}
 
 bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner) {
     if (sRehearsing) {

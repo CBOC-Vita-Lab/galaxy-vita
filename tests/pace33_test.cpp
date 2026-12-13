@@ -245,6 +245,12 @@ int main() {
         std::printf("  %s\n", line);
         CHECK(o.late == 9 && o.lateBy[port::felane::kGame] == 5 && o.lateBy[port::felane::kTail] == 3 && o.lateBy[port::felane::kJoin] == 1 && o.lateTurn == 5);
         CHECK(o.totMed > 21000 && o.totMed < 23000 && o.totMax > 30000);
+        port::felane::Census paired;
+        port::felane::Pic q60; q60.turnGapUs = 16683; q60.targetGapUs = 16683; paired.Add(q60);
+        port::felane::Pic q30; q30.turnGapUs = 33367; q30.targetGapUs = 33367; paired.Add(q30);
+        port::felane::Pic late60; late60.turnGapUs = 21683; late60.targetGapUs = 16683; late60.us[port::felane::kGame] = 5000; paired.Add(late60);
+        const auto cadence = paired.Summarise();
+        CHECK(cadence.gapP95Dev == 5000 && cadence.lateTurn == 1);
     }
     std::printf("\n== PATCH6: the per-stage choice (port/hrw_stage.h) changes only behind a covered screen\n");
     {

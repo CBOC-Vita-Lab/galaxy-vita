@@ -642,9 +642,10 @@ void fxBeforeFrame() {
         memcpy(M.fxLast8[line], buf + N, 16);
         auto filter = [&] {
             for (int i = 0; i < N; i++) {
-                s32 acc = 0;
+                s64 acc = 0;  // (8 s16*s16 taps reach 2^33: s32 could wrap into a loud click; smlal costs the same on ARM)
                 for (int k = 0; k < 8; k++) acc += (s32)buf[i + k] * (s16)f._10[k];
-                buf[i] = clamp16(acc >> 15);
+                acc >>= 15;
+                buf[i] = clamp16(acc < -0x8000 ? -0x8000 : acc > 0x7FFF ? 0x7FFF : (s32)acc);
             }
         };
         if (f._0 & 1) filter();

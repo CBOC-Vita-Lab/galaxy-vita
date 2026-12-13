@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string.h>
 #include <chrono>
 
 #include "np_log.h"
@@ -249,7 +250,8 @@ bool WifiOpen()
     if (const char* list = std::getenv("SMG_LINK_BCAST"); list && *list) {
         char copy[256];
         std::snprintf(copy, sizeof copy, "%s", list);
-        for (char* item = std::strtok(copy, ","); item; item = std::strtok(nullptr, ",")) {
+        char* save = nullptr;
+        for (char* item = strtok_r(copy, ",", &save); item; item = strtok_r(nullptr, ",", &save)) {
             char* colon = std::strrchr(item, ':');
             uint16_t port = g_wifi.port;
             if (colon) {

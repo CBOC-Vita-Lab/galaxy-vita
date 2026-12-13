@@ -1,4 +1,85 @@
-Version 3.1 was withdrawn on 8 December 2026 after reports of a crash at launch; 3.0.4 is the current version while we fix it.
+# Version 3.1.2 — December 2026
+
+**The Beach Bowl and crash-fix update.** Less work under the water, a quicker front end, and fixes for a boot crash and the Honey Hive Bee Mushroom crash. Upgrading keeps all saves and settings intact, and online play and multiplayer still work with 3.0–3.1.1 players.
+
+### Smoother play
+- **Beach Bowl underwater is lighter.** The ocean is now sent as one grid instead of many separate strips, underwater snow outside the view is skipped, and the drifting underwater snow is drawn in batches. Same picture, less work: about 44 fps on average through the stage (41–48 across runs), up from 41 in 3.1.1, on a PS Vita at 500 MHz with the 4th core unlocked.
+- **Fewer Beach Bowl hitches.** Swimming in and out of the water stutters less: about a quarter fewer long frames than 3.1.1 on the same test route.
+- **Back to 60 sooner.** When a heavy stretch drops the picture to its smooth, even 30, the game now returns to 60 as soon as the work fits again, instead of waiting out a fixed 20 seconds after one unlucky try. A one-off load spike no longer counts against 60 either.
+- **A quicker front end everywhere.** Less repeated work in the drawing pipeline, shared animation results and cheaper effect checks free up time in busy scenes: Comet Observatory 56.6 → 57.7 fps, Good Egg 58.4 → 59.0, Honey Hive 52.1 → 52.8 (its slowest stretch 43 → 46).
+
+### Better picture
+- **Same picture, with less memory.** Grey textures are now stored in half the space and look exactly the same. That leaves more video memory free in big scenes.
+
+### Fixes
+- **Boot crash fixed.** On some setups the game could close during start-up because a counter used by the fourth-core check sat at an address the Vita does not allow. It is now aligned correctly.
+- **Honey Hive Bee Mushroom crash fixed.** Grabbing a Bee Mushroom (and changing into any other Mario or Luigi form) can no longer run past the end of a table sized for the normal body. Lists that are longer than their buffer are now stored in a bigger one instead of being dropped. This is the crash reported in several player issues for Mario and Luigi.
+- **Water-copy crash guard.** The cold-water and ripple copy effects now skip themselves if the scene's memory cannot hold them, instead of running out of memory.
+- **Safe when memory runs out.** Several allocations that could stop the game with an uncaught error now fail safely and use their fallback.
+
+### Under the hood
+- **Less to copy, less to wait for.** Common matrix and light uploads are copied in fixed blocks, the draw queue hands off a busy buffer without waiting, and pipeline stages skip checks that cannot change anything.
+- **A newly recorded optimisation profile.** The compiler's profile was recorded again on this version's final code, playing every galaxy in both picture modes, so the hottest paths are laid out and optimised for how the game really runs.
+- **Fewer stalls between the cores.** The drawing thread no longer waits on a memory barrier for every cached draw, and data the game thread writes no longer shares cache lines with data the drawing thread reads.
+- **Graphics library hardening from Mario Strikers Charged.** Safer handling of empty texture slots, failed render targets and frame cleanup, plus a faster check for unchanged shader settings.
+- **Every shader ready from the start.** Every scenario of every galaxy was played on a real PS Vita in both picture modes, along with the domes, Rosalina's library, the Multiplayer menus and the 2-player demo, and every material each stage can draw was compiled ahead of time. The package now holds 5,651 shaders (145 more than 3.1.1), including ones the game used to compile while you played (the library, Quality mode, the port's own start-up shaders), and the stage lists know 22,776 draws to prepare while a stage loads (16,401 before).
+- **Online and multiplayer unchanged.** Multiplayer build id `3.0.0` (protocol 5): still compatible with 3.0–3.1.1.
+
+Full engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-312-changes).
+
+---
+
+# Version 3.1.1 — December 2026
+
+**The launch fix and speed update.** Version 3.1 was pulled because it crashed at launch for some players. 3.1.1 is 3.1 with those crashes fixed, a round of hardening, and more speed. Upgrading keeps all saves and settings intact, and online play and multiplayer still work with 3.0–3.1 players.
+
+### Starts reliably
+- **Startup crash fixed.** The loading screen's video memory could be freed while its drawing thread was still copying into it. On our test Vita, 5 of 13 cold starts of 3.1 crashed. With the fix, 0 of more than 40 did.
+- **No more launch hang on older kubridge.** The crash handler is now off by default, so older kubridge versions can't lock up at launch, and the Vita's own crash reports stay intact. Clock requests are also deferred for every overclock plugin.
+- **Safe-start fallback.** If the game crashes early twice in a row, it now starts in a safer mode by itself. Slow first boots no longer count against you.
+- **Missing game files are now explained.** If the game files can't be found, the loading screen says so and points you to the install guide instead of failing silently.
+- **PS TV and MiniVitaTV pads behave.** A PS TV pad that is still waking up at boot is recognised as a controller, and on MiniVitaTV the built-in pad stays player 1.
+
+### Smoother play
+- **Comet Observatory: 55.7 → 57.1 fps.** Measured on a PS Vita at 500 MHz with the 4th core unlocked.
+- **Beach Bowl's busiest stretch** gives the renderer about 1 ms less work per frame. That stretch still steps down to a locked, even 30 by design.
+- **Steadier 60.** Fixes to the 60/30 pacing logic stop the game from retrying 60 when it can't hold it, and from dropping after a recovered second.
+- **Faster behind the scenes.** Settings lookups are cached (each one cost about 2 µs, and the game makes thousands). Vertex unpacking and models that can't change are faster too. All of it is exact: the picture is identical.
+
+### Fixes
+- **Safer saves.** Saving your settings never leaves the memory card without the old file: the old one is set aside before the new one goes in. Cache files and stage warm-up files are written the same safe way.
+- **More forgiving memory-card reads.** Reads retry briefly on a transient error instead of giving up for the session.
+- **Online survives Wi-Fi loss.** Losing Wi-Fi no longer leaves the connection stuck. The game keeps retrying with back-off, network start-up is serialised, and stale connections are dropped after sleep.
+- **Multiplayer stays in step.** In a shared session, 3.1.1 consoles use the game's own model swap distances, so two 3.1.1 consoles can't drift apart there.
+- **Audio fixes.** No more clicks in some effects, the audio port is released safely, playback is watched after resuming from sleep, and the resampler resets when the sample rate changes.
+- **Picture fixes.** Mario's silhouette behind walls is no longer lost, texture filtering is re-applied correctly after filter changes, a skipped render pass no longer upsets the next one, textures can no longer overflow video memory, the title art can't copy the screen while Settings frees it, and a crash in the font glyph cache is gone.
+
+### Under the hood
+- **Lost 4th core handled.** If the 4th core is lost mid-game, work pinned to it moves back to the other cores. The engine's hot paths are also tuned further, with a newly recorded optimisation profile.
+
+Full engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-311-changes).
+
+---
+
+# Version 3.1 — December 2026
+
+A major graphics, CPU, memory, and visual-fidelity release on top of 3.0.4 — featuring a brand-new **5,506-shader Wave 7 FP16 native PS Vita seed pack (`0` missing shaders, `0` open stage records, `411 ms` RAM preload)**, a freshly recorded **real PS Vita hardware Clang PGO profile**, and **full cross-compatibility with 3.0–3.0.4 multiplayer sessions and online play (`galaxy.psvita.dev`)**. Upgrading keeps all saves and settings intact. **Hardware-verified on a real PS Vita (498 MHz, 4 cores) on 8 December 2026**: tested on 5 benchmark stages while enabling live auto-mipmapping (`260` textures), Catmull-Rom upscaling, scoped 4× AF, `-2/8` LOD bias, and IGN FP32 debanding, with **0 gameplay shader compiles**.
+
+### Wave 7 FP16 Shaders & Visual Quality Upgrades
+- **Complete 5,506-shader Wave 7 FP16 fragment shader seed (`8ab5b3ee`, `ABI=36a1ddf20df1d2e6`):** Rebuilt `libvitaGL.a` (`0046`–`0050`) with FP16 fragment compilation (`compiler_fastprecision=1` on fragment shaders only; vertex shaders remain strictly FP32), scoped anisotropic filtering, uniform ping-pong ring, and lazy `SceShaccCg` initialization. Harvested on real PS Vita hardware across all 46/46 tour stages, bosses, underwater/shell sequences, final stages, menus, Perf 60 + Quality 30 helpers, and all 7 power-up suits — passing `refill_pack.py --closure require` with **5,506/5,506 shaders (`16,401` stage records, `0` open, `0` missing)**.
+- **Sharper, cleaner visuals at higher FPS:** Enabled live auto-mipmapping (`GXV_AUTOMIP=1`, `GXV_AUTOMIP_ALPHA=1` — 260 textures auto-mipmapped), full Catmull-Rom upscaler (`GXV_UPSCALE_LITE=0`), opaque-scoped 4× anisotropic filtering (`GXV_VGL_ANISO_SCOPE=1`), `-2/8` LOD bias, and interleaved gradient noise FP32 debanding — while cutting GPU frame times **14%–50%** on heavy stages (`HeavenlyBeachGalaxy` GPU `28.3–33.2 ms` → `20.0–24.2 ms`; its busiest stretch steps down to a locked, even 30 FPS by design; `IceVolcanoGalaxy` locked **`58.5–59.9 fps`** while keeping full background quality at `960×544`).
+
+### Real-Hardware PGO, Engine, CPU & Memory Speed-Ups
+- **Fresh real-PS-Vita Clang IR PGO profile (`tools/pgo/smg.profdata.gz`):** Recorded directly on retail PS Vita hardware across 6 gameplay routes (**13,253 hot functions**, **4.54 billion real-Vita execution counts**, **99.0% game-side match with 0 mismatches**), paired with ThinLTO and `order.ld` hot-section packing.
+- **Lock-free 3-owner segregated slab allocator (`vita_rend_arena.cpp`, `GXV_MALLOC_ARENA=1`) & full-size NEON `smallcopy` (`GXV_SMALLCOPY=1`):** Carves a 10 MiB (`4+3+3 MiB`) lock-free slab inside newlib's `"SceLibc"` heap (`VITA_CHEAP_MIB=94`) so `vitaGL` `VGL_MEM_EXTERNAL` and `sceGxmMapMemory` cover every arena pointer natively, with owner-local bypass guards around `vitaGL`/`shark`/stdio, higher-class split tail reclamation, and integer-safe ARM RTABI `__aeabi_mem*` wrappers (`0` VFP/NEON clobbers).
+- **Wave F PGO-driven renderer optimizations:** Scalar first-word fast-reject in `SameWords()` + 64-byte 4× NEON `CopyWords()` (`vgx_common.h`), zero-dead-store `DrawRecUninit` construction saving 140 bytes of wasted stores per draw record (`vgx_cmd.h` / `vgx_draw.cpp`), bit-exact ARMv7 NEON 4×4 `EncodeDxt1` (`vgx_texdecode.cpp`), and cache-friendly interleaved `Welder::Bucket` vertex deduplication (`vgx_dlcache.cpp`).
+- **Fast Vita clocks, native short sleeps & faster loading:** Replaced slow Vita `steady_clock::now()` and quantized sleeps with `port::SteadyNow()` / `port::NapUs()`, native `SceKernel` alarm semaphore waits, and fast `gettimeofday()`, cutting stage-load CPU work **14%–20%**, boot disc probes **80%** (`97` → `19`), stage disc probes **89%–100%** (`46–57` → `0–6`), and Honeyhive visible frame holds **32%** (`81` → `55`).
+
+### Bug Fixes & Hardening
+- **Issue `#50` Freezeflame cold-water 1 FPS lag fixed:** Batched `MarioActor::drawColdWaterDamage()` and `drawRasterScroll()` into single-EFB-copy fast paths instead of 115+ per-frame EFB copies.
+- **Boot & crash-handler fixes:** Fixed `WPADSetConnectCallback` synchronous invocation before `WPadHolder` init (`wpad.cpp`), fixed `CrashExceptionHandler` recursive exit loop (`__real_sceKernelExitProcess(1)` + ASLR `self=0x...`), restored reliable 4 ms Core 3 spin probe (`core_layout.h`), fixed `%zu` Vita printf specifiers (backed by `tools/check_printf_args.py`), and fixed Bee Mushroom `DisplayListMaker` material-table safety.
+
+---
 
 # Version 3.0.4 — December 2026
 

@@ -65,12 +65,15 @@
 #include "vgx_display_rect.h"
 #include "vgx_directdisplay.h"
 #include "vgx_shadergen.h"
+#include "vgx_flat_mip.h"
 #include "vgx_coldtrace.h"
 #include "port/vgx_coldtrace_control.h"
 #include "port/core_layout.h"
 #include "port/frame_pace.h"
 #include "port/drain33.h"  // (pace33: GXV_DRAIN33)
+#include "port/spike_absorb.h"  // (pace312: GXV_SPIKE_ABSORB)
 #include "port/even26.h"
+#include "port/feel_meter.h"  // (feel312: GXV_FEEL_LOG, the "feel:" line)
 #include "port/q30cushion.h"  // (q30cush31: GXV_Q30_CUSHION, the "q30sep:" line)
 #include "vgx_state.h"
 #if defined(GXV_SHADER_CACHE_PACK) && GXV_SHADER_CACHE_PACK
@@ -87,6 +90,7 @@
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -119,6 +123,7 @@ extern "C" int port_pace_even_info(char* out, unsigned cap) __attribute__((weak)
 extern "C" int port_vgx_even_take(uint32_t* steps, uint32_t* vcount) __attribute__((weak));  // (vgx_galaxy.cpp: the fixed 30's turns a picture, in order)
 extern "C" uint32_t port_pace_steady30_changes(void) __attribute__((weak)); // (perf.cpp: how often it changed; GXV_PACE24's "smooth:" line)
 extern "C" void port_vgx_pending_allowance_set(unsigned n);  // vgx_galaxy.cpp (pace25: PresentSync::HoldAllowance for the game thread's skip rule)
+extern "C" unsigned port_vgx_backend_pending(void);  // vgx_galaxy.cpp (pace312: the back end's queue at a flip, for the GXV_SPIKE_ABSORB line)
 extern "C" int port_vgx_present_sync_mode(void);  // vgx_galaxy.cpp: GXV_PRESENT_SYNC, 0 when off or when GXV_PACE owns the display callback
 extern "C" void port_vgx_fif_retire(void);  // vgx_galaxy.cpp (GXV_FIF)
 extern "C" int port_hrw_still(void) __attribute__((weak));  // vgx_galaxy.cpp (pace33: the camera between the last pair's turns, for GXV_DRAIN33)
@@ -158,6 +163,20 @@ extern "C" void vglSetWriteCopy(int mode) __attribute__((weak));
 extern "C" void vglSetWriteCopyFallback(int on) __attribute__((weak));
 extern "C" void vglSetTextureCopyDma(int mode) __attribute__((weak));
 extern "C" void vglSetRenderTargetPool(uint32_t count, uint32_t kib) __attribute__((weak));
+// vitaGL wave7 (patches 0044, 0047): weak so older libvitaGL.a archives link and run unchanged.
+extern "C" void vgx_vglSetupRuntimeShaderCompilerFrag(int opt_level, int32_t use_fastmath, int32_t frag_fastprecision, int32_t frag_fastint)
+    __asm__("vglSetupRuntimeShaderCompilerFrag") __attribute__((weak));
+extern "C" void vglSetTiledTargets(int mode) __attribute__((weak));
+extern "C" void vglSetTiledOffscreenDepth(GLboolean enable) __attribute__((weak));
+extern "C" void vglReserveCompressedMips(GLboolean enable) __attribute__((weak));
+extern "C" void vglSetLazyShaderCompiler(GLboolean enable) __attribute__((weak));
+extern "C" void vglAllocTextureMips(GLenum target) __attribute__((weak));
+extern "C" void vglAllocTextureMipsLevels(GLenum target, int levels) __attribute__((weak));
+extern "C" void vglSetupCachedStream(uint32_t slice_bytes, void (*flush)(void*, uint32_t)) __attribute__((weak));
+extern "C" void vglSetStreamFlushAtScene(GLboolean on) __attribute__((weak));
+extern "C" void vglPrecompDirectDraws(int enable, uint32_t max_records) __attribute__((weak));
+extern "C" void kuKernelFlushCaches(const void* ptr, SceSize len) __attribute__((weak));
+extern "C" int kuPowerGetSysClockFrequency(void) __attribute__((weak));
 // Start-up watchdog inputs: platform/src/dvd/dvd.cpp
 extern "C" uint64_t port_dvd_bytes_read(void) __attribute__((weak));
 extern "C" unsigned port_dvd_failures(void) __attribute__((weak));
@@ -166,6 +185,8 @@ extern "C" const char* port_boot_title_audio_problem(void) __attribute__((weak))
 // The shader compiler's loader (vitaShaRK, inside vitaGL) and vitaGL's own flag for its outcome at start-up.
 extern "C" int shark_init(const char* path) __attribute__((weak));
 extern "C" unsigned char is_shark_online __attribute__((weak));
+extern "C" void port_vita_arena_bypass_push(void) __attribute__((weak));
+extern "C" void port_vita_arena_bypass_pop(void) __attribute__((weak));
 // The title's data folder (also named in vita/vgx-game/entry.cpp and the notes).
 #ifndef GXV_VITA_DATA_DEVICE
 #define GXV_VITA_DATA_DEVICE "ux0:data/smg"
@@ -179,7 +200,7 @@ extern "C" unsigned char is_shark_online __attribute__((weak));
 // new package compile its shaders again once, which is safe. Bump kHostShaderAbi when the
 // semantic bindings in StartGl change.
 #ifndef GXV_VGL_ID
-#define GXV_VGL_ID "vitaGL cdbba42 SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE ring8MiB"
+#define GXV_VGL_ID "vitaGL wave7-a226645 FP16FS SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE ring8MiB"
 #endif
 
 // (cook24) whether the game is loading a scene (the card is the game's then): the user pack's writer waits for it. Weak: absent in a host build.
@@ -228,6 +249,7 @@ static inline GLboolean MpDialogSwapMode() {
     np_vita_radio_dialog_render();
     return np_vita_radio_dialog_active && np_vita_radio_dialog_active() ? GL_TRUE : GL_FALSE;
 }
+std::atomic<bool> g_lazySharkActive{false};
 namespace {
 // A file name in vitaGL's private shader cache: <root>/{v,f}/<HH>/<hash>.gxp, spelled exactly as vitaGL spells it
 // (source/custom_shaders.c: "%s/%s/%02X/%llX.gxp", the hash in upper-case hex without leading zeros, <HH> its top byte).
@@ -348,6 +370,43 @@ inline void NoteSwap(uint32_t stamp) {
 
 uint64_t NowUs() { return sceKernelGetProcessTimeWide(); }
 unsigned NowMs() { return static_cast<unsigned>(NowUs() / 1000u); }
+
+uint64_t VblankCount64() {
+    // Lock-free 32-bit / Vita3K 16-bit -> 64-bit monotonic wrap extension.
+    // Bit 63 marks initialization; bit 62 latches once any raw32 > 0xFFFFu has been observed (real 32-bit hardware);
+    // bits 0..61 hold the extended monotonic refresh count.
+    static std::atomic<uint64_t> state{0};
+    constexpr uint64_t kInitBit = 1ull << 63;
+    constexpr uint64_t kSeen32Bit = 1ull << 62;
+    constexpr uint64_t kValMask = ~(kInitBit | kSeen32Bit);
+    const uint32_t raw32 = static_cast<uint32_t>(sceDisplayGetVcount());
+    uint64_t cur = state.load(std::memory_order_relaxed);
+    for (;;) {
+        uint64_t next = 0;
+        if ((cur & kInitBit) == 0) {
+            const uint64_t seen32 = raw32 > 0xFFFFu ? kSeen32Bit : 0ull;
+            next = kInitBit | seen32 | static_cast<uint64_t>(raw32);
+        } else {
+            const uint64_t prevVal = cur & kValMask;
+            const bool seen32 = (cur & kSeen32Bit) != 0 || raw32 > 0xFFFFu;
+            uint64_t nextVal = prevVal;
+            if (seen32) {
+                const uint32_t delta32 = raw32 - static_cast<uint32_t>(prevVal);
+                if (delta32 == 0u || delta32 >= 0xFFFFFF00u) return prevVal;
+                nextVal = prevVal + delta32;
+            } else {
+                const uint32_t prevLow = static_cast<uint32_t>(prevVal & 0xFFFFu);
+                const uint32_t delta16 = (raw32 - prevLow) & 0xFFFFu;
+                if (delta16 == 0u || delta16 >= 0xFF00u) return prevVal;
+                nextVal = prevVal + delta16;
+            }
+            next = kInitBit | (seen32 ? kSeen32Bit : 0ull) | (nextVal & kValMask);
+        }
+        if (state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return next & kValMask;
+        }
+    }
+}
 
 // GXV_WAITLOG=1 (default 0): where the render thread blocks, per 5 s window ("waits:" line next to "pace:"): the display swap (the
 // scene end and the wait for a free display buffer) and the hidden frame's GPU finish.
@@ -750,11 +809,27 @@ uint64_t g_shownSinceUs = 0;               // bootscr26: when the boot screen fi
 uint64_t g_yieldedSinceUs = 0;             // bootscr26: when an actionable startup dialog took the display from the boot screen
 uint32_t* g_pic[2] = {nullptr, nullptr};   // the finished picture is g_pic[g_front]
 int g_front = 0;
+bool g_frontBlack = false;                 // published with g_front under g_picLock
 std::mutex g_picLock;                      // guards g_front and the reading of the finished picture
 std::atomic<uint32_t> g_frameId{0};
 uint32_t g_uploadedId = 0;                 // render thread only
+bool g_uploadedDark = false;               // darkness of the uploaded picture, not a later ticker frame
 int g_blackPresents = 0;
 uint64_t g_freeBlockAtUs = 0;
+// bootcrash311 (11 Dec 2026, three console crash dumps): the loading thread (lowest priority, sharing its core with the start-up's
+// heaviest work) can be stopped for far longer than the 100 ms the handover waits for it, in the middle of direct::Show's 2 MiB copy into
+// the direct block; the block was then freed 500 ms later regardless, and the copy resumed into unmapped video memory (data abort in
+// __wrap___aeabi_memcpy8 from splash::TickerMain, right after "loading screen moved to the renderer"). 3.1's copy into uncached video
+// memory is a slower integer loop than the system memcpy, which made the window wider. The block is now freed only when the thread is
+// provably out of Show: the phase it reads is no longer kDirect (stored before any caller frees) and it is not inside Show.
+// A copy that finished late may also have pointed the display back at the block (sceDisplaySetFrameBuf, next frame): the block also waits
+// 100 ms after the thread's last copy, so the renderer's next swap has moved the display off it.
+std::atomic<uint64_t> g_directLastShowUs{0};
+bool DirectBlockIdle() {
+    if (g_phase.load() == kDirect || g_directBusy.load()) return false;
+    const uint64_t last = g_directLastShowUs.load();
+    return last == 0 || NowUs() - last >= 100000u;
+}
 uint64_t g_lastPresentUs = 0;              // render thread only
 unsigned g_frames = 0;                     // ticker only, for the closing line
 uint64_t g_renderUsSum = 0, g_renderUsWorst = 0;
@@ -925,8 +1000,34 @@ float Progress(uint64_t now, float last) {
 extern "C" int port_vgx_shader_compiling(void) __attribute__((weak));
 extern "C" uint64_t port_vgx_shader_compile_seq(void) __attribute__((weak));
 
+// At fade 1 Render multiplies every RGB channel by zero and writes opaque alpha.
+// The ticker alone writes each buffer, so a second black frame needs no CPU redraw.
+void RenderTickerPicture(uint32_t* pic, double seconds, const loading::State& st, bool& wasBlack) {
+    const bool black = st.fade >= 1.0f && pic && loading::detail::g_bg;
+    if (!black) loading::Render(pic, seconds, st);
+    else if (!wasBlack) std::fill_n(pic, loading::W * loading::H, 0xFF000000u);
+    wasBlack = black;
+}
+
+void TickerDelay(SceUInt delay, bool black) {
+    // Keep the same cadence, but do not make Finish wait out an entire sleep after the last dark swap.
+    if (!black) {
+        sceKernelDelayThread(delay);
+        return;
+    }
+    const uint64_t start = NowUs();
+    for (SceUInt left = delay; left && g_phase.load(std::memory_order_acquire) != kDone;) {
+        const SceUInt nap = std::min<SceUInt>(4000u, left);
+        sceKernelDelayThread(nap);
+        const uint64_t elapsed = NowUs() - start;
+        if (elapsed >= delay) break;
+        left = std::min<SceUInt>(left - nap, delay - static_cast<SceUInt>(elapsed));
+    }
+}
+
 int TickerMain(SceSize, void*) {
     loading::Init();
+    bool black[2] = {};
     const uint64_t t0 = NowUs();
     // keepawake33 (ported from Strikers 2.0 int33): keep VitaOS from auto-suspending (~15.2 s unattended)
     // during early disc unpack, vitaGL init, and shader warm-up before entry.cpp's pad loop starts.
@@ -953,7 +1054,7 @@ int TickerMain(SceSize, void*) {
     // GXV_BOOT_TITLE_FALLBACK=<s> (default 0 = off): this long in the last stage with the game thread running pictures, and the
     // title is taken as seen without its logo (the screen fades out; the game's own picture, whatever it shows, is then visible).
     static const long titleFallback = ReadSeconds("GXV_BOOT_TITLE_FALLBACK", 0);
-    vgx::bootwatch::StallWatch watch(static_cast<double>(stallLimit));
+    vgx::bootwatch::StallWatch watch(static_cast<double>(stallLimit), 2000000ull);
     unsigned long long framesSample = 0;
     uint64_t framesSampleUs = t0;
     double advancingSeconds = 0.0;
@@ -978,7 +1079,7 @@ int TickerMain(SceSize, void*) {
         if (curStage != prevStageForTimer) {
             prevStageForTimer = curStage;
             nonCompileStageSec = 0.0;
-        } else if (!compileRecent && f0 > prevTickUs) {
+        } else if (!compileRecent && f0 > prevTickUs && (f0 - prevTickUs) <= 2000000u) {
             nonCompileStageSec += static_cast<double>(f0 - prevTickUs) / 1e6;
         }
         prevTickUs = f0;
@@ -1126,12 +1227,11 @@ int TickerMain(SceSize, void*) {
             st.caption = "Ready";
             const double fade = (since - 0.08) / 0.12;
             st.fade = fade < 0.0 ? 0.0f : (fade > 1.0 ? 1.0f : static_cast<float>(fade));
-            if (st.fade >= 1.0f) g_faded.store(true);
         }
         st.progress = progress;
         const int back = 1 - g_front;
         const uint64_t r0 = NowUs();
-        loading::Render(g_pic[back], (f0 - t0) / 1e6, st);
+        RenderTickerPicture(g_pic[back], (f0 - t0) / 1e6, st, black[back]);
         const uint64_t spent = NowUs() - r0;
         g_renderUsSum += spent;
         if (spent > g_renderUsWorst) g_renderUsWorst = spent;
@@ -1139,11 +1239,16 @@ int TickerMain(SceSize, void*) {
         {
             std::lock_guard<std::mutex> lk(g_picLock);
             g_front = back;
+            g_frontBlack = black[back];
+            g_frameId.fetch_add(1);
+            if (st.fade >= 1.0f && !g_failed.load()) g_faded.store(true);
         }
-        g_frameId.fetch_add(1);
         if (g_phase.load() == kDirect) {
             g_directBusy.store(true);
-            if (g_phase.load() == kDirect && !vgx::backend::PlayStarted()) loading::direct::Show(g_pic[back]);  // (bootscr26: never over play)
+            if (g_phase.load() == kDirect && !vgx::backend::PlayStarted()) {
+                loading::direct::Show(g_pic[back]);  // (bootscr26: never over play)
+                g_directLastShowUs.store(NowUs());   // (bootcrash311: before busy goes false)
+            }
             g_directBusy.store(false);
         }
         // 30 pictures a second while it goes straight to the display; once the renderer shows it every picture costs the
@@ -1154,13 +1259,14 @@ int TickerMain(SceSize, void*) {
         const int phase = g_phase.load();
         if ((phase == kGl || phase == kYielded) && !g_titleSeen.load()) periodUs = g_stage.load() == kShaders ? 250000u : 150000u;
         const uint64_t used = NowUs() - f0;
-        sceKernelDelayThread(used < periodUs ? static_cast<SceUInt>(periodUs - used) : 2000u);
+        TickerDelay(used < periodUs ? static_cast<SceUInt>(periodUs - used) : 2000u, black[back]);
     }
     return 0;
 }
 
 // Render thread: puts the latest finished picture on the display (a swap) when it is a new one.
 uint64_t g_upUs = 0, g_drawUs = 0, g_swapUs = 0, g_presented = 0;  // (render thread only)
+uint64_t g_lastUpUs = 0, g_lastDrawUs = 0, g_lastSwapUs = 0;
 bool PresentFrame(bool force) {
     if (HandleDialog()) return false;
     // bootscr26: the one place the boot screen reaches the renderer's display. Refused after the screen has ended (its buffers are gone) and once play has started.
@@ -1170,8 +1276,10 @@ bool PresentFrame(bool force) {
         std::lock_guard<std::mutex> lk(g_picLock);
         const uint32_t id = g_frameId.load();
         if (id == g_uploadedId && !force) return false;
-        if (!vgx::backend::SetPicture(g_pic[g_front], loading::W, loading::H)) return false;
+        const bool fullyBlack = g_frontBlack && !g_failed.load();
+        if (!vgx::backend::SetBootPicture(g_pic[g_front], loading::W, loading::H, fullyBlack)) return false;
         g_uploadedId = id;
+        g_uploadedDark = fullyBlack;
     }
     const uint64_t b = NowUs();
     if (!vgx::backend::DrawPicture()) return false;
@@ -1179,6 +1287,9 @@ bool PresentFrame(bool force) {
     NoteSwap(0);
     vglSwapBuffers(MpDialogSwapMode());  // MP3: GL_TRUE while a multiplayer system dialog is up
     const uint64_t d = NowUs();
+    g_lastUpUs = b - a;
+    g_lastDrawUs = c - b;
+    g_lastSwapUs = d - c;
     g_upUs += b - a;
     g_drawUs += c - b;
     g_swapUs += d - c;
@@ -1192,6 +1303,7 @@ bool PresentFrame(bool force) {
 // the thread leaves its loop at the next pass because the phase is kDone.
 void Finish(const char* why = "the title appeared and the screen faded out") {
     if (g_phase.load() == kDone) return;
+    const uint64_t begin = NowUs();
     const int phaseBefore = g_phase.load();
     g_phase.store(kDone);
     port::bootdialog::Enable(false);
@@ -1204,33 +1316,47 @@ void Finish(const char* why = "the title appeared and the screen faded out") {
         g_thread = -1;
     }
     if (!joined) GXV_BASIC_LOG("loading screen: its thread did not end within 2 s; its pictures are left in memory (bootscr26)");
+    const uint64_t joinedAt = NowUs();
     vgx::backend::SetProgressHostDraws(false);
     vgx::backend::ReleasePicture();
-    if (g_freeBlockAtUs || loading::direct::g_base) loading::direct::Close();
+    const uint64_t releaseAt = NowUs();
+    // bootcrash311: a thread that did not end may still be inside direct::Show, copying into the block: leave the block then (a 2 MiB
+    // leak of video memory, never a write into freed memory), as the pictures above are left.
+    if ((g_freeBlockAtUs || loading::direct::g_base) && (joined || DirectBlockIdle())) loading::direct::Close();
+    else if (loading::direct::g_base) GXV_BASIC_LOG("loading screen: its thread is still copying to the display; the direct video memory block is left (bootcrash311)");
     g_freeBlockAtUs = 0;
+    const uint64_t directAt = NowUs();
     if (joined) {
         for (uint32_t*& p : g_pic) { free(p); p = nullptr; }
         loading::Release();
     }
+    const uint64_t assetsAt = NowUs();
     const uint64_t title = g_titleSeenUs.load();
     g_durUs[kTitle] = title > g_stageStartUs.load() ? title - g_stageStartUs.load() : 0;
     if (g_stage.load() != kTitle) g_durUs[kTitle] = 0;  // (the stages are not complete; keep the old figures)
-    if (g_stage.load() == kTitle && !g_failed.load()) SaveTimes();
+    const bool save = g_stage.load() == kTitle && !g_failed.load();
+    if (save) SaveTimes();
+    const uint64_t savedAt = NowUs();
     if (g_presented)
         port_log("[vgx-vita] loading screen on the renderer: %llu pictures shown, per picture %.1f ms copying it in, %.1f ms drawing, %.1f ms swapping",
                  static_cast<unsigned long long>(g_presented), g_upUs / 1000.0 / g_presented, g_drawUs / 1000.0 / g_presented, g_swapUs / 1000.0 / g_presented);
-    port_log("[vgx-vita] t=%u ms loading screen finished: %u pictures, drawing %.1f ms on average (worst %.1f ms); stages (ms): start %u, unpack %u, graphics %u, game %u, shaders %u, title %u",
+    if (joined) port_log("[vgx-vita] t=%u ms loading screen finished: %u pictures, drawing %.1f ms on average (worst %.1f ms); stages (ms): start %u, unpack %u, graphics %u, game %u, shaders %u, title %u",
              NowMs(), g_frames, g_frames ? g_renderUsSum / 1000.0 / g_frames : 0.0, g_renderUsWorst / 1000.0, static_cast<unsigned>(g_durUs[kStart] / 1000u),
              static_cast<unsigned>(g_durUs[kUnpack] / 1000u), static_cast<unsigned>(g_durUs[kGraphics] / 1000u), static_cast<unsigned>(g_durUs[kGame] / 1000u),
              static_cast<unsigned>(g_durUs[kShaders] / 1000u), static_cast<unsigned>(g_durUs[kTitle] / 1000u));
     // (bootscr26) the log.txt equivalents of Strikers' "loading screen done, the game's pictures show": the screen is over, and how long it was on the display.
-    GXV_BASIC_LOG("loading screen done, the game's pictures show (%s; was in phase %s; %u pictures)", why, vgx::bootscreen::PhaseName(phaseBefore), g_frames);
+    GXV_BASIC_LOG("loading screen done, the game's pictures show (%s; was in phase %s; %u pictures)", why, vgx::bootscreen::PhaseName(phaseBefore), joined ? g_frames : 0u);
     portpic::Shown("boot", g_shownSinceUs ? g_shownSinceUs : g_beginUs, phaseBefore, g_failed.load() ? "start-up failure text, then the game" : why);
     if (g_seedFallback[0])
         GXV_BASIC_LOG("[vgx-vita] compiled shaders read from the package in place so far: %u (%u looked for there and not found), from the RAM pack %u%s",
                  g_seedFallbackHits.load(std::memory_order_relaxed), g_seedFallbackMisses.load(std::memory_order_relaxed),
                  g_shaderPackHits.load(std::memory_order_relaxed),
                  g_seedFallbackOn.load(std::memory_order_relaxed) ? "" : "; switched off after the compiler self-test");
+    const uint64_t loggedAt = NowUs();
+    GXV_BASIC_LOG("loading-finish: us: join %u (joined %d), GPU release %u, direct %u, assets %u, SaveTimes %u (attempted %d), logs %u, total %u; last splash upload/draw/swap %u/%u/%u",
+                  unsigned(joinedAt - begin), int(joined), unsigned(releaseAt - joinedAt), unsigned(directAt - releaseAt),
+                  unsigned(assetsAt - directAt), unsigned(savedAt - assetsAt), int(save), unsigned(loggedAt - savedAt),
+                  unsigned(loggedAt - begin), unsigned(g_lastUpUs), unsigned(g_lastDrawUs), unsigned(g_lastSwapUs));
 }
 
 bool HandleDialog() {
@@ -1248,7 +1374,7 @@ bool HandleDialog() {
         GXV_BASIC_LOG("loading screen: an actionable startup dialog is up; the game's pictures show until the real title (GXV_BOOTDIALOG)");
     }
     // Stay out of the way across modal transitions; only the real title completes startup.
-    if (g_freeBlockAtUs && NowUs() >= g_freeBlockAtUs) {
+    if (g_freeBlockAtUs && NowUs() >= g_freeBlockAtUs && DirectBlockIdle()) {
         loading::direct::Close();
         g_freeBlockAtUs = 0;
     }
@@ -1302,15 +1428,21 @@ void Service(uint64_t minGapUs = 0) {
     if (minGapUs && now - g_lastPresentUs < minGapUs) return;
     const bool shown = PresentFrame(false);
     if (shown) g_lastPresentUs = now;
-    if (g_freeBlockAtUs && NowUs() >= g_freeBlockAtUs) {
+    if (g_freeBlockAtUs && NowUs() >= g_freeBlockAtUs && DirectBlockIdle()) {
         loading::direct::Close();
         g_freeBlockAtUs = 0;
     }
-    if (shown && !g_failed.load() && g_faded.load()) ++g_blackPresents;  // (every buffer of the swap chain has been shown dark after three)
+    if (shown && !g_failed.load() && g_uploadedDark) ++g_blackPresents;  // (every buffer of the swap chain has been shown dark after three)
     EndIfDue("service, after a swap");
 }
 
 } // namespace splash
+
+void FormatShaderCacheIdentity(char* out, size_t size) {
+    const bool fsFastPrec = vgx::EnvInt("GXV_FS_FASTPREC", 1) != 0;
+    std::snprintf(out, size, fsFastPrec ? "%s|%s|gen %u" : "%s|%s|gen %u|fp32", GXV_VGL_ID, kHostShaderAbi,
+                  static_cast<unsigned>(vgx::kShaderGenVersion));
+}
 
 // ux0:data/smg/shadercache/<8 hex digits>: the folder vitaGL keeps compiled shaders in. A
 // package whose key differs starts with an empty folder (the old one is left behind).
@@ -1319,7 +1451,7 @@ const char* ShaderCacheFolder() {
     static char path[160] = "";
     if (path[0]) return path;
     char id[512];
-    std::snprintf(id, sizeof(id), "%s|%s|gen %u", GXV_VGL_ID, kHostShaderAbi, static_cast<unsigned>(vgx::kShaderGenVersion));
+    FormatShaderCacheIdentity(id, sizeof(id));
     uint32_t h = 2166136261u; // FNV-1a
     for (const char* c = id; *c; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 16777619u;
     std::snprintf(g_shaderCacheKey, sizeof(g_shaderCacheKey), "/%08x", static_cast<unsigned>(h));
@@ -1355,7 +1487,7 @@ vgx::vita::ShaderPack& g_shaderPack = *::new (g_shaderPackStorage) vgx::vita::Sh
 alignas(vgx::vita::CompactSeed) unsigned char g_compactStorage[sizeof(vgx::vita::CompactSeed)];
 vgx::vita::CompactSeed& g_compact = *::new (g_compactStorage) vgx::vita::CompactSeed;
 void ShaderPackIdentity(char* out, size_t size) {
-    std::snprintf(out, size, "%s|%s|gen %u", GXV_VGL_ID, kHostShaderAbi, static_cast<unsigned>(vgx::kShaderGenVersion));
+    FormatShaderCacheIdentity(out, size);
 }
 uint64_t ShaderPackAbi() {
     char identity[512];
@@ -1370,9 +1502,13 @@ void EnsureCompactSeedOpen() {
     if (g_compactOpened.load(std::memory_order_acquire) || !g_compactConfigured.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(g_compactOpenMu);
     if (g_compactOpened.load(std::memory_order_relaxed)) return;
-    if (g_compact.Open(g_compactFile, g_compactRoot, ShaderPackAbi()))
+    static int openFailTries = 0;
+    if (g_compact.Open(g_compactFile, g_compactRoot, ShaderPackAbi())) {
         port_log_summary("shader seed: C182 indexed backing ready: %u package binaries, no loose-file extraction", g_compact.Entries());
-    g_compactOpened.store(true, std::memory_order_release);
+        g_compactOpened.store(true, std::memory_order_release);
+    } else if (++openFailTries >= 8) {
+        g_compactOpened.store(true, std::memory_order_release);
+    }
 }
 // ---- (cook24, GXV_USERPACK) the user shader pack: what this card's own play compiled, in one read at the next start.
 // vgx_cook_pack.h has the file format and the merge. Lookups (any thread) go package pack -> user pack -> the loose file as before; the
@@ -1826,6 +1962,7 @@ void MakeFirstBuckets(const char* folder, SeedCopyStats& st) {
     st.folderUs += NowUs() - t0;
 }
 // Fingerprint the list once at startup; equal-size changes must not conceal newly packaged GXPs.
+bool g_seedHasCompactSeed = false;
 bool PackageStamp(char* out, size_t n, uint64_t* listSize = nullptr) {
     if (!out || !n) return false;
     out[0] = 0;
@@ -1850,8 +1987,36 @@ bool PackageStamp(char* out, size_t n, uint64_t* listSize = nullptr) {
     }
     const bool closed = sceIoClose(f) == 0;
     if (!ok || !closed || total != static_cast<uint64_t>(st.st_size)) return false;
+    const uint64_t digest = XXH64_digest(&hash);
+    g_seedHasCompactSeed = false;
+    if (const char* key = ShaderCacheKey(); key && *key) {
+        char compactPath[240];
+        if (std::snprintf(compactPath, sizeof compactPath, "%s%s/%s/seed.c182", kSeedDir, key, kVglCacheVersionDir) <
+            static_cast<int>(sizeof compactPath)) {
+            SceIoStat cst{};
+            if (sceIoGetstat(compactPath, &cst) >= 0 && cst.st_size >= 32) {
+                const SceUID cf = sceIoOpen(compactPath, SCE_O_RDONLY, 0);
+                if (cf >= 0) {
+                    uint8_t hdr[32];
+                    const int got = sceIoRead(cf, hdr, sizeof hdr);
+                    sceIoClose(cf);
+                    if (got == 32 && std::memcmp(hdr, "SMGSEED1", 8) == 0) {
+                        g_seedHasCompactSeed = true;
+                        const uint64_t seedHash = XXH64(hdr, sizeof hdr, 0);
+                        const int count = std::snprintf(out, n, "list3 %llu %016llx %016llx",
+                                                        static_cast<unsigned long long>(total),
+                                                        static_cast<unsigned long long>(digest),
+                                                        static_cast<unsigned long long>(seedHash));
+                        if (count < 0 || static_cast<size_t>(count) >= n) return false;
+                        if (listSize) *listSize = total;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     const int count = std::snprintf(out, n, "list2 %llu %016llx", static_cast<unsigned long long>(total),
-                                    static_cast<unsigned long long>(XXH64_digest(&hash)));
+                                    static_cast<unsigned long long>(digest));
     if (count < 0 || static_cast<size_t>(count) >= n) return false;
     if (listSize) *listSize = total;
     return true;
@@ -1862,10 +2027,10 @@ bool PackageStamp(char* out, size_t n, uint64_t* listSize = nullptr) {
 // GXV_VITA_SEED=copy copies once. Either way a changed fingerprint means a new package: its warm-up list replaces the card's.
 constexpr const char* kSeedLookupSuffix = " lookup";
 struct SeedMarker { bool matches = false, readError = false, replaceList = false; };
-SeedMarker CheckSeedMarker(const char* marker, const char* stamp, uint64_t size, bool lookup = false) {
+SeedMarker CheckSeedMarker(const char* marker, const char* stamp, uint64_t size, bool lookup = false, bool upgradeMissing = false) {
     std::vector<uint8_t> bytes;
-    const SeedRead result = ReadSeedBytes(marker, bytes, 80);
-    if (result != SeedRead::Ok) return {false, result == SeedRead::Error, false};
+    const SeedRead result = ReadSeedBytes(marker, bytes, 96);
+    if (result != SeedRead::Ok) return {false, result == SeedRead::Error, result == SeedRead::Missing && upgradeMissing};
     std::string text(bytes.begin(), bytes.end());
     if (text == stamp) return {true, false, false};
     const size_t suffix = std::strlen(kSeedLookupSuffix);
@@ -1873,10 +2038,14 @@ SeedMarker CheckSeedMarker(const char* marker, const char* stamp, uint64_t size,
         text.resize(text.size() - suffix);
         if (text == stamp) return {lookup, false, false};
     }
-    unsigned long long oldSize = 0, digest = 0;
+    unsigned long long oldSize = 0, digest = 0, seedHash = 0;
     int used = 0;
-    const bool fingerprint = std::sscanf(text.c_str(), "list2 %llu %16llx%n", &oldSize, &digest, &used) == 2 &&
-                             used == static_cast<int>(text.size()) && oldSize <= kSeedMaxListBytes;
+    const bool fp3 = std::sscanf(text.c_str(), "list3 %llu %16llx %16llx%n", &oldSize, &digest, &seedHash, &used) == 3 &&
+                     used == static_cast<int>(text.size()) && oldSize <= kSeedMaxListBytes;
+    used = 0;
+    const bool fp2 = !fp3 && std::sscanf(text.c_str(), "list2 %llu %16llx%n", &oldSize, &digest, &used) == 2 &&
+                     used == static_cast<int>(text.size()) && oldSize <= kSeedMaxListBytes;
+    const bool fingerprint = fp3 || fp2;
     used = 0;
     const bool legacy = std::sscanf(text.c_str(), "list %llu%n", &oldSize, &used) == 1 &&
                         used == static_cast<int>(text.size()) && oldSize <= kSeedMaxListBytes;
@@ -1965,7 +2134,17 @@ void MigrateOldShaderCaches(const char* folder, const char* cur) {
 }
 bool g_seedIsNew = false;
 bool g_seedComplete = false; // the package's compiled shaders are all there for vitaGL (copied, or read in place): SeedShaderList
-char g_seedPendingStamp[80] = {}, g_seedPendingMarker[200] = {};
+char g_seedPendingStamp[96] = {}, g_seedPendingMarker[200] = {};
+bool HasPriorSeededKey(const char* curFolder) {
+    const std::string cur = curFolder ? curFolder : "";
+    for (const std::string& sub : ListDir(kShaderCacheDir, true)) {
+        char p[240], m[260];
+        if (std::snprintf(p, sizeof p, "%s/%s", kShaderCacheDir, sub.c_str()) >= static_cast<int>(sizeof p)) continue;
+        if (cur == p) continue;
+        if (std::snprintf(m, sizeof m, "%s/seeded", p) < static_cast<int>(sizeof m) && Exists(m)) return true;
+    }
+    return false;
+}
 // The marker is written now, or (a new package whose warm-up list is to replace the card's) by SeedShaderList once the list is in
 // place: the old fingerprint is kept until then, so that an adoption cut short is done again at the next start.
 void CommitSeedMarker(const char* marker, const char* stamp, const char* suffix, bool replaceList) {
@@ -2005,6 +2184,7 @@ bool SeedVersionFolder(const char* seed, char* out, size_t size) {
 const char* SeedShaderCache(const char* folder) {
     g_seedIsNew = false;
     g_seedComplete = false;
+    g_seedHasCompactSeed = false;
     g_seedPendingStamp[0] = g_seedPendingMarker[0] = 0;
     const char* key = ShaderCacheKey(); // (hitch33 10: not the folder's last part, which may carry a tag)
     static char seed[200];
@@ -2029,10 +2209,11 @@ const char* SeedShaderCache(const char* folder) {
     }
     const char* mode = std::getenv("GXV_VITA_SEED");
     const bool copy = mode && std::strcmp(mode, "copy") == 0;
-    char stamp[80];
+    char stamp[96];
     uint64_t listSize = 0;
     const bool stamped = PackageStamp(stamp, sizeof(stamp), &listSize);
-    const SeedMarker previous = stamped ? CheckSeedMarker(marker, stamp, listSize, !copy) : SeedMarker{};
+    const bool upgradeMissing = stamped && !Exists(marker) && (g_seedHasCompactSeed || HasPriorSeededKey(folder));
+    const SeedMarker previous = stamped ? CheckSeedMarker(marker, stamp, listSize, !copy, upgradeMissing) : SeedMarker{};
     if (!copy) {
         // Read in place, behind the card's own cache (g_seedFallback): nothing is copied. What is left to do once per package is the
         // warm-up list (SeedShaderList) and vitaGL's top folders.
@@ -2086,7 +2267,13 @@ bool ListFromOtherGenerator(const char* packaged) {
     uint8_t card[kListHeaderBytes], package[kListHeaderBytes];
     if (ReadListHeader(packaged, package) != static_cast<int>(kListHeaderBytes)) return false;
     const int got = ReadListHeader(kShaderListFile, card);
-    return got >= 0 && (got < static_cast<int>(kListHeaderBytes) || std::memcmp(card, package, kListHeaderBytes) != 0);
+    if (got < 0) return false;
+    if (got < static_cast<int>(kListHeaderBytes) || std::memcmp(card, package, kListHeaderBytes) != 0) return true;
+    if (g_seedHasCompactSeed) {
+        SceIoStat cardSt{}, pkgSt{};
+        if (sceIoGetstat(packaged, &pkgSt) >= 0 && sceIoGetstat(kShaderListFile, &cardSt) >= 0 && cardSt.st_size < pkgSt.st_size) return true;
+    }
+    return false;
 }
 void SeedShaderList() {
     char seed[200];
@@ -2139,8 +2326,7 @@ struct PinScan {
     int missesInRow = 0, moved = 0, seen = 0, sweptOff = 0, pinnedCore0 = 0;
     bool log = false, census = false;
 };
-// (review: the scan stops 500 misses after the last thread, so a whole scan is only ~500-1,000 ids: ~10 ms means ~10-20 us an id. 32 ids a
-// present keep a slice under ~1 ms; a scan takes ~20-40 presents.)
+// (review: the scan stops 500 misses after the last thread so late SceGxm/SceShacc threads are always seen.)
 constexpr int kPinSliceIds = 32;
 int g_pinSweepLines = 0;
 
@@ -2368,8 +2554,8 @@ void PrepareFrontEnd() {
 bool StartGl(char* error, size_t errorSize) {
     // The shader compiler module is the user's own copy of a system file; all of the renderer's
     // shaders are compiled with it on first use.
-    // Both calls are made and both results logged (the basic log too): a status call that fails is not proof that the file is
-    // missing, and the codes say which of the two was refused and why. Only when neither call reaches either file is it "missing".
+    // Under diagnostics, probe both paths eagerly; in release builds, probe only if vitaGL's load fails.
+#if PORT_RUNTIME_DIAGNOSTICS
     const vgx::bootwatch::FileProbe compilerA = ProbeFile("ur0:data/libshacccg.suprx"), compilerB = ProbeFile("ur0:data/external/libshacccg.suprx");
     GXV_BASIC_LOG("[vgx-vita] shader compiler module: ur0:data/libshacccg.suprx stat 0x%08X open 0x%08X, ur0:data/external/libshacccg.suprx stat 0x%08X open 0x%08X",
                   static_cast<unsigned>(compilerA.stat), static_cast<unsigned>(compilerA.open), static_cast<unsigned>(compilerB.stat),
@@ -2380,16 +2566,42 @@ bool StartGl(char* error, size_t errorSize) {
     }
     if ((compilerA.stat >= 0) != (compilerA.open >= 0) || (compilerB.stat >= 0) != (compilerB.open >= 0))
         GXV_BASIC_LOG("[vgx-vita] the status call and the open disagree about a shader compiler module: going on (the load decides)");
+#endif
 
     LogMemory("before vitaGL (game arenas allocated)");
     SceKernelFreeMemorySizeInfo free;
     std::memset(&free, 0, sizeof(free));
     free.size = sizeof(free);
     sceKernelGetFreeMemorySize(&free);
+    // Decide stream-buffer strategy before sizing vitaGL's RAM & circular pools:
+    // Weak stub archives resolve kuKernel* to a non-null fallback stub returning -1 when kubridge.skprx is absent;
+    // probe kuPowerGetSysClockFrequency() (> 0 only when kubridge.skprx is loaded) before enabling cached writes.
+    long streamCached = 1, streamCachedKib = 1024;
+    EnvLong("GXV_VGL_STREAM_CACHED", streamCached, 0, 1);
+    EnvLong("GXV_VGL_STREAM_CACHED_KIB", streamCachedKib, 256, 8192);
+    const bool kubridgeReady = (kuKernelFlushCaches != nullptr) &&
+                               (kuPowerGetSysClockFrequency != nullptr) &&
+                               (kuPowerGetSysClockFrequency() > 0);
+    const bool useCachedStream = streamCached && vglSetupCachedStream && kubridgeReady;
+    long scratchStream = useCachedStream ? 1 : 0;
+    EnvLong("GXV_VITA_SCRATCH", scratchStream, 0, 1);
+    // vitaGL's default circular_data_pool is 32 MiB inside VGL_MEM_RAM, which goes mostly unused
+    // whenever GL_STREAM_DRAW uses either vglSetupCachedStream (separate cached arena) or ordinary
+    // VGL_MEM_RAM allocations (scratchStream == 0). Shrinking it to 6 MiB (2 MiB/frame slice) and
+    // rebalancing VGL_MEM_RAM to 48 MiB more than doubles VGL_MEM_RAM headroom (7.6 -> ~17.5 MiB,
+    // preventing IceVolcanoGalaxy phycont spills) AND returns +16 MiB to OS main RAM (keeping
+    // GXV_HEAP_BIG well above its 16 MiB floor across long sessions).
+    const bool circularDrivesStream = (scratchStream != 0) && !useCachedStream;
+    long circularMib = circularDrivesStream ? 16 : 6;
+    EnvLong("GXV_VITA_CIRCULAR_MIB", circularMib, 2, 64);
+#pragma weak vglSetCircularPoolSize // (a weak reference whatever vitaGL.h declares: a vitaGL build without the call keeps its default pool instead of failing to link)
+    if (vglSetCircularPoolSize) vglSetCircularPoolSize(static_cast<uint32_t>(circularMib) * 1024u * 1024u);
+    else port_log("[vgx-vita] vglSetCircularPoolSize missing in this vitaGL: the default circular pool stays");
+
     // vitaGL's general pool (its rings and uniform ring, vertex and index data, everything it
     // allocates "for the CPU"): free main memory minus what is left to the system and sceGxm's
     // own buffers, capped. The plan and its reasons are in notes/vita-bringup.md (memory table).
-    long ramLimitMib = 64, ramReserveMib = 40;
+    long ramLimitMib = circularDrivesStream ? 64 : 48, ramReserveMib = 40;
     EnvLong("GXV_VITA_VGL_RAM_MIB", ramLimitMib, 16, 192); // (vitaGL caps an uncached pool at 200 MiB)
     EnvLong("GXV_VITA_RAM_RESERVE_MIB", ramReserveMib, 4, 200);
     int64_t ram = static_cast<int64_t>(free.size_user) - ramReserveMib * 1024 * 1024;
@@ -2608,10 +2820,18 @@ bool StartGl(char* error, size_t errorSize) {
     // GXV_VITA_SCRATCH=1 (default 0): the stream buffers come from that pool. Each is given its data again in every back-end
     // frame before its draws, and the pool of a picture is written again only after the display queue has released the
     // picture three swaps before (tools/vitagl/README.md); the gain is two heap allocations and two collector frees per frame.
-    long scratchStream = 0;
-    EnvLong("GXV_VITA_SCRATCH", scratchStream, 0, 1);
     vglSetupScratchMemory(GL_FALSE, scratchStream ? GL_TRUE : GL_FALSE);
-    port_log("[vgx-vita] stream buffers: %s", scratchStream ? "in vitaGL's per-picture pool (library built with HAVE_SCRATCH_MEMORY only)" : "ordinary allocations");
+    if (useCachedStream && scratchStream) {
+        auto flushStream = +[](void* addr, uint32_t size) {
+            if (kuKernelFlushCaches) kuKernelFlushCaches(addr, static_cast<SceSize>(size));
+        };
+        vglSetupCachedStream(static_cast<uint32_t>(streamCachedKib) * 1024u, flushStream);
+        if (vglSetStreamFlushAtScene) vglSetStreamFlushAtScene(GL_TRUE);
+    }
+    port_log("[vgx-vita] stream buffers: %s (circular pool %ld MiB)",
+             (useCachedStream && scratchStream) ? "cached stream arena (kuKernelFlushCaches)" :
+             (scratchStream ? "in vitaGL's per-picture pool (library built with HAVE_SCRATCH_MEMORY only)" : "ordinary allocations"),
+             circularMib);
     // (vitaGL's own default is three display buffers; GXV_VITA_TRIPLE=0 leaves that alone, it does not make two)
     port_log("[vgx-vita] sceGxm buffers: %s, parameter buffer %ld KiB, VDM ring %ld KiB (0 = vitaGL's default)",
              tripleBuffering ? "triple buffering asked for" : "vitaGL's default display buffers", paramKib, vdmKib);
@@ -2655,6 +2875,20 @@ bool StartGl(char* error, size_t errorSize) {
     const SceGxmMultisampleMode msaaMode = msaa >= 4 ? SCE_GXM_MULTISAMPLE_4X : (msaa >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE);
     port_log("[vgx-vita] t=%u ms vitaGL start-up, display mode %dx%d, multisampling %s", NowMs(), kScreenW, kScreenH,
              msaaMode == SCE_GXM_MULTISAMPLE_4X ? "4x (GXV_MSAA)" : (msaaMode == SCE_GXM_MULTISAMPLE_2X ? "2x (GXV_MSAA)" : "off"));
+    // g30 Wave 7 / 3.1 vp38: enable lazy shader compiler before vglInitWithCustomSizes when seeded so boot skips eager shark_init.
+    long lazyShark = 1;
+    EnvLong("GXV_VGL_LAZY_SHARK", lazyShark, 0, 1);
+#if defined(GXV_SHADER_CACHE_PACK) && GXV_SHADER_CACHE_PACK
+    const bool havePack = g_compactConfigured.load(std::memory_order_acquire) || (g_shaderPack.Entries() > 0);
+#else
+    const bool havePack = false;
+#endif
+    const bool haveSeedPack = g_seedComplete || havePack;
+    const bool useLazyShark = (lazyShark != 0) && (vglSetLazyShaderCompiler != nullptr) && haveSeedPack;
+    if (vglSetLazyShaderCompiler) vglSetLazyShaderCompiler(useLazyShark ? GL_TRUE : GL_FALSE);
+    g_lazySharkActive.store(useLazyShark, std::memory_order_release);
+    port_log("[vgx-vita] vp38 lazy shader compiler: %s (GXV_VGL_LAZY_SHARK=%ld, seed=%d, symbol=%s)",
+             useLazyShark ? "on" : "off", lazyShark, haveSeedPack ? 1 : 0, vglSetLazyShaderCompiler ? "present" : "absent");
     // g30 Wave 7: temporarily lift the render thread above Core 1's 0x4F audio worker during vglInitWithCustomSizes
     // (~2 s GPU/GXM bring-up) so boot audio setup does not preempt vitaGL init for +1.2-1.36 s.
     GLboolean fellBack = GL_FALSE;
@@ -2669,6 +2903,10 @@ bool StartGl(char* error, size_t errorSize) {
                 if (prev >= 0) sceKernelChangeThreadPriority(0, prev);
             }
         } prioBoost(0x4E);
+        struct ScopedArenaBypass {
+            ScopedArenaBypass() noexcept { if (port_vita_arena_bypass_push) port_vita_arena_bypass_push(); }
+            ~ScopedArenaBypass() { if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop(); }
+        } arenaBypass;
         fellBack = vglInitWithCustomSizes(0, kScreenW, kScreenH, static_cast<int>(ram), static_cast<int>(cdram), static_cast<int>(phycont), 0,
                                           msaaMode);
     }
@@ -2732,6 +2970,27 @@ bool StartGl(char* error, size_t errorSize) {
                      wrCopy, wrCopyFb, vglSetWriteCopy ? (wrCopy ? "on" : "off") : "absent",
                      texCopyDma, vglSetTextureCopyDma ? (texCopyDma ? "on" : "off") : "absent");
         }
+
+        // vitaGL wave7 (patches 0044/0047): fragment-only fastprecision/fastint, tiled FBO RTs, tiled non-sampled offscreen depth,
+        // reserved compressed mips, and opt-in precomputed static direct draws.
+        long fsFastPrec = 1, tiledRt = 1, tiledDepth = 1, resCompMips = 1, precomp = 0;
+        EnvLong("GXV_FS_FASTPREC", fsFastPrec, 0, 1);
+        EnvLong("GXV_VGL_TILED_RT", tiledRt, 0, 2);
+        EnvLong("GXV_VGL_TILED_DEPTH", tiledDepth, 0, 1);
+        EnvLong("GXV_VGL_RES_COMPMIPS", resCompMips, 0, 1);
+        EnvLong("GXV_VGL_PRECOMP", precomp, 0, 1);
+        if (vgx_vglSetupRuntimeShaderCompilerFrag)
+            vgx_vglSetupRuntimeShaderCompilerFrag(3 /* SHARK_OPT_FAST */, 1, static_cast<int32_t>(fsFastPrec), static_cast<int32_t>(fsFastPrec));
+        if (vglSetTiledTargets) vglSetTiledTargets(static_cast<int>(tiledRt));
+        if (vglSetTiledOffscreenDepth) vglSetTiledOffscreenDepth(tiledDepth ? GL_TRUE : GL_FALSE);
+        if (vglReserveCompressedMips) vglReserveCompressedMips(GL_FALSE); // (3.1: armed per multi-level compressed upload only; saves single-level VRAM)
+        if (vglPrecompDirectDraws) vglPrecompDirectDraws(static_cast<int>(precomp), 1024u);
+        port_log("[vgx-vita] wave7 vitaGL: fsFastPrec=%ld(%s) tiledRt=%ld(%s) tiledDepth=%ld(%s) compMips=%ld(%s, multi-level) precomp=%ld(%s)",
+                 fsFastPrec, vgx_vglSetupRuntimeShaderCompilerFrag ? "on" : "absent",
+                 tiledRt, vglSetTiledTargets ? "on" : "absent",
+                 tiledDepth, vglSetTiledOffscreenDepth ? "on" : "absent",
+                 resCompMips, vglReserveCompressedMips ? "on" : "absent",
+                 precomp, vglPrecompDirectDraws ? "on" : "absent");
     }
     if (vglMemTotal(VGL_MEM_VRAM) == 0 && vglMemTotal(VGL_MEM_RAM) == 0) {
         std::snprintf(error, errorSize, "vitaGL started without any memory pool (vglInit gave none).\nRestart the Vita. If this repeats, send log.txt (the [vitaGL] lines).");
@@ -2826,35 +3085,55 @@ bool StartGl(char* error, size_t errorSize) {
     // vitaGL loads the shader compiler module during its own start-up and says nothing when that fails (a log line at best, and not the
     // result code): ask again here, name both results, and stop with a message that names the step. A load that works now (the first
     // had failed) is kept: vitaGL asks vitaShaRK again at its first compile and finds it ready.
-    if (&is_shark_online != nullptr && !is_shark_online && shark_init) {
+    // (When GXV_VGL_LAZY_SHARK deferred SceShaccCg loading, is_shark_online intentionally starts 0 until an uncached compile occurs.)
+    if (!useLazyShark && &is_shark_online != nullptr && !is_shark_online && shark_init) {
+        struct ScopedArenaBypass {
+            ScopedArenaBypass() noexcept { if (port_vita_arena_bypass_push) port_vita_arena_bypass_push(); }
+            ~ScopedArenaBypass() { if (port_vita_arena_bypass_pop) port_vita_arena_bypass_pop(); }
+        } arenaBypass;
         const int viaData = shark_init(nullptr);  // vitaGL's own first path: ur0:/data/libshacccg.suprx
         const int viaExternal = viaData >= 0 ? 0 : shark_init("ur0:data/external/libshacccg.suprx");
         GXV_BASIC_LOG("[vgx-vita] shader compiler load (vitaGL's attempt during its start-up had not worked): ur0:/data/libshacccg.suprx 0x%08X, "
                       "ur0:data/external/libshacccg.suprx 0x%08X (0 = loaded)", static_cast<unsigned>(viaData), static_cast<unsigned>(viaExternal));
         if (viaData < 0 && viaExternal < 0) {
+#if !PORT_RUNTIME_DIAGNOSTICS
+            const vgx::bootwatch::FileProbe compilerA = ProbeFile("ur0:data/libshacccg.suprx"), compilerB = ProbeFile("ur0:data/external/libshacccg.suprx");
+            GXV_BASIC_LOG("[vgx-vita] shader compiler module: ur0:data/libshacccg.suprx stat 0x%08X open 0x%08X, ur0:data/external/libshacccg.suprx stat 0x%08X open 0x%08X",
+                          static_cast<unsigned>(compilerA.stat), static_cast<unsigned>(compilerA.open), static_cast<unsigned>(compilerB.stat),
+                          static_cast<unsigned>(compilerB.open));
+            if (vgx::bootwatch::CompilerMissing(compilerA, compilerB)) {
+                vgx::bootwatch::FormatCompilerMissing(error, errorSize, compilerA, compilerB);
+                return false;
+            }
+#endif
             vgx::bootwatch::FormatCompilerLoadFailure(error, errorSize, viaData, viaExternal);
             return false;
         }
     }
     // Ensure overlapped stages.pack / user.pack loading has completed before the first shader compile/lookup.
     EnsureShaderPackLoaded();
-    char testError[400] = "";
-    bool testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
-    if (!testOk) {
-        GXV_BASIC_LOG("[vgx-vita] shader compiler self-test failed: %s", testError);
-        // GXV_SELFTEST_RETRY=0 stops at the first failure. Failure path only: a start that passes the test never gets here.
-        if (vgx::EnvInt("GXV_SELFTEST_RETRY", 1) != 0) {
-            const unsigned removed = RemoveSelfTestCacheFiles();
-            testError[0] = 0;
-            testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
-            GXV_BASIC_LOG("[vgx-vita] shader compiler self-test again after removing %u cached file(s): %s", removed, testOk ? "passed" : testError);
+    const bool skipSelfTest = vgx::EnvInt("GXV_SELFTEST", useLazyShark ? 0 : 1) == 0;
+    if (skipSelfTest) {
+        port_log("[vgx-vita] shader compiler self-test skipped (%s)", useLazyShark ? "GXV_VGL_LAZY_SHARK=1" : "GXV_SELFTEST=0");
+    } else {
+        char testError[400] = "";
+        bool testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
+        if (!testOk) {
+            GXV_BASIC_LOG("[vgx-vita] shader compiler self-test failed: %s", testError);
+            // GXV_SELFTEST_RETRY=0 stops at the first failure. Failure path only: a start that passes the test never gets here.
+            if (vgx::EnvInt("GXV_SELFTEST_RETRY", 1) != 0) {
+                const unsigned removed = RemoveSelfTestCacheFiles();
+                testError[0] = 0;
+                testOk = ShaderCompilerSelfTest(testError, sizeof(testError));
+                GXV_BASIC_LOG("[vgx-vita] shader compiler self-test again after removing %u cached file(s): %s", removed, testOk ? "passed" : testError);
+            }
         }
-    }
-    if (!testOk) {
-        char reason[120];
-        vgx::bootwatch::FirstLine(reason, sizeof(reason), testError, 56);
-        std::snprintf(error, errorSize, "Shader compile test failed: %.56s\nDelete ux0:data/smg/shadercache and restart; if it repeats, send log.txt.", reason);
-        return false;
+        if (!testOk) {
+            char reason[120];
+            vgx::bootwatch::FirstLine(reason, sizeof(reason), testError, 56);
+            std::snprintf(error, errorSize, "Shader compile test failed: %.56s\nDelete ux0:data/smg/shadercache and restart; if it repeats, send log.txt.", reason);
+            return false;
+        }
     }
     FogSemanticSelfTest();
     GxmProbe(); // (GXV_GXM_PROBE=1, diagnostic: what GXM's colour load really reads)
@@ -2955,7 +3234,34 @@ void EvenShown(uint32_t shown, uint32_t step, int latency, int L) {
 // path, PaceDisplay, and the "as soon as ready" path, SyncDisplay: Performance mode's 60 and the steady 30 below it). target: the rhythm's own hold in vblanks.
 // GXV_PACE_GATE=0 turns it off. PaceDisplay appends the window's tail to its "pace:" line; the other path prints the whole line ("pace: 1-vblank mode, ...") every 5 s.
 port::pace::PaceMetric g_paceMetric;  // (the display thread only)
+// feel312 (GXV_FEEL_LOG, default 1; 0 = off; logging builds only): frame-time consistency, the "feel:" line every 5 s of pictures (port/feel_meter.h): median / p95 / p99 / worst
+// display interval, missed refreshes and their longest run, time under 55 fps, hitches and their recovery time, and the holds' histogram (tools/tourstat.py adds windows up per stage).
+// Log only: nothing reads it. Display callback thread only (static state and a static line: nothing on its 4 KiB stack but this frame).
+__attribute__((noinline)) void FeelShown(uint32_t shown, unsigned target) {
+    if (!PORT_LOGGING) return;
+    static const bool on = vgx::EnvInt("GXV_FEEL_LOG", 1) != 0;
+    if (!on) return;
+    static port::pace::FeelMeter meter;
+    static uint32_t last = 0, windowVbl = 0;
+    static bool have = false, prevPlay = false;
+    const bool play = (!port_screen_quiet || port_screen_quiet() == 0) && !(port_scene_loading_active && port_scene_loading_active());
+    const uint32_t hold = have ? shown - last : 0;
+    if (!have) windowVbl = shown;
+    last = shown;
+    have = true;
+    meter.Picture(hold, target, play && prevPlay);
+    prevPlay = play;
+    if (shown - windowVbl < 300) return;   // (5 s of vblanks: no clock read)
+    windowVbl = shown;
+    static port::pace::FeelMeter::Window w;   // (static: 150 bytes that are not on this thread's stack)
+    w = meter.Take();
+    if (!port_log_summary || w.pictures < 30) return;   // (a window of menus and loads)
+    static char line[512];
+    port::pace::FeelMeter::Format(line, sizeof line, w);
+    port_log_summary_cb("%s", line);
+}
 void PaceGate(uint32_t shown, unsigned target, bool ownLine) {
+    FeelShown(shown, target);
     static const bool on = vgx::EnvInt("GXV_PACE_GATE", 1) != 0;
     if (!on) return;
     static uint32_t last = 0;
@@ -3008,7 +3314,7 @@ void PaceDisplay(void*) {
     static const bool countWaits = vgx::EnvInt("GXV_PACE_VBLANK_COUNT", 0) != 0;
     static uint64_t lastWaitUs = 0;   // (q30cush31: the time the last vblank wait returned = that vblank's start, to a wake-up's latency)
     struct VitaDisplay {
-        uint32_t Count() const { return static_cast<uint32_t>(sceDisplayGetVcount()); }
+        uint32_t Count() const { return static_cast<uint32_t>(VblankCount64()); }
         int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); lastWaitUs = NowUs(); return r; }
     } display;
     const uint64_t readyUs = NowUs();   // (q30cush31: the moment the picture is ready: this callback runs after its GPU fence)
@@ -3194,6 +3500,82 @@ int LatencyLogOn() {
         g_latOn.store(on, std::memory_order_relaxed);
     }
     return on;
+}
+// pace312 GXV_SPIKE_ABSORB (default 0 = off, nothing below runs; 1 = credit + display guard; 2 = credit only), port/spike_absorb.h: a front-end spike that costs no picture. Display thread only,
+// except the mode (read once) and g_lastVblankUs (the vblank clock's store). Pictures at the 60 rhythm only; Quality's 30 has no callback (sync mode 0), so it is never read there.
+std::atomic<uint64_t> g_lastVblankUs{0};   // (VblankMain: when the display's last vertical blank began, on NowUs()'s clock)
+port::spike::Absorb g_spike;
+bool g_spikeRaise = false;
+uint32_t g_spikePrevStamp = 0;
+bool g_spikeHavePrev = false;
+uint64_t g_spikeLogAt = 0;
+__attribute__((noinline)) int SpikeInit() {
+    long v = 0;
+    EnvLong("GXV_SPIKE_ABSORB", v, 0, 2);
+    if (v == 0 || port_vgx_present_sync_mode() != 2) return 0;
+    port::spike::Config c;
+    c.on = true;
+    c.level = v == 1 ? 2 : 1;
+    long x = c.spikeUs; EnvLong("GXV_SPIKE_US", x, 500, 12000); c.spikeUs = static_cast<uint32_t>(x);
+    x = c.hitchUs; EnvLong("GXV_SPIKE_HITCH_US", x, 4000, 100000); c.hitchUs = static_cast<uint32_t>(x);
+    x = c.nearUs; EnvLong("GXV_SPIKE_MARGIN_US", x, 0, 16000); c.nearUs = static_cast<uint32_t>(x);
+    x = c.holdUs / 1000; EnvLong("GXV_SPIKE_HOLD_MS", x, 500, 60000); c.holdUs = static_cast<uint32_t>(x) * 1000u;
+    x = c.raiseAt; EnvLong("GXV_SPIKE_RAISE", x, 1, 32); c.raiseAt = static_cast<unsigned>(x);
+    x = c.maxExtra; EnvLong("GXV_SPIKE_EXTRA", x, 1, 3); c.maxExtra = static_cast<unsigned>(x);
+    g_spike.Configure(c);
+    return static_cast<int>(v);
+}
+inline int SpikeMode() { static const int m = SpikeInit(); return m; }
+// The drain's drop is held back while the guard keeps its extra refresh.
+__attribute__((noinline)) bool SpikeVetoDrop(uint64_t nowUs) {
+    if (!g_spike.HoldingExtra(nowUs)) return false;
+    g_spike.NoteDropVeto();
+    return true;
+}
+// One stamped picture, before Shown: the callback's facts to the guard. `tight` is or-ed with its "no evidence for a lower L".
+__attribute__((noinline)) void SpikeObserve(const port::pace::PresentSync& sync, uint64_t entryUs, bool have, uint32_t stamp, uint32_t earliest, uint32_t target, bool censored, bool& tight) {
+    g_spikeRaise = false;
+    if (!have || (stamp & 0x80000000u) == 0) { g_spikeHavePrev = false; return; }
+    port::spike::Pic p;
+    p.nowUs = entryUs;
+    p.second = (stamp & 0xC0000000u) == 0xC0000000u;
+    p.censored = censored;
+    const uint16_t s16 = static_cast<uint16_t>(stamp & 0xFFFFu);
+    if (g_spikeHavePrev) { const uint32_t d = static_cast<uint16_t>(s16 - g_spikePrevStamp); if (d > 0 && d < 60) p.step = d; }
+    g_spikePrevStamp = s16;
+    g_spikeHavePrev = true;
+    const uint32_t natural = static_cast<uint16_t>(static_cast<uint16_t>(earliest) - s16);
+    p.lat = sync.Latency();
+    p.maxLat = sync.MaxLatency();
+    p.late = natural > p.lat && natural <= p.maxLat;
+    p.overload = natural > p.maxLat;
+    const TurnNote& n = g_turnNotes[s16 & 63];
+    if (n.tag.load(std::memory_order_acquire) == (0x10000u | s16)) {
+        const int64_t t0 = n.turnNs / 1000;
+        if (t0 > 0 && static_cast<int64_t>(entryUs) >= t0 && static_cast<int64_t>(entryUs) - t0 < 200000) p.readyUs = static_cast<int32_t>(static_cast<int64_t>(entryUs) - t0);
+    }
+    const uint64_t vb = g_lastVblankUs.load(std::memory_order_relaxed);
+    if (vb && entryUs >= vb && entryUs - vb < 200000u) {
+        p.toNextUs = 16683 - static_cast<int32_t>((entryUs - vb) % 16683u);
+        if (target >= earliest && target - earliest < 8) p.marginUs = p.toNextUs + static_cast<int32_t>(target - earliest) * 16683;
+    }
+    const port::spike::Verdict v = g_spike.Observe(p);
+    g_spikeRaise = v.raise;
+    if (v.tight) tight = true;
+    g_spike.NotePending(port_vgx_backend_pending());
+}
+// After Shown: the raise, the 5 s line; returns the credit for the game thread's skip rule (0 or 1).
+__attribute__((noinline)) unsigned SpikeFinish(port::pace::PresentSync& sync, uint64_t nowUs) {
+    if (g_spikeRaise) { g_spikeRaise = false; sync.SpikeRaise(); }
+    if (!g_spikeLogAt) g_spikeLogAt = nowUs;
+    if (nowUs - g_spikeLogAt >= g_spike.Cfg().logUs && port_log_summary) {
+        static char line[512];
+        port::spike::Absorb::FormatLine(line, sizeof line, g_spike.GetStats(), g_spike.Cfg(), (nowUs - g_spikeLogAt) / 1e6, sync.Latency(), 0.0);
+        port_log_summary_cb("%s", line);
+        g_spike.ClearStats();
+        g_spikeLogAt = nowUs;
+    }
+    return g_spike.Allowance(nowUs);
 }
 void LatencyShown(uint32_t stamp16, uint32_t shown) {
     TurnNote& n = g_turnNotes[stamp16 & 63];
@@ -3396,7 +3778,7 @@ void SyncDisplay(void*) {
     }
     static uint64_t vblankAtUs = 0;   // (pace33: when a vblank last began, as this callback's own waits saw it)
     struct VitaDisplay {
-        uint32_t Count() const { return static_cast<uint32_t>(sceDisplayGetVcount()); }
+        uint32_t Count() const { return static_cast<uint32_t>(VblankCount64()); }
         int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); vblankAtUs = NowUs(); return r; }
     } display;
     const uint32_t earliest = display.Count() + 1;
@@ -3404,16 +3786,23 @@ void SyncDisplay(void*) {
     const bool drain33 = Drain33On() && sync.Latency24On();
     if (drain33) {   // (pace33 GXV_DRAIN33: may this picture take the vblank of the one before it? The standing queue gets one picture shorter)
         const bool quiet = (port_screen_quiet && port_screen_quiet() != 0) || (port_scene_loading_active && port_scene_loading_active());
-        sync.AllowDrop(g_drain33.Allow(entryUs, sync.Behind(earliest, have && (stamp & 0x80000000u) != 0, static_cast<uint16_t>(stamp & 0xFFFFu)), port_hrw_still ? port_hrw_still() : -1, quiet));
+        bool allowDrop = g_drain33.Allow(entryUs, sync.Behind(earliest, have && (stamp & 0x80000000u) != 0, static_cast<uint16_t>(stamp & 0xFFFFu)), port_hrw_still ? port_hrw_still() : -1, quiet);
+        if (allowDrop && SpikeMode() == 1 && SpikeVetoDrop(entryUs)) allowDrop = false;   // (pace312: the guard keeps its extra refresh)
+        sync.AllowDrop(allowDrop);
     }
     const uint32_t target = sync.Target(earliest, have && (stamp & 0x80000000u) != 0, static_cast<uint16_t>(stamp & 0xFFFFu));
     if (drain33 && sync.Dropped()) g_drain33.Dropped(entryUs);
     if (sync.Latency24On()) sync.NoteBacklog(g_cbReturnUs != 0 && entryUs - g_cbReturnUs < g_censorUs);
-    if (drain33) {   // (pace33: a picture that came less than GXV_DRAIN33_MARGIN_US (4000) before the next vblank is no evidence for a lower latency)
+    const bool spike = SpikeMode() != 0 && sync.Aligned();
+    if (drain33 || (spike && sync.Latency24On())) {   // (pace33: a picture that came less than GXV_DRAIN33_MARGIN_US (4000) before the next vblank is no evidence for a lower latency)
         static const uint32_t marginUs = [] { long v = 4000; EnvLong("GXV_DRAIN33_MARGIN_US", v, 0, 12000); return static_cast<uint32_t>(v); }();
         bool tight = false;
-        if (vblankAtUs && entryUs >= vblankAtUs && entryUs - vblankAtUs < 200000u) tight = 16683u - static_cast<uint32_t>((entryUs - vblankAtUs) % 16683u) < marginUs;
+        if (drain33 && vblankAtUs && entryUs >= vblankAtUs && entryUs - vblankAtUs < 200000u) tight = 16683u - static_cast<uint32_t>((entryUs - vblankAtUs) % 16683u) < marginUs;
+        if (spike) SpikeObserve(sync, entryUs, have, stamp, earliest, target, g_cbReturnUs != 0 && entryUs - g_cbReturnUs < g_censorUs, tight);   // (pace312)
         sync.NoteTight(tight);
+    } else if (spike) {
+        bool unused = false;
+        SpikeObserve(sync, entryUs, have, stamp, earliest, target, g_cbReturnUs != 0 && entryUs - g_cbReturnUs < g_censorUs, unused);
     }
     uint32_t shown = earliest;
     bool waited = false;
@@ -3427,7 +3816,9 @@ void SyncDisplay(void*) {
     sync.Shown(shown, waited);
     {   // (pace26: GXV_PENDING_HOLD25=2 = the guarded allowance; low byte the allowance, the rest the guard engaged count)
         static const bool guarded25 = [] { long v = 0; EnvLong("GXV_PENDING_HOLD25", v, 0, 9); return v == 2; }();
-        port_vgx_pending_allowance_set((sync.HoldAllowance(guarded25) & 0xFFu) | (sync.GuardEngaged() << 8));
+        static const bool hold25 = vgx::EnvInt("GXV_PENDING_HOLD25", 0) != 0;
+        const unsigned credit = spike ? SpikeFinish(sync, NowUs()) : 0u;   // (pace312: GXV_SPIKE_ABSORB's credit on top of the hold25 allowance, which only counts when hold25 is on)
+        port_vgx_pending_allowance_set((((hold25 ? sync.HoldAllowance(guarded25) : 0u) + credit) & 0xFFu) | (sync.GuardEngaged() << 8));
     }
     // (pace25: a scalar store; perf.cpp reads it only with GXV_PENDING_HOLD25=1)
     {   // (pace26: this picture's turns and latency from its stamp: the low 16 bits of its turn's vblank number)
@@ -3751,6 +4142,33 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
     g_fifJobSwapped = true;    // (PATCH3: GXV_FIF: this job's picture is retired by its display callback)
     const uint64_t seam63Swap0 = NowUs();
     vglSwapBuffers(mpDialog);  // MP3: GL_TRUE while a multiplayer system dialog is up (the step ran above, once for this present); GL_FALSE otherwise, as c181
+    if (PORT_RUNTIME_DIAGNOSTICS) {
+        // (the vblank count is sampled when vglSwapBuffers RETURNS on this thread, not when the display flips the picture: how many vblanks passed between two swap
+        // returns mixes the display queue's back-pressure on the swap with real presentation holds, so the line below is named "swap-return", not "present")
+        const uint32_t vc = static_cast<uint32_t>(VblankCount64());
+        static bool haveVc = false;
+        static uint32_t prevVc = 0;
+        static uint32_t bins[4] = {};
+        static uint64_t paceWindowUs = 0;
+        if (haveVc) {
+            const uint32_t d = vc - prevVc;
+            const unsigned idx = d <= 1u ? 0u : (d >= 4u ? 3u : d - 1u);
+            ++bins[idx];
+        }
+        prevVc = vc;
+        haveVc = true;
+        const uint64_t tNow = NowUs();
+        if (!paceWindowUs) paceWindowUs = tNow;
+        if (tNow - paceWindowUs >= 10000000u) {
+            const unsigned total = static_cast<unsigned>(bins[0] + bins[1] + bins[2] + bins[3]);
+            if (total)
+                port_log("[pace] vblank-gap swap-returns (10s): 1vb=%u 2vb=%u 3vb=%u 4+vb=%u total=%u",
+                         static_cast<unsigned>(bins[0]), static_cast<unsigned>(bins[1]),
+                         static_cast<unsigned>(bins[2]), static_cast<unsigned>(bins[3]), total);
+            bins[0] = bins[1] = bins[2] = bins[3] = 0;
+            paceWindowUs = tNow;
+        }
+    }
     {   // seam63: a swap that takes long (vitaGL's collector frees, the display queue's wait) is named in the log with the picture: the owner's 200 ms present after the first ladder step
         const uint64_t swapUs = NowUs() - seam63Swap0;
         vgx::backend::NoteSwapUs(static_cast<unsigned>(std::min<uint64_t>(swapUs, 4000000u))); // (seam68: tied to the present's frees in the back end's log)
@@ -3785,7 +4203,7 @@ extern "C" void port_vgx_vita_reset_present_slots(void) {
 extern "C" int port_vgx_vita_fixed_cap_supported(void) { return vglSubmitWithoutSwap != nullptr; }
 // GXV_PRESENT_SYNC: the display's vblank counter (game thread, vgx_galaxy.cpp port_vgx_present_turn) and the stamp of the job the
 // render thread executes next (vgx_galaxy.cpp ExecuteJob; PresentDisplayCopy hands it to the display callback with the swap).
-extern "C" uint32_t port_vgx_vita_vcount(void) { return static_cast<uint32_t>(sceDisplayGetVcount()); }
+extern "C" uint32_t port_vgx_vita_vcount(void) { return static_cast<uint32_t>(VblankCount64()); }
 extern "C" void port_vgx_vita_set_present_stamp(uint32_t stamp) {
     g_presentStamp = stamp;
     if (g_drain33StartLine.load(std::memory_order_relaxed) || g_drain33Snap.ready.load(std::memory_order_relaxed)) Drain33LogPump();   // (PATCH2: the render thread, once per job: the drain's lines)
@@ -3793,7 +4211,7 @@ extern "C" void port_vgx_vita_set_present_stamp(uint32_t stamp) {
 // GXV_LATENCY24: a turn that draws begins (game thread, vgx_galaxy.cpp port_vgx_present_turn): its stamp, the display's counter and the time, the time the pad
 // state the game last read was sampled. Also the pictures in flight: the drawn turns of the last 15 vblanks whose pictures have not been shown yet, and this one.
 extern "C" void port_vgx_vita_note_turn(uint32_t stamp, uint32_t vcount, int64_t turnNs, int64_t padNs) {
-    if (!LatencyLogOn() || !g_syncOn) return;
+    if ((!LatencyLogOn() && SpikeMode() == 0) || !g_syncOn) return;   // (pace312: GXV_SPIKE_ABSORB reads the turn's start from the note)
     unsigned inFlight = 1;
     for (uint32_t i = 1; i <= 15; ++i) {
         const uint32_t s = stamp - i;
@@ -3951,7 +4369,10 @@ extern "C" void port_splash_begin(void) {
 extern "C" void port_vgx_vita_ready(void) {
     using namespace splash;
     if (g_phase.load() != kDirect) return;
-    g_phase.store(kGl, std::memory_order_release);  // (the thread stops writing the display)
+    // (the thread stops writing the display) bootcrash311: sequentially consistent, not just release. With the loading thread's own pair
+    // (g_directBusy.store(true), then g_phase.load()) this is a Dekker handshake: a release store could still sit in this core's store
+    // buffer while the g_directBusy load below reads false, and both sides would miss each other.
+    g_phase.store(kGl);
     if (!g_shownSinceUs) g_shownSinceUs = NowUs();
     for (int i = 0; i < 100 && g_directBusy.load(); ++i) sceKernelDelayThread(1000);
     vgx::backend::SetProgressHostDraws(true);
@@ -3971,6 +4392,11 @@ extern "C" void port_vgx_vita_ready(void) {
 extern "C" int port_vgx_vita_splash_active(void) {
     // Keep idle lifecycle service alive after yielding, for real title completion or a later boot failure.
     return splash::Active() || splash::g_phase.load() == splash::kYielded ? 1 : 0;
+}
+extern "C" int port_vgx_vita_direct_boot_fading(void) {
+    // PETARI_BOOT has control instead of a title. g_titleSeen is published only after any shader hold is released.
+    return splash::Active() && splash::g_titleSeen.load(std::memory_order_acquire) && !splash::g_failed.load() &&
+           port_boot_play_has_begun() && !port_boot_title_is_visible();
 }
 // keepawake33: 1 while the loading screen is actively loading (kDirect/kGl, !failed, !stalled),
 // -1 while showing the GXV_BOOT_STALL_SEC hung-boot alert (so entry.cpp stops BootOrCompile ticks even before frame 2),
@@ -4004,6 +4430,7 @@ void* VblankMain(void*) {
     else if (port_vita_thread_helper) port_vita_thread_helper();  // GXV_CORE0_ALONE=1: off the game's core even when not raised
     for (;;) {
         sceDisplayWaitVblankStart();
+        g_lastVblankUs.store(NowUs(), std::memory_order_relaxed);   // (pace312: the display callback's slot margin)
         port_vi_retrace();
     }
     return nullptr;
@@ -4284,14 +4711,21 @@ extern "C" void vgxvita_glGenerateMipmap(GLenum target) {
 }
 
 extern "C" void vgxvita_uploadAuthoredI4Mips(unsigned width, unsigned height, unsigned count, const void* const* levels) {
-    // The backend admits only square POT RGBA8 I4 chains. Asking for the last level
-    // allocates the chain once; ordinary higher-level TexImage discards its pixels.
+    // The backend admits only square POT RGBA8 I4 chains. Use vp38 vglAllocTextureMipsLevels/vglAllocTextureMips
+    // when available so vitaGL allocates storage without running sceGxmTransferDownscale passes we immediately overwrite.
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, levels[0]);
-    const unsigned last = count - 1;
-    glTexImage2D(GL_TEXTURE_2D, last, GL_RGBA, width >> last, height >> last, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    // Mandatory even when the diagnostic upload-sync switch is off: CPU writes
-    // below must not race the temporary downscales issued by the allocation call.
-    XferWait();
+    const unsigned full = width > 0 ? (32u - static_cast<unsigned>(__builtin_clz(width))) : 1u;
+    if (vglAllocTextureMipsLevels) {
+        vglAllocTextureMipsLevels(GL_TEXTURE_2D, static_cast<int>(count));
+    } else if (vglAllocTextureMips && count == full) {
+        vglAllocTextureMips(GL_TEXTURE_2D);
+    } else {
+        const unsigned last = count - 1;
+        glTexImage2D(GL_TEXTURE_2D, last, GL_RGBA, width >> last, height >> last, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        // Mandatory even when the diagnostic upload-sync switch is off: CPU writes
+        // below must not race the temporary downscales issued by the allocation call.
+        XferWait();
+    }
     for (unsigned l = 1; l < count; ++l)
         glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, width >> l, height >> l, GL_RGBA, GL_UNSIGNED_BYTE, levels[l]);
 }
@@ -4326,11 +4760,27 @@ static uint64_t g_swzMade = 0, g_swzBytes = 0, g_swzFallbacks = 0;
 // (dma31) GXV_DMA_LOAD: see vgx_dma_load.h. Render thread only.
 static uint64_t DmaLoadClockUs() { return sceKernelGetProcessTimeWide(); }
 static int DmaLoadEngine(void* dst, const void* src, unsigned size) { return sceDmacMemcpy(dst, src, size); }
+// Patch 0041 exposes the CPU writer separately. Older archives may only export
+// the global-mode entry point; never call that here as it may issue DMA.
+extern "C" void vglWriteCopyVariant(int mode, void* dst, const void* src, uint32_t n) __attribute__((weak));
+extern "C" void* __wrap_sceClibMemcpy(void* dst, const void* src, size_t n) __attribute__((weak));
+static void DmaLoadWrappedCopy(int, void* dst, const void* src, uint32_t n) {
+    // smallcopy_wrap.cpp classifies both spans before using its 64-byte NEON loop.
+    __wrap_sceClibMemcpy(dst, src, n);
+}
 static void DmaLoadCopy(void* dst, const void* src, uint32_t n, unsigned width, unsigned height) {
+    static const vgx::dmaload::WriteFn writer = vglWriteCopyVariant ? &vglWriteCopyVariant :
+                                               (__wrap_sceClibMemcpy ? &DmaLoadWrappedCopy : nullptr);
     static const vgx::dmaload::Config cfg = [] {
         vgx::dmaload::Config c;
         c.mode = static_cast<int>(vgx::EnvInt("GXV_DMA_LOAD", 0));
         if (c.mode < 0 || c.mode > 3) c.mode = 0;
+        const long wc = vgx::EnvInt("GXV_TEXUP_WC", 0);
+        if (wc == 1 || wc == 2) {
+            c.wc = static_cast<int>(wc);
+            GXV_BASIC_LOG("texup-wc: GXV_TEXUP_WC=%d CPU fallback: %s", c.wc,
+                          vglWriteCopyVariant ? "vitaGL mode 1" : (writer ? "guarded clib wrapper" : "unavailable, memcpy"));
+        }
         const long m = vgx::EnvInt("GXV_DMA_LOAD_MIN", 65536);
         c.minBytes = static_cast<uint32_t>(m < 8192 ? 8192 : (m > (64L << 20) ? (64L << 20) : m)); // (below ~8 KiB the engine is slower than the CPU)
         if (c.mode) GXV_BASIC_LOG("dma-load: GXV_DMA_LOAD=%d: the level-0 copy of a swizzled texture upload of %u bytes or more %s", c.mode, c.minBytes,
@@ -4338,14 +4788,20 @@ static void DmaLoadCopy(void* dst, const void* src, uint32_t n, unsigned width, 
         return c;
     }();
     static vgx::dmaload::Census census;
-    if (cfg.mode == 0) { std::memcpy(dst, src, n); return; }
+    if (cfg.mode == 0 && !cfg.wc) { std::memcpy(dst, src, n); return; }
     bool differed = false;
-    vgx::dmaload::Copy(cfg, census, dst, src, n, &DmaLoadEngine, &DmaLoadClockUs, &differed);
+    const bool askDma = (cfg.mode == 1 || cfg.mode == 2) && n >= cfg.minBytes;
+    const bool fits = askDma && vgx::dmaload::DmaRange(reinterpret_cast<uintptr_t>(dst), n) &&
+                      vgx::dmaload::DmaRange(reinterpret_cast<uintptr_t>(src), n);
+    if (askDma && !fits) ++census.skippedRange;
+    const bool used = vgx::dmaload::Copy(cfg, census, dst, src, n, fits ? &DmaLoadEngine : nullptr, &DmaLoadClockUs, &differed, writer);
+    if (!cfg.mode && cfg.wc == 1) return;
     if (differed) {
         static bool told = false;
-        if (!told) { told = true; GXV_BASIC_LOG("dma-load: VERIFY: the DMA engine's copy of a %ux%u texture (%u bytes) differed from its source; copied again by the CPU (logged once)", width, height, n); }
+        if (!told) { told = true; GXV_BASIC_LOG("dma-load: VERIFY: the %s copy of a %ux%u texture (%u bytes) differed from its source; copied again by the CPU (logged once)",
+                                               used ? "DMA engine's" : "write-combining", width, height, n); }
     }
-    if (census.copies % 100 == 0) {
+    if ((used && census.dmaCopies == 1) || (cfg.wc && (differed || census.copies == 1)) || census.copies % 100 == 0) {
         char line[512];
         vgx::dmaload::Line(line, sizeof line, cfg, census);
         GXV_BASIC_LOG("%s", line);
@@ -4408,6 +4864,48 @@ extern "C" unsigned vgxvita_texupCensusLine(char* out, unsigned cap) {
     const int n = vgx::texupx::Line(out, cap, g_texupCensus, &st);
     return n < 0 ? 0u : (static_cast<unsigned>(n) >= cap ? cap - 1 : static_cast<unsigned>(n));
 }
+#if defined(PORT_RUNTIME_DIAGNOSTICS) && PORT_RUNTIME_DIAGNOSTICS
+extern "C" SceGxmTexture* vglGetGxmTexture(GLenum target) __attribute__((weak));
+extern "C" int vgxvita_uploadFlatI8(GLuint name, const vgx::flatmip::I8Chain* chain) {
+    // Require the current partial-chain driver even though the direct
+    // handoff below neither asks it to resize nor to generate any levels.
+    if (!name || !chain || !vglSetupTexture || !vglForceAllocAligned || !vglFree ||
+        !vglGetGxmTexture || !vglAllocTextureMipsLevels) return 0;
+    GLint bound = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    if (static_cast<GLuint>(bound) != name) return 0;
+    const unsigned w = chain->width, n = chain->count;
+    const auto fmt = SCE_GXM_TEXTURE_FORMAT_U8_RRRR;
+    auto allocate = [](unsigned alignment, unsigned bytes) {
+        SpillTexScope spillTex;
+        return vglForceAllocAligned(alignment, bytes, GL_TRUE);
+    };
+    auto matches = [&](const SceGxmTexture* tex, const void* data) {
+        return tex && data && sceGxmTextureGetData(tex) == data && sceGxmTextureGetType(tex) == SCE_GXM_TEXTURE_SWIZZLED &&
+               sceGxmTextureGetFormat(tex) == fmt && sceGxmTextureGetGammaMode(tex) == SCE_GXM_TEXTURE_GAMMA_NONE &&
+               sceGxmTextureGetWidth(tex) == w && sceGxmTextureGetHeight(tex) == w;
+    };
+    auto probe = [&](const void* data) {
+        SceGxmTexture test{};
+        return sceGxmTextureInitSwizzled(&test, data, fmt, w, w, n) >= 0 &&
+               matches(&test, data) && sceGxmTextureGetMipmapCount(&test) == n;
+    };
+    // This fork's setup replaces the storage and preserves the GL sampler.
+    // Its data pointer records ownership; the descriptor's active level
+    // count follows the min filter at bind time, not the upload.
+    void* installed = nullptr;
+    auto adopt = [&](void* data) {
+        vglSetupTexture(GL_TEXTURE_2D, data, fmt, SCE_GXM_TEXTURE_SWIZZLED, w, w, n);
+        installed = vglGetTexDataPointer(GL_TEXTURE_2D);
+        return installed == data;
+    };
+    if (!vgx::flatmip::InstallI8(*chain, allocate, probe, vglFree, adopt)) return 0;
+    // On a descriptor mismatch the ordinary GL upload replaces this one;
+    // do not free an allocation already owned by vitaGL.
+    return matches(vglGetGxmTexture(GL_TEXTURE_2D), installed);
+}
+#endif
+
 extern "C" unsigned vgxvita_uploadSwizzled(int kind, unsigned width, unsigned height, const void* level0, int genMips, int logEach) {
     if (!vglSetupTexture || !vglForceAllocAligned || !vglFree || !level0 || kind < 0 || kind > 5) return 0;
     g_texupLastPending = false;
@@ -4913,7 +5411,7 @@ extern "C" int vgxvita_asyncShaderStart_v1(void (*fn)(void*), void* arg, char* w
         std::snprintf(where, whereSize, "this vitaGL has no patch 0020 (vglCompileShaderPairToCache)");
         return 0;
     }
-    if (&is_shark_online == nullptr || !is_shark_online) {
+    if (&is_shark_online == nullptr || (!is_shark_online && !g_lazySharkActive.load(std::memory_order_acquire))) {
         std::snprintf(where, whereSize, "the shader compiler is not online");
         return 0;
     }

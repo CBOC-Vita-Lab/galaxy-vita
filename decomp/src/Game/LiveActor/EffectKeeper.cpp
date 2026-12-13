@@ -3,6 +3,7 @@
 #include "Game/Effect/EffectSystemUtil.hpp"
 #include "Game/Effect/MultiEmitter.hpp"
 #include "Game/Effect/SyncBckEffectChecker.hpp"
+#include "Game/Effect/SyncBckEffectInfo.hpp"
 #include "Game/LiveActor/Binder.hpp"
 #include "Game/Map/HitInfo.hpp"
 #include "Game/System/ResourceHolder.hpp"
@@ -12,8 +13,12 @@
 #include "Game/Util/StringUtil.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <initializer_list>
 #ifdef TARGET_PC
 #include "port/firstuse.h"
+#include "port/hot_knob.h"
+extern "C" void port_log_summary(const char*, ...) __attribute__((weak));
 #endif
 
 void EffectKeeper_FORCE_MATCH_SDATA2() {
@@ -162,15 +167,30 @@ void EffectKeeper::forceDeleteEmitterAll() {
     std::for_each(_C.begin(), _C.end(), std::mem_func(&MultiEmitter::forceDeleteEmitter));
 }
 
+// (cpu31) snprintf(buf, size, "%s%s%s", a, b, c) without the printf machinery (newlib's vfprintf costs microseconds a call): the same
+// bytes, including the truncation to size - 1 characters and the terminating NUL.
+static inline void portCat3(char* buf, size_t size, const char* a, const char* b, const char* c) {
+    size_t n = 0;
+    for (const char* part : {a, b, c}) {
+        if (part == nullptr) part = "(null)";  // (newlib printf's %s of a null pointer)
+        const size_t len = strlen(part);
+        const size_t room = size - 1 - n;
+        const size_t take = len < room ? len : room;
+        memcpy(buf + n, part, take);
+        n += take;
+    }
+    buf[n] = '\0';
+}
+
 MultiEmitter* EffectKeeper::getEmitter(const char* pParam1) const {
     char buf[256];
 
     if (_30 && !MR::isEqualSubString(pParam1, ::cAttributeEffectTag) && isTypeAttributeEffect(pParam1)) {
         const char* attributeName = MR::Effect::getEffectAttributeName(_28);
-        snprintf(buf, sizeof(buf), "%s%s%s", pParam1, ::cAttributeEffectTag, attributeName);
+        portCat3(buf, sizeof(buf), pParam1, ::cAttributeEffectTag, attributeName);
 
         if (!isRegisteredEmitter(buf)) {
-            snprintf(buf, sizeof(buf), "%s%s%s", pParam1, ::cAttributeEffectTag, "Default");
+            portCat3(buf, sizeof(buf), pParam1, ::cAttributeEffectTag, "Default");
         }
 
         pParam1 = buf;
@@ -219,9 +239,27 @@ void EffectKeeper::updateSyncBckEffect() {
 
     _20->updateBefore();
 
+#ifdef TARGET_PC
+    const int mode = PORT_HOT_KNOB(int, [] {
+        const char* memo = std::getenv("PETARI_BCK_MEMO");
+        const char* s = std::getenv("GXV_BCK_ACTIVE");
+        if ((memo && *memo == '0') || !s) return 0;
+        return *s == '1' ? 1 : *s == '2' ? 2 : 0;
+    }());
+    _20->mPortActive.Run(_C, _20->mCurrentBckName, _20->mPrevBckName, _20->mIsReset, mode,
+        [this](MultiEmitter* e) { syncEffectBck(e); },
+        [](unsigned n, unsigned bad) {
+            static std::atomic<unsigned> total{0}, failed{0};
+            const unsigned checks = total.fetch_add(n, std::memory_order_relaxed) + n;
+            if (bad) failed.fetch_add(bad, std::memory_order_relaxed);
+            if ((bad || checks == n || (checks >> 16) != ((checks - n) >> 16)) && port_log_summary)
+                port_log_summary("bck-active: %u checked, %u differ", checks, failed.load(std::memory_order_relaxed));
+        });
+#else
     for (MultiEmitter* const* it = _C.begin(); it != _C.end(); it++) {
         syncEffectBck(*it);
     }
+#endif
 
     _20->updateAfter();
 }
@@ -233,28 +271,30 @@ void EffectKeeper::syncEffectBck(MultiEmitter* pEmitter) {
         return;
     }
 
-    bool b1 = _20->isCreate(pInfo, true);
-    bool b2 = _20->isCreate(pInfo, false);
-
-    if (b1 || b2) {
-        MultiEmitter* emitter = pEmitter;
-        if (MR::isEqualSubString(::getMultiEmitterName(pEmitter), ::cAttributeEffectTag)) {
-            char buf[256];
-            ::makeAttibuteEffectBaseName(buf, sizeof(buf), ::getMultiEmitterName(pEmitter));
-
-            emitter = getEmitter(buf);
+    const bool isReg = pInfo->isRegisteredBck(_20->mCurrentBckName);
+    if (!isReg) {
+        if (_20->isDeleteUnregistered(pInfo)) {
+            pEmitter->deleteEmitter();
         }
-
-        if (b1) {
-            emitter->createOneTimeEmitter();
-        }
-
-        if (b2) {
-            emitter->createForeverEmitter();
-        }
+        return;
     }
 
-    if (_20->isDelete(pInfo)) {
+    const bool b1 = _20->isCreateRegistered(pInfo);
+    MultiEmitter* emitter = pEmitter;
+    if (MR::isEqualSubString(::getMultiEmitterName(pEmitter), ::cAttributeEffectTag)) {
+        char buf[256];
+        ::makeAttibuteEffectBaseName(buf, sizeof(buf), ::getMultiEmitterName(pEmitter));
+
+        emitter = getEmitter(buf);
+    }
+
+    if (b1) {
+        emitter->createOneTimeEmitter();
+    }
+
+    emitter->createForeverEmitter();
+
+    if (MR::Effect::isExistSyncBckDeleteFrame(pInfo) && _20->checkPass(pInfo->mEndFrame)) {
         pEmitter->deleteEmitter();
     }
 }
@@ -395,7 +435,7 @@ void EffectKeeper::updateFloorCode(const Triangle* pTriangle) {
 
 bool EffectKeeper::isTypeAttributeEffect(const char* pParam1) const {
     char buf[256];
-    snprintf(buf, sizeof(buf), "%s%s", pParam1, ::cAttributeEffectTag);
+    portCat3(buf, sizeof(buf), pParam1, ::cAttributeEffectTag, "");
 
     for (MultiEmitter* const* it = _C.begin(); it != _C.end(); it++) {
         if ((*it)->_28 == nullptr) {

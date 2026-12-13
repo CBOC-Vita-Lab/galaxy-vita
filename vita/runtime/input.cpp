@@ -13,7 +13,10 @@
 #include <psp2/motion.h>
 #include <psp2/touch.h>
 #ifdef __vita__
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
+#else
+#include <chrono>
 #endif
 
 extern "C" int port_rear_aim_enabled(void);  // platform/src/port/perf.cpp: the option, kept in settings.ini
@@ -100,10 +103,44 @@ bool zoomArmed, rearToggleArmed, stickToggleArmed, reachToggleArmed;
 int zoomHeldDir;
 float zoomRepeat;
 unsigned blockedButtons;
-bool blockLeftStick, blockRightStick, blockFront, blockRear;
+uint64_t blockedExtButtons;
+struct StickBlock {
+    bool blocked = false;
+    bool latched = false;
+    unsigned char x0 = 128;
+    unsigned char y0 = 128;
+    unsigned polls = 0;
+
+    void arm() {
+        blocked = true;
+        latched = false;
+        x0 = y0 = 128;
+        polls = 0;
+    }
+    bool update(unsigned char& x, unsigned char& y, float gateX, float gateY) {
+        if (!blocked) return false;
+        if (!latched) {
+            x0 = x;
+            y0 = y;
+            latched = true;
+        }
+        const int dx = static_cast<int>(x) - static_cast<int>(x0);
+        const int dy = static_cast<int>(y) - static_cast<int>(y0);
+        // Clear when inside deadzone, moved deliberately >= 28 raw counts, or ~650 ms (40 polls) elapsed.
+        if ((gateX == 0.0f && gateY == 0.0f) || (dx * dx + dy * dy) >= (28 * 28) || polls >= 40u) {
+            blocked = false;
+            return false;
+        }
+        ++polls;
+        x = y = 128;
+        return true;
+    }
+};
+StickBlock blockLeftStick, blockRightStick;
+bool blockFront, blockRear;
 int gameSource = -1;
 unsigned gameType;
-int extMirrorPort = -1;      // 3.0.4: handheld + ds34vita paired DS3/DS4 on port[1..4] (mirrors L2/R2 + drives rumble)
+std::atomic<int> extMirrorPort{-1};      // 3.0.4: handheld + ds34vita paired DS3/DS4 on port[1..4] (mirrors L2/R2 + drives rumble)
 unsigned extMirrorType = 0;
 int rumblePort = -1;
 bool rumbleActive = false;
@@ -127,8 +164,9 @@ void stopRumbleIfActive() {
 void updateRumble(int activeSource, unsigned activeType) {
 #ifdef __vita__
     int target = -1;
+    const int mirror = extMirrorPort.load(std::memory_order_relaxed);
     if (activeSource >= 0 && supportsRumbleType(activeType)) target = activeSource;
-    else if (extMirrorPort >= 0 && supportsRumbleType(extMirrorType)) target = extMirrorPort;
+    else if (mirror >= 0 && supportsRumbleType(extMirrorType)) target = mirror;
     if (target < 0) { stopRumbleIfActive(); return; }
     if (rumblePort >= 0 && rumblePort != target && rumbleActive) stopRumbleIfActive();
     const bool want = port_input_rumble && port_input_rumble(0) != 0;
@@ -188,6 +226,14 @@ bool isVitaTvModel() {
 #endif
 }
 
+bool ctrlExtEnabled() {
+    static const bool on = [] {
+        const char* e = getenv("GXV_CTRL_EXT");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    return on;
+}
+
 bool selectRaw(SceCtrlData& data, PortVitaRawInput& out, bool poll = false, bool* outPositive2 = nullptr) {
     using namespace port::controls;
     SceCtrlPortInfo info{};
@@ -216,6 +262,11 @@ bool selectRaw(SceCtrlData& data, PortVitaRawInput& out, bool poll = false, bool
         if (candCount < 5) cands[candCount++] = idx;
     };
     if (info.port[0] == SCE_CTRL_TYPE_PHY) pushCand(0);
+    // MiniVitaTV on a handheld (port[0] is the virtual alias, the built-in Vita is PHY on port[1..4]): the built-in pad comes before a paired DS3/DS4, as the
+    // handheld's own port[0] does, or P1 would lose the touch screen and the motion sensors the moment a DS3/DS4 pairs. (A real PS TV has no PHY port.)
+    if (info.port[0] == SCE_CTRL_TYPE_VIRT && !isVitaTvModel())
+        for (int i = 1; i < 5; ++i)
+            if (info.port[i] == SCE_CTRL_TYPE_PHY) pushCand(i);
     for (int i = 1; i < 5; ++i)
         if (info.port[i] == SCE_CTRL_TYPE_DS3 || info.port[i] == SCE_CTRL_TYPE_DS4) pushCand(i);
     for (int i = 1; i < 5; ++i)
@@ -224,6 +275,9 @@ bool selectRaw(SceCtrlData& data, PortVitaRawInput& out, bool poll = false, bool
     for (int i = 1; i < 5; ++i)
         if (info.port[i] != SCE_CTRL_TYPE_UNPAIRED && info.port[i] != SCE_CTRL_TYPE_VIRT) pushCand(i);
 
+    // When GXV_CTRL_EXT=0 (safe boot or plugin kill switch), avoid Positive2 / multi-port ext polling
+    // and let rawFallback use basic sceCtrlPeekBufferPositive(0) instead.
+    if (!ctrlExtEnabled()) return false;
     int source = -1;
     for (int k = 0; k < candCount; ++k) {
         if (sceCtrlPeekBufferPositive2(cands[k], &data, 1) > 0) {
@@ -238,8 +292,10 @@ bool selectRaw(SceCtrlData& data, PortVitaRawInput& out, bool poll = false, bool
     out.source = source; out.controllerType = info.port[source]; out.timestamp = data.timeStamp;
     const bool physical = info.port[source] == SCE_CTRL_TYPE_PHY;
     out.caps = NominalCaps(physical ? ProfileId::Handheld : ProfileId::PlayStation);
-    out.caps.frontTouch = physical && touchStarted;
-    out.caps.rearTouch = physical && rearStarted;
+    // Allow ds4touch/Vita touch panels whenever sceTouch started cleanly (touchStarted/rearStarted are
+    // false on bare PS TV hardware without a touch plugin).
+    out.caps.frontTouch = touchStarted;
+    out.caps.rearTouch = rearStarted;
     out.caps.motion = physical && motionStarted;
     out.caps.tiltFallback = !out.caps.motion;
     out.held = normalizeButtons(data.buttons, true) & out.caps.availableButtons;
@@ -247,21 +303,22 @@ bool selectRaw(SceCtrlData& data, PortVitaRawInput& out, bool poll = false, bool
     // mirror its L2/R2 triggers onto P1 and expose its port for hardware rumble without losing Vita touch/motion.
     int nextExtPort = -1;
     unsigned nextExtType = 0;
-    if (physical && source == 0 && !isVitaTvModel()) {
+    if (physical && !isVitaTvModel()) {   // (any PHY source: on a MiniVitaTV the built-in pad sits on port[1..4], not 0)
         for (int i = 1; i < 5; ++i) {
-            if (supportsRumbleType(info.port[i])) {
+            if (i != source && supportsRumbleType(info.port[i])) {
                 nextExtPort = i;
                 nextExtType = info.port[i];
                 break;
             }
         }
     }
-    if (nextExtPort != extMirrorPort) stopRumbleIfActive();
-    extMirrorPort = nextExtPort;
+    const int prevMirror = extMirrorPort.load(std::memory_order_relaxed);
+    if (nextExtPort != prevMirror) stopRumbleIfActive();
+    extMirrorPort.store(nextExtPort, std::memory_order_relaxed);
     extMirrorType = nextExtType;
-    if (extMirrorPort >= 0) {
+    if (nextExtPort >= 0) {
         SceCtrlData extData{};
-        if (sceCtrlPeekBufferPositive2(extMirrorPort, &extData, 1) > 0) {
+        if (sceCtrlPeekBufferPositive2(nextExtPort, &extData, 1) > 0) {
             out.caps.availableButtons |= (L2 | R2);
             if (extData.buttons & SCE_CTRL_L2) out.held |= L2;
             if (extData.buttons & SCE_CTRL_R2) out.held |= R2;
@@ -376,7 +433,10 @@ void resetTransient() {
     zoomArmed = rearToggleArmed = stickToggleArmed = reachToggleArmed = false;
     zoomHeldDir = 0; zoomRepeat = 0;
     blockedButtons = ~0u;
-    blockLeftStick = blockRightStick = blockFront = blockRear = true;
+    blockedExtButtons = ~0ull;
+    blockLeftStick.arm();
+    blockRightStick.arm();
+    blockFront = blockRear = true;
 }
 
 void rearAim(bool frontDown, float dt) {
@@ -571,6 +631,23 @@ static void toggleButton(unsigned buttons, unsigned button, bool& armed, int (*t
     }
 }
 
+static bool setVitaCtrlSamplingMode() {
+    const bool extOn = ctrlExtEnabled();
+    if (extOn) {
+        if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE) < 0) {
+            if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) return false;
+        }
+#ifdef __vita__
+        if (sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE) < 0) {
+            (void)sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG);
+        }
+#endif
+    } else {
+        if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) return false;
+    }
+    return true;
+}
+
 extern "C" int port_vita_input_init(void) {
     calibrated = false;
     pointerValid = false;
@@ -594,7 +671,7 @@ extern "C" int port_vita_input_init(void) {
         if (const char* e = getenv("PETARI_REAR_ACCUM")) p.accumulate = atoi(e) != 0;
         rearAimState.Configure(p);
     }
-    if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) return 0;
+    if (!setVitaCtrlSamplingMode()) return 0;
     autoStickLimitSeconds = port::tilt::ParseFrozenSeconds(getenv("GXV_TILT_AUTOSTICK_S"));
     autoStick.Reset();
     autoStick.SetFrozenSeconds(autoStickLimitSeconds);
@@ -616,10 +693,10 @@ extern "C" int port_vita_input_init(void) {
         if (!selectRaw(sample, launch, false, &dummyPos2) && !rawFallback(sample, launch, &dummyPos2)) {
             // Never freeze all-zero ActiveCapabilities if a transient boot-time pad read fails
             // (or a controller plugin hasn't finished attaching yet): default to hardware nominal caps.
-            const bool tv = isVitaTvModel() && !touchStarted && !rearStarted;
+            const bool tv = isVitaTvModel();   // (a PS TV with ds4touch and no pad yet is still a TV: L2/R2/L3/R3 stay in Change Buttons)
             launch.caps = port::controls::NominalCaps(tv ? port::controls::ProfileId::PlayStation : port::controls::ProfileId::Handheld);
-            launch.caps.frontTouch = !tv && touchStarted;
-            launch.caps.rearTouch = !tv && rearStarted;
+            launch.caps.frontTouch = touchStarted;
+            launch.caps.rearTouch = rearStarted;
             launch.caps.motion = !tv && motionStarted;
             launch.caps.tiltFallback = !launch.caps.motion;
         }
@@ -631,7 +708,8 @@ extern "C" int port_vita_input_init(void) {
 extern "C" int port_vita_input_raw_init(void) {
     (void)settingsEnabled();
     (void)port::controls::RemapEnabled();
-    return sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) >= 0;
+    if (!setVitaCtrlSamplingMode()) return 0;
+    return 1;
 }
 
 // bugs26 / 3.0.1: GXV_PAD_RAWFALLBACK (default 1). Used by BOTH Settings (port_vita_input_raw_poll) and
@@ -676,12 +754,12 @@ bool rawFallback(SceCtrlData& data, PortVitaRawInput& out, bool* outPositive2) {
 #else
     const bool isTv = (!touchStarted && !rearStarted);
 #endif
-    // Only try sceCtrlPeekBufferPositive2(0) when selectRaw() did NOT already try Positive2 on port 0 or port 1..4
-    // (e.g. port query failed, or port[0] is VIRT/custom with ports 1..4 unpaired). Never query Positive2 on PS TV's
-    // virtual port 0 when an external controller on port 1..4 already failed Positive2.
-    const bool tryPos2Port0 = (q < 0) ||
+    // Only try sceCtrlPeekBufferPositive2(0) when GXV_CTRL_EXT is enabled and selectRaw() did NOT already try Positive2
+    // on port 0 or port 1..4 (e.g. port query failed, or port[0] is VIRT/custom with ports 1..4 unpaired). Never query
+    // Positive2 on PS TV's virtual port 0 when an external controller on port 1..4 already failed Positive2.
+    const bool tryPos2Port0 = ctrlExtEnabled() && ((q < 0) ||
         (!anyExtPaired && info.port[0] != SCE_CTRL_TYPE_PHY &&
-         info.port[0] != SCE_CTRL_TYPE_DS3 && info.port[0] != SCE_CTRL_TYPE_DS4);
+         info.port[0] != SCE_CTRL_TYPE_DS3 && info.port[0] != SCE_CTRL_TYPE_DS4));
     bool usedPositive2 = false;
     if (tryPos2Port0 && sceCtrlPeekBufferPositive2(0, &data, 1) > 0) {
         usedPositive2 = true;
@@ -748,6 +826,9 @@ extern "C" int port_vita_input_external_pad(void) {
     // Check ALL ports for PHY so MiniVitaTV on a handheld Vita (port[0]=VIRT, port[1]=PHY) is not misclassified as a PS TV.
     for (int i = 0; i < 5; ++i)
         if (info.port[i] == SCE_CTRL_TYPE_PHY) return 0;
+    // A PS TV has no handheld controls at all: its pad is external even when it is still asleep / pairing at start-up (the port
+    // then reads as unpaired, and the Handheld profile + Free Camera right stick would be chosen and cached for the session).
+    if (isVitaTvModel()) return 1;
     for (int i = 0; i < 5; ++i)
         if (info.port[i] == SCE_CTRL_TYPE_DS3 || info.port[i] == SCE_CTRL_TYPE_DS4) return 1;
     return 0;
@@ -774,7 +855,7 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         holdPulsed = false;
         autoStick.Reset();
         stopRumbleIfActive();
-        sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+        (void)setVitaCtrlSamplingMode();
         if (touchStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
         if (rearStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
         if (motionStarted) sceMotionStartSampling();
@@ -793,29 +874,48 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     PortVitaRawInput sampled{};
     const bool remap = port::controls::RemapEnabled();
     bool usedPositive2 = true;
-    bool ok = remap ? selectRaw(control, sampled, true, &usedPositive2) : (usedPositive2 = false, sceCtrlPeekBufferPositive(0, &control, 1) > 0);
-    if (!ok && remap && portCache.age == kPortCachePolls && (padLean() & 1)) ok = selectRaw(control, sampled, true, &usedPositive2);   // (thr24: a cached port failed: once more with a fresh query)
-    if (!ok && remap) ok = rawFallback(control, sampled, &usedPositive2);
-    if (!ok) { stopRumbleIfActive(); extMirrorPort = -1; extMirrorType = 0; heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); return; }
-    if (remap && (sampled.source != gameSource || sampled.controllerType != gameType)) { stopRumbleIfActive(); resetTransient(); }
-    gameSource = remap ? sampled.source : 0; gameType = remap ? sampled.controllerType : SCE_CTRL_TYPE_PHY;
+    bool usedSelect = remap;
+    bool ok = false;
+    if (remap || isVitaTvModel()) {
+        ok = selectRaw(control, sampled, true, &usedPositive2);
+        if (!ok && portCache.age == kPortCachePolls && (padLean() & 1)) ok = selectRaw(control, sampled, true, &usedPositive2);   // (thr24: a cached port failed: once more with a fresh query)
+        if (!ok) ok = rawFallback(control, sampled, &usedPositive2);
+        usedSelect = true;
+    } else {
+        usedPositive2 = false;
+        ok = sceCtrlPeekBufferPositive(0, &control, 1) > 0;
+        if (!ok) {
+            ok = selectRaw(control, sampled, true, &usedPositive2);
+            if (!ok && portCache.age == kPortCachePolls && (padLean() & 1)) ok = selectRaw(control, sampled, true, &usedPositive2);
+            if (!ok) ok = rawFallback(control, sampled, &usedPositive2);
+            usedSelect = true;
+        }
+    }
+    if (!ok) { stopRumbleIfActive(); extMirrorPort.store(-1, std::memory_order_relaxed); extMirrorType = 0; heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); return; }
+    if (usedSelect && (sampled.source != gameSource || sampled.controllerType != gameType)) { stopRumbleIfActive(); resetTransient(); }
+    gameSource = usedSelect ? sampled.source : 0; gameType = usedSelect ? sampled.controllerType : SCE_CTRL_TYPE_PHY;
     updateRumble(gameSource, gameType);
+    if (!remap && usedPositive2) {
+        if (control.buttons & SCE_CTRL_L1) control.buttons |= SCE_CTRL_LTRIGGER;
+        if (control.buttons & SCE_CTRL_R1) control.buttons |= SCE_CTRL_RTRIGGER;
+    }
     blockedButtons &= control.buttons;
     control.buttons &= ~blockedButtons;
+    const uint64_t extTriggers = sampled.held & (port::controls::L2 | port::controls::R2);
+    blockedExtButtons &= extTriggers;
+    const uint64_t unblockedExtTriggers = extTriggers & ~blockedExtButtons;
     float gateX, gateY;
     stick(control.lx, control.ly, gateX, gateY);
-    if (blockLeftStick && gateX == 0 && gateY == 0) blockLeftStick = false;
-    if (blockLeftStick) control.lx = control.ly = 128;
+    blockLeftStick.update(control.lx, control.ly, gateX, gateY);
     stick(control.rx, control.ry, gateX, gateY);
-    if (blockRightStick && gateX == 0 && gateY == 0) blockRightStick = false;
-    if (blockRightStick) control.rx = control.ry = 128;
+    blockRightStick.update(control.rx, control.ry, gateX, gateY);
     unsigned commandButtons = control.buttons;
     bool mappedSpin = false;
     bool padPointer = false;  // an external pad on the PlayStation profile: the right stick is the pointer
     if (remap) {
         using namespace port::controls;
         const auto& active = ActiveMapping();
-        uint64_t normalized = (normalizeButtons(control.buttons, usedPositive2) | (sampled.held & (L2 | R2))) & sampled.caps.availableButtons;
+        uint64_t normalized = (normalizeButtons(control.buttons, usedPositive2) | unblockedExtTriggers) & sampled.caps.availableButtons;
         heldNormalized.store(normalized, std::memory_order_relaxed);   // settingsnative: the capture hook (port_vita_input_held_buttons)
         commandButtons = 0;
         if (normalized & L1) commandButtons |= SCE_CTRL_LTRIGGER;
@@ -856,6 +956,12 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
                              Action::CameraLeft, Action::CameraRight})
                 menuKeys |= mapping->masks[static_cast<size_t>(a)];
             normalized &= ~((zoomSessionMenu() ? (L1 | R1) : (L1 | R1 | Triangle | Select)) & ~menuKeys);
+            // Strip remapped menu keys from Pause overlay commandButtons so confirm/back/cursor actions
+            // never fire Pause zoom or open Settings simultaneously.
+            if (menuKeys & L1) commandButtons &= ~SCE_CTRL_LTRIGGER;
+            if (menuKeys & R1) commandButtons &= ~SCE_CTRL_RTRIGGER;
+            if (menuKeys & Triangle) commandButtons &= ~SCE_CTRL_TRIANGLE;
+            if (menuKeys & Select) commandButtons &= ~SCE_CTRL_SELECT;
         }
         padPointer = port::controls::PadDefaultsEnabled() && !rstickCamera && !rstickFree && sampled.controllerType != SCE_CTRL_TYPE_PHY &&
             mapping->profile == ProfileId::PlayStation;
@@ -886,6 +992,23 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         if (control.buttons & button.vita) pad->buttons |= button.wii;
     }
     stick(control.lx, control.ly, pad->stickX, pad->stickY);
+    // Diagnose a controller that never reaches full deflection separately from
+    // game-clock slowdown. Aggregates only, no change to input or calibration.
+    static const bool rangeLog = [] { const char* e = getenv("GXV_STICK_RANGE"); return e && atoi(e) == 1; }();
+    if (rangeLog && port_log_summary) {
+        static float peakSquared = 0;
+        static unsigned polls = 0, nearFull = 0, blocked = 0;
+        const float r2 = pad->stickX * pad->stickX + pad->stickY * pad->stickY;
+        if (r2 > peakSquared) peakSquared = r2;
+        if (r2 >= 0.95f * 0.95f) ++nearFull;
+        if (blockLeftStick.blocked) ++blocked;
+        if (++polls == 300) {
+            port_log_summary("stick-range: %u physical polls, left peak %.1f%%, at least 95%%: %u, rearm blocked: %u",
+                             polls, 100.0 * sqrtf(peakSquared), nearFull, blocked);
+            peakSquared = 0;
+            polls = nearFull = blocked = 0;
+        }
+    }
     float rx, ry;
     stick(control.rx, control.ry, rx, ry);
     if (!isfinite(elapsedSeconds)) elapsedSeconds = 0;
@@ -905,6 +1028,10 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     if (aiming) ++pc.circle;
     const int rawDragMode = port_pointer_drag_mode ? port_pointer_drag_mode() : 0;
     const bool pointerUiActive = port_pointer_on_menus() != 0 || rawDragMode == 4;
+    const bool inUiOverlay = zoomMenu || pointerUiActive ||
+        (port_settings_native_menu_open && port_settings_native_menu_open()) ||
+        (mp_menu_wants_no_idle_pointer && mp_menu_wants_no_idle_pointer() != 0) ||
+        (mp_dialog_active && mp_dialog_active());
     if (usePointer) {
         const float cx0 = pointerX, cy0 = pointerY;
         if (aiming && pointerLife <= 0) pointerX = pointerY = 0; // (a fresh aim starts from the middle)
@@ -928,13 +1055,9 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
             ? (unifiedMode == 0)
             : (!rstickCamera && (rstickFree || (freeCamEnv >= 0 ? (freeCamEnv != 0) : (port_free_camera_enabled && port_free_camera_enabled() != 0))));
         if (freeCam) {
-            const bool inUi = zoomMenu || pointerUiActive ||
-                (port_settings_native_menu_open && port_settings_native_menu_open()) ||
-                (mp_menu_wants_no_idle_pointer && mp_menu_wants_no_idle_pointer() != 0) ||
-                (mp_dialog_active && mp_dialog_active());
-            pad->camX = inUi ? 0.0f : rx;
-            pad->camY = inUi ? 0.0f : ry;
-        } else {
+            pad->camX = inUiOverlay ? 0.0f : rx;
+            pad->camY = inUiOverlay ? 0.0f : ry;
+        } else if (!inUiOverlay) {
             if (rx < -0.5f) pad->buttons |= 0x0001;
             if (rx > 0.5f) pad->buttons |= 0x0002;
             if (ry < -0.6f) pad->buttons |= 0x0004;
@@ -965,6 +1088,7 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     if (blockFront && !contact) blockFront = false;
     const bool down = contact && !blockFront;
     const bool tapJump = touchA && port_tap_jump_enabled();   // settingsnative: Settings > Controls > Tap to Jump (PETARI_TOUCH_A=0 still wins)
+    const bool tapConfirm = tapJump || (touchA && inUiOverlay); // UI menus/Settings/dialogs still accept confirm taps when Tap to Jump is off
     pad->touched = down ? 1 : 0;
     const unsigned long long curGameFrame = port_game_frames ? port_game_frames() : 0;
     const int dragMode = (touchA && !talkOrDemoOnScreen()) ? rawDragMode : (rawDragMode == 4 ? 4 : 0);
@@ -980,7 +1104,6 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         pointerY = clamp(2.0f * v - 1.0f, -1, 1);
         pcMove(kSrcFront, cx0, cy0);
         if (!touching) {
-            const bool movedSpot = fabsf(pointerX - touchX0) > 0.08f || fabsf(pointerY - touchY0) > 0.08f;
             touching = true;
             touchMoved = false;
             touchHoldingA = false;
@@ -991,7 +1114,9 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
             touchX0 = pointerX;
             touchY0 = pointerY;
             holdPulsed = false;
-            if (tapCleanOn() || movedSpot) { tapA = 0; tapReadyFrame = 0; tapWaitTime = 0; }
+            // Always clear pending tap synthesis on a fresh touch-down so rapid double-taps produce
+            // distinct edges instead of merging into a continuous held A.
+            tapA = 0; tapReadyFrame = 0; tapWaitTime = 0;
         }
         ++touchPolls;
         touchTime += dt;
@@ -1010,7 +1135,7 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         } else if (dragMode == 2 && hoverSettled && touchMoved) {
             touchHoldingA = true;
         }
-        touchPrevDragMode = dragMode;
+        if (hoverSettled) touchPrevDragMode = dragMode;
         if (touchHoldingA) {
             pad->buttons |= 0x0800;
         } else if (tapJump && !touchMoved && touchTime >= 0.20f && (!needsHoverSettleNow || hoverSettled)) {
@@ -1028,7 +1153,7 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         touchHoldingA = false;
         touchPrevDragMode = 0;
         touchPolls = 0;
-        if (tapJump && !wasHoldingA && !touchMoved && touchTime < 0.20f) {
+        if (tapConfirm && !wasHoldingA && !touchMoved && touchTime < 0.20f) {
             tapA = 0.10f; // a tap: A where it landed
             tapReadyFrame = (needsHoverSettle && port_game_frames) ? (touchStartFrame + 3) : 0;
             tapWaitTime = 0.0f;
@@ -1090,11 +1215,13 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
             else port_log_summary("tilt: the motion sensor answered again: the sensor steers");
         }
     }
-    if (!remap || (sensorSource && !autoStickNow)) {
+    const bool hasMotion = usedSelect ? sampled.caps.motion : motionStarted;
+    const bool hasTiltFallback = usedSelect ? sampled.caps.tiltFallback : !motionStarted;
+    if ((!remap && hasMotion) || (sensorSource && !autoStickNow)) {
         if ((padLean() & 4) && !port_input_tilt_active()) ++leanMotionSkips;   // (thr24 GXV_PAD_LEAN bit 4: nothing reads the tilt outside a tilt level, see padLean)
         else motion(pad);
     }
-    else if ((sampled.caps.tiltFallback || sampled.caps.motion) && port_input_tilt_active()) {
+    else if ((hasTiltFallback || hasMotion) && port_input_tilt_active()) {
         // Same gravity interface as motion; WPAD retains the level's neutral pitch.
         const float x = pad->stickX * 0.65f, z = pad->stickY * 0.65f;
         pad->tilted = 1; pad->downX = x; pad->downZ = z;
@@ -1104,9 +1231,166 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
     }
 }
 
+namespace {
+constexpr unsigned kMultipadRefreshPolls = 60u;
+struct MultipadSlots {
+    int ports[4] = {-1, -1, -1, -1};
+    unsigned types[4] = {0, 0, 0, 0};
+    unsigned polls = kMultipadRefreshPolls;
+    bool valid = false;
+    int cachedMirrorPort = -1;
+    float ptrX[4] = {0.f, 0.f, 0.f, 0.f};
+    float ptrY[4] = {0.f, 0.f, 0.f, 0.f};
+    float ptrLife[4] = {0.f, 0.f, 0.f, 0.f};
+    uint64_t lastPollUs[4] = {0, 0, 0, 0};
+    int lastPort[4] = {-1, -1, -1, -1};
+};
+MultipadSlots sMultipad;
+
+void RefreshSlots(bool force) {
+    const int mirrorPort = extMirrorPort.load(std::memory_order_relaxed);
+    if (!force && sMultipad.valid && sMultipad.cachedMirrorPort == mirrorPort &&
+        sMultipad.polls < kMultipadRefreshPolls) {
+        ++sMultipad.polls;
+        return;
+    }
+    SceCtrlPortInfo info{};
+    if (sceCtrlGetControllerPortInfo(&info) < 0) {
+        sMultipad.valid = false;
+        sMultipad.polls = kMultipadRefreshPolls;
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        sMultipad.ports[i] = -1;
+        sMultipad.types[i] = 0;
+    }
+    int used[5] = {};
+    int slot = 0;
+    auto takePort = [&](int portIdx) {
+        if (portIdx < 0 || portIdx >= 5 || used[portIdx] || slot >= 4) return;
+        // Never bind P1's handheld DS3/DS4 mirror port to a 2P/multiplayer slot.
+        if (slot > 0 && portIdx == mirrorPort) return;
+        used[portIdx] = 1;
+        sMultipad.ports[slot] = portIdx;
+        sMultipad.types[slot] = info.port[portIdx];
+        ++slot;
+    };
+    if (info.port[0] == SCE_CTRL_TYPE_PHY) takePort(0);
+    if (info.port[0] == SCE_CTRL_TYPE_VIRT && !isVitaTvModel())   // (MiniVitaTV: the built-in pad is slot 0, as in selectRaw, so a DS3/DS4 is P2)
+        for (int i = 1; i < 5; ++i)
+            if (info.port[i] == SCE_CTRL_TYPE_PHY) takePort(i);
+    for (int i = 1; i < 5; ++i) {
+        if (info.port[i] == SCE_CTRL_TYPE_DS3 || info.port[i] == SCE_CTRL_TYPE_DS4) takePort(i);
+    }
+    for (int i = 1; i < 5; ++i) {
+        if (info.port[i] == SCE_CTRL_TYPE_PHY) takePort(i);
+    }
+    if (info.port[0] == SCE_CTRL_TYPE_DS3 || info.port[0] == SCE_CTRL_TYPE_DS4) takePort(0);
+    for (int i = 1; i < 5; ++i) {
+        if (info.port[i] != SCE_CTRL_TYPE_UNPAIRED && info.port[i] != SCE_CTRL_TYPE_VIRT) takePort(i);
+    }
+    sMultipad.cachedMirrorPort = mirrorPort;
+    sMultipad.polls = 0;
+    sMultipad.valid = true;
+}
+}  // namespace
+
+extern "C" int port_vita_input_poll_slot(int slot, PortPadState* out) {
+    if (!out || slot < 0 || slot >= 4) return 0;
+    *out = {};
+    if (slot == 0) {
+        port_vita_input_poll(0.0f, out);
+        return out->connected;
+    }
+    if (!ctrlExtEnabled()) return 0;
+    RefreshSlots(false);
+    int port = sMultipad.ports[slot];
+    if (port < 0) {
+        sMultipad.ptrLife[slot] = 0.0f;
+        sMultipad.lastPollUs[slot] = 0;
+        sMultipad.lastPort[slot] = -1;
+        return 0;
+    }
+    SceCtrlData ctrl{};
+    if (sceCtrlPeekBufferPositive2(port, &ctrl, 1) <= 0) {
+        RefreshSlots(true);
+        port = sMultipad.ports[slot];
+        if (port < 0 || sceCtrlPeekBufferPositive2(port, &ctrl, 1) <= 0) {
+            sMultipad.ptrLife[slot] = 0.0f;
+            sMultipad.lastPollUs[slot] = 0;
+            sMultipad.lastPort[slot] = -1;
+            return 0;
+        }
+    }
+    if (sMultipad.lastPort[slot] != port) {
+        sMultipad.lastPort[slot] = port;
+        sMultipad.ptrLife[slot] = 0.0f;
+        sMultipad.lastPollUs[slot] = 0;
+    }
+#ifdef __vita__
+    const uint64_t nowUs = sceKernelGetProcessTimeWide();
+#else
+    const uint64_t nowUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+    float slotDt = 1.0f / 60.0f;
+    if (sMultipad.lastPollUs[slot] != 0 && nowUs >= sMultipad.lastPollUs[slot]) {
+        slotDt = clamp(static_cast<float>(nowUs - sMultipad.lastPollUs[slot]) * 1e-6f, 0.0f, 0.05f);
+    }
+    sMultipad.lastPollUs[slot] = nowUs;
+
+    out->connected = 1;
+    // In VitaSDK <psp2common/ctrl.h>, SCE_CTRL_L2 == SCE_CTRL_LTRIGGER (0x100) and
+    // SCE_CTRL_R2 == SCE_CTRL_RTRIGGER (0x200). On Positive2 reads, PHY handheld shoulders
+    // report LTRIGGER/RTRIGGER (0x100/0x200), whereas DS3/DS4 report L1/R1 (0x400/0x800)
+    // plus L2/R2 (0x100/0x200). Branch on slot type so DS3/DS4 R2 only shoots Star Bits (B)
+    // and never triggers Spin (shakeActive), while PHY R shoulder triggers Spin cleanly.
+    const bool slotIsPhy = (sMultipad.types[slot] == SCE_CTRL_TYPE_PHY);
+    const struct { unsigned vita, wii; } buttons[] = {
+        {SCE_CTRL_CROSS, 0x0800}, {SCE_CTRL_CIRCLE, 0x0400},
+        {SCE_CTRL_L1, 0x2000}, {SCE_CTRL_L2, 0x2000},
+        {SCE_CTRL_TRIANGLE, 0x4000}, {SCE_CTRL_START, 0x0010},
+        {SCE_CTRL_SELECT, 0x1000}, {SCE_CTRL_LEFT, 0x0001},
+        {SCE_CTRL_RIGHT, 0x0002}, {SCE_CTRL_DOWN, 0x0004}, {SCE_CTRL_UP, 0x0008}
+    };
+    for (const auto& b : buttons) {
+        if (ctrl.buttons & b.vita) out->buttons |= b.wii;
+    }
+    if (!slotIsPhy && (ctrl.buttons & SCE_CTRL_R2)) out->buttons |= 0x0400;
+    float lx = 0.0f, ly = 0.0f;
+    stick(ctrl.lx, ctrl.ly, lx, ly);
+    float rx = 0.0f, ry = 0.0f;
+    stick(ctrl.rx, ctrl.ry, rx, ry);
+    out->stickX = lx;
+    out->stickY = ly;
+    const float aimX = (fabsf(rx) >= fabsf(lx)) ? rx : lx;
+    const float aimY = (fabsf(ry) >= fabsf(ly)) ? ry : ly;
+    sMultipad.ptrX[slot] = clamp(sMultipad.ptrX[slot] + aimX * slotDt * 1.5f, -1.0f, 1.0f);
+    sMultipad.ptrY[slot] = clamp(sMultipad.ptrY[slot] - aimY * slotDt * 1.5f, -1.0f, 1.0f);
+    const unsigned shakeMask = slotIsPhy
+        ? (SCE_CTRL_SQUARE | SCE_CTRL_RTRIGGER | SCE_CTRL_R1)
+        : (SCE_CTRL_SQUARE | SCE_CTRL_R1);
+    const bool shakeActive = (ctrl.buttons & shakeMask) != 0;
+    if (aimX != 0.0f || aimY != 0.0f || out->buttons != 0 || shakeActive) {
+        sMultipad.ptrLife[slot] = kPointerSeconds;
+    } else if (sMultipad.ptrLife[slot] > 0.0f) {
+        sMultipad.ptrLife[slot] = fmaxf(0.0f, sMultipad.ptrLife[slot] - slotDt);
+    }
+    out->pointerValid = (sMultipad.ptrLife[slot] > 0.0f) ? 1 : 0;
+    out->pointerX = sMultipad.ptrX[slot];
+    out->pointerY = sMultipad.ptrY[slot];
+    out->pointerDist = 1.0f;
+    if (shakeActive) {
+        const float shake = ((ctrl.timeStamp / 16000u) & 1u) ? 2.5f : -2.5f;
+        out->accX = out->accY = shake;
+    }
+    return 1;
+}
+
 extern "C" void port_vita_input_shutdown(void) {
     stopRumbleIfActive();
-    extMirrorPort = -1;
+    extMirrorPort.store(-1, std::memory_order_relaxed);
     extMirrorType = 0;
     if (motionStarted) sceMotionStopSampling();
     if (touchStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_STOP);

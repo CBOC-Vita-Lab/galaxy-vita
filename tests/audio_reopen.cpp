@@ -51,6 +51,20 @@ int main(int argc, char** argv) {
     submit();
     require(opens == 1, "a working port is not reopened");
 
+    if (mode == "rate") {
+        // triage-5 bug 10: a switch of the game's sample rate starts the resampler afresh (no phase or history of the old rate in the first block of the new one)
+        static s16 loud[100 * 2], quiet[64 * 2];
+        for (int i = 0; i < 100 * 2; ++i) loud[i] = (s16)((i * 977) % 20000 - 10000);
+        port_audio_submit(loud, 100, 32000); port_audio_submit(loud, 100, 32000);
+        const double posOld = sResampler.pos;
+        port_audio_submit(quiet, 64, 24000);
+        port::audio::Resampler fresh; std::vector<s16> o;
+        fresh.process(quiet, 64, 24000.0 / 48000.0, o);
+        require(posOld != fresh.pos, "the test needs a phase that differs");
+        require(sResampler.pos == fresh.pos && std::memcmp(sResampler.hist, fresh.hist, sizeof fresh.hist) == 0, "the resampler starts afresh at a rate switch");
+        std::puts("PASS: resampler reset on a rate switch");
+        return 0;
+    }
     if (mode == "resume") {
         generation = 1;                       // the console woke up
         submit();

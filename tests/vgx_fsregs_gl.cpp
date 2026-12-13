@@ -281,9 +281,14 @@ size_t BuildDistinctCanonicalTev(const vgx::FsKey& genKey, bool fold, float out[
     return static_cast<size_t>(canonCount) * 4u;
 }
 
-std::vector<uint8_t> RenderVariant(const vgx::FsKey& drawKey, const vgx::ShaderSource& src, const float* canonTev, size_t canonFloats, bool foldColors) {
-    const std::string vsText = MakeVs(drawKey, src.text);
-    const GLuint prog = Link(vsText, src.text);
+std::vector<uint8_t> RenderVariant(const vgx::FsKey& drawKey, const vgx::ShaderSource& src, const float* canonTev, size_t canonFloats, bool foldColors,
+                                   void (*adapt)(std::string&, std::string&) = nullptr) {
+    std::string vsText = MakeVs(drawKey, src.text), fsText;
+    if (adapt) {
+        fsText = src.text;
+        adapt(vsText,fsText);
+    }
+    const GLuint prog = Link(vsText, adapt ? fsText : src.text);
     glUseProgram(prog);
     for (int m = 0; m < 8; ++m) {
         char nm[16];

@@ -237,34 +237,24 @@ namespace MR {
 
     bool makeLayoutArchiveFileNameFromPrefix(char* pDst, u32 size, const char* pFilePrefix, bool fallback) {
         char fileName[64];
-        snprintf(fileName, sizeof(fileName), "%s.arc", pFilePrefix);
-        bool isExistArc = makeLayoutArchiveFileName(pDst, size, fileName);
-
         const char* pAspectSuffix = isScreen16Per9() ? "16x9" : "4x3";
+
         snprintf(fileName, sizeof(fileName), "%s%s.arc", pFilePrefix, pAspectSuffix);
-        bool isExistAspectArc = makeLayoutArchiveFileName(pDst, size, fileName);
+        if (makeLayoutArchiveFileName(pDst, size, fileName)) {
+            return true;
+        }
 
         snprintf(fileName, sizeof(fileName), "%sReplace.arc", pFilePrefix);
-        bool isExistReplaceArc = makeLayoutArchiveFileName(pDst, size, fileName);
-
-        bool fileFound = isExistArc || isExistAspectArc || isExistReplaceArc;
-
-        if (!fileFound && !fallback) {
-            return false;
+        if (makeLayoutArchiveFileName(pDst, size, fileName)) {
+            return true;
         }
 
-        if (isExistAspectArc) {
-            pAspectSuffix = isScreen16Per9() ? "16x9" : "4x3";
-            snprintf(fileName, sizeof(fileName), "%s%s.arc", pFilePrefix, pAspectSuffix);
-        } else if (isExistReplaceArc) {
-            snprintf(fileName, sizeof(fileName), "%sReplace.arc", pFilePrefix);
-        } else {
-            snprintf(fileName, sizeof(fileName), "%s.arc", pFilePrefix);
+        snprintf(fileName, sizeof(fileName), "%s.arc", pFilePrefix);
+        if (makeLayoutArchiveFileName(pDst, size, fileName)) {
+            return true;
         }
 
-        makeLayoutArchiveFileName(pDst, size, fileName);
-
-        return true;
+        return fallback;
     }
 
     void makeScenarioArchiveFileName(char* pDst, u32 size, const char* pStageName) {

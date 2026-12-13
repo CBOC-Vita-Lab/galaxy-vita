@@ -26,6 +26,7 @@ QUIET_FLAGS = "-DPORT_RUNTIME_DIAGNOSTICS=0 -DPORT_LOGGING=1"
 # The renderer is compiled at -O3 (3 % fewer instructions per picture than -O2 in the ARM harness).
 VGX_FLAGS = "-O3"
 DEFAULT_LABEL = "1.2"
+RELEASE_BUILD_ID = "3.0.0"   # the multiplayer build id of every 3.x release (3.1 plays with 3.0 - 3.0.4 consoles; tools/release30_gates.py COMPAT_APP_VERSION)
 DEFAULT_ONLINE_URL = "https://galaxy.psvita.dev"   # the Galaxy service (Worker custom domain); keep in step with cmake/MpBuildDefs.cmake
 ARTIFACTS = {
     "gameArchive": "vita-source/libgalaxy_vita_sources.a",
@@ -43,6 +44,10 @@ PROFDATA_MAGIC = b"\xfflprofi\x81"
 PROFILE_TREES = rb"(?:decomp/(?:src|libs|include)|platform/(?:src|vgx|include)|vita/(?:runtime|include))"
 PROFILE_PATH_RX = re.compile(rb"(/[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)/" + PROFILE_TREES + rb"/")
 PROFILE_TEXT_PATH_RX = re.compile(rb"^(/[^:\n]*?)/" + PROFILE_TREES + rb"/", re.M)
+# Drop renderer buffer-clearing / uninitialized-append loops whose iteration counts skew PGO hot/cold thresholds.
+PROFILE_DROP_BYTES_RX = re.compile(rb"(?:^|;)_ZN3vgx6CmdBuf5clearEv$|NoInitAlloc(?:ator)?.*(?:_M_default_append|__append)")
+PROFILE_DROP_BIN_RX = re.compile(rb"_ZN3vgx6CmdBuf5clearEv|NoInitAlloc(?:ator)?.*?(?:_M_default_append|__append)")
+PROFILE_FILTER_TAG = b"pgo-drop-v1\0"
 
 
 def digest(path):
@@ -92,6 +97,42 @@ def run(args, env, log=None, cwd=None):
     print(f"Completed: {log.name}", flush=True)
 
 
+def release_build_id(build_id, release):
+    """The build id of this run. A release (--seed makes the release VPK) defaults to RELEASE_BUILD_ID and refuses a test id: a VPK built with "dev" would never play
+    with a released console (the id is in the multiplayer fingerprint). Without --seed the old default, dev, stands."""
+    if build_id is None:
+        return RELEASE_BUILD_ID if release else "dev"
+    if release and (build_id == "dev" or build_id.endswith("-dev") or "test" in build_id):
+        raise ValueError(f"--build-id {build_id}: a test id; the release VPK (--seed) needs the multiplayer build id {RELEASE_BUILD_ID} (3.1 plays with 3.0.x consoles)")
+    return build_id
+
+
+SHADER_READER_NAME = "libvitaGL-reader-vp30.a"
+
+
+def shader_reader_define(reader, no_reader, deps, game=None):
+    """The -DVGL_SHADER_READER_ARCHIVE=... of the link configure (or "" for a deliberate --no-shader-reader build). vita/vgx-game/CMakeLists.txt treats the
+    option as opt-in: left empty it links the plain libvitaGL.a, which has no shader-cache read callback (vgxvita_shaderCacheRead_v1), and a build without it
+    ships the shader-compile hitches the reader exists to prevent, with no error. So a link without a reader archive is refused unless it is asked for."""
+    if no_reader:
+        if reader is not None:
+            raise ValueError("--shader-reader and --no-shader-reader exclude each other")
+        print("WARNING: --no-shader-reader: linking the plain libvitaGL.a (no shader-cache read callback); a test build, never a release", file=sys.stderr)
+        return ""
+    if reader is None and game is not None and (Path(game) / "CMakeCache.txt").is_file():
+        # a link already configured with the archive (the kit's build_rl.py runs its own cmake with it, then calls `build.py link`): keep it
+        cached = re.search(r"^VGL_SHADER_READER_ARCHIVE:[A-Z]+=(.+)$", (Path(game) / "CMakeCache.txt").read_text(errors="replace"), re.M)
+        if cached and Path(cached.group(1)).is_file():
+            reader = Path(cached.group(1))
+    if reader is None:
+        found = Path(deps) / "lib" / SHADER_READER_NAME
+        reader = found if found.is_file() else None
+    if reader is None or not Path(reader).is_file():
+        raise ValueError(f"No shader-cache reader archive: pass --shader-reader <{SHADER_READER_NAME}> (or set $VGL_SHADER_READER_ARCHIVE, or put it in "
+                         f"<VGL_DEPS>/lib/); --no-shader-reader links the plain libvitaGL.a for a test build")
+    return f"-DVGL_SHADER_READER_ARCHIVE={Path(reader).resolve()}"
+
+
 def link_check(build, env, log):
     """After the link (linkfix31): every symbol of tools/vita_must_define.txt is defined strongly in the ELF, and no weak-only reference names
     code that a link input has but the link left out (a weak reference never pulls an archive member: integ-3.1's first Vita build lost the
@@ -115,43 +156,86 @@ def profile_path_prefix(data):
     return found.group(1).decode() if found else None
 
 
+def filter_profile_text(body):
+    """Drop noisy renderer clear/append records from llvm-profdata text, preserving any leading header."""
+    blocks = body.strip(b"\n").split(b"\n\n")
+    keep = []
+    dropped = 0
+    for block in blocks:
+        lines = block.split(b"\n")
+        i = 0
+        while i < len(lines) and (lines[i].startswith(b"#") or lines[i].startswith(b":")):
+            i += 1
+        func = lines[i] if i < len(lines) else b""
+        if func and PROFILE_DROP_BYTES_RX.search(func):
+            dropped += 1
+            if i > 0:
+                keep.append(b"\n".join(lines[:i]))
+        else:
+            keep.append(block)
+    return (b"\n\n".join(keep) + b"\n") if keep else b"", dropped
+
+
 def prepare_profile(profile, root, directory, env):
     """The profile the game units are compiled with, as <directory>/<sha256 prefix>.profdata.
 
-    The name changes with the content, so a different profile rebuilds the units (ninja does not watch the profile).
-    A profile recorded in another checkout is rewritten to this one's path with llvm-profdata, so that the functions
-    with internal linkage still match; one without such functions, or from this checkout, is copied unchanged."""
+    The name changes with the content and filter tag, so a different profile or filter rebuilds the units (ninja does not
+    watch the profile). A profile recorded in another checkout is rewritten to this one's path with llvm-profdata, and
+    noisy buffer-clearing / uninitialized-append records are stripped via text export and --sparse merge."""
     data = profile.read_bytes()
     if profile.suffix == ".gz":
         data = gzip.decompress(data)
     if not data.startswith(PROFDATA_MAGIC):
         raise ValueError(f"{profile} is not an indexed profile: merge the .profraw files with llvm-profdata merge -o")
     directory.mkdir(parents=True, exist_ok=True)
-    prefix = profile_path_prefix(data)
+    out = directory / (hashlib.sha256(PROFILE_FILTER_TAG + str(root).encode() + b"\0" + data).hexdigest()[:12] + ".profdata")
+    if out.is_file() and out.read_bytes().startswith(PROFDATA_MAGIC):
+        print(f"PGO profile {out.name} ({out.stat().st_size} bytes, cached)", flush=True)
+        return out
+    tool = shutil.which("llvm-profdata", path=env["PATH"]) or shutil.which("llvm-profdata-18", path=env["PATH"])
     note = "used as it is"
-    if prefix is not None and prefix != str(root):
-        tool = shutil.which("llvm-profdata", path=env["PATH"]) or shutil.which("llvm-profdata-18", path=env["PATH"])
-        if not tool:
-            raise ValueError(f"The profile was recorded in {prefix}; rewriting it for {root} needs llvm-profdata")
+    if tool:
         plain = directory / "profile-input.profdata"
         plain.write_bytes(data)
         text = directory / "profile.txt"
         run([tool, "merge", "--text", "-o", text, plain], env)
-        plain.unlink()
-        body = text.read_bytes()
-        found = PROFILE_TEXT_PATH_RX.search(body)
-        if found:
-            prefix = found.group(1).decode()
-            body = re.sub(rb"^" + re.escape(found.group(1)) + rb"(?=/(?:decomp|platform|vita)/)", str(root).encode(), body,
-                          flags=re.M)
-        text.write_bytes(body)
-        rewritten = directory / "profile-rewritten.profdata"
-        run([tool, "merge", "-o", rewritten, text], env)
-        text.unlink()
-        data = rewritten.read_bytes()
-        rewritten.unlink()
-        note = f"paths rewritten from {prefix}"
-    out = directory / (hashlib.sha256(data).hexdigest()[:12] + ".profdata")
+        plain.unlink(missing_ok=True)
+        if text.is_file():
+            body = text.read_bytes()
+            notes = []
+            root_bytes = str(root).encode()
+            rewritten_prefixes = []
+
+            def rewrite_prefix(match):
+                old_prefix = match.group(1)
+                if old_prefix != root_bytes:
+                    old_text = old_prefix.decode(errors="replace")
+                    if old_text not in rewritten_prefixes:
+                        rewritten_prefixes.append(old_text)
+                    return root_bytes + match.group(0)[len(old_prefix):]
+                return match.group(0)
+
+            body = PROFILE_TEXT_PATH_RX.sub(rewrite_prefix, body)
+            if rewritten_prefixes:
+                notes.append(f"paths rewritten from {', '.join(rewritten_prefixes)}")
+            body, dropped = filter_profile_text(body)
+            if dropped:
+                notes.append(f"{dropped} noisy records dropped")
+            if rewritten_prefixes or dropped:
+                text.write_bytes(body)
+                rewritten = directory / "profile-rewritten.profdata"
+                run([tool, "merge", "--sparse", "-o", rewritten, text], env)
+                data = rewritten.read_bytes()
+                rewritten.unlink()
+                note = ", ".join(notes)
+            text.unlink()
+    else:
+        prefix = profile_path_prefix(data)
+        needs_rebase = prefix is not None and prefix != str(root)
+        needs_filter = bool(PROFILE_DROP_BIN_RX.search(data))
+        if needs_rebase or needs_filter:
+            why = f"rewriting it from {prefix} for {root}" if needs_rebase else "filtering noisy PGO records"
+            raise ValueError(f"{profile}: {why} needs llvm-profdata")
     out.write_bytes(data)
     print(f"PGO profile {out.name} ({len(data)} bytes, {note})", flush=True)
     return out
@@ -282,14 +366,21 @@ def main():
     parser.add_argument("--online-url", default=os.environ.get("NP_ONLINE_URL", DEFAULT_ONLINE_URL), metavar="https://HOST[:PORT]|none",
                         help="online service compiled into the build (default: $NP_ONLINE_URL, else https://galaxy.psvita.dev; "
                              "'none' compiles no service in; there is no fallback to the old workers.dev address)")
-    parser.add_argument("--build-id", default=os.environ.get("MP_BUILD_ID", "dev"),
-                        help="multiplayer build id: consoles with different ids never play together (default: $MP_BUILD_ID, else dev)")
+    parser.add_argument("--build-id", default=os.environ.get("MP_BUILD_ID"),
+                        help="multiplayer build id: consoles with different ids never play together (default: $MP_BUILD_ID, else dev; with --seed, the release VPK, "
+                             f"else {RELEASE_BUILD_ID}, and a test id (dev, *-dev, *test*) is refused there)")
+    parser.add_argument("--shader-reader", type=Path, default=Path(os.environ["VGL_SHADER_READER_ARCHIVE"]) if os.environ.get("VGL_SHADER_READER_ARCHIVE") else None,
+                        metavar="ARCHIVE", help=f"link stage: the vitaGL archive with the shader-cache read callback ({SHADER_READER_NAME}; default: $VGL_SHADER_READER_ARCHIVE, "
+                        "else <VGL_DEPS>/lib/ when it is there); the link fails without one")
+    parser.add_argument("--no-shader-reader", action="store_true",
+                        help="link stage: link the plain libvitaGL.a without the shader-cache read callback (a test build; never a release)")
     parser.add_argument("--seed", type=Path, default=None, metavar="VPK|SHADERCACHE",
                         help="(fix31) link stage: also make the release VPK <build-dir>/Galaxy-Vita.vpk = the CMake smg-vgx.vpk plus this seed's shadercache/ (a VPK, "
                              "or a folder that is or holds shadercache/), its stage list tagged by tools/seedrun/stagetags.py; fails when the packaged list has no stamp")
     args = parser.parse_args()
     if args.seed is not None and not args.seed.exists():
         raise ValueError(f"--seed {args.seed}: not found")
+    args.build_id = release_build_id(args.build_id, args.seed is not None)
     if args.online_url == "none":
         args.online_url = ""
     if args.online_url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?", args.online_url):
@@ -370,6 +461,8 @@ def main():
         stages = ("source", "runtime", "link") if args.no_lto else ("source", "lto", "runtime", "link")
     else:
         stages = (args.stage,)
+    # checked before any stage runs: `all` must not compile for 35 minutes and then refuse at the link
+    reader_defs = [d for d in [shader_reader_define(args.shader_reader, args.no_shader_reader, deps, build / "vita-vgx-game")] if d] if "link" in stages else []
     for stage in stages:
         print(f"Building {stage}...", flush=True)
         if stage == "source":
@@ -418,7 +511,7 @@ def main():
             if not pgo_generate and env.get("SMG_NO_SECTION_ORDER") != "1":
                 order_src = None
                 if args.pgo_profile is not None:
-                    order_src = args.pgo_profile.resolve()
+                    order_src = pgo or pgo_runtime or prepare_profile(args.pgo_profile.resolve(), game_root, build / "pgo", env)
                 elif (build / "pgo").is_dir():
                     existing_pgo = sorted((build / "pgo").glob("*.profdata"), key=lambda p: p.stat().st_mtime)
                     if existing_pgo:
@@ -435,7 +528,7 @@ def main():
                  "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", f"-DPORT_SILENT_STDIO={'OFF' if args.logging else 'ON'}",
                  f"-DRUNTIME_ARCHIVE={build / ARTIFACTS['runtimeArchive']}",
                  f"-DGAME_ARCHIVE={build / game_archive}", f"-DVGL_DEPS={deps}", f"-DSMG_MBEDTLS={mbedtls or ''}",
-                 f"-DCMAKE_CXX_FLAGS={cxx_flags}"] + order_defs + mp_defs, env, logs / "link-configure.log")
+                 f"-DCMAKE_CXX_FLAGS={cxx_flags}"] + order_defs + mp_defs + reader_defs, env, logs / "link-configure.log")
             run(["cmake", "--build", game, "--target", "eboot.bin", "--parallel", args.jobs], env, logs / "link.log")
             link_check(build, env, logs / "link-check.log")
             print(f"eboot.bin: {digest(build / ARTIFACTS['runtime'])}")

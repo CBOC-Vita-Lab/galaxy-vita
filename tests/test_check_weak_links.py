@@ -162,6 +162,14 @@ class WeakLinkTests(unittest.TestCase):
         for s in ("port_settings_native_available", "port_less_motion_enabled", "port_less_motion_set", "port_tilt_stick_enabled",
                   "port_tilt_stick_set", "port_tilt_level", "port_tilt_level_set", "port_settings_hint_visible", "port_settings_native_request"):
             self.assertIn('"-Wl,--require-defined=%s"' % s, cmake)
+        # the weak-only 3.1 hooks (each defined strongly in the tree) are pinned too
+        for s in ("port_resume_generation", "port_vgx_efb_samples", "port_popin_flight", "port_flow_play_turns", "port_turn_skipped_raw",
+                  "port_vita_thread_core3"):
+            self.assertIn("\n" + s + " ", must)
+        # the diagnostic-build-only console hooks stay weak-undefined in a PORT_SILENT_STDIO=ON link
+        allow = (ROOT / "tools/weak_links.allow").read_text()
+        for s in ("port_console_attach_writer", "port_console_configure"):
+            self.assertIn("\n" + s + " ", allow)
         build = (ROOT / "tools/vgx_build/build.py").read_text()
         self.assertIn("link_check(build, env", build)
         self.assertIn("tools/vita_must_define.txt", build)

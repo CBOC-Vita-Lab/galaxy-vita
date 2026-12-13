@@ -18,7 +18,11 @@ public:
     bool isInWater(const TVec3f& rPos) const;
     bool calcWaterInfo(const TVec3f& rPos, const TVec3f& rGravity, WaterInfo* pInfo) const;
     void initPoints();
+#ifdef TARGET_PC
+    void updatePoints() const;
+#else
     void updatePoints();
+#endif
     void moveToLeft();
     void moveToRight();
     void moveToUpper();
@@ -64,4 +68,7 @@ public:
     /* 0xAB4 */ JUTTexture* mMaskTex;
     /* 0xAB8 */ OceanBowlBloomDrawer* mBloomDrawer;
     /* 0xABC */ bool mIsClipped;
+#ifdef TARGET_PC
+    mutable bool mPointsPending = false;
+#endif
 };

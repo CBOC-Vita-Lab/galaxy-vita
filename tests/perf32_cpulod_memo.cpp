@@ -107,6 +107,15 @@ int main() {
     if (g_memoChecks.load() == 0 || g_memoBad.load() != 0) { std::printf("FAIL: verify mode counted %u checks, %u different\n", (unsigned)g_memoChecks.load(), (unsigned)g_memoBad.load()); return 1; }
     std::printf("perf32_cpulod_memo: %llu lookups compared (%d members, %u names, %u levels, 2 modes, 4 far-field settings, 1 and 2 threads), %llu different; verify mode: %u checked, %u different\n",
                 gChecks.load(), kMemberCount, (unsigned)names.size(), (unsigned)Levels().size(), gBad.load(), (unsigned)g_memoChecks.load(), (unsigned)g_memoBad.load());
+    // core0 (GXV_CPULOD_PTR, tools/test_core0.sh runs this test with the switch set): the pointer path must then be the one that ran, and must not when it is off
+    const unsigned ptrHits = g_ptrHits.load(), ptrConfirms = g_ptrConfirms.load(), ptrSearches = g_ptrSearches.load();
+    std::printf("perf32_cpulod_memo: GXV_CPULOD_PTR=%d: %u pointer hits, %u confirmed by text, %u searches\n", PtrMode(), ptrHits, ptrConfirms, ptrSearches);
+#ifndef CPULOD_MEMO_NEG
+    if ((PtrMode() != 0) != (ptrHits + ptrConfirms + ptrSearches != 0) || (PtrMode() != 0 && (ptrHits == 0 || ptrConfirms == 0 || ptrSearches == 0))) {
+        std::printf("perf32_cpulod_memo: FAIL: the pointer path's census does not fit the switch\n");
+        return 1;
+    }
+#endif
     std::printf(gBad.load() ? "perf32_cpulod_memo: FAIL\n" : "perf32_cpulod_memo: PASS\n");
     return gBad.load() ? 1 : 0;
 }

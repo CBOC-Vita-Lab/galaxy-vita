@@ -23,6 +23,11 @@ public:
 
     /* 0x00 */ J3DMaterialAnm* _0;
     /* 0x04 */ u32* _4;
+#ifdef TARGET_PC
+    // the number of entries of _4: the material count of the model it was built for. One buffer serves every body of a player
+    // (the bee body has one more material than the normal one), so getDiffFlag is asked for numbers beyond it.
+    /* 0x08 */ u32 mFlagNum;
+#endif
 };
 
 namespace MR {

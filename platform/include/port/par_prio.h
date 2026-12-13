@@ -28,4 +28,22 @@ constexpr unsigned PauseTurns(int mode, unsigned waitUs, unsigned stallUs, unsig
          : cap;
 }
 
+// A single descheduled join can strand dozens of otherwise cheap turns
+// on the game thread. Retry halfway through a proportional pause only
+// after a full run of healthy joins. Repeated or severe stalls retain
+// the original backoff, as do explicit fixed and no-pause policies.
+struct ParticleRecovery {
+    unsigned recent = 0, streak = 0;
+    bool Observe(unsigned waitUs, unsigned stallUs, bool enabled) {
+        if (!enabled || waitUs > stallUs) {
+            const bool retry = enabled && streak >= 16 && __builtin_popcount(recent) >= 13 && waitUs <= 8000;
+            recent = streak = 0;
+            return retry;
+        }
+        recent = ((recent << 1) | unsigned(waitUs <= stallUs / 3)) & 0xffffu;
+        if (streak < 16) ++streak;
+        return false;
+    }
+};
+
 }  // namespace port::par

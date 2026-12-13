@@ -420,7 +420,9 @@ void SceneFunction::executeDrawListOpa() {
     MR::reinitGX();
     CategoryList::execute(MR::DrawType_0x52);
     CategoryList::execute(MR::DrawType_WhirlPoolAccelerator);
+    PORT_GEO_PHASE(17);
     CategoryList::execute(MR::DrawType_OceanRingPipeOutside);
+    PORT_GEO_PHASE(31);
     CategoryList::execute(MR::DrawType_0x32);
     CategoryList::execute(MR::DrawType_SwingRope);
     CategoryList::execute(MR::DrawType_0x1);
@@ -450,7 +452,9 @@ void SceneFunction::executeDrawListOpa() {
 #endif
     CategoryList::execute(MR::DrawType_0x23);
     CategoryList::execute(MR::DrawType_Fur);
+    PORT_GEO_PHASE(17);
     CategoryList::execute(MR::DrawType_OceanSphere);
+    PORT_GEO_PHASE(31);
     CategoryList::execute(MR::DrawType_Flag);
     MR::resetTextureCacheSize();
 }
@@ -514,18 +518,25 @@ void SceneFunction::executeDrawAfterIndirect() {
     CategoryList::execute(MR::DrawType_WaterRoad);
     CategoryList::execute(MR::DrawType_BigBubble);
     CategoryList::execute(MR::DrawType_ElectricRailHolder);
+    PORT_GEO_PHASE(17);
     CategoryList::execute(MR::DrawType_OceanRing);
     CategoryList::execute(MR::DrawType_OceanBowl);
+    PORT_GEO_PHASE(31);
     CategoryList::execute(MR::DrawType_0x20);
+    PORT_GEO_PHASE(19);
     CategoryList::execute(MR::DrawType_EffectDrawIndirect);
     CategoryList::execute(MR::DrawType_EffectDrawAfterIndirect);
+    PORT_GEO_PHASE(31);
+    PORT_GEO_PHASE(17);
     CategoryList::execute(MR::DrawType_OceanRingPipeInside);
+    PORT_GEO_PHASE(31);
     CategoryList::execute(MR::DrawType_WaterCameraFilter);
     MR::resetTextureCacheSize();
 }
 
 void SceneFunction::executeDrawImageEffect() {
     if (MR::isNormalBloomOn()) {
+        PORT_GEO_PHASE(18);
         MR::reinitGX();
         CategoryList::execute(MR::DrawType_BloomEffectPreDraw);
 
@@ -544,6 +555,7 @@ void SceneFunction::executeDrawImageEffect() {
         }
 
         CategoryList::execute(MR::DrawType_BloomEffectPostDraw);
+        PORT_GEO_PHASE(31);
     }
 
     CategoryList::execute(MR::DrawType_ImageEffect);

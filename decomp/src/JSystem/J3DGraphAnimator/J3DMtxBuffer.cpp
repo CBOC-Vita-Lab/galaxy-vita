@@ -242,9 +242,11 @@ static void J3DEnvelopeLoop(J3DJointTree* pTree, Mtx* pAnmMtx, Mtx* pOut, const 
                 r0 = vmlaq_lane_f32(r0, b2, vget_high_f32(a0), 0);
                 r1 = vmlaq_lane_f32(r1, b2, vget_high_f32(a1), 0);
                 r2 = vmlaq_lane_f32(r2, b2, vget_high_f32(a2), 0);
-                r0 = vsetq_lane_f32(vgetq_lane_f32(r0, 3) + vgetq_lane_f32(a0, 3), r0, 3);
-                r1 = vsetq_lane_f32(vgetq_lane_f32(r1, 3) + vgetq_lane_f32(a1, 3), r1, 3);
-                r2 = vsetq_lane_f32(vgetq_lane_f32(r2, 3) + vgetq_lane_f32(a2, 3), r2, 3);
+                const uint32x4_t mask = {0u, 0u, 0u, ~0u};
+                const float32x4_t negZero = vdupq_n_f32(-0.0f);
+                r0 = vaddq_f32(r0, vbslq_f32(mask, a0, negZero));
+                r1 = vaddq_f32(r1, vbslq_f32(mask, a1, negZero));
+                r2 = vaddq_f32(r2, vbslq_f32(mask, a2, negZero));
                 p = {r0, r1, r2};
                 if (Reuse) {
                     tags[slot] = tag;
@@ -447,6 +449,41 @@ void J3DMtxBuffer::calcWeightEnvelopeMtx() {
 // j3dSys's view matrix: the serial and the parallel view pass run the same code. The text between the PORT_PAR_CORE markers is
 // compiled by the host test as it stands (tools/test_par_exec_view.sh).
 // PORT_PAR_CORE_BEGIN
+// (cpu31) PSMTXConcat(a, anm[index(i)], draw[i]) for i < n with a's rows and translation column loaded once: the per-call code
+// reloads them every matrix because draw[] may alias a for the compiler. The arithmetic is C_MTXConcat's, operation for operation.
+static inline void portConcatGathered(const Mtx a, Mtx* anm, J3DJointTree* tree, u16 n, Mtx* draw) {
+#ifdef __ARM_NEON
+    if (n == 0) return;
+    const float32x4_t a0 = vld1q_f32(a[0]), a1 = vld1q_f32(a[1]), a2 = vld1q_f32(a[2]);
+    const float32x2_t a0l = vget_low_f32(a0), a0h = vget_high_f32(a0);
+    const float32x2_t a1l = vget_low_f32(a1), a1h = vget_high_f32(a1);
+    const float32x2_t a2l = vget_low_f32(a2), a2h = vget_high_f32(a2);
+    const uint32x4_t mask = {0u, 0u, 0u, ~0u};
+    const float32x4_t negZero = vdupq_n_f32(-0.0f);
+    const float32x4_t t0 = vbslq_f32(mask, a0, negZero), t1 = vbslq_f32(mask, a1, negZero), t2 = vbslq_f32(mask, a2, negZero);
+    for (u16 i = 0; i < n; i++) {
+        const float* b = anm[tree->getDrawMtxIndex(i)][0];
+        const float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8);
+        float32x4_t r0 = vmulq_lane_f32(b0, a0l, 0);
+        float32x4_t r1 = vmulq_lane_f32(b0, a1l, 0);
+        float32x4_t r2 = vmulq_lane_f32(b0, a2l, 0);
+        r0 = vmlaq_lane_f32(r0, b1, a0l, 1);
+        r1 = vmlaq_lane_f32(r1, b1, a1l, 1);
+        r2 = vmlaq_lane_f32(r2, b1, a2l, 1);
+        r0 = vmlaq_lane_f32(r0, b2, a0h, 0);
+        r1 = vmlaq_lane_f32(r1, b2, a1h, 0);
+        r2 = vmlaq_lane_f32(r2, b2, a2h, 0);
+        r0 = vaddq_f32(r0, t0);
+        r1 = vaddq_f32(r1, t1);
+        r2 = vaddq_f32(r2, t2);
+        vst1q_f32(draw[i][0], r0);
+        vst1q_f32(draw[i][1], r1);
+        vst1q_f32(draw[i][2], r2);
+    }
+#else
+    for (u16 i = 0; i < n; i++) PSMTXConcat(a, anm[tree->getDrawMtxIndex(i)], draw[i]);
+#endif
+}
 void J3DMtxBuffer::portCalcDrawMtxCore(J3DJointTree* tree, u32 mdlFlag, Vec const& param_1, Mtx const& param_2, MtxPtr view, Mtx* anm,
                                        Mtx* wevlp, Mtx* draw) {
     MtxPtr viewMtx;
@@ -457,9 +494,7 @@ void J3DMtxBuffer::portCalcDrawMtxCore(J3DJointTree* tree, u32 mdlFlag, Vec cons
     case 0:
         viewMtx = view;
         fullWgtNum = tree->getDrawFullWgtMtxNum();
-        for (u16 i = 0; i < fullWgtNum; i++) {
-            PSMTXConcat(viewMtx, anm[tree->getDrawMtxIndex(i)], draw[i]);
-        }
+        portConcatGathered(viewMtx, anm, tree, fullWgtNum, draw);
         if (tree->getDrawMtxNum() > fullWgtNum) {
             J3DPSMtxArrayConcat(viewMtx, *wevlp, draw[fullWgtNum], tree->getWEvlpMtxNum());
         }
@@ -477,9 +512,7 @@ void J3DMtxBuffer::portCalcDrawMtxCore(J3DJointTree* tree, u32 mdlFlag, Vec cons
     case 2:
         J3DCalcViewBaseMtx(view, param_1, param_2, viewBaseMtx);
         fullWgtNum = tree->getDrawFullWgtMtxNum();
-        for (u16 i = 0; i < fullWgtNum; i++) {
-            PSMTXConcat(viewBaseMtx, anm[tree->getDrawMtxIndex(i)], draw[i]);
-        }
+        portConcatGathered(viewBaseMtx, anm, tree, fullWgtNum, draw);
         if (tree->getDrawMtxNum() > tree->getDrawFullWgtMtxNum()) {
             J3DPSMtxArrayConcat(viewBaseMtx, *wevlp, draw[tree->getDrawFullWgtMtxNum()], tree->getWEvlpMtxNum());
         }

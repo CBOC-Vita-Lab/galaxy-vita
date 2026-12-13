@@ -2,9 +2,11 @@
 // 0 and never counted as busy time, the audio priority rule, the 1 s ring and the one line per stage load, and a real worker on a host thread.
 #include "port/core3_budget.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -16,7 +18,42 @@ static void Require(bool ok, const char* why) {
 static std::map<std::string, std::string> gEnv;
 static const char* Get(const char* n) { const auto it = gEnv.find(n); return it == gEnv.end() ? nullptr : it->second.c_str(); }
 
+// The game's global operator new (JKRHeap.cpp gameAlloc) gives alignment 4. While gOddNew is set, this stand-in returns addresses that are
+// 4 mod 8, so a `new Meter` would leave the 64-bit atomics misaligned (on the Vita: a data abort at ldrexd in Meter::Poll).
+// (Linux only: on macOS, libc++'s own allocations inside the dylib do not go through a replaced operator new, so the matching delete could
+// not find its header; there the test only checks the meter's alignment.)
+static bool gOddNew = false;
+#if defined(__linux__)
+void* operator new(std::size_t n) {
+    char* p = static_cast<char*>(std::malloc(n + 16));
+    if (!p) throw std::bad_alloc();
+    const std::size_t pad = gOddNew ? 12 : 16;  // (malloc gives 16: 16+12 is 4 mod 8)
+    p[pad - 1] = static_cast<char>(pad);
+    return p + pad;
+}
+void operator delete(void* q) noexcept {
+    if (!q) return;
+    char* p = static_cast<char*>(q);
+    std::free(p - static_cast<unsigned char>(p[-1]));
+}
+void operator delete(void* q, std::size_t) noexcept { operator delete(q); }
+#endif
+
 int main() {
+    // The meter is 8-byte aligned whatever the global operator new gives (static storage, not `new`)
+    gOddNew = true;
+#if defined(__linux__)
+    {
+        void* probe = ::operator new(32);
+        Require(reinterpret_cast<uintptr_t>(probe) % 8 == 4, "the stand-in operator new really is only 4-aligned");
+        ::operator delete(probe);
+    }
+#endif
+    Meter& first = TheMeter();
+    gOddNew = false;
+    Require(reinterpret_cast<uintptr_t>(&first) % 8 == 0 && reinterpret_cast<uintptr_t>(&first.loadAtUs) % 8 == 0 &&
+            reinterpret_cast<uintptr_t>(&first.loadSeq) % 8 == 0, "the meter and its 64-bit atomics are 8-byte aligned");
+    Require(&TheMeter() == &first, "one meter");
     // keys
     Policy p = ReadPolicy(Get);
     Require(p.yield && p.budgetUs == 1000 && p.napUs == 100 && p.audioPrio == 0, "defaults: yield on, 1000 us budget, 100 us nap, audio prio off");

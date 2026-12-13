@@ -209,11 +209,19 @@ public:
     }
     // (speed31) the guard owns the repayment of lost time (SpeedGuard::Owns()): no debt is kept. Set before every Turn; never called with the guard off.
     void SetOwns(bool on) { owns_ = on; }
+    // sim312 (GXV_SIM_EXACT=1, port/sim_clock.h): the late test is exact. Set before every Turn: owed = the whole refreshes the game is behind the display (retraces - turns).
+    // A turn is left out as late (code 2, no retrace wait) when a refresh was really lost (owed >= 1), not when it merely starts half a refresh late (which the next short turns
+    // make up by themselves with every picture drawn; the no-wait turn on top ran the game one turn ahead for good). Never called with the switch off: the rule is the legacy one.
+    void SetExact(int owed) { exact_ = true; exactOwed_ = owed; }
+    void ClearExact() { exact_ = false; }
+    bool LegacyBehind() const { return legacyBehind_; }   // (the half-refresh test's own answer for the last Turn: the census of what the exact test changes)
+    bool DebtZeroed() const { return zeroed_; }            // (the last Turn dropped its debt: a forgiven stall, the slip, the speed guard's ownership)
     Verdict Turn(int64_t nowNs, bool allowed, unsigned pending) {
         const int64_t dt = last_ ? nowNs - last_ : kPeriodNs;
         last_ = nowNs;
         runBefore_ = run_;
         cadenceStep_ = false;
+        legacyBehind_ = zeroed_ = false;
         if (dt > 15 * kPeriodNs || !allowed) {  // a load, a pause, a scene change: nothing to catch up with
             debt_ = 0;
             run_ = 0;
@@ -239,6 +247,9 @@ public:
         wasEngaged_ = engaged;
         if (owns_) debt_ = 0;  // (speed31, GXV_SPEED_GUARD_OWN: the speed guard repays the lost time while it is active; the rule's own catch-up would pay it twice)
         bool behind = debt_ >= kPeriodNs / 2 && run_ < maxRun_;
+        legacyBehind_ = behind;
+        zeroed_ = forgiven || engaged || owns_;
+        if (exact_) behind = !zeroed_ && exactOwed_ >= 1 && run_ < maxRun_;   // (sim312)
         bool gpuBusy = pipeDepth_ > 0 && pending >= static_cast<unsigned>(pipeDepth_) && run_ < maxPipeRun_;
         bool capped = false;
         if ((behind || gpuBusy) && run_ >= capRun_) {  // (GXV_SKIP_MAXSTEP: this turn draws; the debt is kept for the turns after it)
@@ -268,6 +279,8 @@ public:
 private:
     int runBefore_ = 0;
     bool cadenceStep_ = false, owns_ = false;
+    bool exact_ = false, legacyBehind_ = false, zeroed_ = false;   // (sim312)
+    int exactOwed_ = 0;
     int maxRun_, pipeDepth_, maxPipeRun_;
     const Slip* slip_;
     int capRun_;  // skipped turns allowed in a row (GXV_SKIP_MAXSTEP - 1; very large when off)
@@ -683,6 +696,22 @@ public:
     // Between Target and Shown: this entry came straight after the previous callback returned (see Latency24).
     void NoteBacklog(bool censored) { censored_ = censored; }
     unsigned Latency() const { return lat_; }
+    unsigned MaxLatency() const { return max_; }
+    // pace312 (GXV_SPIKE_ABSORB, port/spike_absorb.h): L up by one on the caller's word, between two pictures (after Shown). Everything a raise of the rule does, with its hold-off: the lowering
+    // that takes it back again is the rule's own (its evidence, its probation). False when it is not aligned or L is at its largest.
+    bool SpikeRaise() {
+        if (!align_ || lat_ >= max_) return false;
+        ++lat_;
+        ++stats_.raises;
+        missBits_ = 0;
+        run_ = runOver_ = 0;
+        known_ = knownOver_ = consec_ = 0;
+        probation_ = probeMiss_ = 0;
+        sinceRaise_ = 0;
+        holdoff_ = l24_.on ? l24_.holdoff : 300u;
+        if (lat_ > stats_.latMax) stats_.latMax = lat_;
+        return true;
+    }
     // pace25 (GXV_PENDING_HOLD25): the pictures the skip rule may count as pending on top of its own limit. A picture stamped at turn t is shown at t + L, and the three display
     // buffers / two-entry display queue keep it with the back end (queued, not yet through the swap) for about L - 2 vblanks (the "present:" line's "ready after" 3-4 at L 5, the
     // render thread's "waits sema" + "display queue"): at one picture per vblank L - 2 pictures are pending BY DESIGN. LegacySkip's limit is 2, so from L 4 up every turn found the

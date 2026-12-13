@@ -1,4 +1,4 @@
-#include "JSystem/JAudio2/JASDSPInterface.hpp"
+#include "JSystem/JAudio2/JASDspInterface.hpp"
 #include "JSystem/JAudio2/JASCalc.hpp"
 #include "JSystem/JAudio2/JASCriticalSection.hpp"
 #include "JSystem/JAudio2/JASHeapCtrl.hpp"
@@ -63,8 +63,10 @@ void JASDsp::setFilterTable(s16* param_0, s16* param_1, u32 param_2) {
 }
 
 void JASDsp::flushBuffer() {
+#ifndef TARGET_PC
     DCFlushRange(CH_BUF, sizeof(TChannel) * 64);
     DCFlushRange(FX_BUF, sizeof(FxBuf) * 4);
+#endif
 }
 
 void JASDsp::invalChannelAll() {
@@ -192,10 +194,6 @@ bool JASDsp::TChannel::isActive() const {
     return mIsActive != 0;
 }
 
-bool JASDsp::TChannel::isFinish() const {
-    return mIsFinished != 0;
-}
-
 void JASDsp::TChannel::setWaveInfo(JASWaveInfo const& waveInfo, u32 param_1, u32 param_2) {
     int i;
     _118 = param_1;
@@ -275,22 +273,11 @@ void JASDsp::TChannel::setMixerInitVolume(u8 param_0, s16 param_1) {
     tmp[3] = 0;
 }
 
-void JASDsp::TChannel::setMixerVolume(u8 param_0, s16 param_1) {
-    u16* tmp;
-    if (mForcedStop == 0) {
-        tmp = _10[param_0];
-        tmp[1] = param_1;
-        tmp[3] &= 0xff;
-    }
-}
-
-void JASDsp::TChannel::setPauseFlag(u8 flag) {
-    mPauseFlag = flag;
-}
-
+#ifndef TARGET_PC
 void JASDsp::TChannel::flush() {
     DCFlushRange(this, sizeof(*this));
 }
+#endif
 
 void JASDsp::TChannel::initFilter() {
     u32 i;
@@ -318,10 +305,6 @@ void JASDsp::TChannel::setFilterMode(u16 param_0) {
         }
     }
     mFilterMode = r30 + r31;
-}
-
-void JASDsp::TChannel::setIIRFilterParam(s16* param_0) {
-    setFilterTable(iir_filter_params, param_0, 8);
 }
 
 void JASDsp::TChannel::setFIR8FilterParam(s16* param_0) {

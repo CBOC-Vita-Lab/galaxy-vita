@@ -290,7 +290,10 @@ void J3DShape::setArrayAndBindPipeline() const {
     J3DShapeMtx::sTexMtxLoadType = getTexMtxLoadType();
 }
 
-void J3DShape::drawFast() const {
+// (gamedraw, 12 Dec: out of line on purpose. The LTO link had made a copy of this body, with the shape-matrix load and the display-list draw of the common
+// classes inlined, in every caller: DrawBuffer::drawOpa, DrawBufferShapeDrawer::draw, J3DShapePacket::drawFast, J3DShape::simpleDraw, drawFrozen. About one
+// copy for each of those on a 32 KB instruction cache, and a call costs ~10 cycles against the ~2000 a drawn shape takes. Same statements.)
+__attribute__((noinline)) void J3DShape::drawFast() const {
     if (sOldVcdVatCmd != mVcdVatCmd) {
         GXCallDisplayList(mVcdVatCmd, kVcdVatDLSize);
         sOldVcdVatCmd = mVcdVatCmd;

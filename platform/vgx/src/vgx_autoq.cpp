@@ -476,8 +476,8 @@ void Controller::SetRung(int to, Why why, uint64_t now) {
         anisoAt_ = now;
         lastAniso_ = Change{last_.from, to, why, winLoad_, winCpu_, winIntervalMs_, now};
     }
-    if (steps_ && to > FxRung() && why != Why::NewScene) {
-        // (the steps belong to today's rung and below: a rung above has them off)
+    if (steps_ && to > FxRung() && why != Why::NewScene && !(presetActive_ && preset_.fx == 2)) {
+        // (the steps belong to today's rung and below: a rung above has them off, unless the preset holds the effects)
         steps_ = 0;
         trial_ = 0;
         ++fxChanges_;
@@ -564,7 +564,7 @@ void Controller::SetHoldEdge(bool off, Why why, uint64_t now) {
 // A new scene starts with the steps as the scene last had them (off for a scene not seen): applied with the rung, in the load.
 void Controller::SetSceneSteps(unsigned to, uint64_t now) {
     if (steps_ != to) {
-        lastFx_ = Change{rung_, rung_, to > steps_ ? Why::FxOn : Why::FxOff, winLoad_, winCpu_, winIntervalMs_, now};
+        lastFx_ = Change{rung_, rung_, Why::NewScene, winLoad_, winCpu_, winIntervalMs_, now};
         steps_ = to;
         ++fxChanges_;
         ResetWindow();
@@ -676,7 +676,8 @@ void Controller::UndoBelow(uint64_t now) {
 bool Controller::SevereStep(uint64_t now, double meanGpuMs) {
     const double fit = cfg_.overloadFit * SevereBudgetMs();
     if (QG() && now < belowBlockedUntil_ && rung_ > FxRung()) return false; // (Config::qg: a size reduction that bought nothing: none for its block)
-    if (aniso_) {
+    const bool fxHold = presetActive_ && preset_.fx == 2;
+    if (aniso_ && !fxHold) {
         if (QG()) QgNoteDown(now); // (Config::qg: judged with the rest of this change)
         // (no frozen picture of its own: it goes with the rest; switching it on again is blocked as after an overload)
         anisoBlockLen_ = anisoBlockLen_ > 0 ? std::min(anisoBlockLen_ * 2.0, cfg_.maxBlockSec) : cfg_.blockSec;
@@ -698,7 +699,7 @@ bool Controller::SevereStep(uint64_t now, double meanGpuMs) {
     double predicted = meanGpuMs * Cost(to) / Cost(rung_);
     unsigned steps = to <= FxRung() ? steps_ : 0u;
     // (Config::qg: a step that bought no speed here before is not taken again while its block lasts)
-    auto qgOk = [&](int idx) { return !QG() || now >= onBlockedUntil_[idx]; };
+    auto qgOk = [&](int idx) { return !fxHold && (!QG() || now >= onBlockedUntil_[idx]); };
     if (predicted > fit && cfg_.edgeStep && !HoldEdgeRule() && !(steps & 4u) && qgOk(2)) {
         steps |= 4u;
         predicted /= stepGain_[2] > 0.0 ? stepGain_[2] : cfg_.edgeRatio;
@@ -811,10 +812,10 @@ bool Controller::LadderOn() const { return presetActive_ && preset_.ladder && Ta
 int Controller::LadderTable(LadLevel* t) const {
     int n = 0;
     const int mx = cfg_.maxRung, mn = std::min(cfg_.minRung, cfg_.maxRung);
-    const bool hold = preset_.fx == 2;
-    unsigned s = 0;
+    const bool hold = presetActive_ && preset_.fx == 2;
+    unsigned s = hold ? (PresetSteps() & 7u) : 0u;
     bool glow = false;
-    t[n++] = {mx, 0u, false};
+    t[n++] = {mx, s, false};
     if (!hold && cfg_.bgStep) { s |= 2u; t[n++] = {mx, s, false}; }
     if (!hold && cfg_.fxStep) { s |= 1u; t[n++] = {mx, s, false}; }
     // halfglow38: after the cheap picture steps, before the first size; not once refused for the stage, not while the back end does not allow it
@@ -965,9 +966,10 @@ bool Controller::LadderStep(uint64_t now, double dt, bool mayChange, bool over, 
                 if (!stored) { ladMemScene_[ladMemNext_ % 16] = scene_; ladMemMask_[ladMemNext_ % 16] = ladRefused_; ladMemRatio_[ladMemNext_ % 16] = ladSceneRatio_; ++ladMemNext_; }
                 ++ladUndone_;
                 const int back = ladChk_.fromLevel;
-                if ((steps_ & 7u) != t[back].steps) SetSteps((steps_ & ~7u) | t[back].steps, Why::LadderUp, now);
+                const bool fxHold = presetActive_ && preset_.fx == 2;
+                if (!fxHold && (steps_ & 7u) != t[back].steps) SetSteps((steps_ & ~7u) | t[back].steps, Why::LadderUp, now);
                 if (rung_ != t[back].rung) SetRung(t[back].rung, Why::LadderUp, now);
-                SetGlow(t[back].glow, Why::LadderUp, now);
+                if (!fxHold) SetGlow(t[back].glow, Why::LadderUp, now);
                 ladDownT_ = ladRoomT_ = 0;
                 ladTrial_ = -1;
                 ladEmaN_ = 0;
@@ -1051,9 +1053,10 @@ bool Controller::LadderStep(uint64_t now, double dt, bool mayChange, bool over, 
         const double pred = LadderPredict(t[cur], t[j], base);
         ladDownT_ = ladRoomT_ = 0;
         ladTrial_ = -1;
-        if ((steps_ & 7u) != t[j].steps) SetSteps((steps_ & ~7u) | t[j].steps, Why::LadderDown, now);
+        const bool fxHold = presetActive_ && preset_.fx == 2;
+        if (!fxHold && (steps_ & 7u) != t[j].steps) SetSteps((steps_ & ~7u) | t[j].steps, Why::LadderDown, now);
         if (rung_ != t[j].rung) SetRung(t[j].rung, Why::LadderDown, now);
-        SetGlow(t[j].glow, Why::LadderDown, now);
+        if (!fxHold) SetGlow(t[j].glow, Why::LadderDown, now);
         ++ladDowns_;
         if (bits) {   // (a size or the edge step is on trial)
             ladChk_ = LadChk{};
@@ -1064,10 +1067,12 @@ bool Controller::LadderStep(uint64_t now, double dt, bool mayChange, bool over, 
         return rung_ != fromRung;
     }
     // up: the next level (or more) predicted to fit
+    const bool fxDownOnly = presetActive_ && preset_.fx >= 1;
     bool room = false;
     int k = cur;
     if (!over && known && cur > 0 && gpuMs > 0.0) {
-        while (k > 0 && !LadderEntryBlocked(t, k - 1, now) && LadderPredict(t[cur], t[k - 1], gpuMs) <= ladUpMargin_ * budget &&
+        while (k > 0 && !(fxDownOnly && (t[k - 1].steps != t[k].steps || t[k - 1].glow != t[k].glow)) &&
+               !LadderEntryBlocked(t, k - 1, now) && LadderPredict(t[cur], t[k - 1], gpuMs) <= ladUpMargin_ * budget &&
                (t[k - 1].rung == rung_ || RungReadyNow(t[k - 1].rung))) --k;   // (seam68: only to a rung made ahead)
         room = k < cur;
     }
@@ -1076,8 +1081,8 @@ bool Controller::LadderStep(uint64_t now, double dt, bool mayChange, bool over, 
         const int fromRung = rung_;
         ladRoomT_ = ladDownT_ = 0;
         if (rung_ != t[k].rung) SetRung(t[k].rung, Why::LadderUp, now);
-        if ((steps_ & 7u) != t[k].steps) SetSteps((steps_ & ~7u) | t[k].steps, Why::LadderUp, now);
-        SetGlow(t[k].glow, Why::LadderUp, now);
+        if (!fxDownOnly && (steps_ & 7u) != t[k].steps) SetSteps((steps_ & ~7u) | t[k].steps, Why::LadderUp, now);
+        if (!fxDownOnly) SetGlow(t[k].glow, Why::LadderUp, now);
         ladTrial_ = k;
         ladTrialFrom_ = cur;
         ladTrialUntil_ = now + static_cast<uint64_t>(ladTrialSec_ * 1e6);
@@ -1433,6 +1438,7 @@ double Controller::P23Pred(double gpuMs, int from, int to) const {
 // (a tile GPU runs a scene's 3D after its TA, the next scene's TA beside it: k = 0 is perfect overlap, 1 none). Console, Honeyhive 720x404:
 // TA 12.7, 3D 18.9, busy 22.2 -> k = 0.26.
 unsigned Controller::Pace60AllSteps() const {
+    if (presetActive_ && preset_.fx == 2) return 0u;
     return (cfg_.edgeStep ? 4u : 0u) | (cfg_.bgStep ? 2u : 0u) | (cfg_.fxStep ? 1u : 0u);
 }
 
@@ -1575,7 +1581,7 @@ int Controller::P60Step(uint64_t now, double gpuMs) {
     if (to == rung_ && toSteps == st) return 0;
     ++p60_.direct;
     const int from = rung_;
-    if (toSteps != st) {
+    if (toSteps != st && !(presetActive_ && preset_.fx == 2)) {
         fxBefore_ = gpuMs;
         fxBoundKept_ = 0;
         fxOffBlockLen_ = lastFxOffAt_ != 0 && now - lastFxOffAt_ < static_cast<uint64_t>(cfg_.fxRepeatSec * 1e6) && fxOffBlockLen_ > 0
@@ -1851,9 +1857,11 @@ int Controller::QgRestore(uint64_t now, double gpuMs, double otherMs) {
     unsigned toSteps = steps_;
     const int top = std::min(cfg_.maxRung, std::max(rung_, kToday));
     while (toRung < top && fits(QgPredict(toRung + 1, toSteps, gpuMs))) ++toRung;
-    for (const unsigned bit : {1u, 2u, 4u})
-        if ((toSteps & bit) && fits(QgPredict(toRung, toSteps & ~bit, gpuMs))) toSteps &= ~bit;
-    const bool wantAniso = cfg_.aniso && AnisoRungOk(toRung) && toSteps == 0 && !(toRung == rung_ && aniso_) &&
+    if (!(presetActive_ && preset_.fx >= 1)) {
+        for (const unsigned bit : {1u, 2u, 4u})
+            if ((toSteps & bit) && fits(QgPredict(toRung, toSteps & ~bit, gpuMs))) toSteps &= ~bit;
+    }
+    const bool wantAniso = !(presetActive_ && preset_.fx >= 1) && cfg_.aniso && AnisoRungOk(toRung) && toSteps == 0 && !(toRung == rung_ && aniso_) &&
                            fits(QgPredict(toRung, toSteps, gpuMs) * cfg_.anisoRatio);
     if (toRung == rung_ && toSteps == steps_ && !wantAniso) return 0;
     if (SeamHold(now)) return 0; // (Config::seam: the restore at a cut; the room stays, the rule asks again next window)
@@ -2589,7 +2597,8 @@ int Controller::FastStep(uint64_t now) {
     if (QG() && spanUs / k / 1000.0 > cfg_.qgGpuHoldFrac * std::max(gpuMs, otherMs)) return 0;
     winLoad_ = gpuMs / cfg_.budgetMs;
     winIntervalMs_ = intervalMs;
-    if (aniso_ && !(QG() && now < qgAnisoKeepUntil_)) { // (Config::qg: not while an earlier "off" that bought nothing is remembered)
+    const bool fxHold = presetActive_ && preset_.fx == 2;
+    if (aniso_ && !fxHold && !(QG() && now < qgAnisoKeepUntil_)) { // (Config::qg: not while an earlier "off" that bought nothing is remembered)
         // (what means least goes first, as in the other rules: off, and on again blocked as after an overload)
         anisoBlockLen_ = anisoBlockLen_ > 0 ? std::min(anisoBlockLen_ * 2.0, cfg_.maxBlockSec) : cfg_.blockSec;
         anisoBlockedUntil_ = now + static_cast<uint64_t>(anisoBlockLen_ * 1e6);
@@ -2607,7 +2616,7 @@ int Controller::FastStep(uint64_t now) {
         if (r == 3) return 0;
     }
     if (ShedOn() && rung_ <= FxRung() && !cfg_.shedBelow) return 0; // (Config::shed: the table ends at today's rung; the older series below is off unless GXV_AUTOQ_SHED_BELOW=1)
-    if (rung_ == FxRung() && cfg_.edgeStep && !HoldEdgeRule() && !(steps_ & 4) && !trial_ && now >= onBlockedUntil_[2]) {
+    if (!fxHold && rung_ == FxRung() && cfg_.edgeStep && !HoldEdgeRule() && !(steps_ & 4) && !trial_ && now >= onBlockedUntil_[2]) {
         // (the present's edge smoothing off: no new render target, no freeze; judged by its own GPU-timed trial as in Evaluate)
         fxBefore_ = gpuMs;
         fxBoundKept_ = 0;
@@ -3026,7 +3035,7 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
         boundGpuSum_ = 0;
         boundGpuFrames_ = 0;
     }
-    if (fxActive && steps_ && !trial_ && rung_ == FxRung()) {
+    if (fxActive && steps_ && !trial_ && rung_ == FxRung() && !(presetActive_ && preset_.fx >= 1)) {
         // Room for the last step to go off: the GPU's busy time as it would be without it (the measured saving, or the assumed
         // one) and the other stages must fit the margin, and the cadence must hold.
         const int idx = StepIdx(RecoveryStep());
@@ -3047,7 +3056,7 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
     // (Config::hold30: not a reason to step down there: under the fixed cap the pace is the cap's, and the GPU timer counts its waits)
     const bool gpuPaces = target && !hold30 && cfg_.freeFrac > 0.0 && gpuMs >= cfg_.freeDownFrac * winIntervalMs_;
     freeOverT_ = gpuPaces ? freeOverT_ + dt : 0.0;
-    if (cfg_.aniso && target && !aniso_ && AnisoRungOk(rung_) && !steps_ && !holdEdge_ && !checking_ && pendingUndo_ < 0 && !trial_) {
+    if (cfg_.aniso && target && !aniso_ && AnisoRungOk(rung_) && !steps_ && !holdEdge_ && !checking_ && pendingUndo_ < 0 && !trial_ && !(presetActive_ && preset_.fx >= 1)) {
         // Room for anisotropic filtering at the top rung: the GPU's busy time as it would be with it (the assumed ratio), the other
         // stages, and the cadence, within the margin a step up keeps.
         const bool anisoRoom = wholeKnown && hintKnown_ && winIntervalMs_ <= cfg_.budgetMs * 1.03 &&
@@ -3175,7 +3184,7 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
     if (cfg_.aniso && target && AnisoRungOk(rung_)) {
         if (aniso_) {
             // (Config::qg: not while an earlier "off" that bought nothing is remembered)
-            if (((hold30 ? over : overT_ >= cfg_.downHoldSec) || freeOverT_ >= cfg_.downHoldSec) && !(QG() && now < qgAnisoKeepUntil_)) {
+            if (((hold30 ? over : overT_ >= cfg_.downHoldSec) || freeOverT_ >= cfg_.downHoldSec) && !(presetActive_ && preset_.fx == 2) && !(QG() && now < qgAnisoKeepUntil_)) {
                 // The GPU is the limit: what means least to a player goes first, before any rung or step.
                 anisoBlockLen_ = anisoBlockLen_ > 0 ? std::min(anisoBlockLen_ * 2.0, cfg_.maxBlockSec) : cfg_.blockSec;
                 anisoBlockedUntil_ = now + static_cast<uint64_t>(anisoBlockLen_ * 1e6);
@@ -3189,7 +3198,7 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
         }
     }
     const bool holdBack = holdTrial && holdTrialFrom_ != kNoRung && holdTrialFrom_ < rung_;
-    if (HoldEdgeRule() && over && !holdEdge_ && !holdBack && !checking_ && pendingUndo_ < 0 && !trial_) {
+    if (HoldEdgeRule() && over && !holdEdge_ && !holdBack && !checking_ && pendingUndo_ < 0 && !trial_ && !(presetActive_ && preset_.fx == 2)) {
         // (Config::hold30: a GPU miss takes the present's edge smoothing off first, at this size, before any step or smaller size; a miss
         // within its trial (back on) takes it off again and blocks the next try, doubling. Its saving is measured by the next full window.)
         const bool failed = now < edgeTrialUntil_;
@@ -3222,7 +3231,7 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
         }
         // (Config::hold30: calm hold windows take the last step off too, as a climb trial would be: if pictures go late for the GPU again
         // the step comes back on, and the next switching off is blocked, doubling: fxOffBlockSec)
-        if (steps_ && (fxRoomT_ >= cfg_.fxOffHoldSec || (hold30 && calmRun_ >= cfg_.holdClimbWindows)) && now >= fxOffBlockedUntil_ && !SeamHold(now)) {
+        if (steps_ && !(presetActive_ && preset_.fx >= 1) && (fxRoomT_ >= cfg_.fxOffHoldSec || (hold30 && calmRun_ >= cfg_.holdClimbWindows)) && now >= fxOffBlockedUntil_ && !SeamHold(now)) {
             lastFxOffAt_ = now;
             SetSteps(steps_ & ~RecoveryStep(), Why::FxOff, now); // (half-size effects first, then the cheaper background)
             return false;
@@ -3304,7 +3313,7 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
         SetRung(rung_ + 1, Why::HoldClimb, now);
         return true;
     }
-    if (HoldEdgeRule() && holdEdge_ && calmRun_ >= cfg_.holdClimbWindows && now >= edgeBlockedUntil_ && !checking_ && pendingUndo_ < 0 &&
+    if (HoldEdgeRule() && holdEdge_ && !(presetActive_ && preset_.fx >= 1) && calmRun_ >= cfg_.holdClimbWindows && now >= edgeBlockedUntil_ && !checking_ && pendingUndo_ < 0 &&
         !trial_ && (rung_ >= cfg_.startRung || rung_ + 1 > upMax ||
                     (Blocked(rung_ + 1, now) && blockLen_[rung_ + 2] >= cfg_.maxBlockSec / 2.0))) {
         // (Config::hold30: edge smoothing on again, after the size (the reverse of the way down): at the start rung, at the highest rung
@@ -3446,6 +3455,23 @@ bool Start() {
     return true;
 }
 
+// GXV_FRAMEREPLAY (vgx_framecap.h): the GPU's busy time of each finished frame, without the controller. ReplayGpuStart starts the
+// timers clock if the controller has not (a library without GPU timers: false); ReplayGpuTake: a frame finished since the last call.
+bool ReplayGpuStart() {
+    if (g_timers) return true;
+    return Start() && g_timers;
+}
+bool ReplayGpuTake(ReplaySample* out) {
+    static uint32_t head = 0;
+    if (!g_timers || !vglRtLastGpuFrame) return false;
+    VgxRtGpuFrame f{};
+    const uint32_t n = vglRtLastGpuFrame(&f);
+    if (n == 0 || n == head) return false;
+    head = n;
+    *out = ReplaySample{f.busy_us, f.span_us, f.tail_us, f.scenes, f.timed};
+    return true;
+}
+
 void FrameBegin() { g_start = NowUs(); }
 
 void FramePresented() {
@@ -3552,6 +3578,8 @@ uint64_t NowUs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 bool Start() { return false; }
+bool ReplayGpuStart() { return false; }
+bool ReplayGpuTake(ReplaySample*) { return false; }
 void FrameBegin() {}
 void FramePresented() {}
 bool NextDone(FrameTimes&) { return false; }

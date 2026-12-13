@@ -14,7 +14,7 @@
 //       - libgcc emutls OS key is learned live from one real call (bit-31-safe: emu_key != 0 && emu_key != 0xffffffffu) and verified
 //         with 3 noinline/noipa probes covering hits, first-touch fallback allocation, and post-alloc hits
 //   * Single-word atomic gate sFastWord publishes ((uintptr_t)offset | 1u) so no thread can see "on" with a stale offset.
-//   * Separate sEmuKey + sEmuReady with __ATOMIC_RELEASE / __ATOMIC_ACQUIRE ensures bit-31 OS keys and SMP visibility are exact.
+//   * Single-word atomic gate sEmuGate publishes the learned emu_key directly (0 = off) so __wrap___emutls_get_address needs only relaxed loads.
 //   * Kill switch: GXV_FAST_TLS=0 in ux0:data/smg/env.txt disables all fast paths at runtime.
 //   * port_fast_tls_status(): 0 not initialised, 1 on, 2 off by env, 3 off: layout check failed.
 #include <pthread.h>
@@ -30,8 +30,7 @@ extern void* __real___emutls_get_address(void* obj);
 
 /* Single word per decision: 0 = wraps forward; else ((uintptr_t)offset | 1u) (offset is 4-byte aligned). */
 static volatile uintptr_t sFastWord = 0;
-static uint32_t sEmuKey = 0;
-static uint8_t sEmuReady = 0;
+static volatile uint32_t sEmuGate = 0;
 static volatile int sStatus = 0;
 static volatile int sEmuOn = 0;
 static const char* sReason = "";
@@ -76,13 +75,12 @@ void* __wrap_pte_osTlsGetValue(unsigned int key) {
 }
 
 void* __wrap___emutls_get_address(void* obj) {
-    const uint8_t ready = __atomic_load_n(&sEmuReady, __ATOMIC_ACQUIRE);
+    const uint32_t ek = __atomic_load_n(&sEmuGate, __ATOMIC_RELAXED);
     const uintptr_t f = __atomic_load_n(&sFastWord, __ATOMIC_RELAXED);
-    if (__builtin_expect(ready != 0u && f != 0, 1)) {
-        const uint32_t ek = __atomic_load_n(&sEmuKey, __ATOMIC_RELAXED);
+    if (__builtin_expect(ek != 0u && f != 0, 1)) {
         struct _reent* r = fast_reent_from(f);
         if (__builtin_expect(r != NULL, 1)) {
-            const size_t offset = __atomic_load_n(&((const size_t*)obj)[2], __ATOMIC_ACQUIRE);
+            const size_t offset = __atomic_load_n(&((const size_t*)obj)[2], __ATOMIC_RELAXED);
             void* p = fast_emutls_peek(fast_tls_walk(r, ek), offset);
             if (__builtin_expect(p != NULL, 1)) return p;
         }
@@ -228,8 +226,7 @@ void port_fast_tls_init(void) {
 
     int emu_ok = 0;
     if (seen == 1u && again_b == real_b && emu_key != 0u && emu_key != 0xffffffffu) {
-        __atomic_store_n(&sEmuKey, emu_key, __ATOMIC_RELAXED);
-        __atomic_store_n(&sEmuReady, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sEmuGate, emu_key, __ATOMIC_RELEASE);
         int* const c1 = probe_c();  /* tests first-touch fallback allocation */
         *c1 = 33;
         int* const c2 = probe_c();  /* tests fast path hit on newly allocated entry */
@@ -238,7 +235,7 @@ void port_fast_tls_init(void) {
             c1 != NULL && c1 == c2 && c1 != real_a && c1 != real_b && *c2 == 33) {
             emu_ok = 1;
         } else {
-            __atomic_store_n(&sEmuReady, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&sEmuGate, 0u, __ATOMIC_RELEASE);
         }
     }
     sEmuOn = emu_ok;
@@ -249,7 +246,7 @@ void port_fast_tls_init(void) {
 void port_fast_tls_env(void) {
     const char* e = getenv("GXV_FAST_TLS");
     if (e && e[0] == '0' && sStatus == 1) {
-        __atomic_store_n(&sEmuReady, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sEmuGate, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sFastWord, 0, __ATOMIC_RELEASE);
         sEmuOn = 0;
         sStatus = 2;

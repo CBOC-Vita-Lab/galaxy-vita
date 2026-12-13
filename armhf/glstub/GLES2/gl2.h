@@ -187,6 +187,7 @@ VGX_STUB_FN void glScissor(GLint, GLint, GLsizei, GLsizei) {}
 VGX_STUB_FN void glDepthRangef(GLfloat, GLfloat) {}
 VGX_STUB_FN void glEnable(GLenum) {}
 VGX_STUB_FN void glDisable(GLenum) {}
+VGX_STUB_FN GLboolean glIsEnabled(GLenum) { return GL_FALSE; }  // (aa312: the alpha-to-coverage probe; nothing is enabled in the stub)
 VGX_STUB_FN void glColorMask(GLboolean, GLboolean, GLboolean, GLboolean) {}
 VGX_STUB_FN void glDepthMask(GLboolean) {}
 VGX_STUB_FN void glDepthFunc(GLenum) {}

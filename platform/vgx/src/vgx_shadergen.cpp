@@ -8,6 +8,7 @@
 // mirror the uniform blocks in vgx_cmd.h, so one glUniform4fv per block is
 // enough on the back end.
 #include "vgx_shadergen.h"
+#include "vgx_water.h"
 #include "vgx_ubershader.h"
 #include "vgx_silhfuse.h" // (silhfuse26: GXV_SILH_FUSE)
 extern "C" void port_log_summary(const char*, ...) __attribute__((weak, format(printf, 1, 2))); // (the Vita's basic log; absent on a host)
@@ -215,8 +216,17 @@ bool FsAtFastKey(const FsKey& k) {
     if (NoDiscard() && AlphaTestAlwaysPasses(k.alphaTest & 7, -1, (k.alphaTest >> 6) & 3, (k.alphaTest >> 3) & 7, -1)) return false;
     return AtFastKind(k.alphaTest) != 0;
 }
+AtocCtr g_atocCtr;
+int FsAtocMode() {
+    static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_ATOC", 0), 0, 2));
+    return m;
+}
+float FsAtocWidthLevels() {
+    static const float w = static_cast<float>(std::clamp<long>(EnvInt("GXV_ATOC_WIDTH", 48), 8, 128));
+    return w;
+}
 bool FsAtEarlyKey(const FsKey& k) {
-    if (FsAtFastMode() < 2 || !FsAtFastKey(k) || k.rejectZero() || k.preAlpha()) return false;
+    if (FsAtFastMode() < 2 || !FsAtFastKey(k) || k.rejectZero() || k.preAlpha() || k.atoc()) return false;
     return bits(k.stage[k.numStages - 1].alpha, 19, 1) == 1; // (the last stage's alpha is clamped on both sides: its `ra` is the test's alpha)
 }
 void AtFastValues(uint8_t alphaTest, float ref0, float ref1, float out[2]) {
@@ -457,13 +467,13 @@ void UnitFinal(const FsKey& k, bool verify, bool& color, bool& alpha) {
 // Read once: shader code and its source-hashed compiled cache stay stable per process.
 // GXV_TEVWRAP=2 wraps only the final alpha (enough for the eye repair: its biased alpha decides the
 // alpha test) and leaves RGB clamped as in 1.0, at a quarter of the extra per-pixel work.
-// GXV_TEVWRAP_ELIDE is read once: 0/default keeps the original source; 1 elides only
+// GXV_TEVWRAP_ELIDE is read once: 0 keeps the original source; 1/default elides only
 // proven unit-range copies; 2 independently verifies the proof with fallback.
 void FinalWrapPlan(const FsKey& k, bool& wrapColor, bool& wrapAlpha) {
     static const long wrapMode = EnvInt("GXV_TEVWRAP", 0);
     static const bool wrapFinal = wrapMode == 1 || wrapMode == 2;
     static const bool wrapRgb = wrapMode == 1;
-    static const long elide = EnvInt("GXV_TEVWRAP_ELIDE", 0);
+    static const long elide = EnvInt("GXV_TEVWRAP_ELIDE", 1);
     bool unitColor = false, unitAlpha = false;
     if (wrapFinal && (elide == 1 || elide == 2)) UnitFinal(k, elide == 2, unitColor, unitAlpha);
     const FsKey::Stage& last = k.stage[k.numStages - 1];
@@ -1084,19 +1094,19 @@ inline unsigned TrimParts(bool trim) { return trim ? static_cast<unsigned>(FsTri
 // mechanism the host models (Mesa, IEEE float) do not show. Hence GXV_FS_TRIM_PARTS (vgx_shadergen.h) to bisect, defaulting to colour clamps only.
 void GenerateFragmentShader(const FsKey& k, ShaderSource& src) {
     const bool hf = FsHalfEligible(k);
-    GenerateFragmentShaderAs(k, src, hf, TrimParts(FsTrimMode() != 0 && !hf));
+    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : TrimParts(FsTrimMode() != 0));
 }
 void GenerateFragmentShaderPrecision(const FsKey& k, ShaderSource& src, bool half) {
     const bool hf = half && AnalyseHalfAs(k, false).eligibleShape;
-    GenerateFragmentShaderAs(k, src, hf, TrimParts(FsTrimMode() != 0 && !hf));
+    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : TrimParts(FsTrimMode() != 0));
 }
 void GenerateFragmentShaderForm(const FsKey& k, ShaderSource& src, bool half, bool trim) {
     const bool hf = half && AnalyseHalfAs(k, false).eligibleShape;
-    GenerateFragmentShaderAs(k, src, hf, TrimParts(trim && !hf));
+    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : TrimParts(trim));
 }
 void GenerateFragmentShaderParts(const FsKey& k, ShaderSource& src, bool half, long parts) {
     const bool hf = half && AnalyseHalfAs(k, false).eligibleShape;
-    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : static_cast<unsigned>(parts) & static_cast<unsigned>(kFsTrimAll));
+    GenerateFragmentShaderAs(k, src, hf, hf ? 0u : (static_cast<unsigned>(parts) & static_cast<unsigned>(kFsTrimAll)));
 }
 // asyncsh31 (GXV_UBERSHADER, vgx_ubershader.h): the per-key decisions GenerateFragmentShaderAs makes, taken by the same code paths it takes, so that the ubershader's
 // configuration cannot drift from the specialised text. The untrimmed form: every trim GXV_FS_TRIM makes is proven inert (a clamp side that cannot act, a wrap of
@@ -1186,7 +1196,7 @@ void FsAtEarlyCounters(FsAtEarlyStats& out) {
 }
 bool FsAtEarlySplitEligible(const FsKey& k) {
     if (!FsHasAlphaTestText(k)) return false;
-    if (k.silhFuse() || k.rejectZero() || k.preAlpha() || k.colorDead()) return false;
+    if (k.silhFuse() || k.rejectZero() || k.preAlpha() || k.colorDead() || k.atoc()) return false;
     if (k.numStages < 1 || k.numStages > 16) return false;
     for (int s = 0; s < k.numStages; ++s) {
         const FsKey::Stage& st = k.stage[s];
@@ -1202,6 +1212,7 @@ bool FsAtEarlySplitEligible(const FsKey& k) {
 namespace {
 long g_fsRegsTest = -1;
 struct FsRegsAtomic {
+    std::atomic<uint64_t> waterPipe{0}, waterDiagonal{0}, waterIntensity{0};
     std::atomic<uint64_t> shaders{0}, rowsOld{0}, rowsNew{0}, maxOld{0}, maxNew{0};
     std::atomic<uint64_t> regsElided{0}, uvsSunk{0}, indSunk{0}, fallbacks{0};
 } g_fsRegsStats;
@@ -1216,7 +1227,67 @@ long FsRegsMode() {
     return g_fsRegsTest >= 0 ? g_fsRegsTest : m;
 }
 void FsRegsModeForTest(long m) { g_fsRegsTest = m; }
+
+// GXV_FS_MIXFOLD (matcomp312): the literal-selector folds of the TEV combine  D +/- mix(A, B, C) (+ bias) (* scale).
+//   1: only the folds that give the same value in every code form of mix (a + c * (b - a), a * (1 - c) + b * c, with or without a fused
+//      multiply-add) for finite operands (a TEV operand is a texture / vertex colour / register clamped to +-4 / konst: always finite),
+//      up to the sign of an exact zero, which nothing downstream can see (clamp, compare, and the 8-bit store treat -0 as 0):
+//        D = ZERO, "+"            0.0 + m           -> m               (an add of an exact zero)
+//        D = ZERO, "-"            0.0 - m           -> -m              (a negate)
+//        C = ZERO                 mix(A, B, 0)      -> A               (a * 1 + b * 0: b finite)
+//        A = ZERO and D = ZERO    0.0 + mix(0, B, C) -> B * C          (0 * (1 - c) is exactly 0; the one product is the only rounding)
+//        A = ZERO, B or C = ONE   B * 1 -> the other; B or C = ZERO -> 0
+//      and the same D = ZERO fold of the compare modes d + (test ? c : 0).
+//   2: adds  D +/- mix(0, B, C) -> D +/- B * C  with D not zero. The value is the same in the unfused forms, but a compiler may contract
+//      the product with the add into one fused multiply-add (one rounding instead of two): not provably bit-identical, off.
+// Not folded (the code forms differ in rounding, so no exact rewrite exists): mix(A, 0, C), mix(A, B, 1) with A not zero.
+namespace {
+long g_fsMixFoldTest = -1;
+bool LitIs(const std::string& s, const char* v) {
+    std::string t = s;
+    static const char* const kPre[] = {"hvec3(", "hvec4(", "hfloat(", "vec3(", "vec4(", "float("};
+    for (const char* pre : kPre) {
+        const size_t n = std::strlen(pre);
+        if (t.size() > n + 1 && t.compare(0, n, pre) == 0 && t.back() == ')') { t = t.substr(n, t.size() - n - 1); break; }
+    }
+    return t == v;
+}
+// The text of `D op mix(A, B, C)` (before the bias and scale). nm* are the operand texts to write, cl* the operand texts to classify
+// (the same strings, or a literal the operand variable was set from). biased: a bias is added after it (a product left bare there could
+// contract with it). Returns false if nothing folds (the caller writes the text it always did).
+bool FoldMixText(long mode, bool biased, bool op, const std::string& nmA, const std::string& nmB, const std::string& nmC, const std::string& nmD,
+                 const std::string& clA, const std::string& clB, const std::string& clC, const std::string& clD, std::string& out) {
+    if (mode < 1) return false;
+    const bool zA = LitIs(clA, "0.0"), zB = LitIs(clB, "0.0"), zC = LitIs(clC, "0.0"), zD = LitIs(clD, "0.0");
+    const bool oB = LitIs(clB, "1.0"), oC = LitIs(clC, "1.0");
+    enum { kMix, kPass, kProd, kZero } kind = kMix;
+    std::string m = "mix(" + nmA + ", " + nmB + ", " + nmC + ")";
+    if (zC) { kind = kPass; m = nmA; }
+    else if (zA) {
+        if (zB) kind = kZero;
+        else if (oC) { kind = kPass; m = nmB; }
+        else if (oB) { kind = kPass; m = nmC; }
+        else if ((zD && !biased) || mode >= 2) { kind = kProd; m = nmB + " * " + nmC; } // (a bare product before a + bias could be one fused operation)
+    }
+    if (kind == kMix && !zD) return false;
+    if (kind == kZero) out = nmD;
+    else if (zD) out = op ? "-(" + m + ")" : m;
+    else out = nmD + (op ? " - " : " + ") + (kind == kProd ? "(" + m + ")" : m);
+    return true;
+}
+} // namespace
+long FsMixFoldMode() {
+    static const long m = [] { const long v = EnvInt("GXV_FS_MIXFOLD", 0); return v < 0 ? 0L : (v > 2 ? 2L : v); }();
+    return g_fsMixFoldTest >= 0 ? g_fsMixFoldTest : m;
+}
+void FsMixFoldModeForTest(long m) { g_fsMixFoldTest = m; }
+#ifdef VGX_WATER_PIPE_TEST
+bool g_waterPipeTest = false;
+#endif
 void FsRegsCounters(FsRegsStats& out) {
+    out.waterPipe = g_fsRegsStats.waterPipe.load(std::memory_order_relaxed);
+    out.waterDiagonal = g_fsRegsStats.waterDiagonal.load(std::memory_order_relaxed);
+    out.waterIntensity = g_fsRegsStats.waterIntensity.load(std::memory_order_relaxed);
     out.shaders = g_fsRegsStats.shaders.load(std::memory_order_relaxed);
     out.rowsOld = g_fsRegsStats.rowsOld.load(std::memory_order_relaxed);
     out.rowsNew = g_fsRegsStats.rowsNew.load(std::memory_order_relaxed);
@@ -1491,6 +1562,16 @@ void BuildFsRegPlan(const FsKey& k, FsRegPlan& p) {
     p.layout.count = cnt;
 }
 
+uint8_t FsTexCoordReadMask(const FsKey& k) {
+    uint32_t texRead = 0;
+    for (int s = 0; s < k.numStages && s < 16; ++s) {
+        const FsKey::Stage& st = k.stage[s];
+        if (st.texEnable || st.ind) texRead |= 1u << (st.texCoord & 7);
+    }
+    for (int i = 0; i < k.numIndStages && i < 4; ++i) texRead |= 1u << (k.ind[i].texCoord & 7);
+    return static_cast<uint8_t>(texRead);
+}
+
 // GXV_FS_REGS=1 fragment shader generator (Fix B): exact arithmetic and precision as the default path,
 // with compacted u_tev[] rows (gathered from canonical UB_TEV in the back end via ShaderSource::tevSrc[]),
 // elided read-only/unwritten register temporaries, and sunk uv / ind / tex / ras / kc / ka expressions.
@@ -1500,6 +1581,47 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
     Out o;
     FsRegPlan p;
     BuildFsRegPlan(k, p);
+#ifdef VGX_WATER_PIPE_TEST
+    const bool tryWater = g_waterPipeTest;
+#else
+    static const long waterMode = EnvInt("GXV_WATER_PIPE", 0);
+    const bool tryWater = waterMode >= 1 && waterMode <= 3;
+#endif
+    // OceanBowl: the offset depends only on the wave map and the capture
+    // projection. Start it before the waves, issue the displaced sample
+    // after wave 0, then consume it after the foam. No change to precision,
+    // projection, filtering, bias, wrap, texture count or colour math.
+    const bool water = tryWater && vgx::water::ProjectedCapture(k) &&
+        p.firstIndStage[0] == 3 && p.firstIndOpStage == 3 && p.firstProjUvStage[3] == 3 &&
+        p.texProducer[3] == 3 && p.texEmit[3] && !p.texShared[3];
+    const bool diagonal = water && k.waterDiagonal() && k.indPre() == 4;
+    if (water) {
+        p.firstIndStage[0] = 0;
+        p.firstIndOpStage = p.firstProjUvStage[3] = 1;
+    }
+    // The first two wave alphas never feed RGB; the third stage replaces
+    // PREV.a from raster and foam. Keep all writes if a selector changes.
+    const auto& w0 = k.stage[0];
+    const auto& w1 = k.stage[1];
+    const auto& w2 = k.stage[2];
+    const bool deadWaves = water && bits(w0.alpha, 22, 2) == 0 && bits(w1.alpha, 22, 2) == 0 &&
+        (w1.color & 0xffff) == 0xf80f && (w2.color & 0xffff) == 0x0320 &&
+        (w2.alpha & 0xfffff0) == ((7u << 13) | (5u << 10) | (4u << 7) | (7u << 4));
+    const bool scalar = diagonal && deadWaves && !hf && k.waterIntensity() &&
+        vgx::water::ScalarShape(k) && (p.indVsTg & 4u) &&
+        p.texEmit[0] && p.texEmit[1] && !p.texShared[0] && !p.texShared[1];
+    const bool scalarTail = scalar && k.waterScalarTail() && FsAtFastKey(k) &&
+        p.texProducer[2] == 2 && p.texEmit[2] && !p.texShared[2];
+    const int displaced = int(k.indPre()) - 1;
+    const bool warpPlan = k.scalarWarp() && !hf && vgx::water::SimpleWarp(k) &&
+        p.firstIndStage[0] == displaced && p.firstIndOpStage == displaced && !p.indPrev &&
+        p.stageIndEmit[displaced] && p.texProducer[displaced] == displaced &&
+        p.texEmit[displaced] && !p.texShared[displaced];
+    const bool masked = warpPlan && k.scalarWarp() == vgx::water::kMaskedWarp &&
+        vgx::water::maskLodAvailable && vgx::water::MaskShape(k) &&
+        p.texProducer[1] == 1 && p.texEmit[1] && !p.texShared[1];
+    const bool simple = warpPlan && (k.scalarWarp() == 1 || k.scalarWarp() == 2 || masked);
+    if (simple) p.firstIndStage[0] = 0; // issue the independent offset lookup before other TEV math
     const FsRegsLayout& L = p.layout;
     bool missingSlot = false;
     auto S = [&](int row) -> int {
@@ -1546,6 +1668,11 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
     }
     for (int i = 0; i < k.numIndStages; ++i) texMask |= static_cast<uint8_t>(1u << k.ind[i].texMap);
 
+    if (masked) {
+        o("#ifdef VITAGL\n#define VGX_LOD0(s, uv) tex2Dlod((s), float4((uv), 0.0, 0.0))\n"
+          "#else\n#extension GL_EXT_shader_texture_lod : require\n"
+          "#define VGX_LOD0(s, uv) texture2DLodEXT((s), (uv), 0.0)\n#endif\n");
+    }
     o("#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n");
     if (hf) {
         o("#ifdef VITAGL\n#define hfloat half\n#define hvec3 half3\n#define hvec4 half4\n#else\n"
@@ -1570,7 +1697,10 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
     if (usesCol[0] || (k.regFromVtx & 1)) o("varying %s v_col0;\n", T4);
     if (usesCol[1] || (k.regFromVtx & 2)) o("varying %s v_col1;\n", T4);
     auto texV2 = [&](int i) { return (k.texVec2() && !(k.texProjMask & (1u << i))) || ((p.indVsTg >> i) & 1u); };
-    for (int i = 0; i < k.numTexGens; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    const uint8_t texUsed = FsTexCoordReadMask(k);
+    auto texOn = [&](int i) { return !VsOutMode() || ((texUsed >> i) & 1u) != 0; };
+    for (int i = 0; i < k.numTexGens; ++i)
+        if (texOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fog & kFogVtxBit) {
         o("varying float %s;\n", FogVaryingName());
         NoteFogSlotCollision(false, k.numTexGens, usesCol[0] || (k.regFromVtx & 1), usesCol[1] || (k.regFromVtx & 2));
@@ -1631,9 +1761,42 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
         else std::snprintf(pass, sizeof pass, "(abs(%s - u_tev[%d].x) < u_tev[%d].y)", av, thrRow, thrRow);
         if (k.rejectZero() != 0) o("%s  bool vgx_ok = %s;\n", late ? "" : "  ", pass);
         else o("%s  if (!%s) discard;\n", late ? "" : "  ", pass);
+        // (GXV_ATOC: the coverage ramp, 0.5 at the threshold; see FsKey::atoc)
+        if (late && kind == 1 && k.atoc() && k.rejectZero() == 0) o("  fin.a = %s(clamp((float(fin.a) - u_tev[%d].x) * %.4f + 0.5, 0.0, 1.0));\n", T1, thrRow, 255.0f / FsAtocWidthLevels());
         atDone = true;
     };
 
+    auto TexSampleExpr = [&](const FsKey::Stage& st, const std::string& coord) -> std::string {
+        const bool projHere = projRead && st.texEnable && !st.lodBias && !st.ind && st.texCoord < k.numTexGens &&
+                              ((k.texProjMask >> st.texCoord) & 1u) != 0;
+        char buf[256];
+        const std::string swz = Swizzle(st.texSwap);
+        if (projHere) {
+            if (hf) std::snprintf(buf, sizeof buf, "hvec4(texture2DProj(u_tex%d, v_tex%d).%s)", st.texMap, st.texCoord, swz.c_str());
+            else std::snprintf(buf, sizeof buf, "texture2DProj(u_tex%d, v_tex%d).%s", st.texMap, st.texCoord, swz.c_str());
+        } else if (hf) {
+            if (st.lodBias)
+                std::snprintf(buf, sizeof buf, "hvec4(texture2D(u_tex%d, %s, float(u_tev[%d].%c)).%s)", st.texMap, coord.c_str(),
+                              S(V_LODBIAS + st.texMap / 4), "xyzw"[st.texMap & 3], swz.c_str());
+            else
+                std::snprintf(buf, sizeof buf, "hvec4(texture2D(u_tex%d, %s).%s)", st.texMap, coord.c_str(), swz.c_str());
+        } else if (st.lodBias) {
+            std::snprintf(buf, sizeof buf, "texture2D(u_tex%d, %s, u_tev[%d].%c).%s", st.texMap, coord.c_str(),
+                          S(V_LODBIAS + st.texMap / 4), "xyzw"[st.texMap & 3], swz.c_str());
+        } else {
+            std::snprintf(buf, sizeof buf, "texture2D(u_tex%d, %s).%s", st.texMap, coord.c_str(), swz.c_str());
+        }
+        return buf;
+    };
+
+    if (masked) {
+        // The only implicit derivatives are taken before control diverges.
+        // Zero source alpha masks RGB for this blend; the mask is reused
+        // unchanged (including swizzle and bias) on every surviving pixel.
+        const auto& lastTex = k.stage[1];
+        o("  vec4 vgx_mask = %s;\n", TexSampleExpr(lastTex, UvExpr(lastTex.texCoord)).c_str());
+        o("  if (vgx_mask.a == 0.0) { gl_FragColor = vec4(0.0); return; }\n");
+    }
     unsigned texReused = 0;
     for (int s = 0; s < nStages; ++s) {
         const FsKey::Stage& st = k.stage[s];
@@ -1645,7 +1808,11 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
         // Sink ind<i> lookups right before their first consumer stage.
         for (int i = 0; i < k.numIndStages && i < 4; ++i) {
             if (p.firstIndStage[i] == s) {
-                if (((p.indVsTg >> k.ind[i].texCoord) & 1u) && k.indVs(i))
+                if (masked)
+                    o("  float ind0 = VGX_LOD0(u_tex%d, v_tex%d).a * 255.0;\n", k.ind[i].texMap, k.ind[i].texCoord);
+                else if (scalar || simple)
+                    o("  float ind0 = texture2D(u_tex%d, v_tex%d).a * 255.0;\n", k.ind[i].texMap, k.ind[i].texCoord);
+                else if (((p.indVsTg >> k.ind[i].texCoord) & 1u) && k.indVs(i))
                     o("  vec3 ind%d = texture2D(u_tex%d, v_tex%d).abg * 255.0;\n", i, k.ind[i].texMap, k.ind[i].texCoord);
                 else
                     o("  vec3 ind%d = texture2D(u_tex%d, %s * u_tev[%d].xy).abg * 255.0;\n", i, k.ind[i].texMap, UvExpr(k.ind[i].texCoord).c_str(),
@@ -1667,16 +1834,19 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
         }
         o("  // stage %d\n", s);
         std::string coord = UvExpr(st.texCoord);
-        if (p.stageIndEmit[s]) {
+        auto EmitWarp = [&](int s, const FsKey::Stage& st, std::string& coord) {
             const uint32_t ind = st.ind;
             const uint32_t bt = bits(ind, 0, 2), fmt = bits(ind, 2, 2), bias = bits(ind, 4, 3), mid = bits(ind, 9, 4);
             const uint32_t sw = bits(ind, 13, 3), tw = bits(ind, 16, 3), addPrev = bits(ind, 20, 1);
             const int map = st.texMap;
             if (k.indPre() == s + 1 && fmt == 0 && mid >= 1 && mid <= 3 && sw == 0 && tw == 0 && !addPrev && !p.indPrev) {
                 o("  {\n");
-                if (bt < k.numIndStages) o("    vec3 iv = ind%u;\n", bt);
+                if (scalar || simple) o("    float iv = ind0;\n");
+                else if (bt < k.numIndStages) o("    vec3 iv = ind%u;\n", bt);
                 else o("    vec3 iv = vec3(0.0);\n");
-                o("    vec2 io = vec2(dot(u_tev[%d].xyz, iv), dot(u_tev[%d].xyz, iv));\n", S(V_INDMTX + (mid - 1) * 2), S(V_INDMTX + (mid - 1) * 2 + 1));
+                if (scalar || simple) o("    float io = iv * u_tev[%d].x;\n", S(V_INDMTX));
+                else if (diagonal && s == 3) o("    vec2 io = iv.xy * u_tev[%d].x;\n", S(V_INDMTX));
+                else o("    vec2 io = vec2(dot(u_tev[%d].xyz, iv), dot(u_tev[%d].xyz, iv));\n", S(V_INDMTX + (mid - 1) * 2), S(V_INDMTX + (mid - 1) * 2 + 1));
                 o("    itc = %s + io * u_tev[%d].xy + u_tev[%d].zw;\n  }\n", coord.c_str(), S(V_INDPRE), S(V_INDPRE));
                 coord = "itc";
             } else {
@@ -1708,36 +1878,65 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
                 }
                 coord = "itc";
             }
-        }
-        auto TexSampleExpr = [&]() -> std::string {
-            const bool projHere = projRead && st.texEnable && !st.lodBias && !st.ind && st.texCoord < k.numTexGens &&
-                                  ((k.texProjMask >> st.texCoord) & 1u) != 0;
-            char buf[256];
-            const std::string swz = Swizzle(st.texSwap);
-            if (projHere) {
-                if (hf) std::snprintf(buf, sizeof buf, "hvec4(texture2DProj(u_tex%d, v_tex%d).%s)", st.texMap, st.texCoord, swz.c_str());
-                else std::snprintf(buf, sizeof buf, "texture2DProj(u_tex%d, v_tex%d).%s", st.texMap, st.texCoord, swz.c_str());
-            } else if (hf) {
-                if (st.lodBias)
-                    std::snprintf(buf, sizeof buf, "hvec4(texture2D(u_tex%d, %s, float(u_tev[%d].%c)).%s)", st.texMap, coord.c_str(),
-                                  S(V_LODBIAS + st.texMap / 4), "xyzw"[st.texMap & 3], swz.c_str());
-                else
-                    std::snprintf(buf, sizeof buf, "hvec4(texture2D(u_tex%d, %s).%s)", st.texMap, coord.c_str(), swz.c_str());
-            } else if (st.lodBias) {
-                std::snprintf(buf, sizeof buf, "texture2D(u_tex%d, %s, u_tev[%d].%c).%s", st.texMap, coord.c_str(),
-                              S(V_LODBIAS + st.texMap / 4), "xyzw"[st.texMap & 3], swz.c_str());
-            } else {
-                std::snprintf(buf, sizeof buf, "texture2D(u_tex%d, %s).%s", st.texMap, coord.c_str(), swz.c_str());
-            }
-            return buf;
         };
+        if (p.stageIndEmit[s] && !water) EmitWarp(s, st, coord);
+        if (water && s == 1) {
+            std::string uv = UvExpr(k.stage[3].texCoord);
+            EmitWarp(3, k.stage[3], uv);
+            o("  %s waterCapture = %s;\n", T4, TexSampleExpr(k.stage[3], uv).c_str());
+        }
+        if (scalarTail) {
+            if (!s) {
+                // Four independent reads (including ind0) precede the
+                // displaced fetch. The mask contributes only its alpha.
+                o("  float wave0 = texture2D(u_tex0, v_tex0).r;\n"
+                  "  float wave1 = texture2D(u_tex0, v_tex1).r;\n"
+                  "  float maskAlpha = texture2D(u_tex3, v_tex4).a;\n");
+                continue;
+            }
+            // R8_EQ uses the same rounded literal as Combine below. The
+            // sum is <= 1.5, so stage 2's wide clamp cannot change it.
+            const int add = S(V_REG + 1), tint = S(V_REG + 2);
+            o("  float wave = (wave1 * wave0) * 0.5;\n"
+              "  float light = wave + ((abs(wave - u_tev[%d].a) < %.6f) ? u_tev[%d].r : 0.0);\n",
+              add, (0.25f / 255.0f) * 2, add);
+            // GXV_WATER_TAIL=2 (key value 7): mix(0, b, c) is 0 * (1 - c) + b * c, and with c in [0, 1] (a TEV register colour, a texture
+            // alpha) the first product is +0: the sum is b * c to the bit, whichever way mix is lowered (b * c + 0, or 0 + c * (b - 0)).
+            const bool fold = k.waterTailFold();
+            if (fold) o("  prev_rgb = clamp(vec3(light) + waterCapture.rgb * u_tev[%d].rgb, 0.0, 1.0);\n", tint);
+            else o("  prev_rgb = clamp(vec3(light) + mix(vec3(0.0), waterCapture.rgb, u_tev[%d].rgb), 0.0, 1.0);\n", tint);
+            loC[3] = hiC[3] = true;
+            // The fourth stage passes alpha through. Keep the general
+            // final wrap, clamp and reject-zero test after the loop.
+            o(fold ? "  prev_a = v_col0.a * maskAlpha;\n" : "  prev_a = mix(0.0, v_col0.a, maskAlpha);\n");
+            if (!trimAlpha) o("  prev_a = clamp(prev_a, -4.0157, 4.0118);\n");
+            break;
+        }
+        if (scalar && s < 2) {
+            // Both inputs are normalized intensities. Their product/2
+            // is in [0,0.5]; neither wide clamp can change the value.
+            // Keep stage 2's threshold comparison and RGB add in full.
+            if (!s) o("  float wave0 = texture2D(u_tex0, %s).r;\n", coord.c_str());
+            else o("  prev_rgb = vec3((texture2D(u_tex0, %s).r * wave0) * 0.5);\n", coord.c_str());
+            continue;
+        }
         if (p.texReusedStage[s] && p.texProducer[s] >= 0 && p.texEmit[p.texProducer[s]]) ++texReused;
-        if (p.texEmit[s] && p.texShared[s]) o("  %s tex_%d = %s;\n", T4, s, TexSampleExpr().c_str());
+        if (p.texEmit[s] && p.texShared[s]) o("  %s tex_%d = %s;\n", T4, s, TexSampleExpr(st, coord).c_str());
 
         o("  {\n");
         std::string texVar;
-        if (p.texProducer[s] == s && p.texEmit[s] && !p.texShared[s]) {
-            o("    %s tex = %s;\n", T4, TexSampleExpr().c_str());
+        if (water && s == 3) {
+            texVar = "waterCapture";
+        } else if (masked && s == 1) {
+            texVar = "vgx_mask";
+        } else if (masked) {
+            o("    vec4 tex = vec4(VGX_LOD0(u_tex%d, %s).r);\n", st.texMap, coord.c_str());
+            texVar = "tex";
+        } else if (simple && s == displaced && k.scalarWarp() == 2) {
+            o("    vec4 tex = vec4((%s).r);\n", TexSampleExpr(st, coord).c_str());
+            texVar = "tex";
+        } else if (p.texProducer[s] == s && p.texEmit[s] && !p.texShared[s]) {
+            o("    %s tex = %s;\n", T4, TexSampleExpr(st, coord).c_str());
             texVar = "tex";
         } else if (p.texProducer[s] >= 0 && p.texEmit[p.texProducer[s]]) {
             texVar = "tex_" + std::to_string(p.texProducer[s]);
@@ -1824,6 +2023,10 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
             const std::string& C = color ? cC : aC;
             const std::string& D = color ? cD : aD;
             if (bias != 3) {
+                std::string fe;
+                if (FoldMixText(FsMixFoldMode(), bias != 0, op != 0, A, B, C, D, A, B, C, D, fe))
+                    o("    %s %s = (%s%s)%s;\n", type, res, fe.c_str(), kBias[bias].c_str(), kScale[scale].c_str());
+                else
                 o("    %s %s = (%s %s mix(%s, %s, %s)%s)%s;\n", type, res, D.c_str(), op ? "-" : "+", A.c_str(), B.c_str(), C.c_str(),
                   kBias[bias].c_str(), kScale[scale].c_str());
             } else {
@@ -1871,6 +2074,11 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
                 o("    %s = clamp(%s, %s, %s);\n", res, res, Lit("-4.0157").c_str(), Lit("4.0118").c_str());
             }
         };
+        if (deadWaves && s < 2) {
+            Combine(tc, true);
+            o("    %s_rgb = rc;\n  }\n", RegName(bits(tc, 22, 2)));
+            continue;
+        }
         if (atEarly && s == nStages - 1) {
             Combine(ta, false);
             AtFastTest(false);
@@ -2046,6 +2254,10 @@ bool GenerateFragmentShaderRegs(const FsKey& k, ShaderSource& src, bool hf, unsi
     }
     const int canonBase = FsTevBase(k);
     const int canonCount = FsTevCount(k);
+    if (water) g_fsRegsStats.waterPipe.fetch_add(1, std::memory_order_relaxed);
+    if (diagonal) g_fsRegsStats.waterDiagonal.fetch_add(1, std::memory_order_relaxed);
+    if (scalar) g_fsRegsStats.waterIntensity.fetch_add(1, std::memory_order_relaxed);
+    src.scalarSampling = scalarTail ? 5 : scalar ? 3 : (simple ? k.scalarWarp() : 0);
     src.text = std::move(o.s);
     src.texMask = texMask;
     src.texChan = FsTexChannels(k);
@@ -2296,7 +2508,10 @@ bool GenerateFragmentShaderAtEarly(const FsKey& k, ShaderSource& src, bool hf, u
     o("uniform %s u_tev[%d];\n", T4, useRegs ? static_cast<int>(p.layout.count) : FsTevCount(k));
     if (usesCol[0] || (k.regFromVtx & 1)) o("varying %s v_col0;\n", T4);
     if (usesCol[1] || (k.regFromVtx & 2)) o("varying %s v_col1;\n", T4);
-    for (int i = 0; i < nTg; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    const uint8_t texUsed = FsTexCoordReadMask(k);
+    auto texOn = [&](int i) { return !VsOutMode() || ((texUsed >> i) & 1u) != 0; };
+    for (int i = 0; i < nTg; ++i)
+        if (texOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fog & kFogVtxBit) {
         o("varying float %s;\n", FogVaryingName());
         NoteFogSlotCollision(false, k.numTexGens, usesCol[0] || (k.regFromVtx & 1), usesCol[1] || (k.regFromVtx & 2));
@@ -2489,6 +2704,10 @@ bool GenerateFragmentShaderAtEarly(const FsKey& k, ShaderSource& src, bool hf, u
         if (!useRegs) {
             o("    %s aa = %s, ab = %s, ac = %s, ad = %s;\n", T1, aA.c_str(), aB.c_str(), aC.c_str(), aD.c_str());
             if (bias != 3) {
+                std::string fe;
+                if (FoldMixText(FsMixFoldMode(), bias != 0, op != 0, "aa", "ab", "ac", "ad", aA, aB, aC, aD, fe))
+                    o("    %s ra = (%s%s)%s;\n", T1, fe.c_str(), kBias[bias].c_str(), kScale[scale].c_str());
+                else
                 o("    %s ra = (ad %s mix(aa, ab, ac)%s)%s;\n", T1, op ? "-" : "+", kBias[bias].c_str(), kScale[scale].c_str());
             } else {
                 const float e = 0.25f / 255.0f;
@@ -2496,6 +2715,10 @@ bool GenerateFragmentShaderAtEarly(const FsKey& k, ShaderSource& src, bool hf, u
                 else o("    %s ra = ad + ((aa > ab + %.6f) ? ac : %s(0.0));\n", T1, e, T1);
             }
         } else if (bias != 3) {
+            std::string fe;
+            if (FoldMixText(FsMixFoldMode(), bias != 0, op != 0, aA, aB, aC, aD, aA, aB, aC, aD, fe))
+                o("    %s ra = (%s%s)%s;\n", T1, fe.c_str(), kBias[bias].c_str(), kScale[scale].c_str());
+            else
             o("    %s ra = (%s %s mix(%s, %s, %s)%s)%s;\n", T1, aD.c_str(), op ? "-" : "+", aA.c_str(), aB.c_str(), aC.c_str(),
               kBias[bias].c_str(), kScale[scale].c_str());
         } else {
@@ -2666,7 +2889,11 @@ bool GenerateFragmentShaderAtEarly(const FsKey& k, ShaderSource& src, bool hf, u
             o("    %s a = %s, b = %s;\n", T3, cA.c_str(), cB.c_str());
         }
         if (bias != 3) {
-            if (!useRegs) o("    %s rc = (d %s mix(a, b, c)%s)%s;\n", T3, op ? "-" : "+", kBias[bias].c_str(), kScale[scale].c_str());
+            std::string fe;
+            const bool folded = FoldMixText(FsMixFoldMode(), bias != 0, op != 0, useRegs ? cA : std::string("a"), useRegs ? cB : std::string("b"),
+                                            useRegs ? cC : std::string("c"), useRegs ? cD : std::string("d"), cA, cB, cC, cD, fe);
+            if (folded) o("    %s rc = (%s%s)%s;\n", T3, fe.c_str(), kBias[bias].c_str(), kScale[scale].c_str());
+            else if (!useRegs) o("    %s rc = (d %s mix(a, b, c)%s)%s;\n", T3, op ? "-" : "+", kBias[bias].c_str(), kScale[scale].c_str());
             else o("    %s rc = (%s %s mix(%s, %s, %s)%s)%s;\n", T3, cD.c_str(), op ? "-" : "+", cA.c_str(), cB.c_str(), cC.c_str(),
                    kBias[bias].c_str(), kScale[scale].c_str());
         } else {
@@ -2809,6 +3036,9 @@ bool GenerateFragmentShaderAtEarly(const FsKey& k, ShaderSource& src, bool hf, u
 }
 // parts (GXV_FS_TRIM, kFsTrim* bits): which of the trims FsTrimAnalyse proves inert are made. 0: the text as always.
 void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsigned parts) {
+    src.scalarSampling = 0; // only a successfully emitted scalar program may claim one
+    src.atoc = k.atoc() != 0 && k.rejectZero() == 0 && k.silhFuse() == 0 && FsAtFastKey(k) && AtFastKind(k.alphaTest) == 1; // (GXV_ATOC: the text ends its test with the coverage ramp)
+    if (hf) parts = 0;
     if (FsAtEarlyMode()) {
         if (FsAtEarlySplitEligible(k)) {
             if (FsRegsMode() && GenerateFragmentShaderAtEarly(k, src, hf, parts, true)) return;
@@ -2920,7 +3150,10 @@ void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsign
         if (k.indVs(i) && k.ind[i].texCoord < k.numTexGens) indVsTg |= static_cast<uint8_t>(1u << k.ind[i].texCoord);
     // (GXV_TEXVEC2, FsKey::texVec2: a non-projective texgen's varying is a vec2, read as it is)
     auto texV2 = [&](int i) { return (k.texVec2() && !(k.texProjMask & (1u << i))) || ((indVsTg >> i) & 1u); };
-    for (int i = 0; i < k.numTexGens; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    const uint8_t texUsed = FsTexCoordReadMask(k);
+    auto texOn = [&](int i) { return !VsOutMode() || ((texUsed >> i) & 1u) != 0; };
+    for (int i = 0; i < k.numTexGens; ++i)
+        if (texOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fog & kFogVtxBit) {
         o("varying float %s;\n", FogVaryingName()); // (GXV_FOG_BIND: see vgx_shadergen.h)
         NoteFogSlotCollision(false, k.numTexGens, usesCol[0] || (k.regFromVtx & 1), usesCol[1] || (k.regFromVtx & 2));
@@ -2950,7 +3183,7 @@ void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsign
         for (int i = 0; i < k.numIndStages; ++i) projOnly &= static_cast<uint8_t>(~(1u << (k.ind[i].texCoord & 7)));
     }
     for (int i = 0; i < k.numTexGens; ++i) {
-        if ((projOnly >> i) & 1u) continue;
+        if (!texOn(i) || ((projOnly >> i) & 1u)) continue;
         if (k.texProjMask & (1u << i)) o("  vec2 uv%d = v_tex%d.xy / (v_tex%d.z == 0.0 ? 1.0 : v_tex%d.z);\n", i, i, i, i);
         else if (texV2(i)) o("  vec2 uv%d = v_tex%d;\n", i, i);
         else o("  vec2 uv%d = v_tex%d.xy;\n", i, i);
@@ -2987,6 +3220,7 @@ void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsign
         else std::snprintf(pass, sizeof pass, "(abs(%s - u_tev[%d].x) < u_tev[%d].y)", av, V_ATTHR, V_ATTHR);
         if (k.rejectZero() != 0) o("%s  bool vgx_ok = %s;\n", late ? "" : "  ", pass);
         else o("%s  if (!%s) discard;\n", late ? "" : "  ", pass);
+        if (late && kind == 1 && k.atoc() && k.rejectZero() == 0) o("  fin.a = %s(clamp((float(fin.a) - u_tev[%d].x) * %.4f + 0.5, 0.0, 1.0));\n", T1, V_ATTHR, 255.0f / FsAtocWidthLevels());
         atDone = true;
     };
     const bool texReuse = FsTexReuseMode() != 0;
@@ -3097,10 +3331,10 @@ void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsign
             if (!(w && sel < 4 && kw(bit))) return plain;
             return wc(plain, sel, ki(bit, sel), false);
         };
-        o("    %s a = %s, b = %s, c = %s, d = %s;\n", T3, cIn(bits(tc, 12, 4), 1).c_str(), cIn(bits(tc, 8, 4), 2).c_str(), cIn(bits(tc, 4, 4), 4).c_str(),
-          ColorArg(bits(tc, 0, 4), T3).c_str());
-        o("    %s aa = %s, ab = %s, ac = %s, ad = %s;\n", T1, aIn(bits(ta, 13, 3), 8).c_str(), aIn(bits(ta, 10, 3), 16).c_str(), aIn(bits(ta, 7, 3), 32).c_str(),
-          AlphaArg(bits(ta, 4, 3)));
+        const std::string clC[4] = {cIn(bits(tc, 12, 4), 1), cIn(bits(tc, 8, 4), 2), cIn(bits(tc, 4, 4), 4), ColorArg(bits(tc, 0, 4), T3)};
+        const std::string clA[4] = {aIn(bits(ta, 13, 3), 8), aIn(bits(ta, 10, 3), 16), aIn(bits(ta, 7, 3), 32), AlphaArg(bits(ta, 4, 3))};
+        o("    %s a = %s, b = %s, c = %s, d = %s;\n", T3, clC[0].c_str(), clC[1].c_str(), clC[2].c_str(), clC[3].c_str());
+        o("    %s aa = %s, ab = %s, ac = %s, ad = %s;\n", T1, clA[0].c_str(), clA[1].c_str(), clA[2].c_str(), clA[3].c_str());
         const std::string kBias[3] = {"", " + " + L("0.5"), " - " + L("0.5")};
         const std::string kScale[4] = {"", " * " + L("2.0"), " * " + L("4.0"), " * " + L("0.5")};
         auto Combine = [&](uint32_t reg, bool color) {
@@ -3110,6 +3344,11 @@ void GenerateFragmentShaderAs(const FsKey& k, ShaderSource& src, bool hf, unsign
             const char* A = color ? "a" : "aa"; const char* B = color ? "b" : "ab";
             const char* C = color ? "c" : "ac"; const char* D = color ? "d" : "ad";
             if (bias != 3) {
+                std::string fe;
+                const std::string* cl = color ? clC : clA;
+                if (FoldMixText(FsMixFoldMode(), bias != 0, op != 0, A, B, C, D, cl[0], cl[1], cl[2], cl[3], fe))
+                    o("    %s %s = (%s%s)%s;\n", type, res, fe.c_str(), kBias[bias].c_str(), kScale[scale].c_str());
+                else
                 o("    %s %s = (%s %s mix(%s, %s, %s)%s)%s;\n", type, res, D, op ? "-" : "+", A, B, C, kBias[bias].c_str(), kScale[scale].c_str());
             } else {
                 // Compare modes: d + ((a OP b) ? c : 0). scale selects the operand width.
@@ -3417,7 +3656,6 @@ long VsOutMode() {
 void VsOutPrune(VsKey& vs, const FsKey& fs, bool keepColours) {
     uint8_t comp[2] = {0, 0}; // bit c: component c (x y z w) of v_colN read
     bool declared[2] = {false, false};
-    uint32_t texRead = 0;
     for (int s = 0; s < fs.numStages && s < 16; ++s) {
         const FsKey::Stage& st = fs.stage[s];
         if (st.rasChan < 2) {
@@ -3433,9 +3671,8 @@ void VsOutPrune(VsKey& vs, const FsKey& fs, bool keepColours) {
             if (rgb) comp[st.rasChan] |= static_cast<uint8_t>((1u << (sw & 3)) | (1u << ((sw >> 2) & 3)) | (1u << ((sw >> 4) & 3)));
             if (a) comp[st.rasChan] |= static_cast<uint8_t>(1u << ((sw >> 6) & 3));
         }
-        if (st.texEnable || st.ind) texRead |= 1u << (st.texCoord & 7);
     }
-    for (int i = 0; i < fs.numIndStages && i < 4; ++i) texRead |= 1u << (fs.ind[i].texCoord & 7);
+    const uint32_t texRead = FsTexCoordReadMask(fs);
     for (int ch = 0; ch < 2; ++ch)
         if ((fs.regFromVtx & (1u << ch)) || keepColours) { declared[ch] = true; comp[ch] = 0xF; }
     uint8_t code[2] = {0, 0};
@@ -3680,7 +3917,8 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
         if (!k.indScaled(i) || (k.indScaleS(i) == 0 && k.indScaleT(i) == 0)) return "";
         return " * vec2(" + ExactLit(std::ldexp(1.0, -k.indScaleS(i))) + ", " + ExactLit(std::ldexp(1.0, -k.indScaleT(i))) + ")";
     };
-    for (int i = 0; i < k.numTexGens; ++i) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
+    for (int i = 0; i < k.numTexGens; ++i)
+        if (tgOn(i)) o(texV2(i) ? "varying vec2 v_tex%d;\n" : "varying vec3 v_tex%d;\n", i);
     if (k.fogVtx & 1) {
         o("varying float %s;\n", FogVaryingName()); // (GXV_FOG_BIND: see vgx_shadergen.h)
         NoteFogSlotCollision(true, k.numTexGens, !outGone[0], !outGone[1]);
@@ -3803,8 +4041,10 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
                     else if (c.diffuse == 2) o("      at *= max(0.0, dot(ld, n));\n");
                     o("      %s += at * u_lt[%d].%s;\n    }\n", nm, b + 2, sw);
                 }
-                if (LightSumNonNegative(k, c)) { o("    %s = min(%s, %s(1.0));\n", nm, nm, ty); ++trimOps; } // (GXV_VS_TRIM)
-                else o("    %s = clamp(%s, 0.0, 1.0);\n", nm, nm);
+                if (c.lightMask != 0) {
+                    if (LightSumNonNegative(k, c)) { o("    %s = min(%s, %s(1.0));\n", nm, nm, ty); ++trimOps; } // (GXV_VS_TRIM)
+                    else o("    %s = clamp(%s, 0.0, 1.0);\n", nm, nm);
+                }
             } else {
                 o("    %s %s = %s(1.0);\n", ty, nm, ty);
             }
@@ -3832,10 +4072,7 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
     // Texture coordinate generation.
     for (int i = 0; i < k.numTexGens; ++i) {
         const VsKey::TexGen& t = k.tg[i];
-        if (!tgOn(i)) {
-            o(texV2(i) ? "  v_tex%d = vec2(0.0);\n" : "  v_tex%d = vec3(0.0);\n", i); // (GXV_VSOUT: declared by the fragment shader, never read)
-            continue;
-        }
+        if (!tgOn(i)) continue; // (GXV_VSOUT: not declared by either VS or FS)
         if (t.type >= 2) {
             if (texV2(i)) o("  v_tex%d = col%d.rg%s;\n", i, t.type - 2, indMul(i).c_str());
             else o("  v_tex%d = vec3(col%d.rg, 1.0);\n", i, t.type - 2);
@@ -3877,7 +4114,7 @@ void GenerateVertexShader(const VsKey& k, ShaderSource& src) {
         static const char* const kAmt[6] = {"0.0", "0.0625", "0.125", "0.25", "0.5", "1.0"};
         const char* a = kAmt[k.lpAmount()];
         for (int i = 0; i < k.numTexGens; ++i) {
-            if (!(k.lpTexMask() & (1u << i))) continue;
+            if (!tgOn(i) || !(k.lpTexMask() & (1u << i))) continue;
             if (k.indScaled(i)) {
                 // (GXV_IND_VS: the offset in the scaled coordinate, amount * 2^-s: (x + a) * 2^-s and x * 2^-s + a * 2^-s are the same float)
                 const double amt = std::strtod(a, nullptr);

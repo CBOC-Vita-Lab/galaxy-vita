@@ -2,7 +2,21 @@
 
 Thanks for playing! If something here bothers you, or you find something new, open an [issue on GitHub](https://github.com/CBOC-Vita-Lab/galaxy-vita/issues).
 
-## Multiplayer (3.0)
+## Picture
+
+- **Good Egg, Star 2: strong glare inside the glass capsule (under investigation).** Some players see a mostly opaque, blown-out glow inside the glass shell. Version 3.0.2 improved sun glare elsewhere, but this spot is not fixed yet. If you see it, please open an issue with a photo and your `log.txt`.
+
+## Performance
+
+- **Beach Bowl's busiest stretch drops to a locked, even 30 fps.** This is by design: the game would rather hold a steady 30 than judder between 45 and 55. It returns to 60 when the stretch ends.
+- **Honey Hive's busiest views sit around 53 fps.** On a Vita at 500 MHz with the 4th core unlocked, the heavy views in Honey Hive Galaxy run at about 53 fps, not a full 60. It is smooth, just not quite locked.
+- **Swimming in Beach Bowl can still drop to the smooth 30 for a while.** Version 3.1.2 makes the water lighter and the game returns to 60 sooner, but the busiest underwater stretches can still step down to the even 30.
+- **Stock consoles (444 MHz, 3 cores) run at lower frame rates.** The game boots and plays, but expect fewer fps than on a Vita with CapUnlocker and a 500 MHz overclock.
+- **The first boot after updating rebuilds some caches.** It can take a little longer than usual. Later starts are quick again.
+
+## Multiplayer (3.0–3.1.2)
+
+Version 3.1.2 uses multiplayer build id `3.0.0` (MP protocol `5`), so it plays seamlessly with 3.0–3.1 consoles.
 
 **Multiplayer has been verified live on a real PS Vita** (25–27 November 2026): Play Together on Wi-Fi with a second player joining from a computer (5–16 ms ping). Menus, gathering screen, fly-in, play, bubble rescue, checkpoints, even 60/30 pacing, smooth remote movement, full Luigi face-first fly-in, bubble-follow camera, and leaving all passed on hardware. Everything else (two physical Vitas together, Nearby ad hoc, far-away codes on real routers, four players on hardware) has been tried only on computers.
 The checklist for additional console tests is in [docs/MULTIPLAYER-HARDWARE-TEST.md](docs/MULTIPLAYER-HARDWARE-TEST.md). Expect rough edges in untested paths, and please report them.
@@ -44,7 +58,7 @@ Nobody has seen any of these work on a Vita. They are written from the code and 
 - **Reconnecting after a Wi-Fi drop, and coming back from sleep.** The 30 to 75 second return has run only against a cut link on a computer.
 - **Wi-Fi keep-awake.** The game sends a small note at least every 50 ms so the Wi-Fi does not sleep. Only a simulation has run it.
 - **Four players.** The frame rate and the memory with four players (and in heavy galaxies, and over hours) are not measured.
-- **Shaders for other players' models:** precompiled into the 5,401-shader native PS Vita seed pack (including puppets, bubbles, 3D heads and multiplayer menus). If a rare costume/effect triggers an unseen shader, it compiles once and is cached on the memory card.
+- **Shaders for other players' models:** precompiled into the 5,506-shader Wave 7 FP16 native PS Vita seed pack (`8ab5b3ee`, ABI `36a1ddf20df1d2e6`, including puppets, bubbles, 3D heads and multiplayer menus). If a rare costume/effect triggers an unseen shader, it compiles once and is cached on the memory card.
 - **Nearby (ad hoc) play.** It has not been tried on real consoles at all.
 - **Encrypted play on real networks.** What players send each other is encrypted and checked. That has run only on a computer, and the speed of the encryption on the Vita is an estimate.
 - **The on-screen keyboard and the system's dialogs** (typing a friend's code, typed messages, the network checks).
@@ -75,7 +89,7 @@ Nobody has seen any of these work on a Vita. They are written from the code and 
 ## Performance
 - **Honeyhive and Beach Bowl at the widest camera zoom (1.0×)** are the heaviest scenes for the Vita. Quality (Picture > Full Detail) steps resolution down dynamically when needed to keep 30 fps with native HUD. The closer default zoom (1.5×) stays sharper there.
 - **Performance mode (Settings > Picture > Smooth Motion) targets 60 fps at full 960×544 almost everywhere** (clean 2-mode Settings UX: 60 fps Performance and 30 fps Quality; the user-facing 50 fps toggle is retired, while `GXV_HRW_ALLOW50=1` remains as an `env.txt` escape hatch). Brief spikes no longer snap-drop or trap a stage at 30 fps: dropping to an even 30 requires two consecutive 5-second quiet windows below 52 fps, recovery trials back off at most `10 -> 20 -> 30 s`, and quiet measured headroom triggers a fast 3-second recovery trial. Verified on PS Vita (Honeyhive 59.9 fps native, Melty Molten 55–59.6 fps, Dreadnought 55–57 fps with clean even-30 fallback). Add `GXV_PERF_BUDGET=0` to `ux0:data/smg/env.txt` for full far detail.
-- **Rare unseeded shader compiles in play:** the package ships a complete **5,401-shader native PS Vita seed pack** covering all 134 Galaxy:Scenario stops, 18 bosses, all 7 power-ups, multiplayer menus/puppets, and Settings (0 cold compiles observed in cold-boot testing across Title, Observatory, Good Egg, Honeyhive, Beach Bowl, Melty Molten, and Dreadnought). If an unusual state triggers a new shader, your memory card caches it once so it never compiles again.
+- **Rare unseeded shader compiles in play:** the package ships a complete **5,506-shader Wave 7 FP16 native PS Vita seed pack** (seed `8ab5b3ee`, ABI `36a1ddf20df1d2e6`) covering all 134 Galaxy:Scenario stops, 18 bosses, all 7 power-ups, multiplayer menus/puppets, and Settings (0 cold compiles observed in cold-boot testing across Title, Observatory, Good Egg, Honeyhive, Beach Bowl, Melty Molten, and Dreadnought). If an unusual state triggers a new shader, your memory card caches it once so it never compiles again.
 - **Quality mode (Settings > Picture > Full Detail) targets locked 30 fps at native 960×544 with hardware 2× MSAA** (`GXV_Q30_MSAA=1`, `GXV_Q30_MSAA_STENCIL=1`), trilinear + hardware anisotropic auto-mipmaps, sharp character LOD (`GXV_PLAYER_LODBIAS=-50`, `GXV_PLAYER_ANISO=3`), and full hardware AF preserved on blended/water/decal surfaces. Verified on PS Vita (Dreadnought and Melty Molten locked 30.0 fps at `960×544 2× MSAA`, Beach Bowl 28.6–30.2 fps). Under sustained load, Quality automatically steps down from `2× MSAA` to `1×` native before any detail cut (`GXV_Q30_MSAA=0` in `env.txt` pins `1×`).
 - **Without the CapUnlocker plug-in** the game can't use the Vita's fourth CPU core, and the busiest scenes run a few fps slower.
 - **Loading screen and Settings background** use your own title screen (from your second start on). Delete `ux0:data/smg/art/title.rgba` to capture it again, or add `GXV_TITLEART=0` to `ux0:data/smg/env.txt` to switch it off.
@@ -84,10 +98,11 @@ Nobody has seen any of these work on a Vita. They are written from the code and 
 - **Surfing and the Star Ball steer by tilting the Vita, and a few consoles have a motion sensor that doesn't work.** Since 2.3 the game switches those levels to the left stick by itself when the sensor's readings stay frozen while you move the stick (about 4 seconds) or it doesn't answer a fully pushed stick for 1.5 seconds; `log.txt` shows a `tilt:` line when it does, and your saved setting is not changed. To choose the stick yourself and skip the wait: open **Settings** from the pause menu (**△ Settings**) or from the Single Player / Multiplayer screen, go to **Controls**, set **Tilt** to **Left stick**, and adjust **Tilt Strength** 1 to 10 if you like (it applies at once). To switch the automatic part off, add `GXV_TILT_AUTOSTICK=0` to `ux0:data/smg/env.txt`. This has not yet been tried on a console with a dead sensor.
 - **If a power-up can't be used, it stays where it is.** If the models for a form (Bee, Ice, Spring, Boo, Rainbow) aren't loaded, touching the item does nothing instead of using it up, and `log.txt` says `player-assets:`. If you see this in a galaxy that should have the form, please report it with `log.txt`.
 - **Rear touch is off by default**, so fingers holding the Vita never move the pointer by accident. Turn it on in Settings > Controls > Rear Touch (pause menu, △ Settings).
-- **A rare brief pause the first time an unseen effect appears.** The package ships 5,401 precompiled shaders in memory (`~0.4 s` preload at start-up); anything rare it doesn't have is prepared once and kept on your memory card.
+- **A rare brief pause the first time an unseen effect appears.** The package ships 5,506 precompiled Wave 7 FP16 shaders in memory (`~0.41 s` preload at start-up); anything rare it doesn't have is prepared once and kept on your memory card.
 - **Kitchen dome crash:** 2.3 fixes the fault we believe caused it, but it hasn't been confirmed. If the game still closes there, please send `log.txt` and the crash report (see below).
 
 ## Install
+- The game works on stock PS Vita and PS TV consoles (444 MHz, 3 cores) without PSVshellPlus or kubridge.
 - The game needs your own `RMGE01` (Wii, USA) disc image. Other regions aren't supported yet.
 - `libshacccg.suprx` must be set up on the Vita once (the installer and [Install](MANUAL-INSTALL.md) explain how).
 - **The LiveArea still shows the old look or the old Settings tile after updating:** the Vita doesn't refresh a game's LiveArea when you install over it. The Settings tile is gone from the package; Settings are in the game (**Settings** on the Single Player / Multiplayer screen, **△ Settings** in the pause menu). The old tile stays until you reinstall the game (or use VitaShell's Refresh LiveArea); tapping it opens the in-game Settings. Your saves are in `ux0:data/smg` and stay.
@@ -106,6 +121,6 @@ Nobody has seen any of these work on a Vita. They are written from the code and 
 
 ## If Something Goes Wrong
 - **Something looks or runs wrong:** the game keeps a short log in `ux0:data/smg/log.txt` (and the session before it in `log.txt.prev`): the frame rate and any stutters every few seconds, picture changes, settings and errors. Attach it to your [issue](https://github.com/CBOC-Vita-Lab/galaxy-vita/issues).
-- **The game closed by itself:** since 2.3 the last lines of `log.txt` say why, and the Vita saves a crash report as `ux0:data/psp2core-….psp2dmp`. Attach both to your issue.
+- **The game closed by itself:** since 2.3 the last lines of `log.txt` say why, and the Vita saves a crash report as `ux0:data/psp2core-….psp2dmp`. Attach both to your issue. In 3.1, the `kubridge` crash handler is opt-in (`GXV_CRASH_HANDLER=1` in `ux0:data/smg/env.txt`; off by default so older `kubridge` builds cannot deadlock and native `psp2core` dumps stay intact), and Launch Guard automatically enters safe mode after early crashes (counting only game frames, not loading-screen frames).
 - **The picture keeps changing sharpness, or you want it fixed:** add `GXV_AUTOQ=0` to `ux0:data/smg/env.txt` to keep the standard picture.
 - **The HD character textures don't look right:** delete `ux0:data/smg/hdtex.pack`, or add `GXV_HDTEX=0` to the same file, to use the originals. The game runs the same without the pack.

@@ -42,50 +42,74 @@ inline int RefPlane(const f32 (*m)[4], const f32* c, const f32* h, const f32* v,
     }
     return -1;
 }
-inline int FastPlane(const f32 (*m)[4], const f32* c, const f32* h, const f32* ch, const f32* v, const f32* pj, f32 g) {
-    // plane k: t_i = a*m0i + b*m1i + cz*m2i, with the zero products left out
+// One plane k (0..4) of FastPlane: true when the box is outside it (the exact body of FastPlane's loop; non-finite inputs fall back to RefPlane's answer
+// for that plane through RefPlane itself, which can only report the first plane Ref finds: `*refPlane` then holds it, and the caller returns it).
+inline bool FastOne(int k, const f32 (*m)[4], const f32* c, const f32* h, const f32* ch, const f32* v, const f32* pj, f32 g, int* refPlane) {
     f32 a, b, cz;
-    for (int k = 0; k < 5; ++k) {
-        f32 t[3], tr;
-        if (k == 0 || k == 1) {
-            a = k == 0 ? pj[1] : -pj[1];
-            cz = k == 0 ? pj[2] - g : -pj[2] - g;
-            b = 0.0f;
-            for (int i = 0; i < 3; ++i) t[i] = a * m[0][i] + cz * m[2][i];
-            tr = a * m[0][3] + cz * m[2][3];
-        } else if (k == 2 || k == 3) {
-            b = k == 2 ? pj[3] : -pj[3];
-            cz = k == 2 ? pj[4] - g : -pj[4] - g;
-            a = 0.0f;
-            for (int i = 0; i < 3; ++i) t[i] = b * m[1][i] + cz * m[2][i];
-            tr = b * m[1][3] + cz * m[2][3];
-        } else {
-            a = 0.0f; b = 0.0f; cz = -1.0f;
-            for (int i = 0; i < 3; ++i) t[i] = -m[2][i];
-            tr = -m[2][3];
-        }
-        const f32 a0 = std::fabs(t[0]), a1 = std::fabs(t[1]), a2 = std::fabs(t[2]);
-        f32 r = a0 * h[0];
-        r += a1 * h[1];
-        r += a2 * h[2];
-        // d: a*v0 + b*v1 + cz*v2 with the zero product dropped (v is finite)
-        const f32 d = k < 2 ? a * v[0] + cz * v[2] : k < 4 ? b * v[1] + cz * v[2] : -v[2];
-        const f32 s = d + r;
-        if (!fpb::Active::Lt(s, -1.0e-3f)) continue;  // (not outside whatever mag is)
-        f32 mag = a0 * ch[0];
-        mag += a1 * ch[1];
-        mag += a2 * ch[2];
-        mag += std::fabs(tr);
-        if (fpb::Active::Lt(s, -(1.0e-4f * mag + 1.0e-3f))) {
-            uint32_t bad = 0;
-            for (int i = 0; i < 3; ++i) {
-                const f32 x[4] = {m[i][0], m[i][1], m[i][2], m[i][3]};
-                for (int j = 0; j < 4; ++j) bad |= (fpb::Bits(x[j]) & 0x7F800000u) == 0x7F800000u;
-                bad |= (fpb::Bits(v[i]) & 0x7F800000u) == 0x7F800000u;
-            }
-            return __builtin_expect(bad == 0, 1) ? k : RefPlane(m, c, h, v, pj, g);
-        }
+    f32 t[3], tr;
+    if (k == 0 || k == 1) {
+        a = k == 0 ? pj[1] : -pj[1];
+        cz = k == 0 ? pj[2] - g : -pj[2] - g;
+        b = 0.0f;
+        for (int i = 0; i < 3; ++i) t[i] = a * m[0][i] + cz * m[2][i];
+        tr = a * m[0][3] + cz * m[2][3];
+    } else if (k == 2 || k == 3) {
+        b = k == 2 ? pj[3] : -pj[3];
+        cz = k == 2 ? pj[4] - g : -pj[4] - g;
+        a = 0.0f;
+        for (int i = 0; i < 3; ++i) t[i] = b * m[1][i] + cz * m[2][i];
+        tr = b * m[1][3] + cz * m[2][3];
+    } else {
+        a = 0.0f; b = 0.0f; cz = -1.0f;
+        for (int i = 0; i < 3; ++i) t[i] = -m[2][i];
+        tr = -m[2][3];
     }
+    const f32 a0 = std::fabs(t[0]), a1 = std::fabs(t[1]), a2 = std::fabs(t[2]);
+    f32 r = a0 * h[0];
+    r += a1 * h[1];
+    r += a2 * h[2];
+    const f32 d = k < 2 ? a * v[0] + cz * v[2] : k < 4 ? b * v[1] + cz * v[2] : -v[2];
+    const f32 s = d + r;
+    if (!fpb::Active::Lt(s, -1.0e-3f)) return false;
+    f32 mag = a0 * ch[0];
+    mag += a1 * ch[1];
+    mag += a2 * ch[2];
+    mag += std::fabs(tr);
+    if (!fpb::Active::Lt(s, -(1.0e-4f * mag + 1.0e-3f))) return false;
+    uint32_t bad = 0;
+    for (int i = 0; i < 3; ++i) {
+        const f32 x[4] = {m[i][0], m[i][1], m[i][2], m[i][3]};
+        for (int j = 0; j < 4; ++j) bad |= (fpb::Bits(x[j]) & 0x7F800000u) == 0x7F800000u;
+        bad |= (fpb::Bits(v[i]) & 0x7F800000u) == 0x7F800000u;
+    }
+    if (__builtin_expect(bad == 0, 1)) return true;
+    *refPlane = RefPlane(m, c, h, v, pj, g);
+    return *refPlane >= 0;
+}
+inline int FastPlane(const f32 (*m)[4], const f32* c, const f32* h, const f32* ch, const f32* v, const f32* pj, f32 g) {
+    for (int k = 0; k < 5; ++k) {
+        int rp = k;
+        if (FastOne(k, m, c, h, ch, v, pj, g, &rp)) return rp;
+    }
+    return -1;
+}
+// Temporal coherence (GXV_SHAPECULL_COHERE): the plane that put this shape outside last picture is tried first, then the rest in the usual order.
+// "Outside some plane" does not depend on the order the planes are tried in (each plane's answer is a function of the inputs alone), so the decision
+// (>= 0 / -1) is FastPlane's. The plane reported is the hint's when it fires (only the verify mode reads it). `tried` counts the plane evaluations.
+inline int FastPlaneHint(const f32 (*m)[4], const f32* c, const f32* h, const f32* ch, const f32* v, const f32* pj, f32 g, int hint, int* tried) {
+    int n = 0, rp;
+    if (hint >= 0 && hint < 5) {
+        ++n; rp = hint;
+        if (FastOne(hint, m, c, h, ch, v, pj, g, &rp)) { *tried += n; return rp; }
+    } else {
+        hint = -1;
+    }
+    for (int k = 0; k < 5; ++k) {
+        if (k == hint) continue;
+        ++n; rp = k;
+        if (FastOne(k, m, c, h, ch, v, pj, g, &rp)) { *tried += n; return rp; }
+    }
+    *tried += n;
     return -1;
 }
 }  // namespace shapecull_math

@@ -61,7 +61,8 @@ for sc in "${planned[@]}" "${refused[@]}"; do
     if [[ $ok1 == 1 && $ok2 == 1 && "$bad" == 0 && $vok == 1 && "$r2" -ge "$r0" ]]; then
       if [[ " ${planned[*]} " == *" $sc "* ]]; then
         # (a front end that cannot join runs: RIGIDMERGE=0 or a draw that is CPU-transformed already joins by itself: the records may be equal; the lists are not)
-        if [[ $d1 -lt $d0 ]]; then pass "$line, pictures identical"; else fail "$line: no list saved"; fi
+        # (GXV_J3D_DIFFSKIP=0 sends every differed list, so no list can be saved there: the sorted order must not send MORE, and the pictures must be identical)
+        if [[ $d1 -lt $d0 || ( "$v" == *GXV_J3D_DIFFSKIP=0* && $d1 -le $d0 ) ]]; then pass "$line, pictures identical"; else fail "$line: no list saved"; fi
         if [[ "$v" == "GXV_STATIC_INST=0" && $r1 -ge $r0 ]]; then fail "$line: no record saved"; fi
       else
         [[ "$r1" == "$r0" && "$d1" == "$d0" && "$(grep -c "${why[$sc]}=" "$out/$t.1.log")" -ge 1 ]] && pass "$line, left alone (${why[$sc]}), pictures identical" || fail "$line: not left alone as ${why[$sc]}"
@@ -72,12 +73,19 @@ for sc in "${planned[@]}" "${refused[@]}"; do
   done
 done
 
-# ---- the packet limit: 257 packets are not planned (the stretch is left as it is)
-run big.0 SB_SCENE=8 SB_BIG=257 GXV_STARBATCH=0; run big.1 SB_SCENE=8 SB_BIG=257 GXV_STARBATCH=1
-if [[ "$(hashes big.0)" == "$(hashes big.1)" && "$(grep -c "many=" "$out/big.1.log")" -ge 1 && "$(recs big.0)" == "$(recs big.1)" ]]; then pass "257 packets: left alone (many), identical"; else fail "257 packets"; fi
-# ---- few packets (GXV_STARBATCH_MIN)
-run few.0 SB_SCENE=1 SB_N=3 GXV_STARBATCH=0; run few.1 SB_SCENE=1 SB_N=3 GXV_STARBATCH=1
-if [[ "$(hashes few.0)" == "$(hashes few.1)" && "$(grep -c "few=" "$out/few.1.log")" -ge 1 ]]; then pass "3 packets: left alone (few), identical"; else fail "3 packets"; fi
+# Out-of-range counts are rejected before the planner can record a reason.
+# Isolate the first drawer, verify its actual size, and require zero planner visits.
+boundary() {
+  local tag=$1 count=$2
+  shift 2
+  run "$tag.0" "$@" SB_NOLEAK=1 GXV_STARBATCH=0 || return 1
+  run "$tag.1" "$@" SB_NOLEAK=1 GXV_STARBATCH=1 || return 1
+  [[ $(lstat "$tag.1" firstPackets) == "$count" && $(stat "$tag.1" drawers) == 0 &&
+     $(lstat "$tag.1" drawers) == 8 && $(hashes "$tag.0" | wc -l) -eq 8 &&
+     $(hashes "$tag.0") == "$(hashes "$tag.1")" && $(recs "$tag.0") == "$(recs "$tag.1")" ]]
+}
+boundary big 257 SB_SCENE=8 SB_BIG=257 && pass "257 packets: bypassed, identical" || fail "257 packets"
+boundary few 3 SB_SCENE=1 SB_N=3 && pass "3 packets: bypassed, identical" || fail "3 packets"
 # ---- other seeds
 for seed in 1 2 3 4 5; do
   run "seed$seed.0" SB_SCENE=2 SB_SEED=$seed GXV_STARBATCH=0 GXV_STATIC_INST=1; run "seed$seed.1" SB_SCENE=2 SB_SEED=$seed GXV_STARBATCH=1 GXV_STATIC_INST=1

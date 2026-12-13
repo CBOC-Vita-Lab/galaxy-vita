@@ -49,11 +49,12 @@ void OceanHomeMapCtrl::init(const JMapInfoIter&) {
 }
 
 void OceanHomeMapCtrl::movement() {
-    if (MR::isClipped(mOceanRingPlanet)) {
+    if (mOceanRingPlanet == nullptr || mOceanRingPlanetLowInWater == nullptr || MR::isClipped(mOceanRingPlanet)) {
         return;
     }
 
-    if (WaterAreaFunction::getCameraWaterInfo()->mOceanBowl) {
+    WaterInfo* pWaterInfo = WaterAreaFunction::getCameraWaterInfo();
+    if (pWaterInfo != nullptr && pWaterInfo->mOceanBowl) {
         if (MR::isDead(mOceanRingPlanetLowInWater)) {
             mOceanRingPlanetLowInWater->makeActorAppeared();
         } else if (!MR::isHiddenModel(mOceanRingPlanet)) {

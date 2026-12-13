@@ -14,9 +14,9 @@ mkdir -p "$out"
 cxx=${CXX:-g++}
 srcs=(tests/vgx_fe_prefetch.cpp platform/vgx/src/vgx_state.cpp platform/vgx/src/vgx_draw.cpp platform/vgx/src/vgx_fesplit.cpp
       platform/vgx/src/vgx_dlcache.cpp platform/vgx/src/vgx_guestmem.cpp platform/vgx/src/vgx_bpsync.cpp platform/vgx/src/vgx_shadergen.cpp
-      platform/vgx/src/vgx_texcache.cpp platform/vgx/src/vgx_texdecode.cpp platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp)
+      platform/vgx/src/vgx_texcache.cpp platform/vgx/src/vgx_texdecode.cpp platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp platform/vgx/src/vgx_texcomp.cpp)
 cd "$root"
-common=(-std=c++17 -g -Iplatform/vgx/src -Iplatform/vgx/third_party -pthread)
+common=(-std=c++17 -g -Iplatform/vgx/src -Iplatform/include -Iplatform/vgx/third_party -pthread)
 $cxx "${common[@]}" -O2 "${srcs[@]}" -o "$out/fepf"
 $cxx "${common[@]}" -O1 -fsanitize=address,undefined -fno-omit-frame-pointer "${srcs[@]}" -o "$out/fepf-asan"
 ${TSAN_CXX:-g++} "${common[@]}" -O1 -fsanitize=thread "${srcs[@]}" -o "$out/fepf-tsan"

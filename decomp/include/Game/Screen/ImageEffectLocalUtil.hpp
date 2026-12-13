@@ -52,6 +52,9 @@ namespace ImageEffectLocalUtil {
     int portBloomBracketMode();
     void portBloomBracketMark(unsigned sub);  // PORT_GX_MARK_BLOOM_BRACKET with this sub-kind (PORT_BB_*): nothing with the switch off or while rehearsing
     bool portBloomBracketDead();              // the last portBloomNothingDrawn found the bracket dead (nothing was sent between the fill and postDraw; both cover the EFB)
+    // GXV_TILESAVE (gpu-beach, ImageEffectLocalUtil.cpp, BloomEffectSimple.cpp): PORT_GX_MARK_TILE_SAVE before the capture of a tile that the same picture puts back with one
+    // unblended drawTexture of that texture over the same tile. Nothing with the switch off (read once), while rehearsing, or while a 60 Assist pair is open.
+    void portTileSaveMark();
     // GXV_BLOOM_FAST (bloom23, BloomEffect.cpp / BloomEffectSimple.cpp): 1 = the fast chains, 2 = the exact cut only, 0 = the original
     // chains (0 / 1 / 2 / perf / exact, read once; its start line with the first bloom picture).
     int portBloomFastMode();

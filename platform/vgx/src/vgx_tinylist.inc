@@ -100,6 +100,7 @@ bool TinyListCall(const uint8_t* list, uint32_t nbytes, int mode) {
     ProcessStream(list, nbytes);
     std::memcpy(&byParse, &g, sizeof(State));
     std::memcpy(&g, &before, sizeof(State));
+    g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true; // (g was swapped under the caches that follow it: as every other restore in vgx_state.cpp)
     if (TinyListReplay(list, nbytes)) {
         ++g_tlChecked;
         if (std::memcmp(&g, &byParse, sizeof(State)) != 0) {
@@ -115,6 +116,7 @@ bool TinyListCall(const uint8_t* list, uint32_t nbytes, int mode) {
         ++g_tlVerifyOff; // (refused or backed off: the parse alone, nothing to compare)
     }
     std::memcpy(&g, &byParse, sizeof(State));
+    g_clipDirty = true; g_layoutDirtyMask = 0xFF; g_ourLayoutDirty = true;
     return true;
 #endif
 }

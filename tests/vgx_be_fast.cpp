@@ -47,7 +47,10 @@ const unsigned char* glGetString(unsigned name) {
 }
 size_t vglMemFree(int) { return 64u << 20; }
 size_t vglMemTotal(int) { return 128u << 20; }
-const void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<const void*>(1); }
+void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<void*>(1); }
+#ifdef __VGX_VITA__
+void sceGxmFinish(SceGxmContext*) {}
+#endif
 void vglSetNextSceneDepthModes(unsigned char, unsigned char) {}
 void vglUseLowPrecisionFragmentOnly(unsigned char) {}
 int vglFramebufferDepthTexture(unsigned) { return 0; }
@@ -214,6 +217,17 @@ int main() {
         rs = RenderState{};
         rs.blend = 1; rs.blendSrc = BF_SRC_ALPHA; rs.blendDst = BF_ONE;
         Require(!PxNoEffect(rs), "additive");
+        // GXV_SILH_OCC's query draw (masked colour and alpha when the fill quad is dropped) must survive GXV_PX_NOOP
+        DrawRec d; d.rs = RenderState{}; d.rs.colorWrite = 0; d.rs.alphaWrite = 0; d.rs.depthWrite = 0;
+        const bool was = g_px.noop;
+        g_px.noop = true;
+        Require(PxSkipDraw(d), "PX_NOOP skips an all-masked draw");
+        d.occ = 1;
+        Require(!PxSkipDraw(d), "PX_NOOP keeps an all-masked occlusion-query draw");
+        g_px.noop = false;
+        d.occ = 0;
+        Require(!PxSkipDraw(d), "no skip with GXV_PX_NOOP off");
+        g_px.noop = was;
     }
     // 8. GXV_PASSHALF=2 (PassInChain): the bloom chain of BloomEffect::postDraw as the front end isolates it (EFB 640x456 at 960x544):
     // only the passes inside the chain (P1 threshold, P2 and P3 blurs) are halved; P0 (reads the EFB's copy) and P4 (its copy is added

@@ -286,6 +286,7 @@ extern "C" int port_par_dl_begin(void);
 extern "C" void port_par_dl_end(void);
 extern "C" void port_view_flush_player_last(void);  // (GameScene.cpp)
 extern "C" void __PortGXFifoIdlePoint(void) __attribute__((weak));  // GXV_SEG_IDLE: platform/src/gx/gx_fifo.cpp
+extern "C" void __PortGXFifoTryDraw(void) __attribute__((weak));
 // GXV_DRAWPIPE (drawpipe24; decomp/src/Game/Scene/SceneFunction.cpp, port/draw_pipe.h): the drawn turn's four points (0 the hand-over:
 // after the flushes, before the draw; 1 after the draw; 2 after update(); 3 after calcAnim()). Nothing but a switch read when it is 0.
 extern "C" void port_drawpipe_point(int point);
@@ -535,6 +536,8 @@ void GameSystem::frameLoop() {
     port_shadow_flush_pending();  // (GXV_UNDRAWN_LEAN: the shadow casts the turns since the last picture left out, from the state they ended in)
     port_undrawn_flush();         // (... and the joints and casts left out are made: clean)
     port_turn_prof_lap(PORT_TP_SHADOW);
+    // The player may have caught up during the flushes. Try once before writing this picture, without another pre-wait.
+    if (__PortGXFifoTryDraw) __PortGXFifoTryDraw();
     port_drawpipe_point(0);  // (GXV_DRAWPIPE: the hand-over; the lists the J3D passes walk are frozen here)
 #endif
 #ifdef TARGET_PC

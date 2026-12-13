@@ -34,11 +34,14 @@ bool UNK_BOOL_B;
 // and the DSP callback thread, plus a per-stream error table so a stopping stream in slot 0 cannot poison a newly starting
 // stream in slot 1 (JAUStreamStaticAramMgr_<2>).
 static bool streamRecoverOn() {
-    static const bool on = [] {
+    static std::atomic< int > sOn{-1};
+    int v = sOn.load(std::memory_order_relaxed);
+    if (v < 0) {
         const char* e = std::getenv("GXV_STREAM_RECOVER");
-        return !(e && *e && std::atoi(e) == 0);
-    }();
-    return on;
+        v = (e && *e && std::atoi(e) == 0) ? 0 : 1;
+        sOn.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 static std::atomic<const JASAramStream*> sFailedStreams[4] = {};
 static void setStreamError(const JASAramStream* self) {

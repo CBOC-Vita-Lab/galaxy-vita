@@ -301,6 +301,7 @@ JKRErrorHandler JKRHeap::setErrorHandler(JKRErrorHandler errorHandler) {
 // allocate from (or race on) the game heaps.  Only emulated game threads outside a
 // host-allocation scope use JKRHeap; everything else goes to malloc.
 #include "port/heap_routing.h"
+#include <new>
 extern "C" void port_irq_poll_at(void* site);
 #include <stdlib.h>
 
@@ -446,6 +447,16 @@ void operator delete[](void* pData, int) noexcept {
 void operator delete[](void* pData, JKRHeap*, int) noexcept {
     gameFree(pData);
 }
+
+// mem312: the standard library's other `new` forms (over-aligned, nothrow) end the way this file says, never in an uncaught std::bad_alloc:
+// port/new_overloads.h (host-tested, tests/new_overloads.cpp).
+extern "C" void* port_new_game_nothrow(size_t size) {
+    return gameAlloc(size, 4, nullptr, __builtin_return_address(0));
+}
+extern "C" void port_new_game_free(void* p) {
+    gameFree(p);
+}
+#include "port/new_overloads.h"
 #else
 void* operator new(u32 size) {
     return JKRHeap::alloc(size, 4, nullptr);

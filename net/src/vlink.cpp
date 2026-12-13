@@ -13,6 +13,8 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <sched.h>
+#elif defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
 #endif
 
 #include "np_log.h"
@@ -68,6 +70,8 @@ struct Lock {
         while (__atomic_test_and_set(&flag, __ATOMIC_ACQUIRE)) {
 #if defined(__linux__) || defined(__APPLE__)
             sched_yield();
+#elif defined(__vita__)
+            sceKernelDelayThread(50);
 #endif
         }
     }

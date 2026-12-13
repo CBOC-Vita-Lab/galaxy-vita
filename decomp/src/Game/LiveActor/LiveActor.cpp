@@ -1178,30 +1178,6 @@ bool PbAnimSkipsInner(LiveActor* pActor) {
         pActor->mPbHalf = 0;  // (GXV_ALOD: an actor moving at half or quarter rate computes its joints on each of its movements)
         return false;
     }
-    // (popin24, GXV_POPIN_ZOOM: the budget's distance is the one seen at zoom 1.0; under the handheld zoom a far model is drawn larger, so
-    // the distance grows with the zoom ratio; 1 when off)
-    const float popinZoom = port_pb_scale();  // (popin25: times GXV_PB_DEMO's widening in a flight)
-    // GXV_FARLOGIC level 3 (farlogic25): the Enemy and Item calc-anim lists, which the budget leaves out, join its every-second-turn pose
-    // beyond GXV_FARLOGIC_POSE_DIST (2500) from the camera and the player (also where the budget itself is off). Logic is not touched.
-    const bool flChar = port_farlogic_level() >= 3 && port_farlogic_pose_on() != 0 && !port_anim_lod_category() && port_farlogic_pose_category() != 0;
-    // GXV_CHARPOSE (cpucuts25): the same two lists, posed every n-th turn with a size and a movement guard (CpCharPose), logic untouched, no far-logic level needed
-    const int cpN = port_cp_n_for(static_cast< uint32_t >(reinterpret_cast< uintptr_t >(pActor) >> 4));
-    const bool cpChar = !flChar && cpN >= 2 && !port_anim_lod_category() && port_farlogic_pose_category() != 0;
-    float d2 = port_pb_anim_dist2();
-    if (flChar && port_farlogic_pose_dist2() > d2) {
-        d2 = port_farlogic_pose_dist2();
-    }
-    if (cpChar && port_cp_dist2() > d2) {
-        d2 = port_cp_dist2();
-    }
-    if (d2 > 0.0f) {
-        const float dScaled = port_detail_dist(3, std::sqrt(d2));  // (detail25: the level's camera distance; the player's distance is not scaled)
-        d2 = dScaled * dScaled * popinZoom * popinZoom;
-        const float lead = port_pb_lead(std::sqrt(d2));  // (popin25, GXV_POPIN_LEAD: a fast camera has the pose made from farther; 0 = as before)
-        if (lead > 0.0f) {
-            d2 = (std::sqrt(d2) + lead) * (std::sqrt(d2) + lead);
-        }
-    }
     if (port_pb_demo_off()) {
         pActor->mPbHalf = 0;  // (popin25, GXV_PB_DEMO=2: every pose is made in a flight)
         return false;
@@ -1212,17 +1188,54 @@ bool PbAnimSkipsInner(LiveActor* pActor) {
         pActor->mCrSkip = 0xFF;
         return false;
     }
+    if (pActor->mStaleAnim || !port_on_frame_thread()) {
+        return false;
+    }
     {
         const int fpN = port_cpulod_fampose_n_for(static_cast< uint32_t >(reinterpret_cast< uintptr_t >(pActor) >> 4));  // (cpulod26, GXV_FAMPOSE: 0 = off; the families the other rules do not reach)
-        if (__builtin_expect(fpN >= 2, 0) && !pActor->mStaleAnim && port_on_frame_thread()) {
-            const int r = CpulodFamPose(pActor, fpN, popinZoom);
+        if (__builtin_expect(fpN >= 2, 0)) {
+            const int r = CpulodFamPose(pActor, fpN, port_pb_scale());
             if (r >= 0) {
                 pActor->mPbHalf = 0;
                 return r != 0;
             }
         }
     }
-    if (d2 <= 0.0f || pActor->mStaleAnim || pActor->mCollisionParts != nullptr || !(port_anim_lod_category() || flChar || cpChar) || !port_on_frame_thread()) {
+    if (pActor->mCollisionParts != nullptr) {
+        return false;
+    }
+    const bool animLodCat = port_anim_lod_category() != 0;
+    const bool farPoseCat = !animLodCat && port_farlogic_pose_category() != 0;
+    // GXV_FARLOGIC level 3 (farlogic25): the Enemy and Item calc-anim lists, which the budget leaves out, join its every-second-turn pose
+    // beyond GXV_FARLOGIC_POSE_DIST (2500) from the camera and the player (also where the budget itself is off). Logic is not touched.
+    const bool flChar = farPoseCat && port_farlogic_level() >= 3 && port_farlogic_pose_on() != 0;
+    // GXV_CHARPOSE (cpucuts25): the same two lists, posed every n-th turn with a size and a movement guard (CpCharPose), logic untouched, no far-logic level needed
+    const int cpN = (farPoseCat && !flChar) ? port_cp_n_for(static_cast< uint32_t >(reinterpret_cast< uintptr_t >(pActor) >> 4)) : 0;
+    const bool cpChar = cpN >= 2;
+    if (!(animLodCat || flChar || cpChar)) {
+        return false;
+    }
+    float d2 = port_pb_anim_dist2();
+    if (flChar && port_farlogic_pose_dist2() > d2) {
+        d2 = port_farlogic_pose_dist2();
+    }
+    if (cpChar && port_cp_dist2() > d2) {
+        d2 = port_cp_dist2();
+    }
+    if (d2 <= 0.0f) {
+        return false;
+    }
+    // (popin24, GXV_POPIN_ZOOM: the budget's distance is the one seen at zoom 1.0; under the handheld zoom a far model is drawn larger, so
+    // the distance grows with the zoom ratio; 1 when off)
+    const float popinZoom = port_pb_scale();  // (popin25: times GXV_PB_DEMO's widening in a flight)
+    const float dScaled = port_detail_dist(3, std::sqrt(d2));  // (detail25: the level's camera distance; the player's distance is not scaled)
+    d2 = dScaled * dScaled * popinZoom * popinZoom;
+    const float d = std::sqrt(d2);
+    const float lead = port_pb_lead(d);  // (popin25, GXV_POPIN_LEAD: a fast camera has the pose made from farther; 0 = as before)
+    if (lead > 0.0f) {
+        d2 = (d + lead) * (d + lead);
+    }
+    if (d2 <= 0.0f) {
         return false;
     }
     const TVec3f& p = pActor->mPosition;

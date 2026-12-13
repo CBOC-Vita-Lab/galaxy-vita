@@ -34,14 +34,14 @@ for base in 1 0; do
     sed '/^RailRider::RailRider(/,/^}/d' "$rr" > "$tmp/rider.cpp"
     sed '/^BezierRail::BezierRail(/,$d' "$br" > "$tmp/bezier.cpp"
     {
-        printf '#include <revolution/mtx.h>\n#define __REGISTER\n'
+        printf '#define PORT_MTX_DEFINE 1\n#include <revolution/mtx.h>\n#define __REGISTER\n'
         sed -n '/^void C_VECNormalize(.* {$/,/^}/p; /^void PSVECNormalize(/p; /^f32 C_VECSquareMag(/p; /^f32 PSVECSquareMag(/p; /^f32 C_VECMag(/p; /^f32 PSVECMag(/p' platform/src/sdk/mtx.c
         sed -n '/^void JMAVECScaleAdd(/,/^}/p' decomp/src/JSystem/JMath/JMath.cpp
         printf '#include "Game/Util/MathUtil.hpp"\nnamespace {\n'   # (the fp40 bit helpers MathUtil.cpp's isNearZero uses)
         sed -n '/^    inline u32 fp40Bits/,/^}  \/\/ namespace/p' decomp/src/Game/Util/MathUtil.cpp
         printf 'namespace MR {\n'
         sed -n '/^    bool isNearZero(f32 x, f32 tolerance)/,/^    }/p; /^    bool isNearZero(const TVec3f\& rVec, f32 tolerance)/,/^    }/p; /^    void normalize(TVec3f\* pVec)/,/^    }/p' decomp/src/Game/Util/MathUtil.cpp
-        printf '}\n'
+        printf '}\nextern "C" int port_on_frame_thread(void) { return 1; }\n'
     } > "$tmp/math.cpp"
     "$cxx" "${flags[@]}" -DBASELINE=$base -O2 "$tmp/rider.cpp" "$tmp/bezier.cpp" "$pt" "$tmp/math.cpp" tests/c183_rail.cpp "${link[@]}" -o "$tmp/test"
     "$tmp/test" "$tmp/states$base" 7 "$@"

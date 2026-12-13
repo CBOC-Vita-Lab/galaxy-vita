@@ -33,7 +33,7 @@ struct Scn {
     bool guard = false;
     bool esc = true, own = true, snap = true;
     unsigned maxShare = 100, maxExtra = 1, maxExtraEsc = 8;
-    long budgetMs = 30, leakPm = 10;
+    long budgetMs = 30, leakPm = 10, graceMs = 3000;
     unsigned seed = 12345;
     bool slipBand = false; unsigned slipBandPm = 45; double slipBandS = 10;   // (pace32: GXV_SPEED_GUARD_SLIP; off = speed31 exactly)
     // the closed loop: perTurn is called at every turn start (after the guard's BeginTurn) and returns the cut in force (ms off the pair); afterTurn after the turn's cost is known; onPicture when a
@@ -68,7 +68,7 @@ inline Res Run(const Scn& s) {
     LegacySkip rule(3, 2, 6, &slip, 2, 0);
     SpeedGuard g;
     {
-        SpeedGuard::Config c = MakeSpeedGuardConfigPm(s.guard, s.budgetMs, s.maxShare, s.maxExtra, 3000, s.leakPm);
+        SpeedGuard::Config c = MakeSpeedGuardConfigPm(s.guard, s.budgetMs, s.maxShare, s.maxExtra, s.graceMs, s.leakPm);
         c.escalate = s.esc; c.own = s.own; c.snap = s.snap; c.maxExtraEsc = s.maxExtraEsc;
         c.slip = s.slipBand && s.guard && s.esc; c.slipBandPermille = s.slipBandPm; c.slipMaxNs = static_cast<int64_t>(s.slipBandS * 1e9);
         g.Configure(c);

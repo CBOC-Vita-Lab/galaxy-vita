@@ -222,6 +222,12 @@ void BloomEffectSimple::draw() const {
 #endif
 
 #ifdef TARGET_PC
+    // Simple bloom runs outside the normal bloom pass. The marker filter
+    // emits these only in a pricing run; close on every fast-path return.
+    struct PriceBloom {
+        PriceBloom() { port_gx_marker(PORT_GX_MARK_PHASE | (18 << 8)); }
+        ~PriceBloom() { port_gx_marker(PORT_GX_MARK_PHASE | (31 << 8)); }
+    } priceBloom;
     if (ImageEffectLocalUtil::portBloomReuse(this)) {
         // PETARI_BLOOM_HALFRATE: the glow the previous picture made (_28), added as the last draw below adds it; the EFB's corner
         // is not used, so it is not restored either.
@@ -242,6 +248,7 @@ void BloomEffectSimple::draw() const {
     const int portFold = ImageEffectLocalUtil::portBloomFoldMode();  // (GXV_BLOOM_FOLD: 1 the folded chain, 2/3 the reduced glow; overrides GXV_BLOOM_FAST)
     if (portFold == 1 || (portFold >= 2 && mFoldTex != nullptr)) {
         CopyFilterNegater foldNegator;
+        ImageEffectLocalUtil::portTileSaveMark();  // (GXV_TILESAVE: _20 is tile 0 saved; drawTexture(_20, 4, 0, 255, TexDrawType_0) below puts it back, texel for pixel)
         ImageEffectLocalUtil::capture(_20, 4, 0, GX_TF_RGB565, false, 0);
         ImageEffectLocalUtil::capture(_18, 4, 0, GX_TF_RGB565, true, 0);
         MR::reinitGX();
@@ -261,6 +268,7 @@ void BloomEffectSimple::draw() const {
     }
     if (portFast == 1) {
         CopyFilterNegater fastNegator;
+        ImageEffectLocalUtil::portTileSaveMark();  // (GXV_TILESAVE: as the folded chain above)
         ImageEffectLocalUtil::capture(_20, 4, 0, GX_TF_RGB565, false, 0);
         ImageEffectLocalUtil::capture(_18, 4, 0, GX_TF_RGB565, true, 0);
         MR::reinitGX();

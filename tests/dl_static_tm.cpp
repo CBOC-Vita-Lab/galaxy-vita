@@ -82,6 +82,7 @@ struct MSys {
     bool checkFlag(u32 f) const { return (flags & f) != 0; } void setTexture(void* t) { tex = t; } void setMatPacket(Packet* p) { pkt = p; }
 } g_sys;
 #define J3D_MSYS g_sys
+constexpr u32 J3DSysFlag_PostTexMtx = 0x40000000;
 void J3DModelData::syncJ3DSysFlags() const { if (checkFlag(0x20)) g_sys.onFlag(0x40000000); else g_sys.offFlag(0x40000000); }
 extern "C" int port_dl_static_xanim_on(void) { return 0; }   // (tests31: off here: the cut then reads mModel as before)
 struct DisplayListMaker {}; struct Player {};

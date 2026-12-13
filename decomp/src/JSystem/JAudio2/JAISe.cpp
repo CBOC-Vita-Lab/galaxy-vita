@@ -2,13 +2,19 @@
 #include "JSystem/JAudio2/JAIAudience.hpp"
 #include "JSystem/JAudio2/JAISeMgr.hpp"
 #ifdef TARGET_PC
+#include <atomic>
 #include <stdlib.h>
 
 // PETARI_SELOG: logs each sound effect's start and end, and the ones whose
 // track keeps running long after they were stopped.
 static bool portSeLog() {
-    static const bool sOn = getenv("PETARI_SELOG") != nullptr;
-    return sOn;
+    static std::atomic< int > sOn{-1};
+    int v = sOn.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = getenv("PETARI_SELOG") != nullptr ? 1 : 0;
+        sOn.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 #endif
 

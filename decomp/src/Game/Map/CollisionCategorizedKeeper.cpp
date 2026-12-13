@@ -26,6 +26,34 @@ extern "C" void port_logic_count(int what, unsigned n);  // (logic12: logging bu
 #define PORT_COLL_COUNT(id, n) ((void)0)
 #endif
 
+#ifdef TARGET_PC
+#include "port/hot_knob.h"
+namespace {
+// GXV_COLL_PF (gamehot, 12 Dec 2026; default 1; exact: cache hints only, nothing read for a result changes). The query loops below walk every
+// part of a zone (zone 0, the whole map, holds hundreds) and read, per part, its enabled flag and bounding radius (offsets 0xCC / 0xD8) and the
+// translation of its base matrix (0x40 .. 0x68): three cache lines of a heap object, one miss after another (checkStrikeBall + checkStrikeLine
+// were 4.4 % of a Honeyhive game thread in the console sampler). Ask for those lines of the part kCollPfAhead entries on while the current one is
+// tested. A hint for an address never faults; the pointers hinted are the zone array's own entries (read below as the loop reaches them).
+// 0: off.
+inline bool CollPf() {
+    return PORT_HOT_KNOB(int, [] {
+        const char* e = getenv("GXV_COLL_PF");
+        return e != nullptr && *e != '\0' ? (atoi(e) != 0 ? 1 : 0) : 1;
+    }()) != 0;
+}
+constexpr int kCollPfAhead = 4;
+inline void CollPrefetch(CollisionParts* const* pParts, int i, int n) {
+    if (i + kCollPfAhead < n) {
+        const char* p = reinterpret_cast< const char* >(pParts[i + kCollPfAhead]);
+        __builtin_prefetch(p + 0xCC);
+        __builtin_prefetch(p + 0xD8);
+        __builtin_prefetch(p + 0x40);
+        __builtin_prefetch(p + 0x60);
+    }
+}
+}  // namespace
+#endif
+
 CollisionCategorizedKeeper::CollisionCategorizedKeeper(s32 category)
     : NameObj("\x92\x6e\x8c\x60\x83\x52\x83\x8a\x83\x57\x83\x87\x83\x93\x83\x4a\x83\x65\x83\x53\x83\x8a\x83\x4c\x81\x5b\x83\x70\x81\x5b"), mHitInfoArray(), _10(), mPartsCount(), mCategory(category), mZonesInitialized(),
       mUpdateZoneBounds(true) {
@@ -35,10 +63,18 @@ CollisionCategorizedKeeper::CollisionCategorizedKeeper(s32 category)
 void CollisionCategorizedKeeper::movement() {
     CollisionParts* pParts;
 
+#ifdef TARGET_PC
+    const bool pf = CollPf();
+#endif
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         s32 count = (*pZone)->mParts.size();
 
         for (int i = 0; i < count; i++) {
+#ifdef TARGET_PC
+            if (pf) {
+                CollPrefetch(&(*pZone)->mParts[0], i, count);
+            }
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (pParts->_CC) {
@@ -87,6 +123,9 @@ s32 CollisionCategorizedKeeper::checkStrikePoint(const TVec3f& rPosition, HitInf
     PORT_COLL_PROF();
     _10 = 0;
 
+#ifdef TARGET_PC
+    const bool pf = CollPf();
+#endif
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin()) {
             if (!isSphereOverlappingWithBox((*pZone)->mMin, (*pZone)->mMax, rPosition, 0.0f)) {
@@ -108,6 +147,11 @@ s32 CollisionCategorizedKeeper::checkStrikePoint(const TVec3f& rPosition, HitInf
         CollisionParts* pParts;
 
         for (int i = 0; i < count; i++) {
+#ifdef TARGET_PC
+            if (pf) {
+                CollPrefetch(&(*pZone)->mParts[0], i, count);
+            }
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->_CC) {
@@ -160,6 +204,9 @@ s32 CollisionCategorizedKeeper::checkStrikeBall(const TVec3f& rPosition, f32 bal
     _10 = 0;
     s32 hitCount = 0;
 
+#ifdef TARGET_PC
+    const bool pf = CollPf();
+#endif
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin()) {
             if (!isSphereOverlappingWithBox((*pZone)->mMin, (*pZone)->mMax, rPosition, ballRadius)) {
@@ -181,6 +228,11 @@ s32 CollisionCategorizedKeeper::checkStrikeBall(const TVec3f& rPosition, f32 bal
         CollisionParts* pParts;
 
         for (int i = 0; i < count; i++) {
+#ifdef TARGET_PC
+            if (pf) {
+                CollPrefetch(&(*pZone)->mParts[0], i, count);
+            }
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->_CC) {
@@ -238,6 +290,9 @@ s32 CollisionCategorizedKeeper::checkStrikeBallWithThickness(const TVec3f& rPosi
     _10 = 0;
     s32 hitCount = 0;
 
+#ifdef TARGET_PC
+    const bool pf = CollPf();
+#endif
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin()) {
             if (!isSphereOverlappingWithBox((*pZone)->mMin, (*pZone)->mMax, rPosition, ballRadius)) {
@@ -259,6 +314,11 @@ s32 CollisionCategorizedKeeper::checkStrikeBallWithThickness(const TVec3f& rPosi
         CollisionParts* pParts;
 
         for (int i = 0; i < count; i++) {
+#ifdef TARGET_PC
+            if (pf) {
+                CollPrefetch(&(*pZone)->mParts[0], i, count);
+            }
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->_CC) {
@@ -348,6 +408,9 @@ s32 CollisionCategorizedKeeper::checkStrikeLine(const TVec3f& rStart, const TVec
         max.z += rDirection.z;
     }
 
+#ifdef TARGET_PC
+    const bool pf = CollPf();
+#endif
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin()) {
             TVec3f position((*pZone)->mCenter);
@@ -368,6 +431,11 @@ s32 CollisionCategorizedKeeper::checkStrikeLine(const TVec3f& rStart, const TVec
         CollisionParts* pParts;
 
         for (int i = 0; i < count; i++) {
+#ifdef TARGET_PC
+            if (pf) {
+                CollPrefetch(&(*pZone)->mParts[0], i, count);
+            }
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->_CC) {
@@ -439,6 +507,9 @@ u32 CollisionCategorizedKeeper::createAreaPolygonList(Triangle* pTriangles, u32 
         max.z = rStart.z;
     }
 
+#ifdef TARGET_PC
+    const bool pf = CollPf();
+#endif
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin() && !isSphereOverlappingWithBox(min, max, (*pZone)->mCenter, (*pZone)->mRadius)) {
             continue;
@@ -450,6 +521,11 @@ u32 CollisionCategorizedKeeper::createAreaPolygonList(Triangle* pTriangles, u32 
         CollisionParts* pParts;
 
         for (int i = 0; i < count; i++) {
+#ifdef TARGET_PC
+            if (pf) {
+                CollPrefetch(&(*pZone)->mParts[0], i, count);
+            }
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->_CC) {
@@ -484,6 +560,9 @@ u32 CollisionCategorizedKeeper::createAreaPolygonListArray(Triangle* pTriangles,
     TVec3f max;
     MR::createBoundingBox(pVertices, vertexCount, &min, &max);
 
+#ifdef TARGET_PC
+    const bool pf = CollPf();
+#endif
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin() && !isSphereOverlappingWithBox(min, max, (*pZone)->mCenter, (*pZone)->mRadius)) {
             continue;
@@ -495,6 +574,11 @@ u32 CollisionCategorizedKeeper::createAreaPolygonListArray(Triangle* pTriangles,
         CollisionParts* pParts;
 
         for (int i = 0; i < count; i++) {
+#ifdef TARGET_PC
+            if (pf) {
+                CollPrefetch(&(*pZone)->mParts[0], i, count);
+            }
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->_CC) {

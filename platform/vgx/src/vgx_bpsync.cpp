@@ -6,6 +6,7 @@
 // compiled from the decompilation, and everything arrives as register writes with console
 // addresses: this file turns those back into what the texture cache and the copy code want.
 #include "vgx_state.h"
+#include "vgx_framecap.h" // (GXV_FRAMECAP)
 #include "vgx_texdecode.h"
 #include "vgx_twocore.h"
 
@@ -22,6 +23,17 @@ uint8_t g_tlutMem[kTlutSlots * 512 + 64];
 uint32_t g_tlutLoadGen = 1;
 namespace {
 uint32_t g_tlutVersion[kTlutSlots];
+// GXV_FRAMECAP: the pages of a texture's mip chain the front end may read (cold: only while a capture runs)
+__attribute__((noinline, cold)) void NoteTexture(uint32_t addr, const uint8_t* data, uint32_t avail, uint32_t w, uint32_t h, uint32_t fmt, bool mips) {
+    uint64_t total = 0;
+    for (int level = 0; level < 12; ++level) {
+        total += TexLevelSize(w, h, fmt);
+        if (!mips || (w <= 1 && h <= 1)) break;
+        w = w > 1 ? w >> 1 : 1;
+        h = h > 1 ? h >> 1 : 1;
+    }
+    framecap::NoteRef(addr, data, static_cast<uint32_t>(std::min<uint64_t>(total, avail)), framecap::kTex);
+}
 
 // Texture-unit minification filter (BP bits 5-7: mip filter in bits 0-1, linear in bit 2)
 // -> GXTexFilter numbering, which is what TexObj carries.
@@ -69,6 +81,7 @@ void BpTexSlotSync(int m) {
         t.valid = true;
         o.tlut = ts;
     }
+    if (diag::kEnabled && framecap::g_sink.load(std::memory_order_relaxed) && data) NoteTexture(image3 << 5, data, avail, o.width, o.height, o.format, (hwMin & 3) != 0);
     o.userData = nullptr;
     ++o.dataVersion;
     o.magic = 0x76677854u;
@@ -89,6 +102,7 @@ void BpTlutLoad() {
         VGX_LOG_N(8, "palette load from %08X (%u bytes): not mapped\n", g.bp[0x64] << 5, bytes);
         return;
     }
+    framecap::NoteRef(g.bp[0x64] << 5, src, n, framecap::kTlut);
     uint8_t* dst = g_tlutMem + (ts << 9);
 #if defined(VGX_CLONE_B)
     // (GXV_FE_TWOCORE, the second worker: which palette slots it has loaded in this picture, and the loads of a segment for the player)
@@ -184,6 +198,8 @@ void BpCopyTrigger(uint32_t cmd) {
     g.texCopyDstW = static_cast<uint16_t>(half ? (src.w + 1) / 2 : src.w);
     g.texCopyDstH = static_cast<uint16_t>(half ? (src.h + 1) / 2 : src.h);
     g.texCopyFmt = CopyFormat(cmd);
+    if (diag::kEnabled && framecap::g_sink.load(std::memory_order_relaxed) && (reinterpret_cast<uintptr_t>(dst) & 1u) == 0) // (the copy's window: a destination the texture bind may read back)
+        framecap::NoteRef(g.bp[0x4B] << 5, nullptr, ((static_cast<uint32_t>(g.texCopyDstW) + 7u) & ~7u) * ((static_cast<uint32_t>(g.texCopyDstH) + 7u) & ~7u) * 4u, framecap::kDest);
     QueueCopyTex(dst, clear);
 }
 
@@ -246,4 +262,9 @@ extern "C" void vgx2_a_tlut_replay(uint32_t bp64, uint32_t bp65) {
     BpTlutLoad();
 }
 #endif
+} // namespace vgx
+
+// GXV_FRAMECAP: the palette memory, for the capture's state record (vgx_framecap_fe.h)
+namespace vgx {
+const uint8_t* DiagTlutMemory() { return g_tlutMem; }
 } // namespace vgx

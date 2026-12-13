@@ -39,13 +39,25 @@ EXCLUDE_REGEX = [
 
 # The runtime units a profile (tools/pgo/smg.profdata.gz) is recorded for: the renderer, as the armhf harness builds it.
 PGO_PREFIXES = ("platform/vgx/src/", "platform/src/gx/")
-# 3.0.4: hot audio/input/disc runtime units upgraded to -O3 -fno-math-errno (auto-vectorization + tighter inner loops).
+# 3.0.4 / 3.1: hot audio/input/disc/video/gx/runtime units upgraded to -O3 -fno-math-errno (auto-vectorization + tighter inner loops).
 HOT_O3_UNITS = {
     "platform/src/audio/aaudio_out.cpp",
     "platform/src/audio/ai_dsp.cpp",
+    "platform/src/audio/dsp_mixer.cpp",
     "platform/src/dvd/dvd.cpp",
+    "platform/src/gx/cpu_xf.cpp",
+    "platform/src/gx/draw_spans.cpp",
+    "platform/src/gx/gx_fifo.cpp",
+    "platform/src/gx/index_chunks.cpp",
+    "platform/src/gx/vgx_galaxy.cpp",
+    "platform/src/os/os_alarm.cpp",
+    "platform/src/os/os_thread.cpp",
+    "platform/src/sdk/mtx.c",
+    "platform/src/sdk/thp_video.cpp",
     "vita/runtime/audio.cpp",
+    "vita/runtime/flat_view.cpp",
     "vita/runtime/input.cpp",
+    "vita/runtime/memory.cpp",
 }
 
 
@@ -58,7 +70,7 @@ def base_command(entry):
             index += 2
             continue
         if argument in ("-MD", "-MMD") or argument.startswith(("-fprofile-use", "-fprofile-instr-use", "-fprofile-generate")):
-            # (a game-unit profile does not describe the runtime's files; nor does the game units' instrumentation apply to them)
+            # (a game-unit profile does not describe the runtime's files)
             index += 1
             continue
         command.append(argument)

@@ -1,0 +1,98 @@
+vitaGL "0050b": the edits that make a rebuild byte-identical to the Dec 9 libvitaGL.a (all 32 archive members), found by disassembling the
+Dec 9 members. Applies (patch -p1, in a folder holding source/) to vdeps/src (Dec 8 tree) after patch 0050 is merged into it,
+i.e. to local-builds/vgl312/work/kept/src-ref9. Where each edit comes from:
+ - buffers.c: the series form of 0046 (unit clears after the ptr block) and 0047 (glUnmapNamedBuffer without the #else branch)
+ - misc.c glClear: depth write forced off when the clear has no depth bit or the mask is off; restored after validate_depth_test()
+ - utils/gpu_utils.c: 0047's vgl_mem_get_type_by_addr guard in gpu_alloc_compressed_texture
+ - custom_shaders.c: 0047's gxm_sc_vstream_valid &= ~1u after the precomputed direct draw
+diff -ruN a/source/buffers.c b/source/buffers.c
+--- a/source/buffers.c	2026-12-12 17:33:22.768004544 +0000
++++ b/source/buffers.c	2026-12-12 17:33:22.816004544 +0000
+@@ -361,18 +361,18 @@
+ 				} else {
+ 					vgl_free(gpu_buf->ptr);
+ 				}
+-				if ((vbo *)vertex_array_unit == gpu_buf) {
+-					vertex_array_unit = 0;
+-				}
+-				if ((vbo *)uniform_array_unit == gpu_buf) {
+-					uniform_array_unit = 0;
+-				}
+-				if ((vbo *)cur_vao->index_array_unit == gpu_buf) {
+-					cur_vao->index_array_unit = 0;
+-				}
+ 				// Setting back to NULL just to prevent double free crashes
+ 				gpu_buf->ptr = NULL;
+ 			}
++			if ((vbo *)vertex_array_unit == gpu_buf) {
++				vertex_array_unit = 0;
++			}
++			if ((vbo *)uniform_array_unit == gpu_buf) {
++				uniform_array_unit = 0;
++			}
++			if ((vbo *)cur_vao->index_array_unit == gpu_buf) {
++				cur_vao->index_array_unit = 0;
++			}
+ 			vgl_free(gpu_buf);
+ 		}
+ 	}
+@@ -685,10 +685,8 @@
+ 
+ #if !defined(DISABLE_CIRCULAR_POOL)
+ 	if (!gpu_buf->scratch)
+-		vgl_precomp_direct_flush();
+-#else
+-	vgl_precomp_direct_flush();
+ #endif
++		vgl_precomp_direct_flush();
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+ 	if (vgl_stream_is_cached_addr(gpu_buf->ptr))
+ 		vglStreamMarkDirty(gpu_buf->ptr, (size_t)gpu_buf->size);
+diff -ruN a/source/custom_shaders.c b/source/custom_shaders.c
+--- a/source/custom_shaders.c	2026-12-12 17:33:22.771004544 +0000
++++ b/source/custom_shaders.c	2026-12-12 17:33:22.819004544 +0000
+@@ -2195,6 +2195,9 @@
+ 	vgl_pc_stats[0]++;
+ 	if (sceGxmDrawPrecomputed(gxm_context, &rec->draw) < 0)
+ 		vgl_pc_stats[7]++;
++#ifdef GXM_STATE_CACHE
++	gxm_sc_vstream_valid &= ~1u;
++#endif
+ 	return GL_TRUE;
+ 
+ fallback:
+diff -ruN a/source/misc.c b/source/misc.c
+--- a/source/misc.c	2026-12-12 17:33:22.769004544 +0000
++++ b/source/misc.c	2026-12-12 17:33:22.817004544 +0000
+@@ -665,9 +665,8 @@
+ 	const GLfloat clear_depth_value = depth_value * 2 - 1;
+ 
+ 	invalidate_depth_test();
+-	// Enable depth write if both depth mask is true and the depth buffer bit is active.
+-	if (depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT))
+-		change_depth_write(SCE_GXM_DEPTH_WRITE_ENABLED);
++	// Depth write only if both depth mask is true and the depth buffer bit is active; otherwise it is off for this clear.
++	change_depth_write((depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT)) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 
+ 	sceGxmSetFrontDepthBias(gxm_context, 0, 0);
+ 	sceGxmSetBackDepthBias(gxm_context, 0, 0);
+@@ -739,6 +738,7 @@
+ 		sceGxmDrawPrecomputed(gxm_context, &clear_draw_state);
+ 
+ 	validate_depth_test();
++	change_depth_write((depth_mask_state && depth_test_state) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 
+ 	refresh_stencil_settings();
+ 
+diff -ruN a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+--- a/source/utils/gpu_utils.c	2026-12-12 17:33:22.756004544 +0000
++++ b/source/utils/gpu_utils.c	2026-12-12 17:33:22.803004544 +0000
+@@ -798,7 +798,7 @@
+ 
+ 		if (mip_count >= mip_level)
+ 			texture_data = tex->data;
+-		else if (tex->data && vgl_malloc_usable_size(tex->data) >= (size_t)tex_size) {
++		else if (tex->data && (unsigned)vgl_mem_get_type_by_addr(tex->data) < VGL_MEM_EXTERNAL && vgl_malloc_usable_size(tex->data) >= (size_t)tex_size) {
+ 			// Wave 7 (vglReserveCompressedMips): chain already fits in place without moving or fencing.
+ 			texture_data = tex->data;
+ 			mip_count = mip_level;

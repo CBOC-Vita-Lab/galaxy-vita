@@ -7,15 +7,14 @@
 
 namespace {
     struct equal_fullname {
-        equal_fullname(const char* pName) : mHash(MR::getHashCode(pName)), mName(pName) {
+        equal_fullname(const char* pName) : mName(pName) {
         }
 
         bool operator()(const NameObj* pObj) const {
             return strcmp(pObj->getName(), mName) == 0;
         }
 
-        /* 0x00 */ u32 mHash;
-        /* 0x04 */ const char* mName;
+        /* 0x00 */ const char* mName;
     };
 }  // namespace
 

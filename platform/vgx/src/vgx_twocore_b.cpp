@@ -42,6 +42,11 @@ namespace vgx {
 // ---- what B's compilation takes from the player's (one per process)
 uint64_t GuestWriteGeneration(const void* p, uint32_t n) { return vgx2_guest_gen(p, n); }
 uint64_t GuestWriteEpoch() { return vgx2_guest_epoch(); }
+// (GXV_GEN_RELAX's variants: the second worker takes the player's, with its barriers)
+std::atomic<int32_t> g_genRelax{0};
+int GenRelaxInit() { return 0; }
+uint64_t GuestWriteEpochRelaxed() { return vgx2_guest_epoch(); }
+uint64_t GuestWriteGenerationRelaxed(const void* p, uint32_t n) { return vgx2_guest_gen(p, n); }
 void GuestWriteGenerationPrefetch(const void* p, uint32_t n) { vgx2_guest_gen_prefetch(p, n); }
 bool GuestWritesTouch(uint64_t e0, uint64_t e1, const HostRange* r, int n) { return vgx2_guest_writes_touch(e0, e1, r, n) != 0; }
 bool IsGuestRam(const void* p, uint32_t n) { return vgx2_is_guest_ram(p, n) != 0; }

@@ -34,7 +34,7 @@ NpNet::NatPmp* g_pmp = 0;    // MP3 natpmp: NAT-PMP / PCP, tried in parallel wit
 int g_winner = 0;            // 0 = nobody yet, 1 = UPnP, 2 = NAT-PMP / PCP: the first to map wins, the other is cancelled and unmapped
 Request g_run;               // what g_upnp was started for
 bool g_removing = false;
-volatile bool g_pumpBusy = false;
+bool g_pumpBusy = false;
 
 bool Enabled() {
     const char* v = getenv("SMG_MP_UPNP");
@@ -189,6 +189,7 @@ bool mp_portmap_request_as(uint8_t owner, uint16_t internalPort, uint32_t localI
     // (a test does not care which local address: 0 matches the room's)
     if (g_req.owners != 0 && g_req.port == internalPort && (g_req.ip == localIp || (owner == MP_PORTMAP_TEST && localIp == 0))) {   // the running mapping: one more owner of it
         g_req.owners |= bit;
+        __atomic_store_n(&g_pumpBusy, true, __ATOMIC_RELEASE);
         return true;
     }
     if (g_req.owners != 0 && owner == MP_PORTMAP_TEST && (g_req.owners & ~bit)) return false;   // a session's mapping is never replaced by a test
@@ -196,7 +197,7 @@ bool mp_portmap_request_as(uint8_t owner, uint16_t internalPort, uint32_t localI
     g_req.port = internalPort;
     g_req.ip = localIp;
     snprintf(g_req.who, sizeof g_req.who, "%s", who ? who : "");
-    g_pumpBusy = true;
+    __atomic_store_n(&g_pumpBusy, true, __ATOMIC_RELEASE);
     // working from now on (the helper thread starts the search at its next pump)
     memset(g_info.error, 0, sizeof g_info.error);
     g_info.state = MP_PORTMAP_WORKING;
@@ -271,10 +272,13 @@ void mp_portmap_pump(void) {
         Start(r, now);
         Publish(false);
     }
-    g_pumpBusy = g_upnp != 0 || r.owners != 0;
+    {
+        MpLock l(Mu());
+        __atomic_store_n(&g_pumpBusy, g_upnp != 0 || g_req.owners != 0, __ATOMIC_RELEASE);
+    }
 }
 
-bool mp_portmap_busy(void) { return g_pumpBusy; }
+bool mp_portmap_busy(void) { return __atomic_load_n(&g_pumpBusy, __ATOMIC_ACQUIRE); }
 
 void mp_portmap_finish(unsigned maxMs) {
     {
@@ -291,7 +295,10 @@ void mp_portmap_finish(unsigned maxMs) {
         if (g_pmp) g_pmp->Abort();
         Drop();
     }
-    g_pumpBusy = false;
+    {
+        MpLock l(Mu());
+        __atomic_store_n(&g_pumpBusy, g_upnp != 0 || g_req.owners != 0, __ATOMIC_RELEASE);
+    }
 }
 
 }  // extern "C"

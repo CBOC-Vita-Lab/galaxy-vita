@@ -12,7 +12,25 @@
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/TriggerChecker.hpp"
 #ifdef TARGET_PC
+#include <atomic>
+#include <cstdlib>
 bool portBrightOccludeEnabled();
+extern "C" void port_log_summary(const char* fmt, ...);
+
+namespace {
+// GXV_LENSFLARE (default 1): 0 leaves the three flare models (ring, glow, line) hidden everywhere. A tester's A/B for issue 43 (glare inside the Good Egg
+// capsule): if the glare is gone with 0, it is the flare; if not, it is the glass or the bloom.
+bool portLensFlareEnabled() {
+    static std::atomic< int > sOn{-1};
+    int v = sOn.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("GXV_LENSFLARE");
+        v = (e && *e && std::atoi(e) == 0) ? 0 : 1;
+        sOn.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+}  // namespace
 #endif
 
 void LensFlare_FORCE_MATCH_SDATA2() {
@@ -210,6 +228,31 @@ void LensFlareDirector::movement() {
         for (u32 i = 0; i < mBrightObjCount; i++) {
             mBrightObjArray[i]->calcBrightInfoByMapCollision(camInfo);
         }
+    }
+#endif
+#ifdef TARGET_PC
+    if (!portLensFlareEnabled()) {
+        area = 0;
+    }
+    // "glare:" (basic log, about every 10 s of turns, only while a flare area is on): where the player is, the area bits, what each bright object sees.
+    // Read it with a photo of the glare: area 0 or no bright object visible means the glare is not the lens flare.
+    static u32 sGlareTurns = 0;
+    if (area != 0 && mBrightObjCount != 0 && ++sGlareTurns >= 600) {
+        sGlareTurns = 0;
+        const TVec3f& rPos = *MR::getPlayerPos();
+        u32 visible = 0;
+        f32 best = 0.0f;
+        for (u32 i = 0; i < mBrightObjCount; i++) {
+            const f32 b = mBrightObjArray[i]->getBright();
+            if (b > 0.0f) {
+                visible++;
+            }
+            if (b > best) {
+                best = b;
+            }
+        }
+        port_log_summary("glare: flare area 0x%x, %u bright objects, %u visible, best %.2f, ring %.2f glow %.2f line %.2f, player %.0f %.0f %.0f", static_cast< unsigned >(area), mBrightObjCount, visible, best,
+                         mRing->_8C * mRing->_90, mGlow->_8C * mGlow->_90, mLine->_8C * mLine->_90, rPos.x, rPos.y, rPos.z);
     }
 #endif
     controlFlare(area, checkBrightObj(area != 0));

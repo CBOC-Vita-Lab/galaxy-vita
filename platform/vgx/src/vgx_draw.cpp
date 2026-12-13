@@ -1,5 +1,6 @@
 // Front end: turns the register state into self-contained draw records.
 #include "vgx_workload.h"
+#include "../../include/port/diagnostics.h"
 #include "../../include/port/fpbits.h" // (neonbox40)
 #include "../../include/port/getenv25.h" // (getenv25: GXV_OVERSCAN / GXV_PREVCAP read once, not per marked capture)
 #include "../../include/port/shadow_stencil.h" // (dm65: the stencil counter's width)
@@ -9,10 +10,15 @@
 #include "vgx_shed.h"
 #include "vgx_hrw_capfix.h" // (GXV_HRW_CAPFIX)
 #include "vgx_indcap_vis.h" // (GXV_INDCAP_VIS)
+#include "vgx_indcap_readers.h"
 #include "vgx_indcap_peek.h" // (GXV_INDCAP_PEEK: the front end only writes the marker; the render thread decides)
 #include "vgx_state.h"
 #include "vgx_arena.h"
 #include "vgx_fesplit.h"
+#include "vgx_static_template.h"
+#include "vgx_water.h"
+#include "vgx_texproof.h"
+#include "vgx_ocean_grid.h"
 #include "vgx_fepar.h"
 #include "vgx_fixes.h"
 #include "vgx_recipe_seed.h"
@@ -22,6 +28,7 @@
 #include "vgx_direct.h"
 #include "vgx_directdisplay.h" // (sg12: dd::EffectiveMode, the HRW guard)
 #include "vgx_bloombracket.h" // (bloom37: GXV_BLOOM_BRACKET)
+#include "vgx_tilesave.h" // (gpu-beach: GXV_TILESAVE)
 #include "vgx_j3n2.h"
 #include "vgx_twocore.h"
 #include "vgx_fillshrink.h" // (gpugen26: GXV_SHADOWFILL_SHRINK)
@@ -35,6 +42,7 @@
 #include "vgx_keys27.h" // (keys27: GXV_KEYS27, the general-form links of the value-driven variants)
 #include "../../include/port/stage_knob.h"
 #include "../../include/port/glow26.h" // (glow26: GXV_GLOW26)
+#include "../../include/port/vita_fastclock.h" // (port::SteadyNow: the console's steady_clock::now() costs ~5.8 us)
 
 #define XXH_INLINE_ALL
 #include <xxhash.h>
@@ -57,13 +65,38 @@
 extern "C" int port_card_write_async(const char* path, int mode, const void* data, unsigned bytes) __attribute__((weak));  // (hitch30: platform/src/os/os_alarm.cpp, the card-write queue)
 
 extern "C" uint32_t port_scene_key(void) __attribute__((weak));
+extern "C" int port_vgx_efb_samples(void) __attribute__((weak));
 
 namespace vgx {
+
+extern bool g_clipDirty;
+int GpuPriceMode();
+
+namespace {
+inline bool SamePricePhase(const DrawRec& rec, const split::DrawJob& job) {
+#if PORT_RUNTIME_DIAGNOSTICS
+    return GpuPriceMode() == 0 || rec.pricePhase == job.pricePhase;
+#else
+    (void)rec;
+    (void)job;
+    return true;
+#endif
+}
+inline void ApplyPricePhase(DrawRec& rec, const split::DrawJob& job) {
+#if PORT_RUNTIME_DIAGNOSTICS
+    if (GpuPriceMode()) rec.pricePhase = job.pricePhase;
+#else
+    (void)rec;
+    (void)job;
+#endif
+}
+} // namespace
 
 namespace {
 
 CmdBuf g_buf;
 uint64_t g_frame = 1;
+std::atomic<uint64_t> g_uniEpoch{1};
 
 // (dma31) The front end's clock. Each log line below checks "is it time for my line yet" once a picture; each check used to read the
 // clock itself (a system call on the console, ~0.87 us). They now share one read per picture: FeClock::Picture() reads the clock the
@@ -72,7 +105,7 @@ uint64_t g_frame = 1;
 // clock themselves, through FeClock::Read(). This struct is the only place of the file that names the clock (tests/test_player_audit.py).
 struct FeClock {
     using Time = std::chrono::steady_clock::time_point;
-    static Time Read() { return std::chrono::steady_clock::now(); }
+    static Time Read() { return port::SteadyNow(); }
     static Time Picture() {
         // (atomics: the time is two words on the console; a log check on another thread must not see half of one)
         static std::atomic<int64_t> ticks{0};
@@ -457,31 +490,134 @@ void EnsureShaderList() {
     bool rewrite = true; // the file is missing, from another generator, damaged or has duplicates
     uint32_t nVs = 0, nFs = 0, nProg = 0, nVar = 0;
     if (FILE* f = std::fopen(g_shaderListPath.c_str(), "rb")) {
-        std::vector<char> ioBuf(65536);
-        std::setvbuf(f, ioBuf.data(), _IOFBF, ioBuf.size());
-        ListHeader hd;
-        if (std::fread(&hd, sizeof hd, 1, f) == 1 && std::memcmp(hd.magic, kListMagic, 8) == 0 && hd.vsKeySize == sizeof(VsKey) &&
-            hd.fsKeySize == sizeof(FsKey) && hd.genVersion == kShaderGenVersion) {
+        constexpr size_t kMaxShaderListBytes = 64u << 20;
+        ListHeader hd{};
+        const bool headerOk = std::fread(&hd, 1, sizeof hd, f) == sizeof hd && std::memcmp(hd.magic, kListMagic, 8) == 0 &&
+                              hd.vsKeySize == sizeof(VsKey) && hd.fsKeySize == sizeof(FsKey) && hd.genVersion == kShaderGenVersion;
+        std::vector<uint8_t> buf;
+        bool readOk = false;
+        bool tooLarge = false;
+        if (headerOk) {
+            if (std::fseek(f, 0, SEEK_END) == 0) {
+                const long sz = std::ftell(f);
+                if (sz >= static_cast<long>(sizeof hd)) {
+                    if (static_cast<size_t>(sz) > kMaxShaderListBytes) {
+                        tooLarge = true;
+                    } else if (std::fseek(f, static_cast<long>(sizeof hd), SEEK_SET) == 0) {
+                        buf.resize(static_cast<size_t>(sz) - sizeof hd);
+                        size_t got = 0;
+                        while (got < buf.size()) {
+                            const size_t r = std::fread(buf.data() + got, 1, buf.size() - got, f);
+                            if (r == 0) break;
+                            got += r;
+                        }
+                        buf.resize(got);
+                        readOk = !std::ferror(f);
+                    }
+                }
+            }
+            if (!readOk && !tooLarge && !std::ferror(f)) {
+                const size_t maxPayload = kMaxShaderListBytes - sizeof hd;
+                uint8_t chunk[65536];
+                for (;;) {
+                    const size_t rem = maxPayload - buf.size();
+                    if (rem == 0) {
+                        uint8_t extra = 0;
+                        if (std::fread(&extra, 1, 1, f) == 1) tooLarge = true;
+                        break;
+                    }
+                    const size_t want = rem < sizeof chunk ? rem : sizeof chunk;
+                    const size_t r = std::fread(chunk, 1, want, f);
+                    if (r > 0) buf.insert(buf.end(), chunk, chunk + r);
+                    if (r < want) break;
+                }
+                if (tooLarge) buf.clear();
+                else readOk = !std::ferror(f);
+            }
+        }
+        if (headerOk && readOk && !tooLarge) {
             rewrite = false;
             g_shaderListReplay = true;
+            uint32_t nVsRec = 0, nFsRec = 0, nProgRec = 0, nVarRec = 0;
+            for (size_t p = 0; p + sizeof(uint32_t) <= buf.size();) {
+                uint32_t type = 0;
+                std::memcpy(&type, buf.data() + p, sizeof type);
+                p += sizeof type;
+                if (type == 1) { if (p + sizeof(VsKey) > buf.size()) break; ++nVsRec; p += sizeof(VsKey); }
+                else if (type == 2) { if (p + sizeof(FsKey) > buf.size()) break; ++nFsRec; p += sizeof(FsKey); }
+                else if (type == 3) { if (p + 8 > buf.size()) break; ++nProgRec; p += 8; }
+                else if (type == 4) { if (p + 16 > buf.size()) break; ++nVarRec; p += 16; }
+                else break;
+            }
+            // Prune orphaned/unreachable VS and FS keys before Lookup() generates GLSL strings,
+            // gated on nProgRec > 0 so standalone key-only lists (tests/vgx_canon24_fe_gl.cpp) keep all keys.
+            std::vector<uint8_t> vsUsed, fsUsed;
+            if (nProgRec > 0) {
+                vsUsed.assign(nVsRec, 0);
+                fsUsed.assign(nFsRec, 0);
+                for (size_t p = 0; p + sizeof(uint32_t) <= buf.size();) {
+                    uint32_t type = 0;
+                    std::memcpy(&type, buf.data() + p, sizeof type);
+                    p += sizeof type;
+                    if (type == 1) { if (p + sizeof(VsKey) > buf.size()) break; p += sizeof(VsKey); }
+                    else if (type == 2) { if (p + sizeof(FsKey) > buf.size()) break; p += sizeof(FsKey); }
+                    else if (type == 3) {
+                        uint32_t v[2];
+                        if (p + sizeof v > buf.size()) break;
+                        std::memcpy(v, buf.data() + p, sizeof v);
+                        p += sizeof v;
+                        if (v[0] < nVsRec) vsUsed[v[0]] = 1;
+                        if (v[1] < nFsRec) fsUsed[v[1]] = 1;
+                    } else if (type == 4) {
+                        uint32_t v[4];
+                        if (p + sizeof v > buf.size()) break;
+                        std::memcpy(v, buf.data() + p, sizeof v);
+                        p += sizeof v;
+                        if (v[0] < nVsRec) vsUsed[v[0]] = 1;
+                        if (v[1] < nFsRec) fsUsed[v[1]] = 1;
+                    } else break;
+                }
+            }
             std::vector<uint16_t> vsIds, fsIds; // id in this run of the n-th key in the file
             std::vector<uint32_t> k27Pairs;     // (keys27 GXV_KEYS27_EXPAND: the program pairs of the file)
-            uint32_t type;
-            for (;;) {
-                const size_t typeBytes = std::fread(&type, 1, sizeof type, f);
-                if (typeBytes != sizeof type) {
-                    if (typeBytes || std::ferror(f)) rewrite = true;
-                    break;
-                }
+            vsIds.reserve(nVsRec);
+            fsIds.reserve(nFsRec);
+            g_vsReg.keys.reserve(g_vsReg.keys.size() + nVsRec);
+            g_vsReg.sources.reserve(g_vsReg.sources.size() + nVsRec);
+            g_vsReg.map.reserve(g_vsReg.map.size() + nVsRec);
+            g_fsReg.keys.reserve(g_fsReg.keys.size() + nFsRec);
+            g_fsReg.sources.reserve(g_fsReg.sources.size() + nFsRec);
+            g_fsReg.map.reserve(g_fsReg.map.size() + nFsRec);
+            g_progSeen.reserve(g_progSeen.size() + nProgRec);
+            g_varSeen.reserve(g_varSeen.size() + nVarRec);
+            size_t pos = 0;
+            while (pos + sizeof(uint32_t) <= buf.size()) {
+                uint32_t type = 0;
+                std::memcpy(&type, buf.data() + pos, sizeof type);
+                pos += sizeof type;
                 if (type == 1) {
+                    if (pos + sizeof(VsKey) > buf.size()) { rewrite = true; break; }
                     VsKey k;
-                    if (std::fread(&k, sizeof k, 1, f) != 1) { rewrite = true; break; }
+                    std::memcpy(&k, buf.data() + pos, sizeof k);
+                    pos += sizeof k;
+                    if (!vsUsed.empty() && !vsUsed[vsIds.size()]) {
+                        vsIds.push_back(0xFFFFu);
+                        rewrite = true;
+                        continue;
+                    }
                     const uint16_t id = Lookup(g_vsReg, k, false, GenerateVertexShader);
                     if (id != vsIds.size()) rewrite = true;
                     vsIds.push_back(id);
                 } else if (type == 2) {
+                    if (pos + sizeof(FsKey) > buf.size()) { rewrite = true; break; }
                     FsKey k;
-                    if (std::fread(&k, sizeof k, 1, f) != 1) { rewrite = true; break; }
+                    std::memcpy(&k, buf.data() + pos, sizeof k);
+                    pos += sizeof k;
+                    if (!fsUsed.empty() && !fsUsed[fsIds.size()]) {
+                        fsIds.push_back(0xFFFFu);
+                        rewrite = true;
+                        continue;
+                    }
                     // (canon24b, GXV_TEVIN_CANON=2: a marked key of a list made under =0 / =1 is warmed as the key BuildFsKey now makes for that
                     // material, with its preWrap mask; the list's own form would never be drawn. A =2 list read under =0 / =1 loses the mask
                     // for the same reason. The file is then written anew with the keys as drawn.)
@@ -491,7 +627,10 @@ void EnsureShaderList() {
                     fsIds.push_back(id);
                 } else if (type == 3) {
                     uint32_t v[2];
-                    if (std::fread(v, sizeof v, 1, f) != 1 || v[0] >= vsIds.size() || v[1] >= fsIds.size()) { rewrite = true; break; }
+                    if (pos + sizeof v > buf.size()) { rewrite = true; break; }
+                    std::memcpy(v, buf.data() + pos, sizeof v);
+                    pos += sizeof v;
+                    if (v[0] >= vsIds.size() || v[1] >= fsIds.size() || vsIds[v[0]] == 0xFFFFu || fsIds[v[1]] == 0xFFFFu) { rewrite = true; break; }
                     // (a pair whose shaders disagree on the texture coordinates is never made by a draw, BuildVsKey takes the fragment
                     // key's count: a damaged list. It ends the read and the list is written anew; from Producdevity's fork, 9624529)
                     if (g_vsReg.keys[vsIds[v[0]]].numTexGens != g_fsReg.keys[fsIds[v[1]]].numTexGens) { rewrite = true; break; }
@@ -501,7 +640,10 @@ void EnsureShaderList() {
                     if (k27Expand) k27Pairs.push_back(pk);
                 } else if (type == 4) {
                     uint32_t v[4];
-                    if (std::fread(v, sizeof v, 1, f) != 1 || v[0] >= vsIds.size() || v[1] >= fsIds.size() || v[2] > 0xFFFu || v[3] > 0x1FFFu) { rewrite = true; break; }
+                    if (pos + sizeof v > buf.size()) { rewrite = true; break; }
+                    std::memcpy(v, buf.data() + pos, sizeof v);
+                    pos += sizeof v;
+                    if (v[0] >= vsIds.size() || v[1] >= fsIds.size() || vsIds[v[0]] == 0xFFFFu || fsIds[v[1]] == 0xFFFFu || v[2] > 0xFFFu || v[3] > 0x1FFFu) { rewrite = true; break; }
                     if (g_vsReg.keys[vsIds[v[0]]].numTexGens != g_fsReg.keys[fsIds[v[1]]].numTexGens) { rewrite = true; break; }
                     if (g_varSeen.insert(VariantKey(vsIds[v[0]], fsIds[v[1]], v[2], v[3])).second) {
                         g_buf.variants.push_back(VariantCmd{vsIds[v[0]], fsIds[v[1]], static_cast<uint16_t>(v[2]), static_cast<uint16_t>(v[3])});
@@ -515,6 +657,7 @@ void EnsureShaderList() {
                     break;
                 }
             }
+            if (pos < buf.size() || std::ferror(f)) rewrite = true;
             if (k27Expand) K27ExpandPairs(k27Pairs); // (still in replay mode: nothing of it is appended to a list)
             g_shaderListReplay = false;
             nVs = static_cast<uint32_t>(g_vsReg.sources.size());
@@ -1147,29 +1290,68 @@ void BuildProjC(BlockCtx& c, const State& g) {
     }
     PushBlock(c, UB_PROJ, m, 16);
 }
+// The position rows are already in shader order. Compare them in place and,
+// on a miss, build directly in the frame arena rather than making a 1.5 KiB
+// stack palette, copying it twice and discarding it on a hit.
+static void PushPalette(BlockCtx& c, const State& s, uint32_t pos, uint32_t normal) {
+    UniArena& arena = *c.uni;
+    const uint32_t words = (pos + normal) * 4;
+    const uint32_t old = c.blockOff[UB_PAL];
+    if (!c.stale && old != kNoBlock && c.blockLen[UB_PAL] == words &&
+        SameWords(arena.data() + old, s.xfPos, pos * 4)) {
+        const float* prev = arena.data() + old + pos * 4;
+        uint32_t i = 0;
+        for (; i < normal; ++i) {
+            uint32_t w;
+            std::memcpy(&w, prev + 4*i + 3, 4);
+            if (w || !SameWords(prev + 4*i, s.xfNrm[i], 3)) break;
+        }
+        if (i == normal) return;
+    }
+    const size_t offset = arena.size();
+    arena.resize(offset + words);
+    float* dst = arena.data() + offset;
+    CopyWords(dst, s.xfPos, pos * 4);
+    dst += pos * 4;
+    uint32_t i = 0;
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON)
+    for (; i + 4 <= normal; i += 4) {
+        const float32x4x3_t xyz = vld3q_f32(s.xfNrm[i]);
+        const float32x4x4_t xyzw = {{xyz.val[0], xyz.val[1], xyz.val[2], vdupq_n_f32(0)}};
+        vst4q_f32(dst + 4*i, xyzw);
+    }
+#endif
+    for (; i < normal; ++i) {
+        std::memcpy(dst + 4*i, s.xfNrm[i], 12);
+        dst[4*i + 3] = 0;
+    }
+    c.blockOff[UB_PAL] = static_cast<uint32_t>(offset);
+    c.blockLen[UB_PAL] = words;
+}
 // Returns the rows of the position / texture matrix memory the blocks depend on.
 // (MtxReads below names the rows this reads: keep the two together.)
 uint64_t BuildMtxC(BlockCtx& c, const State& g, const VsKey& vs, bool soft) {
-    float mv[24] = {};
-    const uint32_t pi = g.matIdxA & 0x3F;
     uint64_t rows = 0;
     auto use = [&rows](uint32_t first) {
         for (uint32_t r = first; r < first + 3; ++r) rows |= 1ull << (r < 64 ? r : 63);
     };
-    if (!soft) use(pi);
     if (soft) {
         // Vertices arrive in eye space already (see SoftTransform).
-        mv[0] = mv[5] = mv[10] = 1.0f;
-        mv[12] = mv[17] = mv[22] = 1.0f;
+        static constexpr float kIdentMv[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+                                               1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        PushBlock(c, UB_MV, kIdentMv, 24);
     } else {
+        float mv[24] = {};
+        const uint32_t pi = g.matIdxA & 0x3F;
+        use(pi);
         for (int r = 0; r < 3; ++r) {
             const uint32_t row = pi + r < 64 ? pi + r : 63;
             std::memcpy(&mv[r * 4], g.xfPos[row], 16);
             const uint32_t nrow = (pi + r) & 31;
             std::memcpy(&mv[12 + r * 4], g.xfNrm[nrow], 12);
         }
+        PushBlock(c, UB_MV, mv, 24);
     }
-    PushBlock(c, UB_MV, mv, 24);
     // Texture matrices [0, 96) and post-transform matrices [96, 192), 12 floats per texgen.
     // Packed: only up to the last texgen, and the second half only when a texgen uses it.
     const bool pack = UniformPacking();
@@ -1197,22 +1379,9 @@ uint64_t BuildMtxC(BlockCtx& c, const State& g, const VsKey& vs, bool soft) {
     bool pal = vs.perVtxPos != 0;
     for (int i = 0; i < vs.numTexGens; ++i) pal |= vs.tg[i].perVtxMtx != 0;
     if (pal) {
-        float pb[384];
-        if (vs.perVtxPos == 2 || vs.perVtxPos == 3) {
-            // Short palette: position rows 0..K-1, then normal rows 0..K-1 (K 30; the small palette, perVtxPos 3: 12).
-            const int K = PalRowsOfKey(vs.perVtxPos);
-            std::memcpy(pb, g.xfPos, static_cast<size_t>(K) * 4 * sizeof(float));
-            for (int r = 0; r < K; ++r) {
-                pb[K * 4 + r * 4] = g.xfNrm[r][0]; pb[K * 4 + 1 + r * 4] = g.xfNrm[r][1]; pb[K * 4 + 2 + r * 4] = g.xfNrm[r][2]; pb[K * 4 + 3 + r * 4] = 0;
-            }
-            PushBlock(c, UB_PAL, pb, static_cast<uint32_t>(K) * 8);
-        } else {
-            std::memcpy(pb, g.xfPos, 256 * 4);
-            for (int r = 0; r < 32; ++r) {
-                pb[256 + r * 4] = g.xfNrm[r][0]; pb[257 + r * 4] = g.xfNrm[r][1]; pb[258 + r * 4] = g.xfNrm[r][2]; pb[259 + r * 4] = 0;
-            }
-            PushBlock(c, UB_PAL, pb, kPalRowsFull * 4);
-        }
+        const bool compact = vs.perVtxPos == 2 || vs.perVtxPos == 3;
+        const int k = PalRowsOfKey(vs.perVtxPos);
+        PushPalette(c, g, compact ? k : 64, compact ? k : 32);
         rows = ~0ull;
     }
     return rows;
@@ -1353,6 +1522,24 @@ namespace {
 inline float FogFloat(uint32_t r) { // sign(1) exp(8) mantissa(11) packed in the low 20 bits
     return u2f((bits(r, 19, 1) << 31) | (bits(r, 11, 8) << 23) | (bits(r, 0, 11) << 12));
 }
+constexpr std::array<float, 256> MakeU8Div255() {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) t[static_cast<size_t>(i)] = static_cast<float>(i) / 255.0f;
+    return t;
+}
+constexpr std::array<float, 2048> MakeS11Div255() {
+    std::array<float, 2048> t{};
+    for (int i = 0; i < 2048; ++i) t[static_cast<size_t>(i)] = static_cast<float>(i - 1024) / 255.0f;
+    return t;
+}
+constexpr std::array<float, 256> kU8Div255 = MakeU8Div255();
+constexpr std::array<float, 2048> kS11Div255 = MakeS11Div255();
+inline float S11Div255(int v) {
+    return static_cast<unsigned>(v + 1024) < 2048u ? kS11Div255[static_cast<size_t>(v + 1024)] : static_cast<float>(v) / 255.0f;
+}
+inline float Pow2Exp(int sc) {
+    return (sc >= -126 && sc <= 127) ? u2f(static_cast<uint32_t>(127 + sc) << 23) : std::ldexp(1.0f, sc);
+}
 } // namespace
 // (reads of the registers: TEV colour / konst registers, BP 0x06-0x0E, 0x25-0x26, 0x42, 0xEE-0xF4; of the key: fog,
 // numIndStages (the split sends exactly these: vgx_fesplit.cpp, Tev))
@@ -1360,21 +1547,22 @@ uint64_t TevInPrewrapKeys() { return g_tevDualKeys; } // (tests)
 void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint16_t texW[8], const uint16_t texH[8], bool fold) {
     float tb[128]; // (28 rows, and the four of GXV_TEVIN_PREWRAP's wrapped copies)
     const uint32_t tevLen = static_cast<uint32_t>(FsTevCount(fs)) * 4;
-    // (nothing beyond tevLen is written: fog and indirect values only with their keys. A word loop: tevLen is 28..112 floats,
-    // and the library call for those few bytes cost more than the stores)
+    // (tb[0..31] = TEV_REG + TEV_KONST are unconditionally overwritten below; zero-fill starts at TEV_MISC = 32.
+    // tevLen is 36..128 floats, a multiple of 4, and the library call for those few bytes cost more than the stores)
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON)
-    for (uint32_t i = 0; i < tevLen; i += 4) vst1q_f32(tb + i, vdupq_n_f32(0.0f)); // (tevLen: a multiple of 4)
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (uint32_t i = TEV_MISC; i < tevLen; i += 4) vst1q_f32(tb + i, zero); // (tevLen: a multiple of 4)
 #else
-    std::memset(tb, 0, tevLen * sizeof(float));
+    if (tevLen > TEV_MISC) std::memset(tb + TEV_MISC, 0, (tevLen - TEV_MISC) * sizeof(float));
 #endif
     for (int i = 0; i < 4; ++i)
         for (int c = 0; c < 4; ++c) {
             // (folded: registers 0 and 1 travel in the vertices, and the block must not differ by them)
-            tb[TEV_REG + i * 4 + c] = (fold && (i == 1 || i == 2)) ? 0.0f : static_cast<float>(g.tevReg[i][c]) / 255.0f;
+            tb[TEV_REG + i * 4 + c] = (fold && (i == 1 || i == 2)) ? 0.0f : S11Div255(g.tevReg[i][c]);
             // (GXV_TEVIN_CANON=2, FsKey::preWrap: the register is only read as A / B / C: its low byte, as GX's input and vgx_w1 give it)
             if (((fs.preWrap() >> (c < 3 ? i : i + 4)) & 1u) && (fs.inWrap & 1) && !(fold && (i == 1 || i == 2)))
-                tb[TEV_REG + i * 4 + c] = static_cast<float>(g.tevReg[i][c] & 255) / 255.0f;
-            tb[TEV_KONST + i * 4 + c] = static_cast<float>(g.tevKonst[i][c] & 0xFF) / 255.0f;
+                tb[TEV_REG + i * 4 + c] = kU8Div255[g.tevReg[i][c] & 255];
+            tb[TEV_KONST + i * 4 + c] = kU8Div255[g.tevKonst[i][c] & 0xFF];
         }
     if (fs.dualWrap()) { // (GXV_TEVIN_PREWRAP: register r's four components wrapped to their low byte, (v & 255) / 255, as vgx_w1 / GX's inputs A, B, C give them)
         const uint32_t wb = static_cast<uint32_t>(FsTevBase(fs)) * 4;
@@ -1382,12 +1570,12 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
         for (int r = 0; r < 4; ++r)
             for (int c = 0; c < 4; ++c)
                 tb[wb + r * 4 + c] = (((fs.dualWrap() >> r) & 1u) && !(fold && (r == 1 || r == 2)))
-                                         ? static_cast<float>(brk ? g.tevReg[r][c] : (g.tevReg[r][c] & 255)) / 255.0f
+                                         ? (brk ? S11Div255(g.tevReg[r][c]) : kU8Div255[g.tevReg[r][c] & 255])
                                          : 0.0f;
     }
     tb[TEV_MISC + 0] = static_cast<float>(bits(g.bp[0xF3], 0, 8));
     tb[TEV_MISC + 1] = static_cast<float>(bits(g.bp[0xF3], 8, 8));
-    tb[TEV_MISC + 2] = static_cast<float>(bits(g.bp[0x42], 0, 8)) / 255.0f;
+    tb[TEV_MISC + 2] = kU8Div255[bits(g.bp[0x42], 0, 8)];
     tb[TEV_MISC + 3] = static_cast<float>(g.bp[0xF4]) / 16777215.0f;
     if (FsAtFastKey(fs)) { // GXV_FS_ATFAST: the cut-out's thresholds in alpha units, in the fog row (a key without fog has none; FsTevCount gives it 10 rows)
         float thr[2];
@@ -1398,7 +1586,7 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
     if (fs.fog) {
         const float a = FogFloat(g.bp[0xEE]);
         const float bm = static_cast<float>(g.bp[0xEF]);
-        const float sh = std::ldexp(1.0f, static_cast<int>(bits(g.bp[0xF0], 0, 5)));
+        const float sh = Pow2Exp(static_cast<int>(bits(g.bp[0xF0], 0, 5)));
         if (fs.fog & 8) { tb[TEV_FOG + 0] = a; tb[TEV_FOG + 1] = 0; }
         else { tb[TEV_FOG + 0] = a * sh; tb[TEV_FOG + 1] = bm * sh / 16777216.0f; }
         tb[TEV_FOG + 2] = FogFloat(g.bp[0xF1]);
@@ -1427,9 +1615,9 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
                 if (l.wide) g_fogHalfWide.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        tb[TEV_FOGCOL + 0] = static_cast<float>(bits(g.bp[0xF2], 16, 8)) / 255.0f;
-        tb[TEV_FOGCOL + 1] = static_cast<float>(bits(g.bp[0xF2], 8, 8)) / 255.0f;
-        tb[TEV_FOGCOL + 2] = static_cast<float>(bits(g.bp[0xF2], 0, 8)) / 255.0f;
+        tb[TEV_FOGCOL + 0] = kU8Div255[bits(g.bp[0xF2], 16, 8)];
+        tb[TEV_FOGCOL + 1] = kU8Div255[bits(g.bp[0xF2], 8, 8)];
+        tb[TEV_FOGCOL + 2] = kU8Div255[bits(g.bp[0xF2], 0, 8)];
     }
     if (fs.numIndStages) {
         for (int m = 0; m < 3; ++m) {
@@ -1438,15 +1626,15 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
             auto s11 = [](uint32_t v) { return static_cast<float>(static_cast<int>(v << 21) >> 21) / 1024.0f; };
             float* o = &tb[TEV_INDMTX + m * 8];
             // Offsets are produced in texels of the regular texture coordinate (see shadergen).
-            const float scale = std::ldexp(1.0f, sc);
+            const float scale = Pow2Exp(sc);
             o[0] = s11(bits(r0, 0, 11)) * scale; o[1] = s11(bits(r1, 0, 11)) * scale; o[2] = s11(bits(r2, 0, 11)) * scale; o[3] = scale;
             o[4] = s11(bits(r0, 11, 11)) * scale; o[5] = s11(bits(r1, 11, 11)) * scale; o[6] = s11(bits(r2, 11, 11)) * scale;
         }
         for (int i = 0; i < fs.numIndStages; ++i) {
             const uint32_t r = g.bp[0x25 + (i >> 1)] >> ((i & 1) * 8);
             float* o = &tb[TEV_INDSCALE + i * 4];
-            o[0] = std::ldexp(1.0f, -static_cast<int>(bits(r, 0, 4)));
-            o[1] = std::ldexp(1.0f, -static_cast<int>(bits(r, 4, 4)));
+            o[0] = Pow2Exp(-static_cast<int>(bits(r, 0, 4)));
+            o[1] = Pow2Exp(-static_cast<int>(bits(r, 4, 4)));
         }
         // Texture sizes per texmap: indirect offsets are in texels.
         for (int m = 0; m < 8; ++m) {
@@ -1696,6 +1884,42 @@ uint16_t RejectZeroFs(uint16_t id, const RenderState& rs) {
     keys27::SetGeneral(vid, id, keys27::kRejectZero, v); // (keys27: as AlphaDeadFs)
     return vid;
 }
+// ================================================================ aa312: GXV_ATOC, alpha-to-coverage for alpha-tested cut-outs under multisampling
+// A draw with a one-sided alpha test (foliage, fences, hair cut-outs), no blend, into a multisampled EFB (the quality rung's 2x) is drawn with the key's atoc
+// variant: the same test and `discard` (the same fragments survive), the written alpha a coverage ramp (FsKey::atoc), and the back end turns
+// GL_SAMPLE_ALPHA_TO_COVERAGE on for it (AtocDraw), so a 2x multisample covers one sample at the test's threshold and two above it: the edge gets an
+// intermediate level instead of none. Not for a draw that blends (alpha is the blend's), writes the destination-alpha constant, has fog (not an AtFast key),
+// is a depth-only / prepass / silhouette-fuse key. GXV_ATOC=1: only draws that write no alpha (the ramp then reaches nothing but the coverage mask: with the
+// GL state off, the picture is the test's own); =2: also draws that write alpha (the edge pixels' stored alpha is the ramp's, 0.5..1, instead of the TEV's).
+// The decision reads the back end's sample count, which can differ by one picture at a rung change: harmless (a ramp without the GL state is the hard test).
+extern "C" int port_vgx_efb_samples(void) __attribute__((weak));
+std::vector<uint16_t> g_atocVar; // per key id: its atoc variant's id + 1 (0: not made yet; 0xFFFF: refused)
+uint16_t AtocFs(uint16_t id, const RenderState& rs) {
+    if (FsAtocMode() == 0 || id >= g_fsReg.keys.size()) return id;
+    {
+        const FsKey& k = g_fsReg.keys[id];
+        if (!k.alphaTestOn || k.atoc() || k.rejectZero() || k.atPass() || k.preAlpha() || k.silhFuse() || k.dstAlpha || k.colorDead() || k.alphaDead() || k.ztex || k.logicSrc ||
+            !FsAtFastKey(k) || AtFastKind(k.alphaTest) != 1)
+            return id;
+    }
+    if (!port_vgx_efb_samples || port_vgx_efb_samples() < 2) { ++g_atocCtr.notMs; return id; }
+    if (rs.blend || !rs.colorWrite) { ++g_atocCtr.other; return id; }
+    if (rs.alphaWrite && FsAtocMode() < 2) { ++g_atocCtr.alphaW; return id; }
+    if (id < g_atocVar.size() && g_atocVar[id]) {
+        if (g_atocVar[id] == 0xFFFFu) return id;
+        ++g_atocCtr.draws;
+        return static_cast<uint16_t>(g_atocVar[id] - 1);
+    }
+    if (g_atocVar.size() <= id) g_atocVar.resize(static_cast<size_t>(id) + 1, 0);
+    FsKey v = g_fsReg.keys[id]; // (a copy: Lookup may grow the registry)
+    v.setAtoc(1);
+    const uint16_t vid = Lookup(g_fsReg, v, true, GenerateFragmentShader);
+    if (vid == id || vid >= g_fsReg.sources.size() || !g_fsReg.sources[vid]) { g_atocVar[id] = 0xFFFFu; return id; }
+    g_atocVar[id] = static_cast<uint16_t>(vid + 1);
+    ++g_atocCtr.madeKeys;
+    ++g_atocCtr.draws;
+    return vid;
+}
 // ================================================================ pix23: value-proven pixel cuts (GXV_PIX_ZERO, GXV_PIX_ATPASS)
 // The fragment shader's output is worked out from the draw's own values (vgx_shadergen.h FsValueEval: registers, konst colours, alpha
 // references, the textures' channel ranges recorded at upload, the rasterised colours from the vertex key and material colours):
@@ -1777,8 +2001,7 @@ bool PixCensus2() { static const bool on = EnvInt("GXV_PIX_CENSUS", 0) >= 2; ret
 std::vector<PixTop> g_pixTop; // the census's near-misses (an alpha test that passes without the filter margin; a blend within a few levels) by fragment shader, this window
 std::vector<uint16_t> g_atPassVar; // per fragment shader id: its atPass variant's id + 1 (0: not made yet; 0xFFFF: refused)
 bool PixLitDebug() {
-    static const bool on = EnvInt("GXV_DBG_LIT", 0) != 0; // (a test switch that whitens lit channels: nothing is proven then)
-    return on;
+    return VGX_KNOB(EnvInt("GXV_DBG_LIT", 0) != 0) != 0; // (a test switch that whitens lit channels: nothing is proven then; no guard barrier per draw)
 }
 // The key's text less the alpha test's lines (the ax / ai lines and the `if (!(...)) discard;` line).
 std::string PixStripTest(const std::string& t) {
@@ -2189,6 +2412,71 @@ void DiagFetchLog() {
     d.draws = d.idx = 0;
 }
 } // namespace
+// Indirect matrices are uniform state, not part of the general key.
+// Select a sibling only after the state is current. A change to any
+// coefficient must requalify, even for the same material and shader ID.
+// (fe312: the bodies of WaterFs / ScalarWarpFs are out of line, so PixUseFs - every draw - keeps only the switch tests inline.)
+__attribute__((noinline)) static uint16_t WaterFsSlow(uint16_t id, int mode) {
+    if (id >= g_fsReg.keys.size() || !water::CanSpecialize(g_fsReg.keys[id], g.bp)) return id;
+    // A texture replacement can retain the same TEV shader. Check real
+    // uploads before the memo, never infer intensity from a game asset name.
+    const bool intensity = mode == 3 && (cur.texMask & 5u) == 5u &&
+        TexSingleIntensity(cur.tex[0].texId) && TexSingleIntensity(cur.tex[2].texId) &&
+        water::ScalarShape(g_fsReg.keys[id]);
+    // This key reads raster alpha and cannot fold. Both resolve paths
+    // revisit us on a TEV color write, even if the shader ID is unchanged.
+    // GXV_WATER_TAIL: 1 the scalar tail; 2 also its literal-zero mixes as products (vgx_shadergen.cpp: mix(0, b, c) is 0 * (1 - c) + b * c).
+    const int tailMode = VGX_KNOB([] {
+        const long m = EnvInt("GXV_WATER_TAIL", 0);
+        return m == 1 || m == 2 ? static_cast<int>(m) : 0;
+    }());
+    const bool tail = intensity && tailMode != 0 &&
+        cur.texMask == 0x0f && cur.tex[1].texId && cur.tex[3].texId &&
+        FsAtFastKey(g_fsReg.keys[id]) && water::NeutralAdd(g.tevReg[1],g.tevReg[2]);
+    const bool fold = tail && tailMode == 2;
+    const uint32_t tag = id | (uint32_t(intensity) << 16) | (uint32_t(tail) << 17) | (uint32_t(fold) << 18);
+    static uint32_t last = ~0u;
+    static uint16_t variant;
+    if (last == tag) return variant;
+    FsKey v = g_fsReg.keys[id];
+    v.setWaterDiagonal(true, intensity, tail, fold);
+    variant = Lookup(g_fsReg, v, true, GenerateFragmentShader);
+    last = tag;
+    keys27::SetGeneral(variant, id, keys27::kWaterDiagonal, v);
+    return variant;
+}
+static inline uint16_t WaterFs(uint16_t id) {
+    const int mode = VGX_KNOB([] {
+        const long m = EnvInt("GXV_WATER_PIPE", 0);
+        return (m == 2 || m == 3) && FsRegsMode() != 0 ? static_cast<int>(m) : 0;
+    }());
+    return mode ? WaterFsSlow(id, mode) : id;
+}
+__attribute__((noinline)) static uint16_t ScalarWarpFsSlow(uint16_t id, const RenderState& rs) {
+    if (!rs.blend || !rs.colorWrite || rs.alphaWrite || rs.depthWrite ||
+        id >= g_fsReg.keys.size()) return id;
+    const auto& key = g_fsReg.keys[id];
+    const bool zeroMask = VGX_KNOB(EnvInt("GXV_IND_ZERO_MASK", 0) == 1) != 0;
+    const uint8_t kind = water::ClassifyWarp(key, g.bp, cur.texMask, cur.tex, TexSingleIntensity, zeroMask ? &rs : nullptr);
+    if (!kind) return id;
+    // Bindings and matrix values are not part of the general shader ID.
+    // Always establish the proof above before reusing a sibling.
+    struct Entry { uint16_t base = 0, variant = 0; uint8_t kind = 0; };
+    static Entry recent[16];
+    auto& e = recent[id % 16];
+    if (e.kind == kind && e.base == id) return e.variant;
+    FsKey v = key;
+    v.setScalarWarp(kind);
+    const uint16_t variant = Lookup(g_fsReg, v, true, GenerateFragmentShader);
+    if (variant == id) return id;
+    e = {id, variant, kind};
+    keys27::SetGeneral(variant, id, keys27::kScalarWarp, v);
+    return variant;
+}
+static inline uint16_t ScalarWarpFs(uint16_t id, const RenderState& rs) {
+    const bool on = VGX_KNOB(EnvInt("GXV_IND_SCALAR", 0) == 1 && FsRegsMode() != 0) != 0;
+    return on ? ScalarWarpFsSlow(id, rs) : id;
+}
 uint16_t PixUseFs(uint16_t id, RenderState& rs) {
     PixBlendRestore(rs);
     cur.pixBlendWant = 0;
@@ -2209,7 +2497,7 @@ uint16_t PixUseFs(uint16_t id, RenderState& rs) {
     } else {
         cur.diagFetch = 0;
     }
-    return PrepassFs(RejectZeroFs(id, rs), rs); // (GXV_ALPHATEST_PREPASS: with the switch off: id unchanged)
+    return ScalarWarpFs(WaterFs(PrepassFs(AtocFs(RejectZeroFs(id, rs), rs), rs)), rs);
 }
 // A folded draw (GXV_FOLDREGS) carries TEV registers 1 and 2 in its vertices: the resolution's fast path does not run again when only
 // they change, so the GXV_PIX_ZERO decision is made again here when they differ from the ones it was made with.
@@ -2228,20 +2516,30 @@ inline void PixFoldRecheck() {
 // this draw only (the next draw with the same state has other vertices): returns 2 when the blend is a no-op, else 0. (vtx: the
 // draw's decoded vertices, already in place.)
 uint8_t PixVtxRecheck(const uint8_t* vtx, uint32_t count, const VtxLayout& L) {
-    uint8_t mx[2][4] = {}, mn[2][4];
-    std::memset(mn, 255, sizeof mn);
     bool anyZero = false;
     for (int ch = 0; ch < 2; ++ch) {
         if (!(cur.pixVtx & (1u << ch))) continue;
         if (!(L.mask & (VL_COL0 << ch))) return 0; // (the attribute is a constant the back end sets: not known here)
         const uint8_t off = ch ? L.offCol1 : L.offCol0;
+        uint32_t orCh = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t w32;
+            std::memcpy(&w32, vtx + static_cast<size_t>(i) * L.stride + off, 4);
+            orCh |= w32;
+        }
+        if (((orCh - 0x01010101u) & ~orCh & 0x80808080u) != 0) anyZero = true;
+    }
+    if (!anyZero || cur.pixBase >= g_fsReg.keys.size() || cur.vsId >= g_vsReg.keys.size()) return 0;
+    uint8_t mx[2][4] = {}, mn[2][4];
+    std::memset(mn, 255, sizeof mn);
+    for (int ch = 0; ch < 2; ++ch) {
+        if (!(cur.pixVtx & (1u << ch))) continue;
+        const uint8_t off = ch ? L.offCol1 : L.offCol0;
         for (uint32_t i = 0; i < count; ++i) {
             const uint8_t* c = vtx + static_cast<size_t>(i) * L.stride + off;
             for (int k = 0; k < 4; ++k) { mx[ch][k] = std::max(mx[ch][k], c[k]); mn[ch][k] = std::min(mn[ch][k], c[k]); }
         }
-        for (int k = 0; k < 4; ++k) anyZero = anyZero || mx[ch][k] == 0;
     }
-    if (!anyZero || cur.pixBase >= g_fsReg.keys.size() || cur.vsId >= g_vsReg.keys.size()) return 0;
     const FsKey& k = g_fsReg.keys[cur.pixBase];
     const VsKey& vs = g_vsReg.keys[cur.vsId];
     FsValueIn in;
@@ -2253,8 +2551,8 @@ uint8_t PixVtxRecheck(const uint8_t* vtx, uint32_t count, const VtxLayout& L) {
             const bool fromVtx = ch >= vs.numChans || vs.chan[ch + (comp == 3 ? 2 : 0)].matSrcVtx;
             if (!fromVtx) continue; // (the material register: as PixRas made it)
             const bool lit = ch < vs.numChans && vs.chan[ch + (comp == 3 ? 2 : 0)].enable;
-            in.rasHi[ch][comp] = mx[ch][comp] / 255.0f;
-            in.rasLo[ch][comp] = lit ? 0.0f : mn[ch][comp] / 255.0f; // (lit: times a light sum clamped to 0..1)
+            in.rasHi[ch][comp] = kU8Div255[mx[ch][comp]];
+            in.rasLo[ch][comp] = lit ? 0.0f : kU8Div255[mn[ch][comp]]; // (lit: times a light sum clamped to 0..1)
             in.rasZero[ch][comp] = mx[ch][comp] == 0;
         }
     }
@@ -2356,6 +2654,10 @@ void FsRegsLog() {
     last = now;
     FsRegsStats st;
     FsRegsCounters(st);
+    if (st.waterPipe && port_log_summary)
+        port_log_summary("water-pipe: %llu displaced-read shaders scheduled, %llu diagonal, %llu intensity",
+                         static_cast<unsigned long long>(st.waterPipe), static_cast<unsigned long long>(st.waterDiagonal),
+                         static_cast<unsigned long long>(st.waterIntensity));
     const double n = st.shaders ? static_cast<double>(st.shaders) : 1.0;
     char line[360];
     std::snprintf(line, sizeof line,
@@ -2676,16 +2978,23 @@ inline bool SameCurKey(uint32_t vcdMtxMask, uint8_t spo) {
     return g_curKey.valid && cur.valid && g_curKey.h == KeyHashNow() && g_curKey.mask == vcdMtxMask && g_curKey.spo == spo;
 }
 
+// SoftEligible(cur.vs), kept with the vertex key the cached path set (g_softOkVs: the id it was worked out for).
+uint16_t g_softOkVs = 0xFFFF;
+bool g_softOk = false;
+
 // The keys for the current registers into cur; fsChanged / vsChanged as ResolveStateFull has them.
 void ResolveKeysCached(uint32_t vcdMtxMask, uint8_t palCls, uint8_t spo, bool& fsChanged, bool& vsChanged) {
     const uint64_t h = KeyHashNow();
     const uint32_t ways = KeyMemoWays();
     uint32_t slot = 0;
     uint16_t fsId, vsId;
+    bool foldOk, softElig;
     if (const KeyMemo* hit = g_keyMemo.Find(h, vcdMtxMask, spo, ways, slot)) {
         const KeyMemo& m = *hit;
         fsId = m.fsId;
         vsId = m.vsId;
+        foldOk = m.foldOk != 0;
+        softElig = m.softEligible != 0;
         ++g_keyMemoHits;
     } else {
         FsKey fs;
@@ -2695,8 +3004,12 @@ void ResolveKeysCached(uint32_t vcdMtxMask, uint8_t palCls, uint8_t spo, bool& f
         PairKeys(fs, vs);
         fsId = Lookup(g_fsReg, fs, true, GenerateFragmentShader);
         vsId = Lookup(g_vsReg, vs, false, GenerateVertexShader);
+        foldOk = FoldRegsEnabled() && FoldKeysOk(g_fsReg.keys[fsId], g_vsReg.keys[vsId]);
+        softElig = SoftEligible(g_vsReg.keys[vsId]);
         KeyMemo& m = g_keyMemo.Insert(h, vcdMtxMask, spo, ways, slot);
         m.fsId = fsId; m.vsId = vsId;
+        m.foldOk = foldOk ? 1 : 0;
+        m.softEligible = softElig ? 1 : 0;
         m.valid = 1;
         ++g_keyMemoMisses;
     }
@@ -2712,7 +3025,9 @@ void ResolveKeysCached(uint32_t vcdMtxMask, uint8_t palCls, uint8_t spo, bool& f
     static_assert(sizeof(FsKey) % 4 == 0 && sizeof(VsKey) % 4 == 0, "keys are whole words");
     if (fsChanged) { CopyWords(&cur.fs, &g_fsReg.keys[fsId], sizeof(FsKey) / 4); cur.fsId = fsId; cur.fsIdFoldValid = false; }
     if (vsChanged) { CopyWords(&cur.vs, &g_vsReg.keys[vsId], sizeof(VsKey) / 4); cur.vsId = vsId; }
-    if (fsChanged || vsChanged) cur.foldOk = FoldRegsEnabled() && FoldKeysOk(cur.fs, cur.vs);
+    cur.foldOk = foldOk;
+    g_softOkVs = vsId;
+    g_softOk = softElig;
     cur.vcdMtxMask = vcdMtxMask;
     g_curKey.h = h; g_curKey.mask = vcdMtxMask; g_curKey.spo = spo; g_curKey.slot = slot; g_curKey.valid = true;
 }
@@ -2736,9 +3051,6 @@ inline void ClearResolveDirty() {
     g.tevColDirty = 0;
 }
 
-// SoftEligible(cur.vs), kept with the vertex key the cached path set (g_softOkVs: the id it was worked out for).
-uint16_t g_softOkVs = 0xFFFF;
-bool g_softOk = false;
 inline bool SoftEligibleCur() {
     if (g_softOkVs != cur.vsId) { g_softOk = SoftEligible(cur.vs); g_softOkVs = cur.vsId; }
     return g_softOk;
@@ -3093,7 +3405,8 @@ static void TraceDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, const
 CmdBuf& Pending() { return g_buf; }
 void SetPendingPosMtxMax(uint32_t row) { g_pendingPosMtxMax = row; }
 uint32_t g_pendingIdxAlt = ~0u, g_pendingIdxAltCount = 0; // (GXV_DLVCACHE)
-void SetPendingIdxAlt(uint32_t idxOffset, uint32_t count) { g_pendingIdxAlt = idxOffset; g_pendingIdxAltCount = count; }
+bool g_pendingIdxTieFree = false;                       // (GXV_DLVCACHE_EXACT)
+void SetPendingIdxAlt(uint32_t idxOffset, uint32_t count, bool tieFree) { g_pendingIdxAlt = idxOffset; g_pendingIdxAltCount = count; g_pendingIdxTieFree = tieFree; }
 facecull::Run* g_pendingFace = nullptr; // (GXV_FACECULL)
 void SetPendingFace(facecull::Run* r) { g_pendingFace = r; }
 uint32_t g_pendingVq = 0; // (GXV_VTXPACK)
@@ -3314,7 +3627,14 @@ static uint32_t FoldRegs(uint32_t layoutMask, uint32_t count) {
     return newMask;
 }
 
+// Internal job tag, not a GX opcode. A set bit at i ends a strip at
+// vertex i. Restarting winding there avoids any connector triangles.
+constexpr uint8_t kColdStripJob = 2;
+// (fe312: a joined run of cold strips: its strip-by-strip index loop out of line, so FinishDraw keeps one inlined PrimIndices)
+__attribute__((noinline)) static void ColdStripIndices(uint32_t ends, uint32_t base, uint16_t* out);
 static inline uint32_t PrimIndexCount(uint8_t gxPrim, uint32_t count) {
+    if (gxPrim == oceangrid::kPrim) return oceangrid::Indices(count, 0, nullptr);
+    if (__builtin_expect(oceangrid::IsMesh(gxPrim), 0)) return oceangrid::MeshIndices(gxPrim - oceangrid::kMeshPrim, count, 0, nullptr);
     switch (gxPrim & 0xF8) {
     case 0x80: case 0x88: return (count / 4) * 6;
     case 0x90: return (count / 3) * 3;
@@ -3326,6 +3646,8 @@ static inline uint32_t PrimIndexCount(uint8_t gxPrim, uint32_t count) {
     }
 }
 uint32_t PrimIndices(uint8_t gxPrim, uint32_t count, uint32_t base, uint16_t* ix) {
+    if (gxPrim == oceangrid::kPrim) return oceangrid::Indices(count, base, ix);
+    if (__builtin_expect(oceangrid::IsMesh(gxPrim), 0)) return oceangrid::MeshIndices(gxPrim - oceangrid::kMeshPrim, count, base, ix);
     const uint32_t idxCount = PrimIndexCount(gxPrim, count);
     if (!ix || !idxCount) return idxCount;
     const auto B = [base](uint32_t v) { return static_cast<uint16_t>(base + v); };
@@ -3466,25 +3788,13 @@ void split::NoteVariant(const DrawStateRef& st, uint32_t layoutMask) {
 }
 
 // Fills a new record with the resolved state (everything except the geometry).
-static DrawRec* NewDrawRec(split::FinishCtx& c, uint8_t prim, uint32_t layoutMask, const split::DrawStateRef& st) {
-    std::vector<DrawRec>& draws = *c.draws;
-    draws.emplace_back();
-    DrawRec* rec = &draws.back();
-    rec->vsId = st.vsId; rec->fsId = st.useFs;
-    rec->prim = prim;
-    rec->texMask = st.texMask;
-    rec->layoutMask = layoutMask;
-    CopyWords(rec->ublock, c.blockOff, UB_COUNT);
-    rec->rs = *st.rs;
-    rec->exX = st.rs->scX; rec->exY = st.rs->scY; rec->exW = st.rs->scW; rec->exH = st.rs->scH;
-    CopyWords(rec->tex, st.tex, static_cast<uint32_t>(sizeof cur.tex / 4));
-    *c.lastDraw = static_cast<int>(draws.size()) - 1;
+static void RegisterDraw(split::FinishCtx& c, const split::DrawStateRef& st, uint32_t layoutMask) {
+    *c.lastDraw = static_cast<int>(c.draws->size()) - 1;
     *c.lastRecSerial = st.serial;
-    if (c.rig) c.rig->rec = -1; // (GXV_RIGIDMERGE: a new record is no palette run yet)
+    if (c.rig) c.rig->rec = -1;
     if (c.cmds) c.cmds->push_back(Cmd{CMD_DRAW, static_cast<uint32_t>(*c.lastDraw)});
     ++*c.records;
     if (c.mainThread) {
-        // (the single-thread path: st is cur)
         if (stats::Detailed()) {
             stats::ProgramUsed(cur.vsId, cur.useFs);
             for (int m = 0; m < 8; ++m)
@@ -3492,6 +3802,14 @@ static DrawRec* NewDrawRec(split::FinishCtx& c, uint8_t prim, uint32_t layoutMas
         }
         split::NoteVariant(st, layoutMask);
     }
+}
+static DrawRec* NewDrawRec(split::FinishCtx& c, uint8_t prim, uint32_t layoutMask, const split::DrawStateRef& st) {
+    std::vector<DrawRec>& draws = *c.draws;
+    DrawRec* rec = &draws.emplace_back(DrawRecUninit{}, st.vsId, st.useFs, prim, st.texMask, layoutMask,
+                                       st.rs->scX, st.rs->scY, st.rs->scW, st.rs->scH, c.blockOff);
+    rec->rs = *st.rs;
+    CopyWords(rec->tex, st.tex, static_cast<uint32_t>(sizeof cur.tex / 4));
+    RegisterDraw(c, st, layoutMask);
     return rec;
 }
 
@@ -3525,7 +3843,7 @@ static bool SmallDrawBounds(uint8_t gxPrim, const uint8_t* v, uint32_t count, ui
 // Rosalina, Lumas, Toads, Bowser, Bowser Jr., Power / Grand Stars, the mushrooms and power-ups; IsCharaTexture, from the
 // pack's index, whether or not the HD image was uploaded). Its rectangle is the projected bounds of its vertices: for a
 // list of the display-list cache, the model-space bounds of its vertices per position-matrix row (worked out once per
-// list, RowBoxesOf), through the matrices and the projection of the moment, so a skinned character
+// list, RowBounds), through the matrices and the projection of the moment, so a skinned character
 // costs a few dozen operations per matrix row of the draw (a bounding sphere per row: ChaProj::Sphere), never a transform per vertex; for other draws (rare: lists the cache
 // does not keep) each vertex. Rectangles that meet are merged (Mario's twenty-odd draws make one). The HUD is cut out:
 // every draw between the game's PORT_GX_MARK_HUD_BEGIN / END markers (they reach the front end in the GX stream, as a
@@ -3798,7 +4116,7 @@ void CharaNote(const uint8_t* v, uint32_t count, uint32_t stride, uint32_t layou
         // at 0 (blended by source alpha, the pane's alpha in the vertex colours, as nw4r's layouts carry it). The Gateway
         // tutorial on the desktop build: 92 HUD draws a frame, among them full-picture and 222x280 panes of alpha 0.
         if (v && cur.rs.blend && cur.rs.blendSrc == BF_SRC_ALPHA && (layoutMask & VL_COL0)) {
-            const uint8_t* a = v + MakeLayout(layoutMask).offCol0 + 3;
+            const uint8_t* a = v + LayoutOf(layoutMask).offCol0 + 3;
             bool none = true;
             for (uint32_t i = 0; i < count && none; ++i) none = a[static_cast<size_t>(i) * stride] == 0;
             if (none) return;
@@ -3827,7 +4145,7 @@ void CharaNote(const uint8_t* v, uint32_t count, uint32_t stride, uint32_t layou
             --hudLog;
             int amin = 999, amax = -1;
             if (v && (layoutMask & VL_COL0)) {
-                const VtxLayout L = MakeLayout(layoutMask);
+                const VtxLayout& L = LayoutOf(layoutMask);
                 for (uint32_t i = 0; i < count; ++i) { const int a = v[i * stride + L.offCol0 + 3]; amin = std::min(amin, a); amax = std::max(amax, a); }
             }
             std::fprintf(stderr, "[charaa] HUD draw (%d,%d %dx%d)%s: %u vertices%s, ortho %u, viewport %.0f,%.0f %.0fx%.0f, tex %u, blend %u %u/%u, cw %u aw %u, a %d..%d\n", r.x, r.y, r.w, r.h,
@@ -4017,34 +4335,6 @@ void SetPendingBounds(const RowBox* boxes, uint32_t n) {
     g_cha.pend = boxes;
     g_cha.pendN = n;
 }
-void RowBoxesOf(const uint8_t* verts, uint32_t count, uint32_t stride, std::vector<RowBox>& out) {
-    if (!count) return;
-    if (out.empty()) out.push_back(RowBox{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, 0, {}, 0});
-    size_t last = 0;
-    for (uint32_t i = 0; i < count; ++i, verts += stride) {
-        float q[4];
-        std::memcpy(q, verts, sizeof q);
-        const uint32_t row = q[3] > 0.0f ? static_cast<uint32_t>(q[3] + 0.5f) : 0u;
-        if (last == 0 || out[last].row != row) {
-            last = 0;
-            for (size_t k = 1; k < out.size(); ++k)
-                if (out[k].row == row) { last = k; break; }
-            if (last == 0) {
-                out.push_back(RowBox{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, row, {}, 0});
-                last = out.size() - 1;
-            }
-        }
-        for (int a = 0; a < 3; ++a) {
-            out[0].mn[a] = std::min(out[0].mn[a], q[a]); out[0].mx[a] = std::max(out[0].mx[a], q[a]);
-            out[last].mn[a] = std::min(out[last].mn[a], q[a]); out[last].mx[a] = std::max(out[last].mx[a], q[a]);
-        }
-    }
-    for (RowBox& b : out) {
-        float d2 = 0;
-        for (int a = 0; a < 3; ++a) { b.c[a] = (b.mn[a] + b.mx[a]) * 0.5f; d2 += (b.mx[a] - b.mn[a]) * (b.mx[a] - b.mn[a]); }
-        b.r = 0.5f * std::sqrt(d2);
-    }
-}
 // GXV_HUD_NATIVE (hud24; the back end's part: vgx_backend_gl.cpp "namespace hudn"): 0 off, 1 on, 2 plan and count only. With it on, every draw made
 // between the game's 2D markers (PORT_GX_MARK_HUD_BEGIN/END, and HUDN_BEGIN/END for the scenes that draw their layouts outside those) is flagged
 // (DrawRec::hud), and no record merges with one of the other kind. Off: no flag, no merge test result changes, the markers are not even written.
@@ -4172,6 +4462,7 @@ uint16_t RigidTwin() {
 template <bool dry, class Common>
 bool RigidJoin(split::FinishCtx& c, DrawRec& p, int last, const split::DrawJob& j, const split::DrawStateRef& st, Common common) {
     if (!c.uni || !c.rig || j.vsTwin == 0xFFFF || (!dry && j.kind != split::JOB_DYNAMIC)) return false;
+    if (!SamePricePhase(p, j)) return false;
     const long mode = RigidMode();
     if (!mode) return false;
     const bool conv = c.rig->rec == last;
@@ -4259,6 +4550,7 @@ bool StaticInstJoin(split::FinishCtx& c, const split::DrawJob& j, const split::D
     const bool prevIsDraw = c.cmds ? (!c.cmds->empty() && c.cmds->back().type == CMD_DRAW) : j.prevIsDraw != 0;
     if (!(last >= 0 && last == static_cast<int>(draws.size()) - 1 && prevIsDraw)) return false;
     DrawRec& p = draws[last];
+    if (!SamePricePhase(p, j)) return false;
     if (p.hud != ((j.cover >> 2) & 1u) || p.owner != j.owner || p.depthMark != j.depthMark || p.playerMark != j.playerMark) return false;
     const uint32_t ib = j.chunk, maxSlots = kRigidMaxSlotsOf[mode], K = mode == 1 ? 30u : 12u;
     const bool conv = c.rig->rec == last && p.vbuf == ib;
@@ -4397,6 +4689,14 @@ uint32_t RigidMergeLearnMax() {
 
 // The record part of a draw: merged into the previous record when nothing but the geometry differs, else a new
 // record; then the indices. (The front-end split runs this on its finishing thread: vgx_fesplit.h.)
+__attribute__((noinline)) static void ColdStripIndices(uint32_t ends, uint32_t base, uint16_t* out) {
+    uint32_t start = 0;
+    for (; ends; ends &= ends - 1) {
+        const uint32_t next = __builtin_ctz(ends) + 1;
+        out += PrimIndices(0x98, next - start, base + start, out);
+        start = next;
+    }
+}
 uint32_t split::FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& st) {
     // (GXV_NOMERGE=1 turns merging off: one record per primitive, for comparing runs.)
     std::vector<DrawRec>& draws = *c.draws;
@@ -4408,9 +4708,12 @@ uint32_t split::FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& s
     uint32_t base = abs ? j.first : 0; // what the new primitive's 0-based indices are offset by
     const int last = *c.lastDraw;
     // (GXV_HUD_NATIVE: a 2D draw never joins a 3D record or the other way round; the flag is 0 for every draw with the switch off)
-    const bool noMerge = VGX_KNOB(EnvInt("GXV_NOMERGE", 0) != 0) != 0 ||
-                         (last >= 0 && last == static_cast<int>(draws.size()) - 1 && (draws[last].hud != ((j.cover >> 2) & 1u) || draws[last].owner != j.owner ||
-                                                                                       draws[last].depthMark != j.depthMark || draws[last].playerMark != j.playerMark));
+    bool noMerge = VGX_KNOB(EnvInt("GXV_NOMERGE", 0) != 0) != 0 ||
+                   (last >= 0 && last == static_cast<int>(draws.size()) - 1 && (draws[last].hud != ((j.cover >> 2) & 1u) || draws[last].owner != j.owner ||
+                                                                                 draws[last].depthMark != j.depthMark || draws[last].playerMark != j.playerMark));
+#if PORT_RUNTIME_DIAGNOSTICS
+    if (GpuPriceMode() && last >= 0 && last == static_cast<int>(draws.size()) - 1 && draws[last].pricePhase != j.pricePhase) noMerge = true;
+#endif
     const bool prevIsDraw = c.cmds ? (!c.cmds->empty() && c.cmds->back().type == CMD_DRAW) : j.prevIsDraw != 0;
     if (!noMerge && last >= 0 && last == static_cast<int>(draws.size()) - 1 && prevIsDraw) {
         DrawRec& p = draws[last];
@@ -4430,7 +4733,7 @@ uint32_t split::FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& s
             if (sameSerial && !sameState()) { ++bad; VGX_LOG_N(16, "merge: MISMATCH (same serial, different state)\n"); }
             if ((checked & 0xFFFFF) == 0) VGX_LOG_N(200, "merge: %llu merge tests checked, %llu mismatching\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(bad));
         }
-        if (p.vbuf == 0 && p.prim == j.prim && p.layoutMask == j.layoutMask && p.vsId == st.vsId && p.fsId == st.useFs &&
+        if (SamePricePhase(p, j) && p.vbuf == 0 && p.prim == j.prim && p.layoutMask == j.layoutMask && p.vsId == st.vsId && p.fsId == st.useFs &&
             p.vtxCount + j.count <= 0xFFFF && contiguous &&
             p.idxOffset + p.idxCount == idx.size() && SameWords(p.ublock, c.blockOff, UB_COUNT) && (sameSerial || sameState())) {
             rec = &p;
@@ -4472,6 +4775,9 @@ uint32_t split::FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& s
     }
     if (!rec) {
         rec = NewDrawRec(c, j.prim, j.layoutMask, st);
+#if PORT_RUNTIME_DIAGNOSTICS
+        ApplyPricePhase(*rec, j);
+#endif
         made = static_cast<uint32_t>(draws.size() - 1);
         if (abs) {
             rec->vtxOffset = 0;
@@ -4518,7 +4824,12 @@ uint32_t split::FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& s
     }
     const size_t io = idx.size();
     idx.resize(io + j.idxCount);
-    PrimIndices(j.gxPrim, j.count, base, idx.data() + io);
+    if (j.gxPrim == kColdStripJob) {
+        ColdStripIndices(j.idxOffset, base, idx.data() + io);
+        rec->joined = static_cast<uint8_t>(std::min(255, int(rec->joined) + __builtin_popcount(j.idxOffset) - 1));
+    } else {
+        PrimIndices(j.gxPrim, j.count, base, idx.data() + io);
+    }
     rec->vtxCount += j.count;
     rec->idxCount += j.idxCount;
     return made;
@@ -4583,7 +4894,9 @@ void VqScaleBlocks(split::FinishCtx& c, DrawRec& rec, const split::DrawJob& j) {
     UniArena& uni = *c.uni;
     const int kp = static_cast<int>(j.vqK & 31u), kn = static_cast<int>((j.vqK >> 5) & 31u);
     const int kt[2] = {static_cast<int>((j.vqK >> 10) & 31u), static_cast<int>((j.vqK >> 15) & 31u)};
-    const float sp = std::ldexp(1.0f, -kp), sn = std::ldexp(1.0f, -kn), st[2] = {std::ldexp(1.0f, -kt[0]), std::ldexp(1.0f, -kt[1])};
+    // The packed shifts are five-bit counts; 2^-k is always a normal float.
+    const auto scale = [](unsigned k) { return u2f((127u - k) << 23); };
+    const float sp = scale(kp), sn = scale(kn), st[2] = {scale(kt[0]), scale(kt[1])};
     bool tiny = false, missing = false;
     uint32_t scaled = 0;
     auto rows = [&](float* blk, int first, int count, float s, int cols) {
@@ -4644,6 +4957,83 @@ void VtxPackDrawCounters(uint64_t out[4]) {
     out[3] = g_vqUnsafe.load(std::memory_order_relaxed);
 }
 
+namespace {
+struct StaticMemoLane {
+    staticmemo::Cache* cache = nullptr;
+    bool tried = false;
+    unsigned seen = 0, hits = 0, checked = 0, wrong = 0;
+    ~StaticMemoLane() {
+        if (cache) { cache->~Cache(); arena::TryFree(cache); }
+    }
+    const DrawRec* Find(const split::DrawJob& j, const split::DrawStateRef& st) {
+        if (!tried) {
+            tried = true;
+            if (void* p = arena::TryAlloc(sizeof(staticmemo::Cache))) cache = new (p) staticmemo::Cache{};
+        }
+        if (!cache || wrong) return nullptr;
+        const DrawRec* rec = cache->Find(j, st);
+        hits += rec != nullptr;
+        ++seen;
+        return rec;
+    }
+};
+
+static inline void StaticGeometry(DrawRec& rec, const split::DrawJob& j) {
+    rec.vbuf = j.vbuf;
+    rec.vtxOffset = j.vtxOffset;
+    rec.vtxFirst = j.vtxFirst;
+    rec.idxOffset = j.idxOffset;
+    rec.vtxCount = j.count;
+    rec.idxCount = j.idxCount;
+}
+static inline void StaticFrame(DrawRec& rec, const split::DrawJob& j) {
+#if PORT_RUNTIME_DIAGNOSTICS
+    ApplyPricePhase(rec, j);
+#endif
+    rec.hud = (j.cover >> 2) & 1u;
+    rec.owner = j.owner;
+    rec.depthMark = j.depthMark;
+    rec.playerMark = j.playerMark;
+    rec.ab = j.ab;
+    rec.abX = j.abX; rec.abY = j.abY; rec.abW = j.abW; rec.abH = j.abH;
+}
+
+// Like g_buf and split::F, each lane has exactly one writer. The independent
+// GXV_SPLIT=2 shadow always builds the ordinary record. Never retain offsets
+// into another frame's uniform arena, even with an identical material.
+static DrawRec* StaticFromTemplate(split::FinishCtx& c, const split::DrawJob& j, const split::DrawStateRef& st, int mode) {
+    static StaticMemoLane lanes[2];
+    StaticMemoLane& lane = lanes[c.mainThread ? 0 : 1];
+    const DrawRec* cached = lane.Find(j, st);
+    DrawRec* rec;
+    if (cached && mode == 1) {
+        rec = &c.draws->emplace_back(*cached);
+        std::memcpy(rec->ublock, c.blockOff, sizeof rec->ublock);
+        RegisterDraw(c, st, j.layoutMask);
+        StaticFrame(*rec, j);
+    } else {
+        rec = NewDrawRec(c, j.prim, j.layoutMask, st);
+        StaticGeometry(*rec, j);
+        if (!cached && lane.cache && !lane.wrong) lane.cache->Store(*rec);
+        StaticFrame(*rec, j);
+        if (cached) {
+            DrawRec probe = *cached;
+            std::memcpy(probe.ublock, c.blockOff, sizeof probe.ublock);
+            StaticFrame(probe, j);
+            ++lane.checked;
+            lane.wrong += !staticmemo::Cache::Same(probe, *rec);
+        }
+    }
+    if ((!lane.wrong && (lane.seen == 4096 || (lane.seen && !(lane.seen % 32768)))) || (cached && lane.wrong)) {
+        const char* fmt = "static-memo: lane=%u records=%u hits=%u checked=%u mismatches=%u";
+        if (port_log_summary) port_log_summary(fmt, unsigned(!c.mainThread), lane.seen, lane.hits, lane.checked, lane.wrong);
+        else std::fprintf(stderr, "static-memo: lane=%u records=%u hits=%u checked=%u mismatches=%u\n",
+                          unsigned(!c.mainThread), lane.seen, lane.hits, lane.checked, lane.wrong);
+    }
+    return rec;
+}
+} // namespace
+
 uint32_t split::FinishStatic(FinishCtx& c, const DrawJob& j, const DrawStateRef& st) {
     if (c.joinLog) {
         // GXV_RIGIDMERGE_DLLEARN: would the draw join the previous record if its list were copied into the arena (and the previous draw's too, if it is
@@ -4666,19 +5056,15 @@ uint32_t split::FinishStatic(FinishCtx& c, const DrawJob& j, const DrawStateRef&
     } else if (j.chunk != 0 && StaticInstJoin(c, j, st)) {
         return ~0u; // (GXV_STATIC_INST: joined the record before it, a run of instances)
     }
-    DrawRec* rec = NewDrawRec(c, j.prim, j.layoutMask, st);
-    rec->hud = (j.cover >> 2) & 1u; // (GXV_HUD_NATIVE)
-    rec->owner = j.owner; // (GXV_HRW)
-    rec->depthMark = j.depthMark; // (hrw41)
-    rec->playerMark = j.playerMark; // (g30)
-    rec->vbuf = j.vbuf;
-    rec->vtxOffset = j.vtxOffset;
-    rec->vtxFirst = j.vtxFirst;
-    rec->idxOffset = j.idxOffset;
-    rec->vtxCount = j.count;
-    rec->idxCount = j.idxCount;
-    rec->ab = j.ab; // (GXV_SHADOWFILL_BOUNDS: the list's bounds through the draw's matrices)
-    rec->abX = j.abX; rec->abY = j.abY; rec->abW = j.abW; rec->abH = j.abH;
+    const int memo = VGX_KNOB(EnvInt("GXV_STATIC_MEMO", 0));
+    DrawRec* rec;
+    if (__builtin_expect((memo == 1 || memo == 2) && !c.vtxLog && j.vbuf && !j.chunk, 0)) {
+        rec = StaticFromTemplate(c, j, st, static_cast<int>(memo));
+    } else {
+        rec = NewDrawRec(c, j.prim, j.layoutMask, st);
+        StaticGeometry(*rec, j);
+        StaticFrame(*rec, j);
+    }
     if (j.layoutMask & VL_QALL) { // (GXV_VTXPACK: a packed run; its matrices take the shifts)
         if (!c.vtxLog) VqBump(g_vqRecords);
         if (j.vqK) VqScaleBlocks(c, *rec, j);
@@ -4957,6 +5343,8 @@ static bool BakeTexCoords(uint8_t* v0, uint32_t count, const VtxLayout& L, uint3
             // dot(row, vec4(s, t, 1, 1)) as the vertex shader has it: summed in pairs, (x0 y0 + x2 y2) + (x1 y1 + x3 y3), the order
             // Mesa's llvmpipe uses (host test: bit for bit with arbitrary matrices; left to right differed in 1 pixel of 12,288 by 1).
             // The console's GPU may sum otherwise: then a coordinate differs in its last bit at most.
+            // (Kept scalar VFP rather than 2-lane float32x2_t NEON: ARMv7 Advanced SIMD flushes denormals to zero whereas VFPv3 preserves
+            // gradual underflow, FMA contraction can differ on FMA targets, and p only guarantees 4-byte stride alignment.)
             const float s = (a0 * st[0] + a2) + (a1 * st[1] + a3);
             const float t = (b0 * st[0] + b2) + (b1 * st[1] + b3);
             st[0] = s;
@@ -5019,7 +5407,13 @@ bool ShadowFillOn() {
 std::atomic<int> g_cpAutoOff{0};
 // The corner rectangle (+ margin) of the last picture's copy, mirrored from CornerTrack for the draw-time test below.
 struct CpRm { EfbRect rm{}; bool have = false; } g_cpRm;
-inline bool CornerPassActive() { return CornerPassMode() != 0 && g_cpAutoOff.load(std::memory_order_relaxed) == 0; }
+// PlanCornerPass refuses multisampled targets. Latch once between pictures:
+// if a queued picture ends up single-sampled it still has the original copy.
+// Never suppress the independent stencil or shadow-fill work below.
+bool g_skipMsaaCorner = false;
+inline bool CornerPassActive() {
+    return !g_skipMsaaCorner && CornerPassMode() != 0 && g_cpAutoOff.load(std::memory_order_relaxed) == 0;
+}
 bool SfBoundsOn() {
     return ShadowFillOn() || CornerPassActive();
 }
@@ -5029,8 +5423,7 @@ bool SfBoundsOn() {
 // ss24 (GXV_SS_TILEBOUND): a draw that can be a back-face shadow volume (alpha added: blend ONE / ONE, ADD, alpha written, no destination-alpha zeroing) needs its pixel bounds for the stencil
 // pass's tile grid. Only those draws (SsClassify's class 1 has the same state), only while the stencil pass runs.
 inline int SsTileMode() { // GXV_SS_TILEBOUND: 0 off (c51), 1 on, 2 counted only (read once; the pass's description is at SsTileCtr)
-    static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_SS_TILEBOUND", 0), 0, 2));
-    return m;
+    return VGX_KNOB(std::clamp<long>(EnvInt("GXV_SS_TILEBOUND", 0), 0, 2));
 }
 inline bool SsTileWanted() {
     if (SsTileMode() == 0 || ShadowStencilMode() < 1) return false;
@@ -5151,6 +5544,31 @@ void BloomBracketMarker(uint32_t sub) {
     case bb::kSubDead: if (g_bb.cur) g_bb.deadMask |= 1ull << g_bb.cur; break;
     default: break;
     }
+}
+// ---- GXV_TILESAVE (gpu-beach, vgx_tilesave.h): a tile of the EFB saved and put back with nothing drawn into it in between (the simple bloom's corner once its chain is an
+// offscreen pass: Beach Bowl above water). The game's marker (PORT_GX_MARK_TILE_SAVE) tags the save's copy (CopyTexCmd::tileSave); PlanTileSaves (on the renderer,
+// after the target is known) checks that leaving out the copy and its put-back is an identity and, with GXV_TILESAVE=1, leaves both out: one copy scene and one covering quad
+// less in every such picture. =2 counts only. 0 (default): the marker is not written (vgx_galaxy.cpp port_vgx_marker) and nothing changes. Read once.
+int TileSaveMode() {
+    static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_TILESAVE", 0), 0, 2));
+    return m;
+}
+namespace {
+bool g_tsNext = false;       // PORT_GX_MARK_TILE_SAVE seen: the next EFB copy carries it
+// Only the render thread updates the census and tripwire below.
+tilesave::Census g_tsCensus;
+tilesave::StaleSet g_tsStale;
+uint64_t g_tsTotals[3] = {0, 0, 0}; // (tests) pictures, saves, left out: the run's totals (the census is a window)
+}
+void TileSaveCounters(uint64_t out[4]) {
+    out[0] = g_tsTotals[0]; out[1] = g_tsTotals[1]; out[2] = g_tsTotals[2]; out[3] = g_tsCensus.staleReads;
+}
+void TileSaveMarker() {
+    if (TileSaveMode() == 0 || g_warmScope) return;
+    static unsigned markers = 0;
+    if (port_log_summary && (++markers == 1 || !(markers % 600)))
+        port_log_summary("tile-path: front end accepted %u markers", markers);
+    g_tsNext = true;
 }
 // hrw41: PORT_GX_MARK_SCENE_DEPTH seen (the game: the 3D scene's depth is complete; its image effects and its own depth clear follow): every draw and EFB copy
 // of this picture made from here on carries depthMark, and the back end makes the pair's depth mask just before the first of them that it finds outside a pass
@@ -5654,7 +6072,7 @@ bool StaticCullEnabled() {
 // GXV_STATICCULL_PAL (ta23; read once, default 0): the same test for static runs WITH per-vertex matrices (PNMTXIDX: skinned and
 // multi-joint shapes: Mario, the bees, enemies, multi-joint map parts). Each vertex is transformed by the rows its own index names
 // (u_pal[row..row+2], the shader's `pi`, which are g.xfPos[row..row+2] for every palette class: the short palettes copy rows 0..K-1 and
-// are used only when the run's highest row fits them). The list's bounds hold one box per row (RowBoxesOf: boxes 1..n), so every vertex
+// are used only when the run's highest row fits them). The list's bounds hold one box per row (RowBounds: boxes 1..n), so every vertex
 // is inside the hull of its row's box through its row's matrix: a run is left out when the boxes of ALL its rows are outside the SAME
 // plane (by the margin of each). A row above 61 (where the shader clamps), a missing per-row box or a non-finite number: drawn.
 // Needs GXV_STATICCULL (the bounds). Exact for the same reasons as the rigid case.
@@ -5692,35 +6110,33 @@ struct ClipNow {
 void ClipNowOfCalc(ClipNow& c);
 // GXV_FE24_CLIP: 1 = ClipNowOf is memoised on the 16 words it reads (the result is a pure function of them) and PointOutMask leaves early
 // for a point inside the volume; 2 = the same, and every memo hit is checked against a fresh computation (counted, FE24 log).
-struct ClipMemo { uint32_t key[16]; ClipNow c; bool ok; };
+struct ClipMemo { ClipNow c; bool ok = false; };
 ClipMemo g_clipMemo;
+ClipNow g_clipNowDirect;
 uint64_t g_fe24ClipHit, g_fe24ClipMiss, g_fe24ClipBad, g_fe24PtEarly, g_fe24PtFull;
 int HotprofDynCull(); // (GXV_HOTPROF_DYNCULL, below)
-void ClipNowOf(ClipNow& c) {
-    int mode = VGX_KNOB(EnvInt("GXV_FE24_CLIP", 0));
+inline int Fe24ClipMode() { return VGX_KNOB(static_cast<int>(EnvInt("GXV_FE24_CLIP", 0))); }
+inline bool Fe24ClipOn() { return Fe24ClipMode() != 0; }
+const ClipNow& ClipNowOf() {
+    int mode = Fe24ClipMode();
     if (mode == 0 && HotprofDynCull() == 1) mode = 1; // (GXV_HOTPROF_DYNCULL=1 takes fe24's memo of the clip volume: a pure function of the 16 words)
-    if (mode == 0) { ClipNowOfCalc(c); return; }
-    uint32_t k[16];
-    k[0] = g.xfReg[0x1A]; k[1] = g.xfReg[0x1B]; k[2] = g.xfReg[0x1D]; k[3] = g.xfReg[0x1E];
-    for (int i = 0; i < 7; ++i) k[4 + i] = g.xfReg[0x20 + i];
-    k[11] = g.bp[0x59]; k[12] = g.bp[0x20]; k[13] = g.bp[0x21];
-    k[14] = static_cast<uint32_t>(g.efbW); k[15] = static_cast<uint32_t>(g.efbH);
-    ClipMemo& mm = g_clipMemo;
-    if (mm.ok && std::memcmp(mm.key, k, sizeof k) == 0) {
+    if (mode == 0) { ClipNowOfCalc(g_clipNowDirect); return g_clipNowDirect; }
+    if (!g_clipDirty && g_clipMemo.ok) {
         ++g_fe24ClipHit;
-        c = mm.c;
         if (mode == 2) {
             ClipNow f;
             ClipNowOfCalc(f);
-            if (std::memcmp(f.p, c.p, sizeof f.p) != 0 || f.ortho != c.ortho || f.sides != c.sides || std::memcmp(&f.kx, &c.kx, 12) != 0) ++g_fe24ClipBad;
+            if (std::memcmp(f.p, g_clipMemo.c.p, sizeof f.p) != 0 || f.ortho != g_clipMemo.c.ortho || f.sides != g_clipMemo.c.sides ||
+                std::memcmp(&f.kx, &g_clipMemo.c.kx, 12) != 0)
+                ++g_fe24ClipBad;
         }
-        return;
+        return g_clipMemo.c;
     }
     ++g_fe24ClipMiss;
-    ClipNowOfCalc(c);
-    std::memcpy(mm.key, k, sizeof k);
-    mm.c = c;
-    mm.ok = true;
+    ClipNowOfCalc(g_clipMemo.c);
+    g_clipMemo.ok = true;
+    g_clipDirty = false;
+    return g_clipMemo.c;
 }
 void ClipNowOfCalc(ClipNow& c) {
     for (int i = 0; i < 6; ++i) c.p[i] = u2f(g.xfReg[0x20 + i]);
@@ -5776,7 +6192,7 @@ inline uint32_t PointOutMask(const ClipNow& c, const float* const m[3], float x,
     const float tx = cx - c.kx * cw, nx = -cx - c.kx * cw, ty = cy - c.ky * cw, ny = -cy - c.ky * cw;
     // GXV_FE24_CLIP: the margin is positive when finite (and the point is then reported as nothing when it is not), so a point that is
     // not beyond any plane even with a margin of 0 (a NaN compares false) has mask 0 either way: the margin need not be computed.
-    if (VGX_KNOB(EnvInt("GXV_FE24_CLIP", 0)) != 0) {
+    if (HotprofDynCull() == 1 || Fe24ClipOn()) {
         if (!((c.sides && (::fpb::Active::GtZ(tx) || ::fpb::Active::GtZ(nx) || ::fpb::Active::GtZ(ty) || ::fpb::Active::GtZ(ny))) || (!c.ortho && ::fpb::Active::GtZ(-cw)))) { ++g_fe24PtEarly; return 0; }
         ++g_fe24PtFull;
     }
@@ -5802,8 +6218,7 @@ bool StaticBoxOutside(const RowBox& b) {
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63]; // (BuildMtxC's rows)
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     return BoxOutMask(c, m, b) != 0;
 }
 // gpu960 (GXV_PIX_CENSUS): the share of the screen a model-space box covers at most: its eight corners through the position matrix and the projection,
@@ -5837,22 +6252,20 @@ void PixCoverStatic() {
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63];
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     g_pixFrac = BoxScreenFrac(c, m, g_cha.pend[0]);
 }
 // GXV_STATICCULL_PAL: every row's box (boxes 1..n) outside one and the same plane, each through its own rows.
 bool StaticPalOutside(const RowBox* pb, uint32_t pn) {
     if (pn < 2) return false;
-    ClipNow c;
-    bool have = false;
+    const ClipNow* c = nullptr;
     uint32_t all = 31u;
     for (uint32_t i = 1; i < pn && all; ++i) {
         const uint32_t row = pb[i].row;
         if (row > 61) return false; // (the shader clamps there: another matrix)
-        if (!have) { ClipNowOf(c); have = true; }
+        if (!c) c = &ClipNowOf();
         const float* m[3] = {g.xfPos[row], g.xfPos[row + 1], g.xfPos[row + 2]};
-        all &= BoxOutMask(c, m, pb[i]);
+        all &= BoxOutMask(*c, m, pb[i]);
     }
     return all != 0;
 }
@@ -5889,8 +6302,8 @@ uint32_t g_pendingClN = 0;
 // The ranges of the run's indices that remain (out[0..n)), n 0..4; n 0: no cluster is in view; *took: the indices left out; *pot: the indices in
 // culled clusters whatever the thresholds. Fills nothing and returns 1 with the whole run when nothing is left out.
 uint32_t ClusterRanges(const RowBox* cl, uint32_t clN, uint32_t idxCount, ClRange out[4], uint32_t* took, uint32_t* pot) {
-    static const uint32_t kHead = static_cast<uint32_t>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_CLUSTERCULL_HEAD", 384), 3, 1 << 20))));
-    static const uint32_t kGap = static_cast<uint32_t>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_CLUSTERCULL_GAP", 3000), 3, 1 << 20))));
+    const uint32_t kHead = static_cast<uint32_t>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_CLUSTERCULL_HEAD", 384), 3, 1 << 20))));
+    const uint32_t kGap = static_cast<uint32_t>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_CLUSTERCULL_GAP", 3000), 3, 1 << 20))));
     *took = 0;
     *pot = 0;
     out[0] = ClRange{0, idxCount};
@@ -5898,8 +6311,7 @@ uint32_t ClusterRanges(const RowBox* cl, uint32_t clN, uint32_t idxCount, ClRang
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63]; // (BuildMtxC's rows: StaticBoxOutside)
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     bool vis[256];
     uint32_t f = clN, l = 0, nOut = 0;
     for (uint32_t i = 0; i < clN; ++i) {
@@ -6012,8 +6424,7 @@ void Ta27Use(const ta27::RunSet* st, uint32_t layoutMask, uint32_t vtxCount, uin
     const uint32_t pi = g.matIdxA & 0x3F;
     const float* m[3];
     for (uint32_t r = 0; r < 3; ++r) m[r] = g.xfPos[pi + r < 64 ? pi + r : 63];
-    ClipNow cn;
-    ClipNowOf(cn);
+    const ClipNow& cn = ClipNowOf();
     float E[3] = {0, 0, 0}, fs = 1.0f;
     const bool eye = !cn.ortho && cull != CULL_NONE && ta27::EyeInModel(m, cn.p[0], cn.p[2], E, fs);
     if (cn.ortho) ++c.orthoRuns;
@@ -6188,6 +6599,17 @@ int HotprofBoxCull() {
 }
 uint64_t g_hpDynDraws, g_hpDynBad, g_hpDynOut;
 #include "vgx_hotprof_dyncull.inc" // (HpRigidOutside: the rigid, perspective case; a file of its own so that tests/vgx_hotprof_dyncull.cpp runs the very code)
+// GXV_DYN_EARLY: 0 off, 1 reordered rigid test, 2 compare and use the original decision.
+inline int DynEarlyMode() {
+    return VGX_KNOB([] {
+        const long m = EnvInt("GXV_DYN_EARLY", 0);
+        return m == 1 || m == 2 ? static_cast<int>(m) : 0;
+    }());
+}
+struct DynEarlyStats {
+    uint64_t draws, points, visited, keptEarly, checked, bad;
+};
+DynEarlyStats g_dynEarly{};
 bool DynDrawOutsideFast(const uint8_t* v, uint32_t count, uint32_t stride) {
     const bool perVtx = cur.vs.perVtxPos != 0;
     uint32_t maxRow = 61;
@@ -6198,8 +6620,7 @@ bool DynDrawOutsideFast(const uint8_t* v, uint32_t count, uint32_t stride) {
         if (pi > 61) return false; // (BuildMtxC and the CPU transform read different rows there)
         m[0] = g.xfPos[pi]; m[1] = g.xfPos[pi + 1]; m[2] = g.xfPos[pi + 2];
     }
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     uint32_t all = 31u;
     if (perVtx || c.ortho) {
         // (per-vertex matrices, an orthographic projection: the loop as before)
@@ -6215,6 +6636,21 @@ bool DynDrawOutsideFast(const uint8_t* v, uint32_t count, uint32_t stride) {
             all &= PointOutMask(c, m, q[0], q[1], q[2]);
         }
         return all != 0;
+    }
+    if (count >= 16) {
+        if (const int mode = DynEarlyMode()) {
+            uint32_t visited = 0;
+            const bool outside = HpRigidOutside<true>(c, m, v, count, stride, &visited);
+            ++g_dynEarly.draws;
+            g_dynEarly.points += count;
+            g_dynEarly.visited += visited;
+            if (!outside && visited <= 3) ++g_dynEarly.keptEarly;
+            if (mode == 1) return outside;
+            const bool original = HpRigidOutside(c, m, v, count, stride);
+            ++g_dynEarly.checked;
+            if (original != outside) ++g_dynEarly.bad;
+            return original;
+        }
     }
     return HpRigidOutside(c, m, v, count, stride); // (rigid, perspective: vgx_hotprof_dyncull.inc)
 }
@@ -6241,8 +6677,7 @@ bool DynDrawOutsideOld(const uint8_t* v, uint32_t count, uint32_t stride) {
         if (pi > 61) return false; // (BuildMtxC and the CPU transform read different rows there)
         m[0] = g.xfPos[pi]; m[1] = g.xfPos[pi + 1]; m[2] = g.xfPos[pi + 2];
     }
-    ClipNow c;
-    ClipNowOf(c);
+    const ClipNow& c = ClipNowOf();
     uint32_t all = 31u;
     for (uint32_t i = 0; i < count && all; ++i, v += stride) {
         float q[4];
@@ -6267,7 +6702,7 @@ struct DynCen {
 DynCen g_dynCen;
 // (streamc31: GXV_DYN_CENSUS is a set of bits: 1 this "dyn-census:" line (and EmitDraw's scope), 2 the stream-decode census, "dyn-census decode:"
 // lines (vgx_deccen.h, vgx_state.cpp DecCenNote); 3 both)
-inline int DynCenMode() { static const int m = static_cast<int>(EnvInt("GXV_DYN_CENSUS", 0)); return m; }
+inline int DynCenMode() { return VGX_KNOB(static_cast<int>(EnvInt("GXV_DYN_CENSUS", 0))); } // (a knob: a guarded static is a dmb ish in every EmitDraw)
 inline bool DynCenOn() { return (DynCenMode() & 1) != 0; }
 inline int DynBucket(uint32_t c) { return c <= 4 ? 0 : c <= 8 ? 1 : c <= 16 ? 2 : c <= 64 ? 3 : c <= 512 ? 4 : 5; }
 struct DynCenScope {
@@ -6325,6 +6760,12 @@ void DynCenLog() {
 void Fe24Log() {
     static uint64_t pics, h0, m0, e0, f0;
     ++pics;
+    if (const int early = DynEarlyMode(); early && (pics == 1 || pics % 300 == 0) && port_log_summary) {
+        port_log_summary("dyn-early: GXV_DYN_EARLY=%d long rigid draws %llu, visited %llu of %llu points, kept in <=3 tests %llu, %llu checked, %llu differ",
+                         early, static_cast<unsigned long long>(g_dynEarly.draws), static_cast<unsigned long long>(g_dynEarly.visited),
+                         static_cast<unsigned long long>(g_dynEarly.points), static_cast<unsigned long long>(g_dynEarly.keptEarly),
+                         static_cast<unsigned long long>(g_dynEarly.checked), static_cast<unsigned long long>(g_dynEarly.bad));
+    }
     if (HotprofDynCull() == 2) { // (GXV_HOTPROF_DYNCULL=2: the verify line, every 10 s)
         static auto hpLast = FeClock::Picture();
         const auto hpNow = FeClock::Picture();
@@ -6431,7 +6872,7 @@ uint32_t ClusterMinRun() { static const uint32_t t = static_cast<uint32_t>(std::
 void ClusterBuildNote(uint32_t runs, uint32_t clusters, uint32_t boxBad) { g_cl.bRuns += runs; g_cl.bCl += clusters; g_cl.bBad += boxBad; }
 void SetPendingClusters(const RowBox* cl, uint32_t n) { g_pendingCl = cl; g_pendingClN = n; }
 // GXV_TA27 (see "ta27 census")
-int Ta27Mode() { static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_TA27", 0), 0, 2)); return m; }
+int Ta27Mode() { return VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_TA27", 0), 0, 2))); } // (a draw asks: no guard barrier)
 uint32_t Ta27Tris() { static const uint32_t t = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_TA27_TRIS", 64), 8, 4096)); return t; }
 uint32_t Ta27MinRun() { static const uint32_t t = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_TA27_MINRUN", 600), 96, 1 << 20)); return t; }
 void SetPendingTa27(const ta27::RunSet* st) { g_pendingT27 = st; }
@@ -6475,13 +6916,11 @@ void VcacheDrawCounters(uint64_t out[4]) {
 // whole. Performance is the console's to measure: the saved indices times the fit's 19.3 ns is an upper estimate (a culled triangle
 // costs the GPU its vertices and the cull test, not the tiling).
 int FaceCullMode() {
-    static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_FACECULL", 0), 0, 3));
-    return m;
+    return VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_FACECULL", 0), 0, 3))); // (a draw asks: no guard barrier)
 }
 namespace {
 float FaceMarginFrac() {
-    static const float f = static_cast<float>(std::clamp<long>(EnvInt("GXV_FACECULL_MARGIN", 6), 1, 50)) * 0.01f;
-    return f;
+    return static_cast<float>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_FACECULL_MARGIN", 6), 1, 50)))) * 0.01f; // (the same product as before: the percent, then * 0.01f)
 }
 uint32_t FaceBudgetTris() {
     static const uint32_t n = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_FACECULL_BUDGET", 8000), 0, 1L << 24));
@@ -6627,9 +7066,17 @@ inline bool OrderFreeState(const RenderState& rs) {
 #include "vgx_geopass.inc" // (geopass23: GXV_OCCLCULL, GXV_GEOPASS)
 #include "vgx_bglayer.inc" // (bglayer25: GXV_BGLAYER=2, the far-background census)
 
+inline void TagPricePhase(split::DrawJob& job) {
+#if PORT_RUNTIME_DIAGNOSTICS
+    if (GpuPriceMode()) job.pricePhase = g_pricePhase;
+#else
+    (void)job;
+#endif
+}
+
 // (streamc31: the stream-decode census's clock, vgx_state.cpp; FeClock's read)
 uint64_t DecCenNs() { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(FeClock::Read().time_since_epoch()).count()); }
-bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t foldedFrom, const uint8_t* copyFrom) {
+bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t foldedFrom, const uint8_t* copyFrom, uint32_t stripEnds) {
     DynCenScope dynCen(gxPrim, count); // (GXV_DYN_CENSUS)
     const bool fe = workload::FeSplitOn(); // (fixnow31: one read for the draw's scopes)
     // (prewarm24: inside the warm-up scope the draw is resolved as always - the keys, the render state, the folding, a line's widening, the
@@ -6656,7 +7103,7 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     if (!split::g_on) place();
 
     uint8_t prim = PrimKind(gxPrim);
-    uint32_t idxCount = PrimIndexCount(gxPrim, count);
+    uint32_t idxCount = stripEnds ? 3u * (count - 2u * __builtin_popcount(stripEnds)) : PrimIndexCount(gxPrim, count);
     if (idxCount == 0) { drop(); return true; }
 
     uint32_t vcdMtxMask = 0;
@@ -6679,7 +7126,7 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     if (__builtin_expect((BgLayerMode() & 2) != 0, 0)) BgCatCount(idxCount); // (GXV_BGLAYER census)
     if (cur.cullAll && prim == PRIM_TRIANGLES) { drop(); return true; }
     { workload::FeScope feC(fe, workload::FeCull); // (GXV_FE_SPLIT: the culls, DynDrawOutside and the occluder test)
-    if (const uint32_t dmin = DynCullMin(); dmin && prim == PRIM_TRIANGLES && !lpWant && count >= dmin && !warm) {
+    if (const uint32_t dmin = DynCullMin(); !stripEnds && dmin && prim == PRIM_TRIANGLES && !lpWant && count >= dmin && !warm) {
         // (GXV_DYNCULL: all vertices outside one plane of the clip volume: no pixel; left out as `cullAll` leaves a draw out)
         if (later()) {
             ++g_cc.dynLater;
@@ -6790,17 +7237,16 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     EfbRect ext{cur.rs.scX, cur.rs.scY, cur.rs.scW, cur.rs.scH};
     uint8_t cover = 0;
     uint8_t zRect = 0;  // (halo31: DrawRec::depthMark bit 1, below)
+    bool xformed = false;
     if (cur.soft && prim == PRIM_TRIANGLES && count <= 16 && (!cur.rs.depthTest || cur.rs.depthFunc == CMP_ALWAYS) && !warm) {
-        workload::FeScope feSm(fe, workload::FeSmall); // (the transformed copy's SoftTransform, timed in soft-xform too, is inside)
-        place(); // (GXV_SPLIT_COPY: the bounds are worked out from them here)
+        workload::FeScope feSm(fe, workload::FeSmall); // (the in-place SoftTransform, timed in soft-xform too, is inside)
+        place(); // (GXV_SPLIT_COPY / GXV_FE_PARALLEL: finalizes g_buf.vtx before bounds / transform)
         EfbRect box;
         bool rect = false;
-        const uint8_t* bv = g_buf.vtx.data() + g_pendingVtxStart;
-        alignas(16) uint8_t eye[16 * 112]; // (split: a transformed copy; 16 vertices of at most 108 bytes)
-        if (split) {
-            std::memcpy(eye, bv, static_cast<size_t>(count) * L.stride);
-            { workload::FeScope feX(fe, workload::FeSoft); SoftTransform(eye, count, L); }
-            bv = eye;
+        uint8_t* const bv = g_buf.vtx.data() + g_pendingVtxStart;
+        if (split && !fepar::Pending()) {
+            { workload::FeScope feX(fe, workload::FeSoft); SoftTransform(bv, count, L); }
+            xformed = true;
         }
         int face = 0;
         if (SmallDrawBounds(gxPrim, bv, count, L.stride, box, rect, &face)) {
@@ -6871,17 +7317,21 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     if (count > 0xFFFF) { drop(); return true; }
     if (copyFrom) split::Copy(g_pendingVtxStart, copyFrom, copyBytes); // (GXV_SPLIT_COPY: before the transform and the job that read them)
     if (fepar::Pending()) fepar::Send(); // (GXV_FE_PARALLEL: the decode, likewise)
-    if (cur.soft && split) { workload::FeScope feX(fe, workload::FeSoft); split::Xform(g_pendingVtxStart, count, layoutMask); }
+    if (cur.soft && split && !xformed) { workload::FeScope feX(fe, workload::FeSoft); split::Xform(g_pendingVtxStart, count, layoutMask); }
 
     split::DrawJob j;
     { workload::FeScope feB(fe, workload::FeBook); // (the job's fields)
     j.kind = split::JOB_DYNAMIC;
-    j.gxPrim = gxPrim;
+    j.gxPrim = stripEnds ? kColdStripJob : gxPrim;
+    j.idxOffset = stripEnds;
     j.prim = prim;
     j.cover = cover | HudJobBit();
     j.owner = g_ownerKey; // (GXV_HRW)
     j.playerMark = g_playerMarkDepth > 0 ? 1u : 0u; // (g30)
     j.depthMark = static_cast<uint8_t>((g_depthMarkNext ? 1 : 0) | zRect); // (hrw41; halo31: bit 1 = a depth-only covering rectangle)
+#if PORT_RUNTIME_DIAGNOSTICS
+    TagPricePhase(j);
+#endif
     j.clearRgba = (cover & 8u) ? g_cqRgba : 0u; // (GXV_CLEARQ)
     j.layoutMask = layoutMask;
     j.count = count;
@@ -6903,16 +7353,79 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     }
     { workload::FeScope feS(fe, workload::FeSend); FinishOrSend(j, lpDraw ? &lpState : nullptr); }
     workload::FeScope feB2(fe, workload::FeBook);
-    ++g_frameDraws;
+    const unsigned prims = stripEnds ? __builtin_popcount(stripEnds) : 1u;
+    g_frameDraws += prims;
     {
         stats::Frame& fr = stats::Cur();
-        ++fr.prims;
+        fr.prims += prims;
         fr.verts += count;
         if (prim == PRIM_TRIANGLES) fr.tris += idxCount / 3;
         if (cur.soft) fr.softVerts += count;
     }
     if (stats::Detailed()) stats::Draw(cur.fs, cur.vs, layoutMask, count);
     if (TraceFrame()) TraceDraw(gxPrim, layoutMask, count, g_buf.vtx.data() + g_pendingVtxStart);
+    return true;
+}
+
+bool TryColdStrips(const uint8_t* vertices, uint32_t layoutMask, uint32_t stride, uint32_t ends) {
+    // Only a continuation of a resolved rigid 3D packet. No fold, HUD,
+    // occlusion, shadow/character tracking or coverage-dependent work
+    // may silently change from per-strip to per-group.
+    if (!ends || !cur.valid || g_blocksStale || g.DirtyAny() || g.vcdGen != cur.vcdGen ||
+        cur.vcdMtxMask || cur.fold || cur.pixVtx || cur.pixZero || cur.cullAll ||
+        !cur.rs.depthTest || cur.rs.depthFunc == CMP_ALWAYS || !cur.rs.colorWrite ||
+        // Planet opaques write constant zero to destination alpha. Keep
+        // that write; only a draw needing per-strip bounds stays separate.
+        (cur.rs.alphaWrite && SfBoundsWanted() && SfAlphaOther()) ||
+        g_depthMarkNext || g_playerMarkDepth || g_ownerKey || g_warmScope || g_occ.n ||
+        g_cha.hudDepth || g_hudnDepth || g_cha.pend || (ChaOn() && CharaNoteReads()) ||
+        fepar::Pending() || LayoutOf(layoutMask).stride != stride) return false;
+    if (VGX_KNOB(EnvInt("GXV_NOMERGE", 0) != 0)) return false;
+    const uint32_t dmin = DynCullMin();
+    uint32_t start = 0, visible = 0, keep = 0, tests = 0, culled = 0, skipped = 0;
+    for (uint32_t bits = ends; bits; bits &= bits - 1) {
+        const uint32_t next = __builtin_ctz(bits) + 1;
+        const uint32_t n = next - start;
+        if (n < 3) return false;
+        const bool test = dmin && n >= dmin;
+        tests += test;
+        if (test && DynDrawOutside(vertices + start * stride, n, stride)) {
+            ++culled;
+            skipped += (n-2) * 3;
+        } else {
+            visible += n;
+            keep |= 1u << (next-1);
+        }
+        start = next;
+    }
+    if (visible) {
+        uint8_t* out = BeginVertices(layoutMask, visible);
+        if (!out) return false; // ordinary strips can still fit
+        uint32_t packed = 0;
+        if (keep == ends) {
+            std::memcpy(out, vertices, visible * stride);
+            packed = ends;
+        } else {
+            uint32_t written = 0;
+            start = 0;
+            for (uint32_t bits = ends; bits; bits &= bits - 1) {
+                const uint32_t next = __builtin_ctz(bits) + 1;
+                if (keep & (1u << (next-1))) {
+                    std::memcpy(out + written * stride, vertices + start * stride, (next-start) * stride);
+                    written += next-start;
+                    packed |= 1u << (written-1);
+                }
+                start = next;
+            }
+        }
+        SetPendingPosMtxMax(0);
+        g_dynCenList = 1;
+        EmitDraw(0x98, layoutMask, visible, 0xFFFFFFFFu, nullptr, packed);
+        g_dynCenList = 0;
+    }
+    g_cc.dynTested += tests;
+    g_cc.dynCulled += culled;
+    g_cc.dynIdx += skipped;
     return true;
 }
 
@@ -6925,7 +7438,7 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
 // whose vertices all lie outside one plane of the clip volume (left, right, bottom, top, or behind the eye) is not drawn
 // at all: no resolution, no job, no record. A triangle whose three vertices are outside the same plane of the clip volume
 // is clipped away whole, so the picture is the same, bit for bit (GL clips every primitive to the volume).
-//   * The bounds are the list's own: the model-space box of its decoded vertices (RowBoxesOf, worked out once per list when
+//   * The bounds are the list's own: the model-space box of its decoded vertices (RowBounds, worked out once per list when
 //     it is built, from the vertices its static buffer holds), through the position rows of the current matrix index and
 //     the projection registers (XF 0x20..0x26): the very numbers BuildMtxC / BuildProjC put into u_mv and u_proj, which the
 //     vertex shader multiplies the same vertices by (gl_Position = u_proj * (u_mv * (x, y, z, 1))). The transform is
@@ -6982,6 +7495,9 @@ void EmitStaticDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_
     j.owner = g_ownerKey; // (GXV_HRW)
     j.playerMark = g_playerMarkDepth > 0 ? 1u : 0u; // (g30)
     j.depthMark = g_depthMarkNext ? 1 : 0; // (hrw41)
+#if PORT_RUNTIME_DIAGNOSTICS
+    TagPricePhase(j);
+#endif
     j.gxPrim = gxPrim;
     j.prim = prim;
     j.layoutMask = layoutMask;
@@ -7056,7 +7572,7 @@ void StaticRepeatCounters(uint64_t out[8]) {
 // and the second front-end worker refuse while it is on, as they do for GXV_FE_CENSUS.
 namespace {
 paljoin::Census g_pj;
-inline bool PalJoinOn() { static const bool on = VGX_KNOB(EnvInt("GXV_PALJOIN_CENSUS", 0) != 0) != 0; return on; }
+inline bool PalJoinOn() { return VGX_KNOB(EnvInt("GXV_PALJOIN_CENSUS", 0) != 0) != 0; }
 struct PjScope {
     bool on, noted = false;
     paljoin::Verdict v;
@@ -7254,7 +7770,9 @@ void EmitStaticRun(uint8_t prim, uint32_t layoutMask, uint32_t vtxCount, uint32_
     workload::FeScope feStatic(workload::FeStatic);
     PjScope pj; // (GXV_PALJOIN_CENSUS: before anything consumes the pending bounds, the highest row or the dirty flags)
     const uint32_t idxAlt = g_pendingIdxAlt, idxAltCount = g_pendingIdxAltCount; // (GXV_DLVCACHE: consumed by this call, drawn or not)
+    const bool idxTieFree = g_pendingIdxTieFree;
     g_pendingIdxAlt = ~0u;
+    g_pendingIdxTieFree = false;
     const uint32_t vqK = g_pendingVq; // (GXV_VTXPACK: likewise)
     g_pendingVq = 0;
     facecull::Run* const face = g_pendingFace; // (GXV_FACECULL: likewise)
@@ -7329,7 +7847,7 @@ void EmitStaticRun(uint8_t prim, uint32_t layoutMask, uint32_t vtxCount, uint32_
         // (GXV_DLVCACHE: the run's triangles in the vertex-cache order, where the order cannot show; see vgx_dlcache.cpp VcacheSize)
         ++g_cc.vcHad;
         g_cc.vcIdxHad += idxCount;
-        if (OrderFreeState(cur.rs) && idxAltCount && idxAltCount <= idxCount) {
+        if ((OrderFreeState(cur.rs) || (idxTieFree && (cur.rs.cull == CULL_BACK || cur.rs.cull == CULL_FRONT))) && idxAltCount && idxAltCount <= idxCount) {
             ++g_cc.vcTook;
             g_cc.vcIdxTook += idxAltCount;
             idxOffset = idxAlt;
@@ -7384,6 +7902,9 @@ void EmitStaticRun(uint8_t prim, uint32_t layoutMask, uint32_t vtxCount, uint32_
     j.owner = g_ownerKey; // (GXV_HRW)
     j.playerMark = g_playerMarkDepth > 0 ? 1u : 0u; // (g30)
     j.depthMark = g_depthMarkNext ? 1 : 0; // (hrw41)
+#if PORT_RUNTIME_DIAGNOSTICS
+    TagPricePhase(j);
+#endif
     j.prim = prim;
     j.layoutMask = layoutMask;
     j.count = vtxCount;
@@ -7570,6 +8091,8 @@ void QueueCopyTex(const void* dest, bool clear) {
     g_silhHintNext = 0;
     c.bracket = g_bb.capNext ? static_cast<uint8_t>(g_bb.cur) : 0; // (GXV_BLOOM_BRACKET: the marker covers this one copy)
     g_bb.capNext = false;
+    c.tileSave = g_tsNext ? 1 : 0; // (GXV_TILESAVE: likewise)
+    g_tsNext = false;
     c.depthMark = g_depthMarkNext ? 1 : 0; // (hrw41: likewise; the mark stays up to the picture's end)
     if (c.silhHint != 0) { // (GXV_SILH_OCC, across26: the game's "cannot show" stands only while the occlusion query agrees; else the picture is treated as "may show")
         const int om = SilhOccMode();
@@ -7650,6 +8173,7 @@ void QueueCopyDisp(bool clear) {
     sc::PictureEnd(); // (GXV_STREAM_CENSUS, vgx_census.inc: a counted picture ends here; one flag test otherwise)
     g_transientNext = false; // (GXV_INDCAP_SKIP: a marker never reaches past the picture's display copy)
     g_silhHintNext = 0;
+    g_tsNext = false; // (GXV_TILESAVE: likewise)
     CopyDispCmd c;
     c.src = g.dispCopySrc;
     c.clear = MakeClear(clear);
@@ -8046,13 +8570,19 @@ static void MarkTransientCopies() {
     // one keeps the captures for GXV_INDCAP_PREDICT pictures; one whose texture's last capture was left out is a stale read.
     if (!g_icTargets.empty()) {
         uint32_t open = (1u << g_icTargets.size()) - 1u; // (targets not written yet in this picture)
-        bool marked[8] = {};
-        for (size_t i = 0; i < n; ++i) // (does the picture capture each target at all - for the log's class)
-            if (g_buf.cmds[i].type == CMD_COPY_TEX) {
-                const CopyTexCmd& y = g_buf.copyTex[g_buf.cmds[i].arg];
-                for (size_t t = 0; t < g_icTargets.size(); ++t) marked[t] = marked[t] || (y.transient && y.texId == g_icTargets[t]);
+        // This classification is only printed for a stale read. A healthy
+        // picture doesn't need an additional full walk just to prepare it.
+        auto marked = [&](uint32_t id) {
+            for (const Cmd& cmd : g_buf.cmds) if (cmd.type == CMD_COPY_TEX) {
+                const auto& copy = g_buf.copyTex[cmd.arg];
+                if (copy.transient && copy.texId == id) return true;
             }
+            return false;
+        };
+        uint32_t ids = 0;
+        for (const uint32_t id : g_icTargets) ids |= 1u << (id & 31u);
         auto target = [&](uint32_t id) -> int {
+            if (!(ids & (1u << (id & 31u)))) return -1;
             for (size_t t = 0; t < g_icTargets.size(); ++t)
                 if ((open & (1u << t)) && g_icTargets[t] == id) return static_cast<int>(t);
             return -1;
@@ -8061,8 +8591,8 @@ static void MarkTransientCopies() {
             const Cmd& x = g_buf.cmds[i];
             if (x.type == CMD_DRAW) {
                 const DrawRec& d = g_buf.draws[x.arg];
-                for (int m = 0; m < 8; ++m) {
-                    if (!(d.texMask & (1u << m))) continue;
+                for (unsigned mask = d.texMask; mask; mask &= mask - 1) {
+                    const int m = __builtin_ctz(mask);
                     const int t = target(d.tex[m].texId);
                     if (t < 0) continue;
                     ++g_icCtr.pre;
@@ -8078,7 +8608,7 @@ static void MarkTransientCopies() {
                                          static_cast<unsigned>(stage), static_cast<unsigned>(i), static_cast<unsigned>(n), static_cast<unsigned>(d.fsId), m,
                                          d.vbuf ? "a cached display list: a J3D model's material" : "streamed vertices: a particle, a 2D or direct draw",
                                          d.tex[m].texId,
-                                         marked[t] ? "before this picture's own capture of it" : "in a picture that does not capture it (another timing)",
+                                         marked(d.tex[m].texId) ? "before this picture's own capture of it" : "in a picture that does not capture it (another timing)",
                                          mode);
                     ++g_icCtr.stale;
                     unstale(k);
@@ -8119,44 +8649,9 @@ static void MarkTransientCopies() {
         if (!c.transient || c.skip) continue;
         ++g_icCtr.marked;
         if (c.fromPass || c.passMore || c.srcTex || c.dstTexW || c.depth || c.texId == 0) { ++g_icCtr.kept; continue; } // (not the plain capture)
-        bool read = false;
-        for (size_t j = i + 1; j < n && !read; ++j) {
-            const Cmd& x = g_buf.cmds[j];
-            if (x.type == CMD_DRAW) {
-                const DrawRec& d = g_buf.draws[x.arg];
-                for (int m = 0; m < 8 && !read; ++m) read = (d.texMask & (1u << m)) && d.tex[m].texId == c.texId;
-            } else if (x.type == CMD_COPY_TEX) {
-                const CopyTexCmd& y = g_buf.copyTex[x.arg];
-                if (y.srcTex == c.texId) read = true;
-                else if (y.texId == c.texId && !y.skip) break; // (written again: what follows reads that copy)
-            } else if ((x.type == CMD_TEX_FREE && x.arg == c.texId) || (x.type == CMD_TEX_UPLOAD && g_buf.uploads[x.arg].texId == c.texId)) {
-                break;
-            }
-        }
+        const size_t firstReader = indcapvis::NextReader(g_buf, i + 1, c.texId);
+        const bool read = firstReader != n;
         if (read && IndCapVis()) {
-            // (GXV_INDCAP_VIS: every reader of this capture invisible -> left out like an unread one; the same bookkeeping)
-            std::vector<vgx::indcapvis::Reader> rd;
-            for (size_t j = i + 1; j < n; ++j) {
-                const Cmd& x = g_buf.cmds[j];
-                if (x.type == CMD_DRAW) {
-                    const DrawRec& d = g_buf.draws[x.arg];
-                    for (int m = 0; m < 8; ++m)
-                        if ((d.texMask & (1u << m)) && d.tex[m].texId == c.texId) {
-                            vgx::indcapvis::Reader r;
-                            r.occ = d.occ != 0;
-                            r.exX = d.exX; r.exY = d.exY; r.exW = d.exW; r.exH = d.exH;
-                            r.scX = d.rs.scX; r.scY = d.rs.scY; r.scW = d.rs.scW; r.scH = d.rs.scH;
-                            rd.push_back(r);
-                            break;
-                        }
-                } else if (x.type == CMD_COPY_TEX) {
-                    const CopyTexCmd& y = g_buf.copyTex[x.arg];
-                    if (y.srcTex == c.texId) { vgx::indcapvis::Reader r; r.atlas = true; rd.push_back(r); }
-                    else if (y.texId == c.texId && !y.skip) break;
-                } else if ((x.type == CMD_TEX_FREE && x.arg == c.texId) || (x.type == CMD_TEX_UPLOAD && g_buf.uploads[x.arg].texId == c.texId)) {
-                    break;
-                }
-            }
             vgx::indcapvis::Facts f;
             f.efbW = g.efbW; f.efbH = g.efbH;
             f.overscan = port::getenv25::OverscanOn();
@@ -8166,7 +8661,7 @@ static void MarkTransientCopies() {
             f.cut = IcCamCut();
             f.shape = c.clear.enable || c.dry;
             f.prevcap = port::getenv25::PrevCapOn();
-            const vgx::indcapvis::Verdict v = vgx::indcapvis::Decide(rd.data(), static_cast<int>(rd.size()), f);
+            const auto v = indcapvis::ClassifyReaders(g_buf, firstReader, c.texId, f);
             ++g_ivSeen;
             if (v == vgx::indcapvis::V_DRY) {
                 ++g_ivDry;
@@ -8571,6 +9066,11 @@ static void MarkSwapCopies() {
         // (the shape the back end's EfbSwap takes: the whole EFB 1:1 into a texture of its own, from the EFB's colour)
         if (c.skip || c.fromPass || c.passMore || c.depth || c.fill || c.srcTex || c.dstTexW || c.texId == 0) continue;
         if (c.src.x != 0 || c.src.y != 0 || c.dstW != c.src.w || c.dstH != c.src.h || c.src.w < 64 || c.src.h < 64) continue;
+        // The back end can only hand over the whole EFB. No need for
+        // two material walks for each partial copy of a stable target.
+        if (g_buf.targets.empty() && (c.src.w != g.efbW || c.src.h != g.efbH)) continue;
+        // (e.g. FallOutFieldDraw GX_CTF_A8 capture with AlphaUpdate(FALSE): swapping to a recycled spare leaves dirty alpha when clear only touches colour)
+        if (c.clear.enable && c.clear.color != c.clear.alpha) continue;
         uint32_t valid = 0; // channels the conversion leaves unchanged
         for (int r = 0; r < 4; ++r) {
             bool same = c.add[r] == 0.0f;
@@ -8578,27 +9078,7 @@ static void MarkSwapCopies() {
             if (same) valid |= 1u << r;
         }
         if (valid == 0xFu) continue; // (no conversion: GXV_EFBSWAP's own case)
-        uint32_t need = 0;
-        for (size_t j = i + 1; j < n && (need & ~valid) == 0; ++j) {
-            const Cmd& x = g_buf.cmds[j];
-            if (x.type == CMD_DRAW) {
-                const DrawRec& d = g_buf.draws[x.arg];
-                for (int m = 0; m < 8; ++m) {
-                    if (!(d.texMask & (1u << m)) || d.tex[m].texId != c.texId) continue;
-                    const uint32_t chan = d.fsId < g_fsReg.sources.size() && g_fsReg.sources[d.fsId] ? g_fsReg.sources[d.fsId]->texChan : 0xFFFFFFFFu;
-                    need |= (chan >> (4 * m)) & 0xFu;
-                }
-            } else if (x.type == CMD_COPY_TEX) {
-                const CopyTexCmd& y = g_buf.copyTex[x.arg];
-                if (y.srcTex == c.texId) need |= 0xFu;
-                else if (y.texId == c.texId) break; // (written again: what follows does not see this copy)
-            } else if (x.type == CMD_TEX_FREE && x.arg == c.texId) {
-                break;
-            } else if (x.type == CMD_TEX_UPLOAD && g_buf.uploads[x.arg].texId == c.texId) {
-                break;
-            }
-        }
-        c.swapOk = (need & ~valid) == 0;
+        c.swapOk = indcapvis::CanHandOver(g_buf, i + 1, c.texId, valid, g_fsReg.sources);
         // GXV_EFBSWAP2_PREDICT=1 (default; only with GXV_EFBSWAP2): the readers of the texture's PREVIOUS picture earlier in this
         // frame (from the frame's start, or the last write into it, up to this copy) are what the next frame will most likely do
         // with this copy's picture. If they read a channel the conversion changes, a swap now would be undone next frame by
@@ -8610,12 +9090,7 @@ static void MarkSwapCopies() {
             for (size_t j = i; j-- > 0 && (before & ~valid) == 0;) {
                 const Cmd& x = g_buf.cmds[j];
                 if (x.type == CMD_DRAW) {
-                    const DrawRec& d = g_buf.draws[x.arg];
-                    for (int m = 0; m < 8; ++m) {
-                        if (!(d.texMask & (1u << m)) || d.tex[m].texId != c.texId) continue;
-                        const uint32_t chan = d.fsId < g_fsReg.sources.size() && g_fsReg.sources[d.fsId] ? g_fsReg.sources[d.fsId]->texChan : 0xFFFFFFFFu;
-                        before |= (chan >> (4 * m)) & 0xFu;
-                    }
+                    before |= indcapvis::Channels(g_buf.draws[x.arg], c.texId, g_fsReg.sources);
                 } else if (x.type == CMD_COPY_TEX) {
                     const CopyTexCmd& y = g_buf.copyTex[x.arg];
                     if (y.srcTex == c.texId) before |= 0xFu;
@@ -8924,6 +9399,42 @@ struct ConstTex {
     uint16_t w, h;
 };
 std::unordered_map<uint32_t, ConstTex> g_constTex;
+// 256-entry direct-mapped L1 hot cache in front of g_constTex (reset on erase/clear).
+struct ConstTexHotSlot {
+    uint32_t texId = 0;
+    bool valid = false;
+    ConstTex val{};
+};
+constexpr size_t kConstTexHotN = 256;
+ConstTexHotSlot g_constTexHot[kConstTexHotN];
+inline ConstTexHotSlot& HotSlot(uint32_t texId) { return g_constTexHot[(texId * 0x9E3779B1u) & (kConstTexHotN - 1u)]; }
+inline const ConstTex* ConstTexHotFind(uint32_t texId) {
+    const ConstTexHotSlot& s = HotSlot(texId);
+    if (s.valid && s.texId == texId) return &s.val;
+    auto it = g_constTex.find(texId);
+    if (it == g_constTex.end()) return nullptr;
+    ConstTexHotSlot& ms = HotSlot(texId);
+    ms.texId = texId;
+    ms.valid = true;
+    ms.val = it->second;
+    return &ms.val;
+}
+inline void ConstTexSet(uint32_t texId, const ConstTex& ct) {
+    g_constTex[texId] = ct;
+    ConstTexHotSlot& s = HotSlot(texId);
+    s.texId = texId;
+    s.valid = true;
+    s.val = ct;
+}
+inline void ConstTexErase(uint32_t texId) {
+    g_constTex.erase(texId);
+    ConstTexHotSlot& s = HotSlot(texId);
+    if (s.valid && s.texId == texId) s.valid = false;
+}
+inline void ConstTexClear() {
+    g_constTex.clear();
+    for (ConstTexHotSlot& s : g_constTexHot) s.valid = false;
+}
 // GXV_SHADOWFILL_BOUNDS (ShadowFillPass, before this pass): per copy of the frame, 1 when the copy reads only the EFB's alpha and that
 // alpha is known to be 0 over its whole source (what pass isolation's history cannot know: draws that write the constant 0).
 std::vector<uint8_t> g_sfZeroCopy;
@@ -9077,6 +9588,8 @@ bool LeftoversUnseen(size_t from, const EfbRect& r, uint8_t written) {
     return false;
 }
 
+std::vector<std::pair<size_t, uint32_t>> g_isolateBegins; // (index of the run's first draw, pass index)
+
 void IsolatePasses() {
     const bool on = VGX_KNOB(EnvInt("GXV_PASSISO", 1) != 0) != 0;
     if (!on) return;
@@ -9094,7 +9607,7 @@ void IsolatePasses() {
     // rectangle is made from the same pass (the game copies one blurred picture at two sizes).
     int chainCopy = -1, chainPass = -1;
     EfbRect chainSrc{};
-    std::vector<std::pair<size_t, uint32_t>> begins; // (index of the run's first draw, pass index)
+    g_isolateBegins.clear();
     auto runToEfb = [&] {
         if (runDraws) HistDrawn(runWrites, runBox);
         runDraws = 0;
@@ -9145,7 +9658,7 @@ void IsolatePasses() {
                     --fr.passesDirect;
                 }
                 t.fromPass = true;
-                g_constTex.erase(t.texId);
+                ConstTexErase(t.texId);
                 chainCopy = static_cast<int>(c.arg);
                 if (logThis) std::fprintf(stderr, "[passlog] copy -> tex %u: a further copy of the same pass\n", t.texId);
                 break;
@@ -9191,9 +9704,9 @@ void IsolatePasses() {
                     if (t.crowd.valid() && t.crowdFormat == 5 && t.dstW == t.crowd.words[6] && t.dstH == t.crowd.words[7])
                         ps.crowd = t.crowd;
                 }
-                g_constTex.erase(t.texId);
+                ConstTexErase(t.texId);
                 g_buf.passes.push_back(ps);
-                begins.emplace_back(runFirst, static_cast<uint32_t>(g_buf.passes.size() - 1));
+                g_isolateBegins.emplace_back(runFirst, static_cast<uint32_t>(g_buf.passes.size() - 1));
                 t.fromPass = true;
                 ++fr.passes;
                 fr.passDraws += runDraws;
@@ -9227,17 +9740,17 @@ void IsolatePasses() {
                         q[k] = std::floor(cv * 255.0f + 0.5f) / 255.0f;
                     }
                     for (int r = 0; r < 4; ++r) ct.rgba[r] = t.mat[r][0] * q[0] + t.mat[r][1] * q[1] + t.mat[r][2] * q[2] + t.mat[r][3] * q[3] + t.add[r];
-                    auto it = g_constTex.find(t.texId);
-                    if (it != g_constTex.end() && it->second.w == ct.w && it->second.h == ct.h && std::memcmp(it->second.rgba, ct.rgba, sizeof ct.rgba) == 0) {
+                    const ConstTex* prev = ConstTexHotFind(t.texId);
+                    if (prev && prev->w == ct.w && prev->h == ct.h && std::memcmp(prev->rgba, ct.rgba, sizeof ct.rgba) == 0) {
                         t.skip = true; // the texture already holds exactly this
                         ++fr.fillsRedundant;
                     } else {
-                        g_constTex[t.texId] = ct;
+                        ConstTexSet(t.texId, ct);
                     }
                     if (sfZero) SfNoteFill(t.skip);
                 } else if (!t.skip) {
                     ++fr.efbReads;
-                    g_constTex.erase(t.texId);
+                    ConstTexErase(t.texId);
                 }
             }
             if (ClearIsNoOp(t.src, t.clear)) {
@@ -9264,10 +9777,10 @@ void IsolatePasses() {
         case CMD_SET_TARGET:
             runToEfb();
             for (auto& h : g_efbHist) h.clear();
-            g_constTex.clear(); // (the back end's copy textures change size with the target)
+            ConstTexClear(); // (the back end's copy textures change size with the target)
             break;
         case CMD_TEX_FREE:
-            g_constTex.erase(c.arg);
+            ConstTexErase(c.arg);
             break;
         case CMD_PRESENT:
             runToEfb();
@@ -9276,9 +9789,9 @@ void IsolatePasses() {
             break;
         }
     }
-    if (begins.empty()) return;
+    if (g_isolateBegins.empty()) return;
     // Insert the CMD_PASS_BEGIN commands (back to front, so the recorded indices stay valid).
-    for (size_t k = begins.size(); k-- > 0;) cmds.insert(cmds.begin() + static_cast<std::ptrdiff_t>(begins[k].first), Cmd{CMD_PASS_BEGIN, begins[k].second});
+    for (size_t k = g_isolateBegins.size(); k-- > 0;) cmds.insert(cmds.begin() + static_cast<std::ptrdiff_t>(g_isolateBegins[k].first), Cmd{CMD_PASS_BEGIN, g_isolateBegins[k].second});
 }
 } // namespace
 
@@ -9412,6 +9925,19 @@ struct CornerTrack {
     }
     void Unknown(bool target) { state = UNKNOWN; first = 0; byFill = false; if (target) targetChanged = true; }
 } g_cornerTrack;
+void CornerNextPicture() {
+    static const bool on = EnvInt("GXV_MSAA_CORNER_GUARD", 0) == 1;
+    if (!on || !port_vgx_efb_samples) return;
+#if PORT_RUNTIME_DIAGNOSTICS && defined(__VGX_VITA__)
+    static const bool trial = EnvInt("GXV_CORNER_MSAA", 0) == 1 && EnvInt("PETARI_BOOT", 0) == 1;
+    if (trial) return; // The back end rechecks the actual sample count, storage and region support.
+#endif
+    const bool skip = port_vgx_efb_samples() > 1 && CornerPassMode() == 1;
+    if (skip == g_skipMsaaCorner) return;
+    g_skipMsaaCorner = skip;
+    g_cornerTrack.have = g_cpRm.have = false;
+    if (port_log_summary) port_log_summary("msaa-corner: front-end corner tracking %s; original copy retained while off", skip ? "off" : "on");
+}
 // (fix47) The fill's certificate. On the console (Vita3K c36b, Beach Bowl) every copy was marked but none planned: "a replayed draw tests depth 600". The draws that
 // test depth are not Mario's (his model is drawn with J3DModelX display list 1 / 14: no depth test, GXSetDstAlpha constants) but the picture's shadow volumes: their
 // boxes lie over the top-right corner (or are not known), so N holds the corner from the first volume on and `first` was a volume. What N cannot know is that the
@@ -10381,7 +10907,7 @@ void SilhFusePass() {
         if (c.src.x != 0 || c.src.y != 0 || c.src.w != efbW || c.src.h != efbH || c.dstW != c.src.w || c.dstH != c.src.h) continue;
         ++g_szCtr.captures;
         auto refuse = [&](int w) { ++g_szCtr.why[w]; };
-        if (ShadowFetchMode()) { refuse(Census::W_FETCH); continue; }
+        if (silhfuse::ShadowFetchOwnsPair(c.fetchMode)) { refuse(Census::W_FETCH); continue; }
         if (c.clear.enable || c.clearElided) { refuse(Census::W_COPYSHAPE); continue; }
         if (!c.swapOk) { refuse(Census::W_SWAP); continue; }
         const long j = silhfuse::NextDraw(static_cast<long>(i), static_cast<long>(n), [&](long q) -> uint8_t {
@@ -10793,7 +11319,44 @@ bool SsFullCover(const DrawRec& d, int efbW, int efbH) {
     const RenderState& rs = d.rs;
     return !rs.depthTest || (rs.depthFunc & 7) == CMP_ALWAYS;
 }
-void ShadowStencilPass() {
+// GXV_FESM_PASSPF (fesm; read once, default 0): cache hints for the picture-end passes that walk the command list and read each draw's record
+// (ShadowStencilPass, SilhGatePass). A DrawRec is 236 bytes, about 8 lines of the console's 32; the pass reads its first line (texMask, fsId,
+// cover, the extent), its render state, and the texture ids at the end, one dependent miss after another, and the console has no hardware
+// prefetcher (the sampler's top address in ShadowStencilPass is the load of the record's texMask byte). The record of the command `ahead`
+// places on is hinted (PLD: never faults, never changes a value, so the passes' results cannot change); the command list is read
+// sequentially, so the hints are for records the loop will in fact reach. 1: three lines (the head, the render state, the first textures);
+// 2: every line of the record. 0: off.
+inline int PassPfMode() { return static_cast<int>(VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_FESM_PASSPF", 0), 0, 2)))); }
+constexpr size_t kPassPfAhead = 6;
+inline void PassPfHint(const std::vector<Cmd>& cmds, size_t j, int mode) {
+    if (j >= cmds.size() || cmds[j].type != CMD_DRAW) return;
+    const uint8_t* r = reinterpret_cast<const uint8_t*>(g_buf.draws.data() + cmds[j].arg);
+    __builtin_prefetch(r, 0, 3);
+    if (mode == 1) {
+        __builtin_prefetch(r + 96, 0, 3);
+        __builtin_prefetch(r + 128, 0, 3);
+    } else {
+        for (unsigned o = 32; o < sizeof(DrawRec); o += 32) __builtin_prefetch(r + o, 0, 3);
+    }
+}
+// The two shadow planners inspect large DrawRecs for each possible alpha
+// window. A window cannot affect a draw unless it ends in an alpha capture.
+// Find the last possible endpoint once using only compact commands and copies.
+// Keep SET_TARGET for the next buffer's initial dimensions. We bound only
+// classification: texture hazards, fill lookahead and output still see all n.
+static size_t ShadowWindowEnd(const CmdBuf& buf) {
+    for (size_t i = buf.cmds.size(); i; --i) {
+        const Cmd& cmd = buf.cmds[i - 1];
+        if (cmd.type == CMD_SET_TARGET) return i;
+        if (cmd.type != CMD_COPY_TEX) continue;
+        const auto& t = buf.copyTex[cmd.arg];
+        if (!t.src.x && !t.src.y && t.dstW == t.src.w && t.dstH == t.src.h &&
+            !t.srcTex && !t.fromPass && !t.depth && !t.fill && t.texId && SsMatIsAlpha(t))
+            return i;
+    }
+    return 0;
+}
+void ShadowStencilPass(size_t windowEnd) {
     const int mode = ShadowStencilMode();
     g_ssZeroFill.clear();
     if (!mode) return;
@@ -10886,7 +11449,9 @@ void ShadowStencilPass() {
         if (in && layers) { ++g_ssCtr.windows; ++g_ssCtr.why[bad >= 0 ? bad : why]; noteWin(); ++g_ssCls.why[bad >= 0 ? bad : why]; }
         in = false;
     };
-    for (size_t i = 0; i < n; ++i) {
+    const int passPf = PassPfMode();
+    for (size_t i = 0; i < std::min(n, windowEnd); ++i) {
+        if (passPf) PassPfHint(cmds, i + kPassPfAhead, passPf);
         const Cmd c = cmds[i];
         switch (c.type) {
         case CMD_SET_TARGET:
@@ -11095,7 +11660,7 @@ void ShadowStencilPass() {
             if (reason >= 0) break;
             // (fix47, GXV_CORNERPASS: "the fill's certificate" at CornerTrack) every alpha writer of the window is a classified layer and every check above was really
             // made (no test break, no unplaced silhouette-shaped writer): after this fill the EFB's alpha is 0
-            if (CornerPassMode() != 0 && unkSil.empty() && brk == 0) g_ssZeroFill.push_back(cmds[j].arg);
+            if (!g_skipMsaaCorner && CornerPassMode() != 0 && unkSil.empty() && brk == 0) g_ssZeroFill.push_back(cmds[j].arg);
             const bool dropSil = (gateDrop && t.silhHint == 1 && !occKeep && (!silIdx.empty() || !unkSil.empty())); // (hint 1: the silhouette cannot show: its draws are left out)
             if (dropSil || (gateAny && t.silhHint == 1 && (!silIdx.empty() || !unkSil.empty()))) g_ssCls.silDropped += silIdx.size() + unkSil.size();
             if (mode == 1) {
@@ -11184,8 +11749,7 @@ void ShadowStencilVerify() {
 } // namespace
 void ShadowStencilUsable(int on) { g_ssUsable.store(on, std::memory_order_release); }
 int ShadowStencilMode() {
-    static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_SHADOW_STENCIL", 0), 0, 3));
-    return m;
+    return VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_SHADOW_STENCIL", 0), 0, 3))); // (a draw asks: no guard barrier)
 }
 void ShadowStencilCounters(uint64_t out[24]) {
     out[0] = g_ssCtr.pictures;
@@ -11239,7 +11803,7 @@ void SilhOccLog(int om) {
         static_cast<unsigned long long>(h.gluePolled.load()), static_cast<unsigned long long>(h.glueNoSlot.load()), static_cast<unsigned long long>(h.glueForced.load()));
     if (port_log_summary) port_log_summary("%s", line);
 }
-void SilhGatePass() {
+void SilhGatePass(size_t windowEnd) {
     int mode = SilhGateMode();
     const int om = SilhOccMode(); // (across26, GXV_SILH_OCC: the silhouette's draws are flagged for the back end's occlusion query; the census mode runs the pass with the gate's census)
     if (!mode && om == 3) mode = 2;
@@ -11252,9 +11816,13 @@ void SilhGatePass() {
     const bool stencilOn = ShadowStencilMode() >= 1; // (stencil43: the destination-alpha silhouette is a placed layer too; the gate counts it as a silhouette either way)
     bool in = false, sawCopy = false;
     int vol = 0, sil = 0, unk = 0;
-    std::vector<size_t> silCmds; // (stencil43: the window's silhouette draws)
-    std::vector<uint8_t> drop;
-    for (size_t i = 0; i < n; ++i) {
+    static std::vector<size_t> silCmds; // (stencil43: the window's silhouette draws; persistent to avoid per-frame alloc)
+    static std::vector<uint8_t> drop;
+    silCmds.clear();
+    drop.clear();
+    const int passPf = PassPfMode();
+    for (size_t i = 0; i < std::min(n, windowEnd); ++i) {
+        if (passPf) PassPfHint(cmds, i + kPassPfAhead, passPf);
         const Cmd c = cmds[i];
         switch (c.type) {
         case CMD_SET_TARGET:
@@ -11305,7 +11873,8 @@ void SilhGatePass() {
                          rect[3] >= 1.0f - 1e-4f;
             }
             bool other = false;
-            for (size_t q = 0; q < n && !other && fillOk; ++q) {
+            const bool earlyKeep = (mode == 1 && (vol > 0 || unk > 0 || (sil > 0 && t.silhHint != 1)));
+            for (size_t q = 0; q < n && !other && fillOk && !earlyKeep; ++q) {
                 if (q == j) continue;
                 const Cmd& x = cmds[q];
                 if (x.type == CMD_DRAW) {
@@ -11339,6 +11908,8 @@ void SilhGatePass() {
                 // where a later draw that blends by destination alpha would read it; the hint says nothing would pass anyway)
                 if (stencilOn && sil && t.silhHint == 1 && om == 0) // (with GXV_SILH_OCC the draws stay: their count is what lets the silhouette come back)
                     for (size_t ix : silCmds) drop[ix] = 1;
+                else if (om && sil > 0) // (GXV_SILH_GATE + GXV_SILH_OCC: fill quad dropped while occ silhouette draws stay -> mask alphaWrite so EFB alpha 0x90 never leaks)
+                    for (size_t ix : silCmds) g_buf.draws[cmds[ix].arg].rs.alphaWrite = 0;
             }
             sawCopy = true;
             break;
@@ -12132,7 +12703,12 @@ void AtlasPasses() {
         if (!noMerge && fr.atlasRemaps && c.type == CMD_DRAW && n > 0 && out[n - 1].type == CMD_DRAW) {
             DrawRec& a = g_buf.draws[out[n - 1].arg];
             const DrawRec& b = g_buf.draws[c.arg];
-            if (a.vbuf == 0 && b.vbuf == 0 && a.vchunk == b.vchunk && a.vtxOffset == b.vtxOffset && a.prim == b.prim && a.layoutMask == b.layoutMask &&
+#if PORT_RUNTIME_DIAGNOSTICS
+            const bool priceSame = GpuPriceMode() == 0 || a.pricePhase == b.pricePhase;
+#else
+            const bool priceSame = true;
+#endif
+            if (priceSame && a.vbuf == 0 && b.vbuf == 0 && a.vchunk == b.vchunk && a.vtxOffset == b.vtxOffset && a.prim == b.prim && a.layoutMask == b.layoutMask &&
                 a.vsId == b.vsId && a.fsId == b.fsId && a.texMask == b.texMask && a.idxOffset + a.idxCount == b.idxOffset &&
                 a.depthMark == b.depthMark && a.hud == b.hud && a.owner == b.owner && a.playerMark == b.playerMark &&
                 a.vtxFirst + a.vtxCount == b.vtxFirst && a.vtxCount + b.vtxCount <= 0xFFFF &&
@@ -12474,6 +13050,7 @@ void WarmScopeMarker(uint32_t kind) {
         s.armedHandle = dj::g_armedHandle;
         s.armedList = dj::g_armedList;
         g_warmUni.clear();
+        g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
         for (int b = 0; b < UB_COUNT; ++b) { g_warmBlockOff[b] = kNoBlock; g_warmBlockLen[b] = 0; }
         g_blocksStale = true; // (the scratch arena holds nothing)
         g_warmScope = true;
@@ -12486,6 +13063,7 @@ void WarmScopeMarker(uint32_t kind) {
     g = s.g;
     g.vcdGen = gen + 1;    // (a generation no format of the scope had)
     g.layoutDirty = true;  // (the plans of the scope's formats are made again from the registers put back)
+    g_clipDirty = true;
     cur = s.cur;
     g_curKey = s.curKey;
     g_blocksStale = s.blocksStale;
@@ -12573,7 +13151,7 @@ long RehearseMode() {
     }();
     return m;
 }
-bool WarmScopeHonoured() { return PrewarmMode() != 0 || LayoutWarmMode() != 0 || StageEnumMode() != 0 || RehearseMode() != 0; }
+bool WarmScopeHonoured() { return PrewarmMode() != 0 || LayoutWarmMode() != 0 || StageEnumMode() != 0 || RehearseMode() != 0 || Prewarm312Mode() != 0; } // (GXV_PREWARM312: its lists are named inside a scope)
 extern "C" const char* port_layoutwarm_name(unsigned id) __attribute__((weak));
 extern "C" uint32_t port_scene_serial(void) __attribute__((weak));
 namespace {
@@ -12743,12 +13321,88 @@ static void BloomBracketPass() {
     }
 }
 
+// Run on the renderer after the target has settled. The front end may
+// be several pictures ahead of a capture or a change of sample count.
+bool PlanTileSaves(const CmdBuf& buf, uint32_t host, int ew, int eh, int rw, int rh, std::vector<Cmd>& filtered) {
+    const int mode = TileSaveMode();
+    if (mode == 0) return false;
+    const bool marked = std::any_of(buf.copyTex.begin(), buf.copyTex.end(), [](const CopyTexCmd& c) { return c.tileSave != 0; });
+    if (!marked && g_tsStale.n == 0) return false;
+    const auto& cmds = buf.cmds;
+    if (buf.hrwId || buf.hrwReplayId || buf.hrwFresh || buf.crowdActive) host |= 0x100u;
+    size_t dropAt[8];
+    size_t putAt[8];
+    size_t drops = 0;
+    if (marked) {
+        g_tsCensus.Picture();
+        ++g_tsTotals[0];
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            if (cmds[i].type == CMD_SET_TARGET) { host |= 0x200u; continue; }
+            if (cmds[i].type != CMD_COPY_TEX || cmds[i].arg >= buf.copyTex.size() || !buf.copyTex[cmds[i].arg].tileSave) continue;
+            size_t put = SIZE_MAX;
+            const auto& save = buf.copyTex[cmds[i].arg];
+            tilesave::Reason r = tilesave::ExactGrid(save, ew, eh, rw, rh) ? tilesave::Scan(buf, i, host, &put) : tilesave::kCopyShape;
+            if (r == tilesave::kDropped && (drops >= 8 || g_tsCensus.selfOff)) r = tilesave::kBoundary; // (more saves than the table holds / the tripwire went off: kept)
+            // (a put-back that an earlier save of this picture already claimed: kept)
+            for (size_t k = 0; k < drops && r == tilesave::kDropped; ++k)
+                if (putAt[k] == put || putAt[k] == i || dropAt[k] == put) r = tilesave::kSharedRead;
+            ++g_tsTotals[1];
+            if (r != tilesave::kDropped) { g_tsCensus.Note(r); continue; }
+            dropAt[drops] = i;
+            putAt[drops] = put;
+            ++drops;
+        }
+    }
+    // the tripwire, on the commands as they are before anything is taken out: a read of a texture whose last save was left out
+    unsigned stale = 0;
+    const bool safe = tilesave::CheckPlan(buf, g_tsStale, dropAt, putAt, drops, stale);
+    for (size_t k = 0; k < drops; ++k) g_tsCensus.Note(safe ? tilesave::kDropped : tilesave::kBoundary);
+    if (safe) g_tsTotals[2] += drops;
+    if (!safe || mode != 1) drops = 0;
+    if (stale) {
+        g_tsCensus.staleReads += stale;
+        if (!g_tsCensus.selfOff) {
+            g_tsCensus.selfOff = true;
+            const char* const m = "tilesave: STALE READ: a draw sampled a tile save that GXV_TILESAVE had left out (%u in this picture): the switch is off for the rest of the run";
+            if (port_log_summary) port_log_summary(m, stale);
+            else std::fprintf(stderr, "[vgx] tilesave: STALE READ (%u)\n", stale);
+        }
+    }
+    if (drops) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            const CopyTexCmd& c = buf.copyTex[cmds[dropAt[0]].arg];
+            const char* const m = "tilesave: GXV_TILESAVE=1: first tile save left out with its put-back: texture %u, EFB rectangle (%d,%d) %dx%d, picture %llu (the chain between them is an offscreen pass)";
+            if (port_log_summary) port_log_summary(m, c.texId, c.src.x, c.src.y, c.src.w, c.src.h, static_cast<unsigned long long>(buf.frame));
+            else std::fprintf(stderr, "[vgx] tilesave: first tile save left out: texture %u\n", c.texId);
+        }
+        filtered.clear();
+        filtered.reserve(cmds.size());
+        for (size_t r = 0; r < cmds.size(); ++r) {
+            bool omit = false;
+            for (size_t k = 0; k < drops; ++k)
+                if (dropAt[k] == r || putAt[k] == r) { omit = true; break; }
+            if (!omit) filtered.push_back(cmds[r]);
+        }
+    }
+    char line[700];
+    static const long logEvery = std::clamp<long>(EnvInt("GXV_TILESAVE_LOG", 300), 0, 1000000); // (marked saves between two log lines; 0 none)
+    if (g_tsCensus.Line(line, sizeof line, static_cast<uint64_t>(logEvery), mode) > 0) {
+        if (port_log_summary) port_log_summary("%s", line);
+        else std::fprintf(stderr, "[vgx] %s\n", line);
+    }
+    return drops != 0;
+}
+
 void FrontPresent(bool direct, void (*onDecoded)()) {
     J3n2Flush(); // (GXV_J3DNATIVE=4 / 5: a chain still active at the picture's end ends here)
     g_depthMarkNext = false; // (hrw41, c183fix F7: every picture ends here, with or without a display copy; its mark never reaches the next picture)
     g_playerMarkDepth = 0;
     if (!g_shaderListDone) EnsureShaderList();
     TexCacheEndFrame();
+    DlColdFrame(g_frame);
+    DlPrewarm312Frame(g_frame); // (GXV_PREWARM312: the stage's tally and lines; nothing with the switch off)
     Fe24Log();
     DynCenLog();
     PalJoinLog(); // (paljoin31: the "pal-census:" lines every 5 s with GXV_PALJOIN_CENSUS)
@@ -12780,14 +13434,19 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
         g_buf.crowdInvalid = g_crowdInvalid;
     }
     BloomBracketPass(); // (GXV_BLOOM_BRACKET: a dead bloom bracket's capture, fill and put-back, before every other pass looks at the picture)
-    if (ShadowStencilMode() >= 1 && SilhGateMode() == 1) {
+    // Only mode 1 mutates; either planner can shorten the command list but
+    // neither can append commands. Use the exhaustive walk in census modes.
+    const int stencil = ShadowStencilMode(), gate = SilhGateMode();
+    const bool bound = (stencil == 1 || gate == 1) && stencil < 2 && gate < 2 && SilhOccMode() != 3;
+    const size_t windowEnd = bound ? ShadowWindowEnd(g_buf) : g_buf.cmds.size();
+    if (stencil >= 1 && gate == 1) {
         // (stencil43: both switches: the gate first, for the windows it leaves out whole (capture AND fill: a picture with no volume), then the stencil takes what is left,
         // the volume windows included, and drops the silhouette's draws there when the hint says it cannot show)
-        SilhGatePass();
-        ShadowStencilPass();
+        SilhGatePass(windowEnd);
+        ShadowStencilPass(windowEnd);
     } else {
-        ShadowStencilPass(); // (GXV_SHADOW_STENCIL: before the fill bounds, which then see a capture left out; the passes verify it below)
-        SilhGatePass(); // (GXV_SILH_GATE: after the stencil, which takes the windows it can; before the fill bounds)
+        ShadowStencilPass(windowEnd); // (GXV_SHADOW_STENCIL: before the fill bounds, which then see a capture left out; the passes verify it below)
+        SilhGatePass(windowEnd); // (GXV_SILH_GATE: after the stencil, which takes the windows it can; before the fill bounds)
     }
     ShadowFillPass(); // (GXV_SHADOWFILL_BOUNDS: before the dead copies and pass isolation, which use what it finds)
     ShadowFetchPass(); // (GXV_SHADOWFETCH: after the fill bounds (their cuts and left-out fills), before the dead copies and passes)
@@ -12796,12 +13455,14 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
     PrevCapPass(); // (GXV_PREVCAP: the marked capture answered by the previous picture; after the marks above, before the passes and the swaps)
     IsolatePasses();
     AtlasPasses();
+    g_tsNext = false; // no unfinished marker crosses a picture boundary
     ShadowStencilVerify(); // (GXV_SHADOW_STENCIL: a window cut by a pass is undone)
     MarkSwapCopies(); // (GXV_EFBSWAP2: after the passes, which make copies fromPass)
     SilhFusePass(); // (GXV_SILH_FUSE: after the swaps are marked: it fuses a swapped capture with the fill that follows it)
     CapReadLog(); // (GXV_CAPREAD, water23: diagnostic log of the screen captures' readers; reads only)
     VerifyPasses();
     CountScenes();
+    CornerNextPicture();
     GeoOcclFrameEnd(); // (geopass23: GXV_GEOPASS's census of the picture; GXV_OCCLCULL's occluders forgotten, its line)
     if ((BgLayerMode() & 2) != 0) BgFrameEnd(); // (bglayer25: GXV_BGLAYER's census line)
     {
@@ -12872,6 +13533,7 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
     else if (direct) backend::Execute(g_buf);
     else SubmitToBackend(g_buf);
     g_buf.clear();
+    g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
     if (StaticCrowdEnabled()) ResetCrowdTags();
     g_blocksStale = true;
     for (uint32_t& o : g_blockOff) o = kNoBlock;
@@ -12889,10 +13551,14 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
 // texture cache (a texture it uploaded is uploaded; one it used stays as the picture before and the next one use it). Its resource commands (uploads, shaders ...) are the render thread's to run
 // whatever happens to the replay, its draws are the pair's fresh ones (hrwFresh). Everything per-buffer that FrontPresent resets is reset here, so the next picture starts as after a picture.
 void FrontFresh(uint32_t id16) {
+    g_tsNext = false;
     J3n2Flush();
     g_depthMarkNext = false; // (hrw41, c183fix F7: as FrontPresent; the buffer ends without a display copy)
     g_playerMarkDepth = 0;
     if (split::g_on) split::FinishFrame(g_buf);
+#if PORT_RUNTIME_DIAGNOSTICS
+    GpuPriceFrameEnd();
+#endif
     g_jobSeq = 0;
     g_lastJobKey = 0;
     g_hashedSerial = ~0u;
@@ -12906,6 +13572,7 @@ void FrontFresh(uint32_t id16) {
     g.texSlotDirty = 0xFF;
     if (g_frameSink) g_frameSink(g_buf);
     g_buf.clear();
+    g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
     g_buf.setHrwPair(keepPair);
     g_blocksStale = true;
     for (uint32_t& o : g_blockOff) o = kNoBlock;
@@ -12918,8 +13585,10 @@ void FrontFresh(uint32_t id16) {
 }
 
 void QueueSetTarget() {
+    g_tsNext = false;
     J3n2Flush(); // (GXV_J3DNATIVE=4 / 5: the register file real before it is read here)
     OcclBreak(); // (GXV_OCCLCULL: another EFB)
+    g_clipDirty = true;
     SetTargetCmd t;
     t.efbW = g.efbW;
     t.efbH = g.efbH;
@@ -12950,6 +13619,7 @@ extern "C" void vgx2_b_draw_cold(uint32_t serialBase) {
     for (uint32_t& o : g_blockOff) o = kNoBlock;
     g_lastDraw = -1;
     g_softOkVs = 0xFFFF;
+    g_clipDirty = true;
     g_cha.serial = ~0u;
     g_cha.pend = nullptr;
     g_cha.pendN = 0;
@@ -12967,6 +13637,7 @@ extern "C" void vgx2_b_draw_picture(const void* cha, uint32_t chaBytes, uint64_t
     g_frame = frame;
     g_traceNow = -1;
     g_buf.clear();
+    g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 // B's command list: the placeholders' job numbers (B makes no other command: ~0u if it did).
 extern "C" uint32_t vgx2_b_draw_cmds(std::vector<uint32_t>& jobs) {
@@ -13043,6 +13714,7 @@ extern "C" uint32_t vgx2_a_draw_compare(const uint8_t* p) {
 extern "C" void vgx2_a_draw_after_adopt(uint32_t jobs) {
     dj::g_stale = false;      // (GXV_DIRECT_J3D: cur's keys are the ids' keys: B made them so)
     g_cha.serial = ~0u;       // (GXV_CHARAA: the classification is made again for the new serial)
+    g_clipDirty = true;
     if (jobs) g_lastDraw = 0; // (the last command is a placeholder of B's)
     g_jobSeq += jobs;
 }

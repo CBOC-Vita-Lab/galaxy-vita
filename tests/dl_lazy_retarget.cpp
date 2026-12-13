@@ -8,6 +8,7 @@
 // tools/test_dl_lazy_retarget.sh builds it and runs the three cases:
 //   dl_lazy_retarget key     GXV_DL_LAZY_KEY=1: the entry is left out ("dl-lazy: stale entry"), nothing is written
 //   dl_lazy_retarget guard   GXV_DL_LAZY_KEY=0, GXV_DL_GUARD=1: the list is made, found longer than its buffer, not stored
+//                            (bee-fix, 12 Dec: now the buffers grow and the list is stored; "FATAL" only for one longer than the scratch buffer)
 //                            ("FATAL: display list overflow"), the neighbouring list object intact
 //   dl_lazy_retarget crash   both 0 (the 2.2 / c3 code): AddressSanitizer reports the heap-buffer-overflow (the script expects it)
 // beefix25 (11 Nov), the cases the community fix (PR #34: mStaleDL cleared at the switch) and ours (the key) must agree on:
@@ -78,7 +79,7 @@ int port_sc_turn;
 void port_stream_census_model_begin2(const void*, unsigned) {}
 void port_stream_census_model_end(void) {}
 }
-static int sFatal = 0, sStale = 0;
+static int sFatal = 0, sStale = 0, sGrown = 0;
 extern "C" void port_log(const char*, ...) {}
 extern "C" void port_log_summary(const char* fmt, ...) {
     va_list ap;
@@ -88,6 +89,7 @@ extern "C" void port_log_summary(const char* fmt, ...) {
     va_end(ap);
     printf("log: %s\n", line);
     if (strncmp(line, "FATAL: display list overflow", 28) == 0) ++sFatal;
+    if (strncmp(line, "j3d: differed list buffer grown", 31) == 0) ++sGrown;
 }
 extern "C" const char* port_dl_owner_name(void) { return "MarioActor"; }
 // (tests31: the star batch hooks J3DPacket.cpp gained: off here)
@@ -196,13 +198,9 @@ int main(int argc, char** argv) {
                         // (key off, GXV_DL_LAZY_KEY=0: the request's flags run over whatever is pointed at: only the guard stops it)
                         const bool fits = flagsOf(from) == flagsOf(to) || to == 0;
                         assert(sStale == staleBefore);
-                        if (fits) {
-                            assert(sFatal == fatalBefore && t0 > 0);
-                            ++made;
-                        } else {
-                            assert(t0 == 0 && (sFatal > fatalBefore || sFatal >= 8));  // (the guard's log line is rate limited after 8)
-                            ++refused;
-                        }
+                        // (bee-fix, 12 Dec: what does not fit its buffer is stored in a grown one: never refused, never a FATAL line)
+                        assert(sFatal == fatalBefore && t0 > 0);
+                        if (fits) ++made; else ++refused;
                     }
                     for (Body& b : bodies) {
                         assert(b.packet[0].getDisplayListObj()->mSize <= b.packet[0].getDisplayListObj()->mMaxSize);
@@ -292,16 +290,19 @@ int main(int argc, char** argv) {
     // turn 1: listed; turn 2: MarioActor::changeDisplayMode(2); the drawn turn's flush
     Request(mario);
     marioMaker.model = &bee;
-    J3DDisplayListObj before = *bee.packet[1].getDisplayListObj();
+    void* const before0 = bee.packet[1].getDisplayListObj()->mpDisplayList[0];
+    void* const before1 = bee.packet[1].getDisplayListObj()->mpDisplayList[1];
     Flush(mario);
 
     const J3DDisplayListObj& after = *bee.packet[1].getDisplayListObj();
-    assert(after.mpDisplayList[0] == before.mpDisplayList[0] && after.mpDisplayList[1] == before.mpDisplayList[1]);
     assert(bee.packet[0].getDisplayListObj()->mSize <= bee.packet[0].getDisplayListObj()->mMaxSize);
     if (strcmp(mode, "key") == 0) {
+        assert(after.mpDisplayList[0] == before0 && after.mpDisplayList[1] == before1);
         assert(sStale == 1 && sFatal == 0);
     } else {
-        assert(sStale == 0 && sFatal == 2);  // (both of BeeMario's materials refused)
+        // (bee-fix, 12 Dec: a list longer than its buffer is no longer refused: the buffers grow and the list, 0x60 bytes, is stored in them)
+        assert(sStale == 0 && sFatal == 0 && sGrown == 2);
+        assert(after.mpDisplayList[0] != before0 && after.mSize == 0x60 && after.mMaxSize >= 0x60);
     }
     // back to the normal body: listed and made as before
     marioMaker.model = &normal;

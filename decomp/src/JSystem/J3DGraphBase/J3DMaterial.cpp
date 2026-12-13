@@ -289,14 +289,18 @@ void J3DMaterial::setCurrentMtx() {
 }
 
 void J3DMaterial::calcCurrentMtx() {
+    J3DTexCoord* tc = getTexCoord(0);
+    if (!tc) {
+        return;
+    }
     if (!J3D_MSYS.checkFlag(0x40000000)) {
-        mCurrentMtx.setCurrentTexMtx(getTexCoord(0)->getTexGenMtx(), getTexCoord(1)->getTexGenMtx(), getTexCoord(2)->getTexGenMtx(),
-                                     getTexCoord(3)->getTexGenMtx(), getTexCoord(4)->getTexGenMtx(), getTexCoord(5)->getTexGenMtx(),
-                                     getTexCoord(6)->getTexGenMtx(), getTexCoord(7)->getTexGenMtx());
+        mCurrentMtx.setCurrentTexMtx(tc[0].getTexGenMtx(), tc[1].getTexGenMtx(), tc[2].getTexGenMtx(),
+                                     tc[3].getTexGenMtx(), tc[4].getTexGenMtx(), tc[5].getTexGenMtx(),
+                                     tc[6].getTexGenMtx(), tc[7].getTexGenMtx());
     } else {
-        mCurrentMtx.setCurrentTexMtx(getTexCoord(0)->getTexMtxReg(), getTexCoord(1)->getTexMtxReg(), getTexCoord(2)->getTexMtxReg(),
-                                     getTexCoord(3)->getTexMtxReg(), getTexCoord(4)->getTexMtxReg(), getTexCoord(5)->getTexMtxReg(),
-                                     getTexCoord(6)->getTexMtxReg(), getTexCoord(7)->getTexMtxReg());
+        mCurrentMtx.setCurrentTexMtx(tc[0].getTexMtxReg(), tc[1].getTexMtxReg(), tc[2].getTexMtxReg(),
+                                     tc[3].getTexMtxReg(), tc[4].getTexMtxReg(), tc[5].getTexMtxReg(),
+                                     tc[6].getTexMtxReg(), tc[7].getTexMtxReg());
     }
 }
 

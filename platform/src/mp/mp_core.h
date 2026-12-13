@@ -94,6 +94,7 @@ class MpLoopHub;
 #define MP_REJOIN_MS 15000            // a player who left can take the same slot back by name within this time
 #define MP_CONNECT_TIMEOUT_MS 10000   // HELLO -> WELCOME
 #define MP_LINK_TIMEOUT_MS 30000      // link / online room bring-up
+#define MP_NEARBY_DIALOG_TIMEOUT_MS 65000   // Vita sceNetCheckDialog waits up to 60 s for ad-hoc join/create
 #define MP_LEAVE_FLUSH_MS 600
 #ifndef MP_GATE_GRACE_MS
 #define MP_GATE_GRACE_MS 2000         // netfix B2: after a refusal by our own gate the peer's rate allowance is x4 for this long; starfix: and our packets to it carry MP_HDR_BUSY for this long
@@ -670,6 +671,7 @@ private:
     uint64_t m_rejoinJoinAt = 0;
     bool m_rejoinDirectTried = false;
     bool m_rejoinDirectActive = false;
+    bool m_nearbyDialogSeen = false;
     MpMutex m_svcMutex;          // mp_service_pump runs on one thread at a time
 
     bool heldNow() const;                    // MP3 lodgate: the session-held rule (see mp_gate.h SessionHeld) on this core's state

@@ -8,14 +8,15 @@ docker run --rm --pull=never --platform linux/arm64 --network none --cpus=2 \
     test "$(uname -m)" = aarch64
     flags=()
     if test "$QUIET_CACHE_TEST" = quiet; then flags+=(-DPORT_RUNTIME_DIAGNOSTICS=0 -DPORT_LOGGING=0); fi
-    clang++ -std=c++17 -stdlib=libc++ -O1 -g -DVGX_NO_NEON "${flags[@]}" \
+    clang++ -std=c++17 -stdlib=libc++ -O1 -g -DVGX_NO_NEON -DVGX_NATIVE_HOST_HEAP "${flags[@]}" \
       -fsanitize=address,undefined -fno-sanitize-link-runtime -fno-omit-frame-pointer \
-      -Iplatform/vgx/src -Iplatform/vgx/third_party tests/vgx_dlcache.cpp \
+      -Iplatform/include -Iplatform/vgx/src -Iplatform/vgx/third_party tests/vgx_dlcache.cpp \
       platform/vgx/src/vgx_state.cpp platform/vgx/src/vgx_draw.cpp platform/vgx/src/vgx_fesplit.cpp \
       platform/vgx/src/vgx_dlcache.cpp platform/vgx/src/vgx_guestmem.cpp \
       platform/vgx/src/vgx_bpsync.cpp platform/vgx/src/vgx_shadergen.cpp \
       platform/vgx/src/vgx_texcache.cpp platform/vgx/src/vgx_texdecode.cpp \
       platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp \
+      platform/vgx/src/vgx_texcomp.cpp tests/vgx_drawmemo_link_stubs.cpp -pthread \
       -o /tmp/vgx_dlcache -l:libasan.so.8 -l:libubsan.so.1
     # Cache entries intentionally live until process exit; this checks access/UB, not teardown leaks.
     export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1

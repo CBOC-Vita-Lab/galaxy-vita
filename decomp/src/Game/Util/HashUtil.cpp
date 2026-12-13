@@ -190,7 +190,11 @@ namespace MR {
         u32 hash;
 
         for (hash = 0; *pStr != '\0'; pStr++) {
-            hash = tolower(*pStr) + hash * 31;
+            u8 c = static_cast< u8 >(*pStr);
+            if (static_cast< u8 >(c - 'A') < 26u) {
+                c = static_cast< u8 >(c + 32u);
+            }
+            hash = static_cast< char >(c) + hash * 31;
         }
 
         return hash;

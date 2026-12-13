@@ -4,6 +4,7 @@
 #include "Game/Util/StringUtil.hpp"
 #ifdef TARGET_PC
 #include "port/hot_knob.h"
+#include "port/bck_active.h"
 #endif
 
 SyncBckEffectInfo::BckResourceInfo::BckResourceInfo(const XanimePlayer* pPlayer, const char* pName) : mName(pName), mResource() {
@@ -27,6 +28,7 @@ void SyncBckEffectInfo::addBck(const XanimePlayer* pPlayer, const char* pName) {
     mBckResources[index] = pInfo;
 #ifdef TARGET_PC
     mPortLookupName = nullptr;
+    port::bck::BindingsChanged();
 #endif
 }
 

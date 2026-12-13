@@ -99,8 +99,9 @@ static bool RngFill(void* c, void* out, size_t n) {
 
 class SimUdp : public Udp {
 public:
+    int failOpens = 0, openCalls = 0;   // test: Open() fails this many times (Wi-Fi still down when the link is restarted)
     SimUdp(World* w, int host, const Addr& priv) : w_(w), host_(host), priv_(priv), open_(false) {}
-    bool Open(uint16_t) override { open_ = true; return true; }
+    bool Open(uint16_t) override { ++openCalls; if (failOpens > 0) { --failOpens; return false; } open_ = true; return true; }
     void Close() override { open_ = false; }
     bool IsOpen() const override { return open_; }
     int SendTo(const Addr& to, const void* data, size_t len) override {
@@ -777,9 +778,20 @@ static void TestWifiDropAndRebuild() {
     CHECK(!p.a->udp->IsOpen());   // the stale socket is closed
     CHECK(p.a->net.SendFrame(-1, "abcd", 4) == -1);   // sends fail until the link is rebuilt: the game ends its session on that
     // Wi-Fi is back; the game's session layer starts its link again (the lobby): the link is rebuilt
+    // OPEN-BUG (triage-5 1): Wi-Fi still down when the link restarts: the socket does not reopen. LOST stays (no FAILED), the retries back off, and it rebuilds once Wi-Fi is back
+    p.a->udp->failOpens = 3;
+    p.a->net.OnLinkStart();
+    CHECK(p.a->net.GetPhase() == OnlineNet::LOST);
+    const int opens1 = p.a->udp->openCalls;
+    p.a->net.OnLinkStart();   // inside the backoff: no new Open() attempt
+    CHECK_EQ(p.a->udp->openCalls, opens1);
+    for (int i = 0; i < 40 && p.a->net.GetPhase() == OnlineNet::LOST && p.a->udp->failOpens > 0; ++i) { p.Advance(500); p.a->net.OnLinkStart(); }
+    CHECK(p.a->net.GetPhase() != OnlineNet::FAILED);
+    CHECK_EQ(p.a->udp->failOpens, 0);
     p.w.sim.SetHostLink(p.a->host, true);
     p.a->net.OnLinkStart();
     p.b->net.OnLinkStart();
+    for (int i = 0; i < 20 && !p.a->udp->IsOpen(); ++i) { p.Advance(500); p.a->net.OnLinkStart(); }
     CHECK(p.a->udp->IsOpen());
     const int ms = p.Connect(15000);
     CHECK(ms >= 0);

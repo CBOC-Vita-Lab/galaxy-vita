@@ -25,6 +25,7 @@
 #include "mp_service.h"
 
 extern "C" void mp_netglue_frame(void);
+extern "C" bool mp_netglue_closing(void);
 
 // MpCore and mp_conn_online.cpp reference the service's hooks weakly (their host tests link without it). A weak reference does
 // not pull an object out of a static archive (the Vita runtime is one): these strong references do, so the real functions are
@@ -124,13 +125,26 @@ void mp_net_link_release(int conn) {
 }
 #endif
 
+#if defined(__vita__)
+extern "C" bool np_vita_radio_closing(void) __attribute__((weak));
+#endif
+
 // ---- per frame -------------------------------------------------------------------------------------------------------------------
 void mp_netglue_frame(void) { NpNetFrame(); }
+
+bool mp_netglue_closing(void) {
+#if defined(__vita__)
+    return np_vita_radio_closing && np_vita_radio_closing();
+#else
+    return false;
+#endif
+}
 
 }  // extern "C"
 
 #else  // !MP_HAVE_VLINK: no net/ in this build
 
 extern "C" void mp_netglue_frame(void) {}
+extern "C" bool mp_netglue_closing(void) { return false; }
 
 #endif

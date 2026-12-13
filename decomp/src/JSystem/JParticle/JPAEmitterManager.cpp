@@ -89,6 +89,7 @@ void JPAEmitterManager::calc(u8 group_id) {
 void PortPrewarmGroup(JPAEmitterManager* mgr, u8 group);  // (GXV_PREWARM, at the end of this file)
 void PortRehearseSlice();  // (dive27, GXV_REHEARSE: decomp/src/Game/System/PortRehearse.cpp; conditional effect paths drawn once in a warm-up scope behind the closed wipe)
 void PortTexEnumSlice();    // (texwarm30, GXV_TEXWARM_KEY: decomp/src/Game/System/PortTexEnum.cpp; reports the textures of the stage's loaded models to the texture warm-up)
+void PortDlEnumSlice();     // (prewarm312, GXV_PREWARM312: decomp/src/Game/System/PortDlEnum.cpp; names the geometry lists of the stage's loaded models to the renderer)
 void PortStageEnumSlice();  // (precomp26, GXV_STAGE_ENUM: decomp/src/Game/System/PortStageEnum.cpp; the J3D materials of the stage's loaded models, as dry draws)
 #endif
 void JPAEmitterManager::draw(JPADrawInfo const* drawInfo, u8 group_id) {
@@ -994,6 +995,7 @@ void PortPrewarmGroup(JPAEmitterManager* mgr, u8 group) {
     PortTexEnumSlice();    // (texwarm30: once a frame; nothing unless the renderer asked: GXV_TEXWARM>0 with GXV_TEXWARM_KEY=1)
     PortStageEnumSlice();  // (precomp26: once a frame, behind a closed screen only; it does nothing with GXV_STAGE_ENUM=0)
     PortRehearseSlice();   // (dive27: likewise; nothing with GXV_REHEARSE=0)
+    PortDlEnumSlice();     // (prewarm312: once a frame, behind a closed screen only; nothing with GXV_PREWARM312=0)
     if (!PwOn() && sPw.census && group < kPwGroups && port_log_summary && port_scene_key && port_screen_quiet) {
         // (the census: once per stage, at its first picture in play, what mode 1 would warm)
         sPw.groupsDrawn |= static_cast< u16 >(1u << group);

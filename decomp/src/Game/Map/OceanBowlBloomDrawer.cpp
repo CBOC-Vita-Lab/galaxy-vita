@@ -6,6 +6,11 @@
 #include "Game/Util/LiveActorUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include <revolution/gx/GXVert.h>
+#ifdef TARGET_PC
+#include "port/ocean_pack.h"
+#define PORT_OCEAN_MESH_GX 1
+#include "port/ocean_mesh.h"
+#endif
 
 OceanBowlBloomDrawer::OceanBowlBloomDrawer(OceanBowl* pHost) : NameObj("\x83\x49\x81\x5b\x83\x56\x83\x83\x83\x93\x83\x7b\x83\x45\x83\x8b[\x83\x75\x83\x8b\x81\x5b\x83\x80\x95\x60\x89\xe6]"), mHost(pHost) {
 }
@@ -21,11 +26,24 @@ void OceanBowlBloomDrawer::draw() const {
 
     mHost->loadMaterialBloom();
 
+#ifdef TARGET_PC
+    // GXV_OCEAN_MESH (port/ocean_mesh.h): the strips below as one grid; the points are the surface pass's copy.
+    if (port::ocean::MeshSubmit<true>(*mHost, MR::getCameraViewMtx())) return;
+    port::ocean::Strips<true> strips;
+#endif
     OceanBowlPoint* pPoint2;
     u16 zero = 0;
     u16 one = 1;
     for (s32 x = 0; x < 24; x++) {
         GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 50);
+#ifdef TARGET_PC
+        if (strips.TryWrite(*mHost, x)) {
+            zero += strips.kCount;
+            one += strips.kCount;
+            GXEnd();
+            continue;
+        }
+#endif
         for (s32 y = 0; y < 25; y++) {
             pPoint2 = mHost->getPoint(x, y);
             OceanBowlPoint* pPoint = mHost->getPoint(x + 1, y);
@@ -40,8 +58,14 @@ void OceanBowlBloomDrawer::draw() const {
             zero += 2;
             one += 2;
         }
+#ifdef TARGET_PC
+        if (strips.original) strips.Verify(*mHost, x);
+#endif
         GXEnd();
     }
+#ifdef TARGET_PC
+    strips.Report();
+#endif
 }
 
 #ifdef TARGET_PC

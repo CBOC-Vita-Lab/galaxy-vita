@@ -240,7 +240,8 @@ private:
     bool memberSeen_[kMaxSlots];
     uint64_t lastPublishAt_;
     Phase stagePhase_;
-    uint64_t stageAt_, rebuildDeadline_, nextStats_;
+    uint64_t stageAt_, rebuildDeadline_, reopenAt_, nextStats_;
+    uint32_t reopenDelayMs_;            // OnLinkStart: backoff of a failed socket reopen (0 = no failure pending)
     uint32_t roomVersion_;
     SigCandidates mine_;
     Addr mapped_;                       // Galaxy (netx): SetMappedCandidate

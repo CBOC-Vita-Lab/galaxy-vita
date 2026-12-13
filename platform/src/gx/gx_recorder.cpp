@@ -1576,6 +1576,8 @@ extern "C" void port_gx_marker(uint32_t kind) {
     if ((kind & 0xFFu) >= 28u && (kind & 0xFFu) <= 31u) return; // (PORT_GX_MARK_BGCAT, BG_*: vgx's GXV_BGLAYER only)
     if (kind == 12u || kind == 13u) return; // (PORT_GX_MARK_HUDN_*: vgx's GXV_HUD_NATIVE only)
     if ((kind & 0xFFu) == 33u) return; // (PORT_GX_MARK_STAGE_ENUM_DRAW: vgx's GXV_STAGE_ENUM only)
+    if ((kind & 0xFFu) == 41u) return; // (PORT_GX_MARK_TILE_SAVE: vgx's GXV_TILESAVE only)
+    if ((kind & 0xFFu) >= 43u && (kind & 0xFFu) <= 46u) return; // (PORT_GX_MARK_PREWARM312_*: vgx's GXV_PREWARM312 only)
     __PortGXFifoFlush();
     PortHostAllocScope hostAlloc;
     if (gpu::sRecorder && gpu::backend() == gpu::sRecorder) {

@@ -37,6 +37,7 @@ std::vector<uint8_t> shown;
 SceDisplayPixelFormat format = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
 unsigned pitch = 1024;
 unsigned displayQueries = 0, threadsCreated = 0, threadsStarted = 0, mkdirs = 0;
+unsigned firstCopyStart = 0;
 std::string titleId = "SMGV00001";
 int titleIdResult = 0;
 double Now() { return double(clockUs) / 1e6; }
@@ -73,7 +74,10 @@ extern "C" int sceAppMgrAppParamGetString(int, int param, char* out, SceSize siz
     std::snprintf(out, size, "%s", world::titleId.c_str());
     return 0;
 }
-extern "C" int sceDisplayWaitVblankStart() { return 0; }
+extern "C" int sceDisplayWaitVblankStart() {
+    if (!world::firstCopyStart) world::firstCopyStart = world::displayQueries + 1;
+    return 0;
+}
 extern "C" int sceDisplayGetFrameBuf(SceDisplayFrameBuf* fb, SceDisplaySetBufSync sync) {
     Check(sync == SCE_DISPLAY_SETBUF_NEXTFRAME, "the next-frame buffer is read");
     ++world::displayQueries;
@@ -137,6 +141,10 @@ extern "C" int sceIoRename(const char* from, const char* to) {
     return 0;
 }
 
+#include "../vita/vgx-game/title_scanout.h"
+static TitleScanout scanout;
+extern "C" int port_settings_scanout_enter(unsigned* gen) { return scanout.Enter(*gen); }
+extern "C" void port_settings_scanout_leave() { scanout.Leave(); }
 #include "../vita/vgx-game/title_art_runtime.cpp"
 
 using namespace port::titleart;
@@ -186,6 +194,22 @@ int main(int argc, char** argv) {
     Check(argc == 2, "one mode");
     const std::string mode = argv[1];
     Setup();
+    if (mode == "scanout") {
+        unsigned ticket = 0;
+        for (int i = 0; i < 19; ++i) {
+            Check(scanout.Enter(ticket) && ticket != 0, "cold boot, no menu: every slice admitted");
+            scanout.Leave();
+        }
+        scanout.MenuBegin();
+        unsigned next = 0;
+        Check(!scanout.Enter(next) && !scanout.reading.load(), "settings owns the display");
+        scanout.MenuEnd();
+        Check(!scanout.Enter(ticket), "reject pre-menu capture");
+        Check(scanout.Enter(next) && next != ticket, "fresh capture after menu retirement");
+        scanout.Leave();
+        std::puts("PASS: scanout");
+        return 0;
+    }
     if (mode == "contributor-default") {
         unsetenv("GXV_TITLEART_REPLACE_SHELL");
         const auto before = world::files;
@@ -359,7 +383,9 @@ int main(int argc, char** argv) {
             static std::vector<uint8_t> moved;
             if (moved.empty()) { moved = world::frameA; for (int y = 60; y < 340; ++y) for (int x = 230; x < 720; ++x) moved[(size_t(y) * 1024 + x) * 4] ^= 0x40; }
             if (t < world::visibleAt) return world::frameB;
-            return world::displayQueries == 4 ? moved : world::frameA;  // (query 4 is the verification read after the first copy)
+            // Initial base query, one recheck per 32-row slice, then the tear sample.
+            const unsigned verify = world::firstCopyStart + 1 + (kH + 31) / 32;
+            return world::firstCopyStart && world::displayQueries == verify ? moved : world::frameA;
         };
         Main(0, nullptr);
         Check(Logged("changed while it was copied"), "the torn copy was noticed");

@@ -196,6 +196,65 @@ void MakeDraw(Draw& d, int kind) {
         d.c.pSum = std::fabs(d.c.p[0]) + std::fabs(d.c.p[1]) + std::fabs(d.c.p[2]) + std::fabs(d.c.p[3]) + 1.0f;
     }
 }
+// Long rigid strips, including the positions the permutation swaps out of the first
+// three slots. A single visible point anywhere must be enough to keep the entire draw.
+bool CheckEarly(uint64_t n, bool bench) {
+    constexpr uint32_t cap = 257;
+    float v[cap][7] = {};
+    constexpr uint32_t stride = sizeof(v[0]);
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(v);
+    const ClipNow c{{1, 0, 1, 0, 0, 0}, false, true, 1, 1, 3};
+    const float mm[3][4] = {{1,0,0,0}, {0,1,0,0}, {0,0,1,-100}};
+    const float* m[3] = {mm[0], mm[1], mm[2]};
+    for (uint32_t len = 16; len <= cap; ++len) {
+        for (uint32_t i = 0; i < len; ++i) v[i][0] = 300;
+        for (uint32_t keep = 0; keep <= len; ++keep) {
+            if (keep < len) v[keep][0] = 0;
+            uint32_t visited = 0;
+            const bool reject = HpRigidOutside<true>(c, m, bytes, len, stride, &visited);
+            if (reject != (keep == len) || (reject && visited != len) ||
+                (keep == 0 && visited != 1) || (keep == len - 1 && visited != 2) ||
+                (keep == len / 2 && visited != 3)) return false;
+            if (keep < len) v[keep][0] = 300;
+        }
+    }
+    for (uint64_t i = 0; i < n; ++i) {
+        Draw d;
+        MakeDraw(d, static_cast<int>(i % 5));
+        const float* rows[3] = {d.mm[0], d.mm[1], d.mm[2]};
+        const uint32_t len = 16 + Rnd() % (cap - 15);
+        for (uint32_t k = 0; k < len; ++k) std::memcpy(v[k], d.v[Rnd() % d.count], sizeof(d.v[0]));
+        if (i % 7 == 0) v[Rnd() % len][Rnd() % 3] = Odd();
+        const bool was = HpRigidOutside(d.c, rows, bytes, len, stride);
+        if (was != HpRigidOutside<true>(d.c, rows, bytes, len, stride) || was != RefOutside(d.c, rows, bytes, len, stride)) {
+            std::printf("dyn-early mismatch: draw %llu, %u vertices\n", static_cast<unsigned long long>(i), len);
+            return false;
+        }
+    }
+    if (bench) {
+        constexpr uint32_t len = 128;
+        for (uint32_t i = 0; i < len; ++i) v[i][0] = 300, v[i][1] = v[i][2] = 0;
+        for (uint32_t keep : {0u, len - 1, len / 2, len}) {
+            if (keep < len) v[keep][0] = 0;
+            double ns[2];
+            for (int which = 0; which < 2; ++which) {
+                const auto start = std::chrono::steady_clock::now();
+                uint32_t acc = 0;
+                constexpr uint32_t reps = 60000;
+                for (uint32_t r = 0; r < reps; ++r) {
+                    v[0][1] = static_cast<float>(r & 1);
+                    acc += which ? HpRigidOutside<true>(c, m, bytes, len, stride) : HpRigidOutside(c, m, bytes, len, stride);
+                }
+                if (acc != (keep == len ? reps : 0u)) return false;
+                ns[which] = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / reps;
+            }
+            std::printf("dyn-early synthetic strip %u points, first visible %u (length = none): old %.1f ns, new %.1f ns\n", len, keep, ns[0], ns[1]);
+            if (keep < len) v[keep][0] = 300;
+        }
+    }
+    std::printf("dyn-early: all single-point witnesses, %llu long random draws: PASS\n", static_cast<unsigned long long>(n));
+    return true;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -253,7 +312,7 @@ int main(int argc, char** argv) {
                         inside ? "whose first point is inside" : "outside (all four points tested)", ns[0], ns[1], 100.0 * ns[1] / ns[0]);
         }
     }
-    if (bad) { std::printf("FAIL\n"); return 1; }
+    if (bad || !CheckEarly(n / 20, argc > 2)) { std::printf("FAIL\n"); return 1; }
     std::printf("PASS\n");
     return 0;
 }

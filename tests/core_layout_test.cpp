@@ -300,6 +300,29 @@ int main() {
 
     // ---- the fourth core: the probe that proves it
     {
+        struct Clock {
+            unsigned long long a = 4000, b = 4000, delay = 200;
+            bool yielded = false, ok = true;
+            bool Read(unsigned long long& out) { out = yielded ? b : a; return ok; }
+            unsigned long long Wall() { return 4500 + (yielded ? delay : 0); }
+            bool Yield() { yielded = true; return true; }
+        };
+        {
+            Clock c;
+            unsigned long long cpu = 0, wall = 0;
+            Require(FinishSample(c, 100, 500, cpu, wall) && cpu == 3900 && wall == 4000 && !c.yielded,
+                    "a good sample incurs no yield");
+            c.a = 100;
+            Require(FinishSample(c, 100, 500, cpu, wall) && c.yielded && cpu == 3900 && wall == 4200,
+                    "a stale clock can update when the probe leaves its core");
+            c.yielded = false; c.delay = 4000;
+            Require(FinishSample(c,100,500,cpu,wall) && cpu * 100 < wall * kProofMinSharePct,
+                    "time waiting to resume is never credited as CPU");
+            c = Clock{}; c.a = 99;
+            Require(!FinishSample(c,100,500,cpu,wall) && !c.yielded, "counter reversal is not low share");
+            c = Clock{}; c.ok = false;
+            Require(!FinishSample(c,100,500,cpu,wall) && !c.yielded, "unavailable counters stay unavailable");
+        }
         struct FakeProof {
             int createAt = 0;          // 0: creation with the system mask works; 1: only on core 2; 2: no creation at all
             bool changeOk = true, startOk = true, ends = true, reports = true;
@@ -389,6 +412,48 @@ int main() {
             f = FakeProof{};
             r = ProveSystemCoreRetry(f, &tries);
             Require(r.proven && tries == 1 && f.slept == 0, "a working core: one probe");
+        }
+        {
+            struct BootProbe : FakeProof {
+                int settled = 0;
+                bool failLast = false;
+                void Sleep(unsigned us) {
+                    if (us == kBootSettleUs) {
+                        Require(started == kProofTries && !settled, "settle only after six low shares");
+                        ++settled;
+                        if (goodFrom == kProofTries + 1) used = 5000;
+                    } else {
+                        FakeProof::Sleep(us);
+                        if (failLast && settled) used = 4900;
+                    }
+                }
+            } b;
+            int tries = 0;
+            unsigned low = 0;
+            Require(ProveBootCore(b,tries,low).proven && tries == 1 && !b.settled, "no extra work on a normal launch");
+            b = BootProbe{};
+            b.used = 4300;
+            b.goodFrom = kProofTries + 1;
+            Require(ProveBootCore(b,tries,low).proven && tries == kBootProofTries && b.settled == 1 && low == 43 &&
+                    b.deleted == tries, "transient launch contention: two later proofs");
+            b = BootProbe{};
+            b.used = 4300;
+            b.goodFrom = kProofTries + 1;
+            b.failLast = true;
+            Require(!ProveBootCore(b,tries,low).proven && tries == kBootProofTries, "a single later good sample is insufficient");
+            b = BootProbe{};
+            b.used = 4900;
+            Require(!ProveBootCore(b,tries,low).proven && tries == kProofTries + 1, "sustained low share still declines");
+            b = BootProbe{};
+            b.ends = false;
+            Require(!ProveBootCore(b,tries,low).proven && tries == 1 && !b.settled, "never retry a timed-out probe");
+            b = BootProbe{};
+            b.reports = false;
+            Require(!ProveBootCore(b,tries,low).proven && tries == 1 && !b.settled, "failed clock read is final");
+            b = BootProbe{};
+            b.createAt = 1;
+            b.changeOk = false;
+            Require(!ProveBootCore(b,tries,low).proven && tries == 1 && !b.settled, "no retry after affinity refusal");
         }
         f = FakeProof{};
         f.used = 20000;

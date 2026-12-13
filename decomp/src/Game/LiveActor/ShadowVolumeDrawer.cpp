@@ -88,40 +88,74 @@ bool ShadowVolumeDrawer::isDraw() const {
 extern "C" int port_draw_part_on(void);
 extern "C" void port_shv_note(int drawn, unsigned bytes, long long ns);
 extern "C" int64_t port_host_time_ns(void);
+// GXV_SHV_KNOB (core0, 11 Dec; default 0; exact): "is a draw-part profile on?" is asked once or twice by every shadow volume of every
+// picture (port_draw_part_on: a call, two more inside it; 0.8 % of the game thread in the Beach Bowl sampling profile of 11 Dec) and the
+// answer never changes in a run: both switches behind it (GXV_TURN_PROF, GXV_DRAW_PROF) are read once and kept. With the switch on the
+// answer is kept here too (one load and a compare, port/hot_knob.h); 2 = verify: the kept answer is compared with the call at every
+// volume and a difference is logged (the call's answer is used). 0: the call, as before.
+#include "port/hot_knob.h"
+#include <cstdlib>
+extern "C" void port_log_summary(const char* fmt, ...);
+static inline int PortShvProfOn() {
+    // (kept: 0 / 1 the answer; 2 ask every time (the switch is off); 4 / 5 verify, the answer in bit 0)
+    const int kept = PORT_HOT_KNOB(int, [] {
+        const char* e = getenv("GXV_SHV_KNOB");
+        const int mode = e != nullptr && *e == '1' ? 1 : e != nullptr && *e == '2' ? 2 : 0;
+        if (mode == 0) {
+            return 2;
+        }
+        const int on = port_draw_part_on() != 0 ? 1 : 0;
+        port_log_summary("shv-knob: GXV_SHV_KNOB=%d: the draw-part profile switch is kept (%d)%s", mode, on, mode == 2 ? "; verify: asked again at every volume" : "");
+        return mode == 2 ? 4 + on : on;
+    }());
+    if (__builtin_expect(kept <= 1, 1)) {
+        return kept;
+    }
+    const int now = port_draw_part_on() != 0 ? 1 : 0;
+    if (__builtin_expect(kept >= 4 && (kept & 1) != now, 0)) {
+        static unsigned sBad = 0;
+        if (sBad++ < 8) {
+            port_log_summary("shv-knob: MISMATCH: kept %d, the call says %d", kept & 1, now);
+        }
+    }
+    return now;
+}
 #endif
 
 void ShadowVolumeDrawer::draw() const {
+    if (!isDraw()) {
 #ifdef TARGET_PC
-    const bool portProf = port_draw_part_on() != 0;
-    if (portProf && !isDraw()) {
-        port_shv_note(0, 0, 0);
+        if (__builtin_expect(PortShvProfOn() != 0, 0)) {
+            port_shv_note(0, 0, 0);
+        }
+#endif
         return;
     }
+#ifdef TARGET_PC
+    const bool portProf = PortShvProfOn() != 0;
     const unsigned char* const portP0 = portProf ? __PortGXFifoPtr : nullptr;
     const int64_t portT0 = portProf ? port_host_time_ns() : 0;
 #endif
-    if (isDraw()) {
-        loadModelDrawMtx();
-        GXColor shapeColor = reinterpret_cast< GXColor& >(::sShapeColor);
-        GXSetTevColor(GX_TEVREG0, shapeColor);
-        GXSetColorUpdate(0);
-        GXSetDstAlpha(0, 0);
-        GXSetCullMode(GX_CULL_FRONT);
-        GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_COPY);
-        drawShape();
-        GXSetCullMode(GX_CULL_BACK);
-        GXSetBlendMode(GX_BM_SUBTRACT, GX_BL_ZERO, GX_BL_ZERO, GX_LO_COPY);
-        drawShape();
-        GXSetCullMode(GX_CULL_NONE);
-        GXSetColorUpdate(1);
-        GXSetDstAlpha(1, 0);
+    loadModelDrawMtx();
+    GXColor shapeColor = reinterpret_cast< GXColor& >(::sShapeColor);
+    GXSetTevColor(GX_TEVREG0, shapeColor);
+    GXSetColorUpdate(0);
+    GXSetDstAlpha(0, 0);
+    GXSetCullMode(GX_CULL_FRONT);
+    GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_COPY);
+    drawShape();
+    GXSetCullMode(GX_CULL_BACK);
+    GXSetBlendMode(GX_BM_SUBTRACT, GX_BL_ZERO, GX_BL_ZERO, GX_LO_COPY);
+    drawShape();
+    GXSetCullMode(GX_CULL_NONE);
+    GXSetColorUpdate(1);
+    GXSetDstAlpha(1, 0);
 #ifdef TARGET_PC
-        if (portProf) {
-            const unsigned char* const p1 = __PortGXFifoPtr;
-            port_shv_note(1, p1 >= portP0 && p1 - portP0 < 65536 ? static_cast< unsigned >(p1 - portP0) : 0u, static_cast< long long >(port_host_time_ns() - portT0));
-        }
-#endif
+    if (portProf) {
+        const unsigned char* const p1 = __PortGXFifoPtr;
+        port_shv_note(1, p1 >= portP0 && p1 - portP0 < 65536 ? static_cast< unsigned >(p1 - portP0) : 0u, static_cast< long long >(port_host_time_ns() - portT0));
     }
+#endif
 }
 
 ShadowVolumeDrawInit::~ShadowVolumeDrawInit() {

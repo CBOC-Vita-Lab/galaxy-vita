@@ -137,11 +137,12 @@ namespace shapecull {
         f32 c[3], h[3];
         f32 ch[3];  // (cpu24: |c| + h, made with c and h)
         u8 state;  // 0 free, 1 box, 2 no box can be made
+        u8 lastPlane;  // (GXV_SHAPECULL_COHERE: 1 + the plane that put the shape outside last time, 0 none)
     };
     enum { kSlots = 2048, kProbe = 12 };
     Slot sSlots[kSlots];
     struct Stats {
-        u32 tested, out, notRigid, noBox, ortho, made, madeVerts, unusable, full, verifyShapes, verifyVerts, verifyBad, fileSame;
+        u32 tested, out, notRigid, noBox, ortho, made, madeVerts, unusable, full, verifyShapes, verifyVerts, verifyBad, fileSame, planeEvals;
     };
     Stats sStats;
     u32 sBudgetPicture, sBudgetLeft, sLogPicture;
@@ -167,6 +168,9 @@ namespace shapecull {
     }
     inline bool RefMode() {  // (cpu24: GXV_SHAPECULL_REF=1: the original plane loop)
         return PORT_HOT_KNOB(int, EnvI("GXV_SHAPECULL_REF", 0)) != 0;
+    }
+    inline bool Cohere() {  // (GXV_SHAPECULL_COHERE, default 1, exact: the plane that rejected the shape last picture is tried first; same decisions, see port/shapecull_math.h)
+        return PORT_HOT_KNOB(int, EnvI("GXV_SHAPECULL_COHERE", 1)) != 0;
     }
     inline f32 Margin() {
         return PORT_HOT_KNOB(f32, [] {
@@ -324,6 +328,7 @@ namespace shapecull {
         });
         sBudgetLeft = sBudgetLeft > n + 16 ? sBudgetLeft - n - 16 : 0;
         free->shape = shape;
+        free->lastPlane = 0;
         free->pos = pos;
         free->data = data;
         free->dl = dl;
@@ -371,9 +376,10 @@ namespace shapecull {
         const Stats& s = sStats;
         port_log_summary("shapecull: GXV_SHAPECULL=%d, a picture: rigid shapes tested %.1f, left out %.1f%s; not tested: not rigid %.1f, no box yet / none "
                          "%.1f, orthographic %.1f; boxes made %u (%u vertices; %u equal to the model file's box), unreadable lists %u, table full %u; verify: %u shapes, %u vertices, %u "
-                         "outside-plane failures (must be 0)",
+                         "outside-plane failures (must be 0); plane tests %.2f a tested shape",
                          mode, s.tested / n, s.out / n, mode == 2 ? " (verify: drawn all the same)" : "", s.notRigid / n, s.noBox / n, s.ortho / n, s.made,
-                         s.madeVerts, s.fileSame, s.unusable, s.full, s.verifyShapes, s.verifyVerts, s.verifyBad);
+                         s.madeVerts, s.fileSame, s.unusable, s.full, s.verifyShapes, s.verifyVerts, s.verifyBad,
+                         s.tested != 0 ? static_cast< double >(s.planeEvals) / s.tested : 0.0);
         sStats = Stats();
     }
     // true: the packet's shape is wholly outside the view of the projection in force (see above). Mode 2: always false.
@@ -405,7 +411,7 @@ namespace shapecull {
             ++sStats.ortho;
             return false;
         }
-        const Slot* s = Find(shape, model->getModelData(), vd, pos, shape->mShapeDraw[0]->getDisplayList(), shape->mShapeDraw[0]->getDisplayListSize());
+        Slot* s = Find(shape, model->getModelData(), vd, pos, shape->mShapeDraw[0]->getDisplayList(), shape->mShapeDraw[0]->getDisplayListSize());
         if (s == nullptr || s->state != 1) {
             ++sStats.noBox;
             return false;
@@ -433,7 +439,19 @@ namespace shapecull {
         // clip x = pj1 x + pj2 z, clip y = pj3 y + pj4 z, w = -z; inside: -w <= x <= w, -w <= y <= w. With the margin: w' = g w.
         // planes (a, b, cz): a x + b y + cz z >= 0: 0 x + w' >= 0 ... see port/shapecull_math.h (cpu24: the sparse planes without their zero products;
         // GXV_SHAPECULL_REF=1 runs the original loop for an A/B: the same answers).
-        const int plane = RefMode() ? shapecull_math::RefPlane(m, c, h, v, pj, g) : shapecull_math::FastPlane(m, c, h, s->ch, v, pj, g);
+        int plane;
+        if (RefMode()) {
+            plane = shapecull_math::RefPlane(m, c, h, v, pj, g);
+        } else if (Cohere()) {
+            int evals = 0;
+            plane = shapecull_math::FastPlaneHint(m, c, h, s->ch, v, pj, g, static_cast< int >(s->lastPlane) - 1, &evals);
+            sStats.planeEvals += static_cast< u32 >(evals);
+            if (plane >= 0) {
+                s->lastPlane = static_cast< u8 >(plane + 1);
+            }
+        } else {
+            plane = shapecull_math::FastPlane(m, c, h, s->ch, v, pj, g);
+        }
         if (plane < 0) {
             return false;
         }
@@ -566,8 +584,9 @@ namespace {
         }
     };
 
+    // (the draw with GXV_J3D_MATMERGE and GXV_J3D_DIFFSKIP both at 0: not the default path; kept out of line so that the drawer's loop does not carry it)
     template < class Packets >
-    void portDrawPlain(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets) {
+    __attribute__((noinline, cold)) void portDrawPlain(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets) {
         pDrawer->mMatPacket->mpDisplayListObj->callDL();
 
         J3DShapePacket* firstPacket = rPackets.shape(0);
@@ -1131,7 +1150,9 @@ static inline void PortReplayDrop(PacketInfo* info) {
 }
 #endif
 
-void DrawBufferShapeDrawer::draw() const {
+// (gamedraw, 12 Dec: out of line, so that DrawBuffer::drawOpa / drawXlu and the other callers share one copy of the drawer's loop instead of each
+// carrying the LTO's inlined one (~13 KB apiece); one call a drawer)
+__attribute__((noinline)) void DrawBufferShapeDrawer::draw() const {
 #ifdef TARGET_PC
     if (__builtin_expect(gPortHrwOnly != nullptr, 0)) {
         portHrwDrawOnly(gPortHrwOnly);  // (GXV_HRW, hrw28: the pair's partial draw: one model's packets)
@@ -1183,7 +1204,7 @@ void DrawBufferShapeDrawer::drawFrozen(const port::drawpipe::Frame& rFrame, cons
 // setting and user list (drawer-wide, as the full draw sends them), then for each packet of the model its OWN light (not the previous packet's: a packet that is not the first of a run of
 // equal lights draws with the run's, which is this actor's own by isSameLight; a packet with no light control would inherit a neighbour's and never gets here: PortHrwSet.cpp refuses such actors),
 // its differed list and its shape. The plain path, never the merged / skipped / sorted / replayed ones: every list is sent in full, the record carries the whole state.
-void DrawBufferShapeDrawer::portHrwDrawOnly(const J3DModel* pOnly) const {
+__attribute__((noinline, cold)) void DrawBufferShapeDrawer::portHrwDrawOnly(const J3DModel* pOnly) const {
     const PortLivePackets packets{this};
     const s32 num = packets.num();
     bool any = false;
@@ -1258,6 +1279,10 @@ struct SbSig {
     u32 len[J3DPortSort_MaxPackets];
     u32 list[J3DPortSort_MaxPackets];
     u8 state[J3DPortSort_MaxPackets];
+};
+template < bool Enabled > struct PortVerifyScratch {};
+template <> struct PortVerifyScratch< true > {
+    SbSig a, b;
 };
 inline u64 sbNowNs() {
     return static_cast< u64 >(std::chrono::duration_cast< std::chrono::nanoseconds >(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1377,8 +1402,8 @@ bool portSortOrder(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets
 }
 
 
-template < class Packets >
-void portDrawPort(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets) {
+template < class Packets, bool Extras >
+void portDrawPortImpl(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets, int sortMode) {
     J3DMatPacket* const mMatPacket = pDrawer->mMatPacket;
     const s32 mNumPackets = rPackets.num();
     J3DPortListStats& st = gJ3DPortListStats;
@@ -1430,7 +1455,7 @@ void portDrawPort(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets)
     // (GXV_REPLAY25, above: the live drawers' shape draws, replayed from the bytes the last picture wrote when the words they depend on repeat)
     replay25::Ctx replayCtx;
     bool replayOn = false;
-    if constexpr (std::is_same< Packets, PortLivePackets >::value) {
+    if constexpr (Extras && std::is_same< Packets, PortLivePackets >::value) {
         replayOn = replay25::Begin(replayCtx, pDrawer->mPortFamily);
     }
     // GXV_STARBATCH (starbatch25, starbatch26): the order the packets are sent in (portSortOrder: packets with the same differed list adjacent,
@@ -1440,7 +1465,7 @@ void portDrawPort(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets)
     // in force when it was written, between the two passes (a mismatch is logged and counted: "starbatch: VERIFY").
     u16 sortOrder[J3DPortSort_MaxPackets];
     bool sorted = false, verifyPlan = false;
-    const int sbMode = J3DPortSortMode();
+    const int sbMode = Extras ? sortMode : 0;
     if (__builtin_expect(sbMode != 0, 0) && mNumPackets >= static_cast< s32 >(J3DPortSortMin()) && mNumPackets <= J3DPortSort_MaxPackets &&
         firstUser == nullptr) {
         const u64 planT0 = port_turn_prof_on() != 0 ? sbNowNs() : 0;
@@ -1449,9 +1474,11 @@ void portDrawPort(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets)
             gJ3DPortSortStats.planNs += sbNowNs() - planT0;
         }
         sorted = planned && sbMode == 1;
-        verifyPlan = planned && sbMode == 2;
+        if constexpr (Extras) {
+            verifyPlan = planned && sbMode == 2;
+        }
     }
-    SbSig sigA, sigB;  // (mode 2 only: written by the passes below)
+    PortVerifyScratch< Extras > verifyScratch;
     const bool sbTimed = (sorted || verifyPlan) && port_turn_prof_on() != 0;
     bool firstPass = true;
     auto sendPass = [&](bool useOrder, SbSig* sig) {
@@ -1538,7 +1565,11 @@ void portDrawPort(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets)
         }
     };
     const u64 sbT0 = sbTimed ? sbNowNs() : 0;
-    sendPass(sorted, verifyPlan ? &sigA : nullptr);
+    if constexpr (Extras) {
+        sendPass(sorted, verifyPlan ? &verifyScratch.a : nullptr);
+    } else {
+        sendPass(sorted, nullptr);
+    }
     if (sbTimed) {
         (verifyPlan ? gJ3DPortSortStats.passOldNs : gJ3DPortSortStats.passNewNs) += sbNowNs() - sbT0;
         (verifyPlan ? gJ3DPortSortStats.passOldN : gJ3DPortSortStats.passNewN) += static_cast< u32 >(mNumPackets);
@@ -1549,19 +1580,38 @@ void portDrawPort(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets)
             replay25::Tick();
         }
     }
-    if (verifyPlan) {
-        firstPass = false;
-        last = nullptr;
-        lastSize = 0;
-        lastFlags = 0;
-        const u64 t1 = sbTimed ? sbNowNs() : 0;
-        sendPass(true, &sigB);
-        if (sbTimed) {
-            gJ3DPortSortStats.passNewNs += sbNowNs() - t1;
-            gJ3DPortSortStats.passNewN += static_cast< u32 >(mNumPackets);
+    if constexpr (Extras) {
+        if (verifyPlan) {
+            firstPass = false;
+            last = nullptr;
+            lastSize = 0;
+            lastFlags = 0;
+            const u64 t1 = sbTimed ? sbNowNs() : 0;
+            sendPass(true, &verifyScratch.b);
+            if (sbTimed) {
+                gJ3DPortSortStats.passNewNs += sbNowNs() - t1;
+                gJ3DPortSortStats.passNewN += static_cast< u32 >(mNumPackets);
+            }
+            portSortCompare(pDrawer->mPortFamily, verifyScratch.a, verifyScratch.b, mNumPackets);
         }
-        portSortCompare(pDrawer->mPortFamily, sigA, sigB, mNumPackets);
     }
+}
+
+template < class Packets >
+__attribute__((noinline)) void portDrawExtras(const DrawBufferShapeDrawer* drawer, const Packets& packets, int sortMode) {
+    portDrawPortImpl< Packets, true >(drawer, packets, sortMode);
+}
+
+template < class Packets >
+void portDrawPort(const DrawBufferShapeDrawer* pDrawer, const Packets& rPackets) {
+    // Keep experimental sort/replay dispatch and its large verification arrays
+    // out of the normal actor walk, including after the Vita ThinLTO link.
+    const int sortMode = J3DPortSortMode();
+    const bool live = std::is_same< Packets, PortLivePackets >::value;
+    if (__builtin_expect(sortMode != 0 || (live && replay25::Mode() != 0), 0))
+        portDrawExtras(pDrawer, rPackets, sortMode);
+    else
+        portDrawPortImpl< Packets, false >(pDrawer, rPackets, 0);
 }
 }  // namespace
 

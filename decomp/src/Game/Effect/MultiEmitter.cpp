@@ -5,6 +5,9 @@
 #include "Game/Effect/MultiEmitterParticleCallBack.hpp"
 #include "Game/Effect/SingleEmitter.hpp"
 #include "Game/Effect/SyncBckEffectInfo.hpp"
+#ifdef TARGET_PC
+#include "port/bck_active.h"
+#endif
 #include "Game/Util/HashUtil.hpp"
 #include "Game/Util/MemoryUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
@@ -195,6 +198,9 @@ void MultiEmitter::addSyncBck(const XanimePlayer* pPlayer, const char* pName) {
 
 void MultiEmitter::setContinueBckEnd(bool continueAnimEnd) {
     _24->mContinueAnimEnd = continueAnimEnd;
+#ifdef TARGET_PC
+    port::bck::BindingsChanged();
+#endif
 }
 
 void MultiEmitter::onCreateSyncClipping() {

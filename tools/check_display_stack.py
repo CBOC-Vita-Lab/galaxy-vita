@@ -65,6 +65,15 @@ FUNCS = {   # (MAINTENANCE: add every new function called from the display callb
     "FifRetire":        (r"^port_vgx_fif_retire$", 96, False),
     "EvenTake":         (r"^port_vgx_even_take$", 96, True),
     "GateWaitTake":     (r"^port_vgx_gate_wait_take$", 96, True),
+    "SpikeObserve":     (r"(^|::)SpikeObserve\(", 320, True),                       # (pace312 GXV_SPIKE_ABSORB; not on a build without it; budgets are first guesses until a Vita compile's .su files are read)
+    "SpikeFinish":      (r"(^|::)SpikeFinish\(", 192, True),
+    "SpikeVetoDrop":    (r"(^|::)SpikeVetoDrop\(", 64, True),
+    "SpikeInit":        (r"(^|::)SpikeInit\(", 192, True),
+    "SpikeAbsorb":      (r"Absorb::Observe\(", 256, True),
+    "SpikeFormat":      (r"Absorb::FormatLine\(", 256, True),
+    "BackendPending":   (r"^port_vgx_backend_pending$", 64, True),
+    "FeelShown":        (r"(^|::)FeelShown\(", 448, True),                          # (feel312 GXV_FEEL_LOG: the Window copy is 136 bytes; budget is a first guess until a Vita compile's .su files are read; not in a build without logging)
+    "FeelFormat":       (r"FeelMeter::Format\(", 256, True),
 }
 
 # chains: callback -> ... -> leaf. 'libc' = the leaf calls newlib's printf family (snprintf / vsnprintf), so NEWLIB_PRINTF is added.
@@ -88,6 +97,16 @@ CHAINS = {
     "Sync > LatencyBlock > log":     (["SyncDisplay", "LatencyBlock"] + LOG, True),
     "Sync > LatencyShown":           (["SyncDisplay", "LatencyShown"], False),
     "Sync > fif retire":             (["SyncDisplay", "FifRetire"], False),
+    "Sync > SpikeObserve":           (["SyncDisplay", "SpikeObserve", "SpikeAbsorb"], False),
+    "Sync > SpikeObserve > pending": (["SyncDisplay", "SpikeObserve", "BackendPending"], False),
+    "Sync > SpikeFinish > line":     (["SyncDisplay", "SpikeFinish", "SpikeFormat"], True),
+    "Sync > SpikeFinish > log":      (["SyncDisplay", "SpikeFinish"] + LOG, True),
+    "Sync > SpikeVetoDrop":          (["SyncDisplay", "SpikeVetoDrop"], False),
+    "Sync > SpikeInit > log":        (["SyncDisplay", "SpikeInit"], False),
+    "Pace > PaceGate > FeelShown > line": (["PaceDisplay", "PaceGate", "FeelShown", "FeelFormat"], True),
+    "Pace > PaceGate > FeelShown > log":  (["PaceDisplay", "PaceGate", "FeelShown"] + LOG, True),
+    "Sync > PaceGate > FeelShown > line": (["SyncDisplay", "PaceGate", "FeelShown", "FeelFormat"], True),
+    "Sync > PaceGate > FeelShown > log":  (["SyncDisplay", "PaceGate", "FeelShown"] + LOG, True),
 }
 
 # Other small stacks of the game (not on this thread; listed so the table is complete and a smaller one is noticed): thread name -> bytes, from the sources.

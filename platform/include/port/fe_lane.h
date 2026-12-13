@@ -25,6 +25,7 @@ struct Pic {
     uint32_t us[kParts] = {};   // the five parts
     uint32_t lostUs = 0;        // not asleep, not on the CPU
     uint32_t turnGapUs = 0;     // this drawn turn's start minus the drawn turn's before it (33.37 ms when the game is on time)
+    uint32_t targetGapUs = 33367; // cadence inferred from a known drawn-turn interval (16.68 or 33.37 ms)
     uint32_t Total() const { return us[0] + us[1] + us[2] + us[3] + us[4]; }
 };
 
@@ -63,7 +64,7 @@ public:
         o.totMed = pct(iMed, 1, 2);
         o.totP95 = pct(i95, 95, 100);
         o.lostMean = static_cast<uint32_t>(lost / n_);
-        for (unsigned i = 0; i < n_; ++i) { const uint32_t g = pics_[i].turnGapUs; v[i] = g > 33367u ? g - 33367u : 33367u - g; }
+        for (unsigned i = 0; i < n_; ++i) { const uint32_t g = pics_[i].turnGapUs, target = pics_[i].targetGapUs; v[i] = g > target ? g - target : target - g; }
         o.gapP95Dev = pct(i95, 95, 100);
         for (int p = 0; p < kParts; ++p) o.worst[p] = pics_[worstI].us[p];
         o.worstLost = pics_[worstI].lostUs;
@@ -78,7 +79,7 @@ public:
                 if (over > bestOver) { bestOver = over; best = p; }
             }
             ++o.lateBy[best];
-            if (q.turnGapUs > 33367u + lateUs / 2) ++o.lateTurn;
+            if (q.turnGapUs > q.targetGapUs + lateUs / 2) ++o.lateTurn;
         }
         return o;
     }
@@ -94,7 +95,7 @@ inline int Format(char* out, unsigned cap, const Census::Out& o, double seconds)
                               "bytes written) %.1f / %.1f / %.1f, front end behind the game's draw end %.1f / %.1f / %.1f, join with the finishing thread %.1f / %.1f / %.1f, present pass "
                               "%.1f / %.1f / %.1f, wait for the render queue %.1f / %.1f / %.1f; LATE (4 ms or more over the median) %u: by game %u, front end behind %u, join %u, present pass %u, "
                               "queue %u (of them %u in a turn that itself started 2 ms or more late); player neither asleep nor on the CPU %.2f ms a picture, %.1f at most; drawn-turn start interval "
-                              "off 33.4 ms by %.1f at the 95th; the latest picture: game %.1f, front end behind %.1f, join %.1f, pass %.1f, queue %.1f, off the CPU %.1f",
+                              "off its 16.7/33.4 ms target by %.1f at the 95th; the latest picture: game %.1f, front end behind %.1f, join %.1f, pass %.1f, queue %.1f, off the CPU %.1f",
                     seconds, o.n, ms(o.totMed), ms(o.totP95), ms(o.totMax), ms(o.med[0]), ms(o.p95[0]), ms(o.max[0]), ms(o.med[1]), ms(o.p95[1]), ms(o.max[1]), ms(o.med[2]), ms(o.p95[2]), ms(o.max[2]),
                     ms(o.med[3]), ms(o.p95[3]), ms(o.max[3]), ms(o.med[4]), ms(o.p95[4]), ms(o.max[4]), o.late, o.lateBy[0], o.lateBy[1], o.lateBy[2], o.lateBy[3], o.lateBy[4], o.lateTurn,
                     ms(o.lostMean), ms(o.lostMax), ms(o.gapP95Dev), ms(o.worst[0]), ms(o.worst[1]), ms(o.worst[2]), ms(o.worst[3]), ms(o.worst[4]), ms(o.worstLost));

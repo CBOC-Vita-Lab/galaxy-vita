@@ -110,11 +110,27 @@ struct Glue {
     void End() {}
     void Poll(History&) {}
 #endif
-    // Before command `c` of `buf` is executed.
+    static bool IsFlagged(const CmdBuf& buf, const Cmd& c) {
+        return c.type == CMD_DRAW && buf.draws[c.arg].occ && buf.draws[c.arg].idxCount;
+    }
+    // Close any open query when `c` ends a flagged silhouette run (before pre-command hooks that may draw or switch FBOs).
+    void CloseIfNonRun(const CmdBuf& buf, const Cmd& c) {
+        if (!on || open < 0) return;
+        if (!IsFlagged(buf, c) && !Neutral(c.type)) End();
+    }
+    // Close any open query before an injected pre-command hook draws or switches FBOs.
+    void CloseForHook() {
+        if (on && open >= 0) End();
+    }
+    // Open a query right before executing a flagged silhouette draw (after all pre-command hooks have run).
+    void BeginIfFlagged(const CmdBuf& buf, const Cmd& c) {
+        if (!on || open >= 0) return;
+        if (IsFlagged(buf, c)) Begin(buf.frame);
+    }
+    // Before command `c` of `buf` is executed (kept for unit tests and direct callers).
     void Step(const CmdBuf& buf, const Cmd& c) {
         if (!on) return;
-        const bool flagged = c.type == CMD_DRAW && buf.draws[c.arg].occ && buf.draws[c.arg].idxCount;
-        if (flagged) {
+        if (IsFlagged(buf, c)) {
             if (open < 0) Begin(buf.frame);
         } else if (open >= 0 && !Neutral(c.type)) {
             End();

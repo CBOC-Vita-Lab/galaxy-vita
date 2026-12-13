@@ -25,6 +25,7 @@
 #pragma once
 
 #include <atomic>
+#include <new>
 #include <cstdint>
 #include <cstdio>
 #include <stdio.h>
@@ -241,7 +242,13 @@ struct Meter {
 };
 
 // ---- the process-wide meter and policy, and the kernel
-inline Meter& TheMeter() { static Meter* m = new Meter; return *m; }  // (never destroyed: threads outlive main)
+// Static storage, not `new`: the global operator new is the game's (alignment 4, from the game heap when the game thread asks first), and
+// Meter's 64-bit atomics (ldrexd/strexd) fault unless 8-byte aligned. Never destroyed: threads outlive main.
+inline Meter& TheMeter() {
+    alignas(alignof(Meter) > 8 ? alignof(Meter) : 8) static unsigned char storage[sizeof(Meter)];
+    static Meter* m = new (storage) Meter;
+    return *m;
+}
 inline const Policy& ThePolicy() {
     static const Policy p = ReadPolicy([](const char* k) { return std::getenv(k); });
     return p;

@@ -2,6 +2,7 @@
 #include "../platform/vgx/src/vgx_scenes28.h"
 #include <cmath>
 #include <cstdio>
+#include <random>
 
 using namespace vgx::s28;
 static int g_fail = 0, g_checks = 0;
@@ -10,7 +11,49 @@ static int g_fail = 0, g_checks = 0;
 static Item Draw(int x, int y, int w, int h, uint8_t ak) { Item d; d.kind = IK_DRAW; d.r = {x, y, w, h}; d.alphaKind = ak; return d; }
 static Item Copy(uint32_t dst, bool cand, bool zero) { Item c; c.kind = IK_COPY; c.r = {448, 0, 160, 160}; c.dstTex = dst; c.cornerCand = cand; c.zeroBefore = zero; return c; }
 
+static void CompactPrefix() {
+    struct Source { unsigned texMask; struct { unsigned texId; } tex[8]; };
+    std::mt19937 rng(0x312);
+    std::vector<Item> original, compact;
+    for (int trial = 0; trial < 6000; ++trial) {
+        original.clear();
+        compact.clear();
+        unsigned n = rng() % 360;
+        for (unsigned i = 0; i < n; ++i) {
+            Item item = Draw(0, 0, 640, 456, 0);
+            if (i && rng() % 17 == 0) {
+                item.kind = IK_RES;
+                item.resTex = 1 + rng() % 200;
+                if (rng() % 15 == 0) item = Copy(1 + rng() % 200, false, false);
+                if (rng() % 31 == 0) item.kind = IK_TARGET;
+                compact.push_back(item);
+            } else {
+                Source d{};
+                d.texMask = rng() & 255;
+                for (unsigned t = 0; t < 8; ++t) {
+                    d.tex[t].texId = 1 + rng() % 500;
+                    if (d.texMask & (1u << t)) item.tex[item.nTex++] = d.tex[t].texId;
+                }
+                PrefixDraw(compact, d, 42);
+            }
+            original.push_back(item);
+        }
+        const size_t base = original.size() - compact.size();
+        for (const Item& item : {Draw(449, 1, 120, 100, 2), Draw(453, 2, 80, 92, 2), Copy(42, true, true)}) {
+            original.push_back(item);
+            compact.push_back(item);
+        }
+        for (bool alternate : {false, true}) {
+            const Plan a = PlanCorner(original, original.size()-1, alternate);
+            Plan b = PlanCorner(compact, compact.size()-1, alternate);
+            for (auto& i : b.replay) i += base;
+            CHECK(a.why == b.why && a.ins == b.ins && a.alt == b.alt && a.replay == b.replay);
+        }
+    }
+}
+
 int main() {
+    CompactPrefix();
     // a picture: clear quad (kind 1, whole), world draws, the corner draws (kind 2), the circle, the copy, the clear again
     std::vector<Item> it;
     it.push_back(Draw(0, 0, 640, 456, 1));

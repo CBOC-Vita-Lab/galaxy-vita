@@ -61,7 +61,7 @@ function tryPair(c, me) {
     const oWait = c.now - o.enqueued_ms;
     const diff = Math.abs(o.rating - me.rating);
     if (diff > Math.min(myWin, windowFor(c.cfg, oWait))) continue; // both players must accept the gap
-    if (o.region !== me.region && Math.min(myWait, oWait) < q.regionStrictMs) continue; // same region first
+    if (o.region !== me.region && Math.max(myWait, oWait) < q.regionStrictMs) continue; // same region first
     if (diff < bestDiff) {
       if (capped(c, me.pid, o.pid)) continue; // a pair or player over today's cap is never paired
       best = o;

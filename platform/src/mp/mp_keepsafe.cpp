@@ -197,6 +197,7 @@ bool WriteNew(const std::string& path, const Bytes& b) {
     const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0660);
     if (fd < 0) {
         gErr = errno;
+        Log("write new: open failed (bytes=%u, errno=%d)", (unsigned)b.size(), gErr);
         return false;
     }
     size_t done = 0;
@@ -206,21 +207,36 @@ bool WriteNew(const std::string& path, const Bytes& b) {
         if (w <= 0) {
             ok = false;
             gErr = w < 0 ? errno : ENOSPC;
+            Log("write new: write failed (done=%u/%u, errno=%d)", (unsigned)done, (unsigned)b.size(), gErr);
         } else {
             done += (size_t)w;
         }
     }
-    if (fsync(fd) != 0 && ok) {
+    if (ok && fsync(fd) != 0) {
+        const int err = errno;
+#if defined(__vita__)
+        // On Vita, sceIoSyncByFd can return EINVAL/ENOSYS/ENOTSUP (e.g. on 0-byte .unfinished or exFAT).
+        // MakeVersionCopy calls SyncDevice() (sceIoSync) before writing the manifest; still fail on ENOSPC/EIO.
+        if (!(err == EINVAL || err == ENOSYS || err == ENOTSUP || (b.empty() && err != ENOSPC && err != EIO))) {
+            ok = false;
+            gErr = err;
+            Log("write new: fsync failed (bytes=%u, errno=%d)", (unsigned)b.size(), gErr);
+        }
+#else
         ok = false;
-        gErr = errno;
+        gErr = err;
+        Log("write new: fsync failed (bytes=%u, errno=%d)", (unsigned)b.size(), gErr);
+#endif
     }
     if (close(fd) != 0 && ok) {
         ok = false;
         gErr = errno;
+        Log("write new: close failed (bytes=%u, errno=%d)", (unsigned)b.size(), gErr);
     }
     if (ok && !SameAs(path, b)) {
         ok = false;
         gErr = EIO;
+        Log("write new: verify failed (bytes=%u)", (unsigned)b.size());
     }
     if (!ok) unlink(path.c_str());   // (ours: O_EXCL created it)
     return ok;
@@ -592,7 +608,10 @@ int MakeVersionCopy(const char* from, std::string* nameOut) {
     for (size_t i = 0; i < rels.size(); i++) {
         const int rc = Read(Abs(rels[i]), &data[i]);
         if (rc == -EFBIG) return MP_KS_TOO_BIG;
-        if (rc != 0) return MP_KS_IO;
+        if (rc != 0) {
+            Log("no copy: read source #%u failed (rc=%d)", (unsigned)i, rc);
+            return MP_KS_IO;
+        }
         total += data[i].size();
     }
     const int64_t freeB = FreeBytes();
@@ -610,14 +629,25 @@ int MakeVersionCopy(const char* from, std::string* nameOut) {
         s.seq = NextSeq() + (uint32_t)tries;
         const std::string n = Fmt("%s-%s-%03u", v.empty() ? "x" : v.c_str(), date, (unsigned)s.seq);
         if (mkdir((CopiesDir() + "/" + n).c_str(), 0770) == 0) s.name = n;
-        else if (errno != EEXIST) return errno == ENOSPC ? MP_KS_NO_SPACE : MP_KS_IO;
+        else if (errno != EEXIST) {
+            const int err = errno;
+            Log("no copy: mkdir copy dir failed (errno=%d)", err);
+            return err == ENOSPC ? MP_KS_NO_SPACE : MP_KS_IO;
+        }
     }
-    if (s.name.empty()) return MP_KS_IO;
+    if (s.name.empty()) {
+        Log("no copy: mkdir copy dir exhausted");
+        return MP_KS_IO;
+    }
     s.dir = CopiesDir() + "/" + s.name;
     bool ok = WriteNew(s.dir + "/" + kUnfinished, Bytes());
+    if (!ok) Log("no copy: mark unfinished failed (errno=%d)", gErr);
     for (size_t i = 0; ok && i < rels.size(); i++) {
-        mp_save_mkdirs(Parent(s.dir + "/" + rels[i]).c_str());
+        if (!mp_save_mkdirs(Parent(s.dir + "/" + rels[i]).c_str())) {
+            Log("no copy: mkdirs parent for file #%u failed (errno=%d)", (unsigned)i, errno);
+        }
         ok = WriteNew(s.dir + "/" + rels[i], data[i]);
+        if (!ok) Log("no copy: write file #%u failed (bytes=%u, errno=%d)", (unsigned)i, (unsigned)data[i].size(), gErr);
         SnapFile f;
         f.rel = rels[i];
         f.size = (uint32_t)data[i].size();
@@ -628,9 +658,20 @@ int MakeVersionCopy(const char* from, std::string* nameOut) {
     if (ok) {
         SyncDevice();
         ok = WriteNew(s.dir + "/MANIFEST.ksm", BuildManifest(s));
+        if (!ok) Log("no copy: write manifest failed (errno=%d)", gErr);
     }
     Snap check;
-    ok = ok && Classify(s.name, &check) == kGood && unlink((s.dir + "/" + kUnfinished).c_str()) == 0;
+    if (ok) {
+        const SnapState cst = Classify(s.name, &check);
+        if (cst != kGood) {
+            ok = false;
+            Log("no copy: verify copy failed (state=%d, files=%u)", (int)cst, (unsigned)s.files.size());
+        } else if (unlink((s.dir + "/" + kUnfinished).c_str()) != 0) {
+            ok = false;
+            gErr = errno;
+            Log("no copy: unlink unfinished failed (errno=%d)", gErr);
+        }
+    }
     if (!ok) {
         const int why = IoResult();   // (before the cleanup)
         RemoveCopyTree(s.dir);   // (this call's own new folder)

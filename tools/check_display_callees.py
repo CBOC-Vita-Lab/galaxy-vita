@@ -35,6 +35,8 @@ Active Aligned Allow AllowDrop Behind Break Clear ClearStats Config Configure Co
 Latency Latency24On LatencyCensus LatencyLogOn Level MarginUs Next NoteBacklog NoteTight NowUs Pop PublishWindow QualityRung Reset SetExternalDrop SetSlack Shown Size Take Target Total
 WaitForSlot WaitLogOn WaitVblank fmax port_input_age_take port_pace_steady30_changes port_pace_steady30_engaged port_vgx_pace_divisor port_vgx_present_sync_mode
 port_vgx_queue_max_take sceDisplayGetVcount sceDisplayWaitVblankStart
+SpikeMode SpikeInit SpikeVetoDrop SpikeObserve SpikeFinish Observe NotePending HoldingExtra NoteDropVeto Allowance FormatLine SpikeRaise MaxLatency Armed Cfg port_vgx_backend_pending
+FeelShown Pct
 """.split())
 
 

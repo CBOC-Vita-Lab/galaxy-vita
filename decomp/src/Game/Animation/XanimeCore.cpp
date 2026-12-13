@@ -878,13 +878,33 @@ namespace {
 std::atomic< int > sPortCatchBusy{0};
 void* sPortCatchMem = nullptr;
 size_t sPortCatchCap = 0;
+std::atomic< J3DMtxBuffer* > sPortCatchBuf{nullptr};
+std::atomic< J3DJoint* > sPortCatchJoint{nullptr};
 J3DMtxBuffer* PortCatchBuffer() {
-    static J3DMtxBuffer* buf = new (malloc(sizeof(J3DMtxBuffer))) J3DMtxBuffer();
-    return buf;
+    J3DMtxBuffer* p = sPortCatchBuf.load(std::memory_order_acquire);
+    if (p == nullptr) {
+        J3DMtxBuffer* fresh = new (malloc(sizeof(J3DMtxBuffer))) J3DMtxBuffer();
+        if (fresh != nullptr && !sPortCatchBuf.compare_exchange_strong(p, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            fresh->~J3DMtxBuffer();
+            free(fresh);
+        } else {
+            p = fresh;
+        }
+    }
+    return p;
 }
 J3DJoint* PortCatchJoint() {
-    static J3DJoint* joint = new (malloc(sizeof(J3DJoint))) J3DJoint();
-    return joint;
+    J3DJoint* p = sPortCatchJoint.load(std::memory_order_acquire);
+    if (p == nullptr) {
+        J3DJoint* fresh = new (malloc(sizeof(J3DJoint))) J3DJoint();
+        if (fresh != nullptr && !sPortCatchJoint.compare_exchange_strong(p, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            fresh->~J3DJoint();
+            free(fresh);
+        } else {
+            p = fresh;
+        }
+    }
+    return p;
 }
 f32 PortQuatDeg(const Quaternion& a, const Quaternion& b) {
     f32 d = fabsf(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);

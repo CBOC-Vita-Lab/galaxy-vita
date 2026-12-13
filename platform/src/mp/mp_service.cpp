@@ -94,6 +94,9 @@ bool mp_server_url_clean(const char* in, char* out, size_t cap) __attribute__((w
 #define MSG_NOSIGNAL 0   // (macOS desktop builds: no such flag; the fake server never resets mid-request in the tests)
 #endif
 
+// Stays "3.0.0" in Galaxy 3.1 ON PURPOSE: it is the service-visible app version (X-Msc-App, the update-notice comparison, the star-time build SMG_TIME_BUILD) that the
+// production service's allow lists (MIN/LATEST_APP_VERSION, SMG_TIME_BUILDS) name, it is also the settings stamp (GALAXY_SETTINGS_VERSION, vita/vgx-game/CMakeLists.txt) and 3.1 has to
+// stay interoperable with 3.0 - 3.0.4 consoles. The release version (VPK 03.10, "3.1") lives in cboc-release.json; tools/release30_gates.py tree checks both.
 #ifndef SMG_APP_VERSION
 #define SMG_APP_VERSION "3.0.0"
 #endif

@@ -58,6 +58,23 @@ struct FsKey {
     // (1 / tsz, c) per draw in u_tev[V_INDPRE] (IndPreValues). 0 in every key made with the switch off (the text as always).
     uint8_t indPre() const { return ind[3].pad[1]; }
     void setIndPre(uint8_t s) { ind[3].pad[1] = s; }
+    // GXV_WATER_PIPE=2: the decoded offset matrix is diag(k,k,0).
+    // Values 3 and 5 also prove that the two wave inputs are single-channel.
+    // Value 5 proves that the compare stage adds the same value to R,G,B.
+    // Kept out of the general structural key: this is a draw-time proof.
+    bool waterDiagonal() const { return ind[0].pad[1] != 0; }
+    // Value 7 (GXV_WATER_TAIL=2) is value 5 with the tail's two literal-zero mixes written as the products they are.
+    bool waterScalarTail() const { return ind[0].pad[1] == 5 || ind[0].pad[1] == 7; }
+    bool waterTailFold() const { return ind[0].pad[1] == 7; }
+    bool waterIntensity() const { return ind[0].pad[1] == 3 || waterScalarTail(); }
+    void setWaterDiagonal(bool on, bool intensity = false, bool tail = false, bool fold = false) {
+        ind[0].pad[1] = !on ? 0 : !intensity ? 1 : !tail ? 3 : fold ? 7 : 5;
+    }
+    // A single, non-projected precomputed warp. The offset is proved
+    // scalar at draw time; 2 also proves its displaced texture is I8.
+    // 4 additionally proves an exact zero-mask exit and both LOD0 reads.
+    uint8_t scalarWarp() const { return ind[1].pad[1]; }
+    void setScalarWarp(uint8_t kind) { ind[1].pad[1] = kind; }
     // GXV_TEXVEC2 (TexVec2Pair): the texture coordinate varyings of the non-projective texgens are vec2 (v_texN.xy is all such a
     // texgen's coordinate uses); kept in the padding of stage[0], 0 in every key made with the switch off (the text as always).
     uint8_t texVec2() const { return stage[0].pad[0]; }
@@ -108,6 +125,13 @@ struct FsKey {
     // made with the switch off (the text as always).
     uint8_t colorDead() const { return stage[4].pad[1]; }
     void setColorDead(uint8_t on) { stage[4].pad[1] = on; }
+    // GXV_ATOC (aa312; vgx_draw.cpp AtocFs): an alpha-tested key whose test is one lower bound (AtFastKind 1: GEQUAL / GREATER) and that is drawn without blending
+    // into a multisampled EFB. The text keeps the test exactly (the same `discard`), then replaces the alpha it writes with a coverage ramp that is 0.5 at the
+    // threshold and 1.0 GXV_ATOC_WIDTH / 2 levels above it, so that GL_SAMPLE_ALPHA_TO_COVERAGE (back end: AtocDraw) covers one sample of two at the threshold and
+    // both above. With the state off the picture is the test's own (the survivors are the same fragments). The text is the late-test form (never the early split).
+    // Kept in the padding of stage[5]; 0 in every key made with the switch off (the text as always).
+    uint8_t atoc() const { return stage[5].pad[0]; }
+    void setAtoc(uint8_t on) { stage[5].pad[0] = on; }
 };
 
 struct VsKey {
@@ -366,7 +390,7 @@ constexpr uint32_t kShaderGenVersion = 2;
     X("GXV_DISCARD_BLEND", "0") \
     X("GXV_NODISCARD", "0") \
     X("GXV_TEVWRAP", "0") \
-    X("GXV_TEVWRAP_ELIDE", "0") \
+    X("GXV_TEVWRAP_ELIDE", "1") \
     X("GXV_UNIPACK", "1") \
     X("GXV_PALROWS", "0") \
     X("GXV_PALIDX", "1") \
@@ -380,7 +404,13 @@ constexpr uint32_t kShaderGenVersion = 2;
     X("GXV_FS_HALF_FOG", "0") \
     X("GXV_FS_NOCOLOR", "0") \
     X("GXV_FS_REGS", "0") \
-    X("GXV_FS_ATEARLY", "0")
+    X("GXV_FS_ATEARLY", "0") \
+    X("GXV_WATER_PIPE", "0") \
+    X("GXV_IND_SCALAR", "0") \
+    X("GXV_FS_MIXFOLD", "0") \
+    X("GXV_ATOC", "0") \
+    X("GXV_ATOC_WIDTH", "48") \
+    X("GXV_WATER_TAIL", "0")
 struct TextSwitch { const char* name; const char* dflt; };
 constexpr TextSwitch kTextSwitches[] = {
 #define VGX_TEXT_SWITCH_ROW(n, d) {n, d},
@@ -621,6 +651,10 @@ long FsAtFastMode();
 void FsAtFastModeForTest(long m);
 int AtFastKind(uint8_t alphaTest);       // 0 not eligible, 1 lower bound only, 2 upper bound only, 3 interval
 bool FsAtFastKey(const FsKey& k);        // the key's text uses the thresholds (mode on, kind != 0, test text present, no fog)
+struct AtocCtr { uint64_t draws = 0, madeKeys = 0, notMs = 0, alphaW = 0, other = 0; }; // (GXV_ATOC census: the front end writes it, the back end's "atoc:" line reads it)
+extern AtocCtr g_atocCtr;
+int FsAtocMode();                        // GXV_ATOC (0 off, 1 alpha-to-coverage for colour-only draws, 2 also draws that write alpha); read once
+float FsAtocWidthLevels();               // GXV_ATOC_WIDTH (8-bit levels, 8..128, default 48): the coverage ramp of an atoc key (part of the text)
 bool FsAtEarlyKey(const FsKey& k);       // ... and the test is made in the last stage (mode 2, the stage's alpha clamped, nothing after the test)
 // The two numbers for u_tev row 9 from the draw's references (0..255): kind 1: (lo, -), 2: (-, hi), 3: (mid, half width), in alpha units.
 void AtFastValues(uint8_t alphaTest, float ref0, float ref1, float out[2]);
@@ -678,9 +712,13 @@ void FsUberPlanOf(const FsKey& key, FsUberPlan& out);
 // Exact (identical arithmetic and values; changes generated fragment shader text -> re-harvest shader pack).
 long FsRegsMode();
 void FsRegsModeForTest(long m);
+// GXV_FS_MIXFOLD (matcomp312): literal-ZERO / ONE selector folds of D +/- mix(A, B, C); 0 off (the default), 1 exact, 2 adds a fusable product (see vgx_shadergen.cpp)
+long FsMixFoldMode();
+void FsMixFoldModeForTest(long m);
 struct FsRegsStats {
     uint64_t shaders = 0, rowsOld = 0, rowsNew = 0, maxOld = 0, maxNew = 0;
     uint64_t regsElided = 0, uvsSunk = 0, indSunk = 0, fallbacks = 0;
+    uint64_t waterPipe = 0, waterDiagonal = 0, waterIntensity = 0;
 };
 void FsRegsCounters(FsRegsStats& out);
 inline const float* FsTevGather(const ShaderSource& src, const float* canon, size_t canonFloats, float scratch[128]) {

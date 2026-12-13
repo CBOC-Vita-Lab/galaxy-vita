@@ -188,7 +188,10 @@ void LodCtrl::update() {
         f32 distance = calcDistanceToCamera();
 #ifdef TARGET_PC
         const f32 distancePlayer = distance;  // (popin25: the game's own measure, for the census's "was it the game's swap")
-        if (!_1B) {
+        // MP3 lodgate (triage-2 bug 1): isShowLowModel() feeds gameplay (BeeFlowerHover::control stops moving while the Low model shows), so in a lockstep session the
+        // swap must be the game's own on every console: no PB_LOD scale, no flight distance, no MINPX guard (all local: view, flight, GXV_PB_* of THIS console).
+        const bool lockstepLod = port_net_session_lockstep() != 0;
+        if (!_1B && !lockstepLod) {
             distance = port_pb_lod_distance(distance, &mActor->mPosition);  // (GXV_PB_DEMO: in a flight from the nearer of the player and the camera)
         }
 #endif
@@ -196,9 +199,9 @@ void LodCtrl::update() {
         f32 middleDistance = _0;
 #ifdef TARGET_PC
         const f32 popinOrigLow = lowDistance, popinOrigMiddle = middleDistance;  // (the game's own: GXV_POPIN_LOG tells port-made swaps from its own)
-        f32 hystPct;
+        f32 hystPct = 0.0f;
         {
-            const f32 pbScale = port_pb_lod_flight(port_pb_lod_scale());  // (GXV_PB_LOD: 1 = as the game; popin25: GXV_PB_DEMO takes it back in a flight)
+            const f32 pbScale = lockstepLod ? 1.0f : port_pb_lod_flight(port_pb_lod_scale());  // (GXV_PB_LOD: 1 = as the game; popin25: GXV_PB_DEMO takes it back in a flight)
             if (pbScale < 1.0f) {
                 // Never let Performance mode's pb_lod downgrade a planet/interior model while Mario OR the camera
                 // is inside/touching its High bounding sphere, or when extent is unknown/giant (>= 99999 sentinel).
@@ -218,12 +221,15 @@ void LodCtrl::update() {
             }
             // GXV_POPIN_ZOOM: a model at a distance is drawn zoom times larger under the handheld zoom; the distances (the port's earlier
             // ones with 1, the game's own too with 2) are seen at the size they were at zoom 1.0.
-            const f32 zoom = port_popin_zoom();
-            if (zoom > 1.0f && (pbScale < 1.0f || port::popin::ZoomMode() >= 2)) {
-                lowDistance *= zoom;
-                middleDistance *= zoom;
+            // MP3 lockstep: skip GXV_POPIN_ZOOM and GXV_POPIN_HYST inside a multiplayer session so LodCtrl stays deterministic across peers.
+            if (!port_net_session_lockstep()) {
+                const f32 zoom = port_popin_zoom();
+                if (zoom > 1.0f && (pbScale < 1.0f || port::popin::ZoomMode() >= 2)) {
+                    lowDistance *= zoom;
+                    middleDistance *= zoom;
+                }
+                hystPct = port::popin::HystPct();  // (GXV_POPIN_HYST: LodLevel)
             }
-            hystPct = port::popin::HystPct();  // (GXV_POPIN_HYST: LodLevel)
         }
 #endif
         if (*_28) {
@@ -239,7 +245,7 @@ void LodCtrl::update() {
         {
             const int shown = (_14 != nullptr && _8 == _14) ? 2 : ((_10 != nullptr && _8 == _10) ? 1 : 0);
             int portLevel = port::popin::LodLevel(distance, middleDistance, lowDistance, _10 != nullptr, _14 != nullptr, shown, hystPct);
-            if (__builtin_expect(port::popin::GuardOn(port::popin::kFlLod), 0) && portLevel >= 0) {
+            if (!lockstepLod && __builtin_expect(port::popin::GuardOn(port::popin::kFlLod), 0) && portLevel >= 0) {
                 // popin31: GXV_PB_MINPX: a swap EARLIER than the game's (GXV_PB_LOD) is taken only while the model is under the floor on the picture; else the
                 // game's own distances decide. GXV_PB_DEMO=2's release: a swap to a coarser model does not happen in the picture after a flight.
                 PortLodGuard(portLevel, shown, distance, middleDistance, lowDistance, popinOrigMiddle, popinOrigLow, hystPct);

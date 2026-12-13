@@ -25,6 +25,18 @@ int main() {
     Require(PauseTurns(1, 3000, 1500, 120, 250) == 12 && PauseTurns(1, 1600, 1500, 120, 250) == 6 && PauseTurns(1, 100000, 1500, 120, 250) == 120, "proportional, capped");
     Require(PauseTurns(1, 1501, 1500, 120, 100000) == 1 && PauseTurns(1, 3000, 1500, 0, 250) == 0 && PauseTurns(1, 3000, 1500, 120, 0) == 120, "proportional: at least 1, cap wins, save 0 safe");
     Require(PauseTurns(2, 99999, 1500, 120, 250) == 0, "mode 2: none");
-    std::puts("PASS: par priority rule");
+    for (unsigned slow = 0; slow <= 16; ++slow) {
+        port::par::ParticleRecovery rec;
+        for (unsigned i = 0; i < 16; ++i)
+            Require(!rec.Observe(i < slow ? 501 : 500, 1500, true), "a non-stall cannot retry");
+        Require(rec.Observe(7627, 1500, true) == (slow <= 3), "at least 13 of 16 healthy joins");
+        for (unsigned i = 0; i < 15; ++i) rec.Observe(10, 1500, true);
+        Require(!rec.Observe(2500, 1500, true), "clustered stalls keep full pause");
+        for (unsigned i = 0; i < 17; ++i) rec.Observe(10, 1500, true);
+        Require(!rec.Observe(8001, 1500, true), "severe stall keeps full pause");
+        for (unsigned i = 0; i < 17; ++i) rec.Observe(10, 1500, true);
+        Require(!rec.Observe(5, 1500, false) && !rec.Observe(2100, 1500, true), "inactive path clears history");
+    }
+    std::puts("PASS: par priority and recovery rules");
     return 0;
 }

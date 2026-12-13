@@ -22,7 +22,7 @@ workloads=("FEW_SHADOW=20 FEW_SHADOWDYN=11 FEW_JPA=150 FEW_FX=60 FEW_PLANTS=40"
            "FEW_SHADOWDYN=31"
            "FEW_SHADOW=12 FEW_SHADOWDYN=12 FEW_CAM=1 FEW_BIG=4 FEW_FUR=6 FEW_JPA=60"
            "FEW_SHADOW=8 FEW_SHADOWDYN=8 FEW_ODD=1 FEW_J3N=1")
-switches=("GXV_SHADOW_RECT=1" "GXV_SHADOW_RECT=1 GXV_SHADOWFILL_BOUNDS=1" "GXV_SHADOW_RECT=0 GXV_SHADOWFILL_BOUNDS=1" "GXV_SHADOW_RECT=2")
+switches=("GXV_SHADOWFILL_BOUNDS=0 GXV_SHADOW_RECT=0 GXV_SHADOW_STENCIL=1 GXV_SS_TILEBOUND=1" "GXV_SHADOW_RECT=1" "GXV_SHADOW_RECT=1 GXV_SHADOWFILL_BOUNDS=1" "GXV_SHADOW_RECT=0 GXV_SHADOWFILL_BOUNDS=1" "GXV_SHADOW_RECT=2")
 run() { env $vita "$@" "$bin" "$frames" 3 2>&1; }
 for wl in "${workloads[@]}"; do
   for sp in 1 0; do
@@ -42,7 +42,7 @@ for wl in "${workloads[@]}"; do
           [ -n "$line" ] || { echo "FAIL no engagement line: $tag FE=$fe"; fail=1; continue; }
           if [ "$fe" = 2 ]; then
             echo "$line" | grep -q 'differing 0$' || { echo "FAIL compared with the plain code: $tag: $line"; fail=1; }
-            echo "$line" | grep -q 'compared with the plain code 0,' && case "$sw" in *"RECT=2"*|*"RECT=1"*|*BOUNDS=1*) echo "FAIL nothing compared: $tag"; fail=1;; esac
+            echo "$line" | grep -q 'compared with the plain code 0,' && case "$sw" in *TILEBOUND*|*"RECT=2"*|*"RECT=1"*|*BOUNDS=1*) echo "FAIL nothing compared: $tag"; fail=1;; esac
           fi
           if [ "$fe" = 1 ] && [ "$dj" = 1 ] && [ "$sp" = 1 ]; then
             copies1=$(echo "$r" | grep -o '[0-9]* made later' | head -1 | cut -d' ' -f1)

@@ -44,7 +44,7 @@ two=($S/vgx_twocore_b.cpp $S/vgx_twocore_b_state.cpp $S/vgx_twocore_b_draw.cpp $
      $S/vgx_twocore_b_bpsync.cpp $S/vgx_twocore_b_shadergen.cpp $S/vgx_twocore_b_stats.cpp)
 srcs=(tests/vgx_fe_work.cpp "${fe[@]}" "${two[@]}")
 cd "$root"
-common=(-std=c++17 -g -I$S -Iplatform/vgx/third_party -pthread -DFEW_VITA_YIELD -Wl,--wrap=sched_yield)
+common=(-std=c++17 -g -I$S -Iplatform/include -Iplatform/vgx/third_party -pthread -DFEW_VITA_YIELD -Wl,--wrap=sched_yield)
 build() { # name, compiler, flags... (the sources: srcs)
   local name=$1 c=$2; shift 2
   if ! "$c" "${common[@]}" "$@" "${srcs[@]}" -o "$out/$name" > "$out/build-$name.log" 2>&1 || [ ! -x "$out/$name" ]; then

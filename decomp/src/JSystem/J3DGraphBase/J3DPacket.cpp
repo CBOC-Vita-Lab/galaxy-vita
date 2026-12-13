@@ -8,6 +8,10 @@
 #include "JSystem/JKernel/JKRHeap.hpp"
 #include <cstdio>
 #include <mem.h>
+#ifdef TARGET_PC
+#include "port/heap_routing.h"
+extern "C" void* port_host_alloc(size_t size, int align) __attribute__((weak));  // (weak: the host tests that link this file have no host heap)
+#endif
 #include "port/hot_knob.h"
 #ifdef TARGET_PC
 #include "port/stream_census.h"  // (GXV_STREAM_CENSUS: J3DMatPacket::draw)
@@ -27,9 +31,7 @@ bool J3DDisplayListObj::portKeepIfSame(u32 prevSize) {
         memcmp(mpDisplayList[0], mpDisplayList[1], mSize) != 0) {
         return false;
     }
-    void* pTmp = mpDisplayList[0];
-    mpDisplayList[0] = mpDisplayList[1];
-    mpDisplayList[1] = pTmp;
+    swapBuffer();
     return true;
 }
 extern "C" int __PortGXJ3nMode(void);  // gx_fifo.cpp
@@ -59,10 +61,12 @@ int J3DPortNativeMode() { return __PortGXJ3nMode(); }
 #endif
 
 J3DError J3DDisplayListObj::newDisplayList(u32 maxSize) {
+    freeOwnedDL();
     mMaxSize = ALIGN_NEXT(maxSize, 0x20);
     mpDisplayList[0] = new (0x20) char[mMaxSize];
     mpDisplayList[1] = new (0x20) char[mMaxSize];
     mSize = 0;
+    mOwnMask = 3;
 #ifdef TARGET_PC
     portBump();
     J3DPortCensusAdd(J3DPortCen_OtherBumps);
@@ -72,10 +76,12 @@ J3DError J3DDisplayListObj::newDisplayList(u32 maxSize) {
 }
 
 J3DError J3DDisplayListObj::newSingleDisplayList(u32 maxSize) {
+    freeOwnedDL();
     mMaxSize = ALIGN_NEXT(maxSize, 0x20);
     mpDisplayList[0] = new (0x20) char[mMaxSize];
     mpDisplayList[1] = mpDisplayList[0];
     mSize = 0;
+    mOwnMask = 1;
 #ifdef TARGET_PC
     portBump();
     J3DPortCensusAdd(J3DPortCen_OtherBumps);
@@ -87,6 +93,7 @@ J3DError J3DDisplayListObj::newSingleDisplayList(u32 maxSize) {
 int J3DDisplayListObj::single_To_Double() {
     if (mpDisplayList[0] == mpDisplayList[1]) {
         mpDisplayList[1] = new (0x20) char[mMaxSize];
+        mOwnMask |= 2;
 
         memcpy(mpDisplayList[1], mpDisplayList[0], mMaxSize);
         DCStoreRange(mpDisplayList[1], mMaxSize);
@@ -100,10 +107,12 @@ int J3DDisplayListObj::single_To_Double() {
 }
 
 void J3DDisplayListObj::setSingleDisplayList(void* pDLData, u32 size) {
+    freeOwnedDL();
     mMaxSize = ALIGN_NEXT(size, 0x20);
     mpDisplayList[0] = pDLData;
     mpDisplayList[1] = mpDisplayList[0];
     mSize = size;
+    mOwnMask = 0;
 #ifdef TARGET_PC
     portBump();
     J3DPortCensusAdd(J3DPortCen_OtherBumps);
@@ -114,6 +123,9 @@ void J3DDisplayListObj::swapBuffer() {
     void* pTmp = mpDisplayList[0];
     mpDisplayList[0] = mpDisplayList[1];
     mpDisplayList[1] = pTmp;
+    if (mpDisplayList[0] != mpDisplayList[1]) {
+        mOwnMask = static_cast< u8 >(((mOwnMask & 1u) << 1) | ((mOwnMask & 2u) >> 1));
+    }
     // (TARGET_PC, GXV_J3DNATIVE: no bump here: a swap alone changes no bytes; the write that follows it (endDL, endPatch, endDiffDL) bumps
     // when the bytes it leaves differ)
 }
@@ -257,8 +269,8 @@ u32 J3DPortSortMin() {
 }
 // GXV_DL_GUARD (dlcrash, 8 Nov; default 1): a differed list (J3DMaterial::diff) is always made aside, in the scratch buffer, also with
 // GXV_J3D_DIFFKEEP=0, and one longer than its buffer (J3DShapePacket::newDifferedDisplayList sized it from the diff flags it had then)
-// is not stored: one "FATAL: display list overflow" line names it, and the buffer keeps its last list (the bytes are still right for
-// the model they were made for). GD writes have no bounds check, on the Wii either (GDOverflowCheck only calls a callback nobody sets):
+// is stored in a larger buffer pair (bee-fix, 12 Dec: J3DPortRegrowDiffDL; one "j3d: differed list buffer grown" line), unless it is longer
+// than the scratch buffer too: then one "FATAL: display list overflow" line names it and the buffer keeps its last list. GD writes have no bounds check, on the Wii either (GDOverflowCheck only calls a callback nobody sets):
 // a longer list overwrites what follows its buffer, here the next J3DDisplayListObj (the Bee Mushroom crash: see
 // Game/LiveActor/ModelManager.cpp, GXV_DL_LAZY_KEY, for its cause). Costs one compare per differed list. 0 = as before.
 bool J3DPortDLGuardOn() {
@@ -278,6 +290,34 @@ static void J3DPortDLOverflow(const J3DDisplayListObj* obj, u32 size, u32 maxSiz
 }
 u32 J3DPortPicture() {
     return sJ3DPortPicture;
+}
+
+// Bee Mushroom crash (#31 #32 #38 #39, PR #40): a differed list made aside, in the scratch buffer, longer than the buffer
+// J3DShapePacket::newDifferedDisplayList sized from the flags it knew then. The list itself is right (the model's materials really
+// want it: it was only made with more flags than the buffer was sized for), so the buffers are made larger instead of the list being
+// left out. The pair comes from the host heap (this can run on the material overlap's worker, which must not use the game's allocator)
+// and is not owned: the old pair is left where it is as well, because the front end may still be reading the last picture's list from
+// it (a few hundred bytes, once per list object). Returns false when the list does not fit the scratch buffer either.
+static __attribute__((noinline, cold)) bool J3DPortRegrowDiffDL(J3DDisplayListObj* obj, u32 size) {
+    if (size > sizeof(sDiffScratch)) {
+        return false;
+    }
+    const u32 newMax = ALIGN_NEXT(size + 0x40, 0x20) > sizeof(sDiffScratch) ? static_cast< u32 >(sizeof(sDiffScratch)) : ALIGN_NEXT(size + 0x40, 0x20);
+    obj->portRegrow(newMax);
+    return true;
+}
+void J3DDisplayListObj::portRegrow(u32 newMax) {
+    char* a = static_cast< char* >(port_host_alloc != nullptr ? port_host_alloc(newMax, 0x20) : static_cast< void* >(new (0x20) char[newMax]));
+    char* b = static_cast< char* >(port_host_alloc != nullptr ? port_host_alloc(newMax, 0x20) : static_cast< void* >(new (0x20) char[newMax]));
+    memset(a, 0, newMax);
+    memset(b, 0, newMax);
+    port_log_summary("j3d: differed list buffer grown from %u to %u bytes (list object %p, old %p)", static_cast< unsigned >(mMaxSize),
+                     static_cast< unsigned >(newMax), static_cast< const void* >(this), mpDisplayList[0]);
+    mpDisplayList[0] = a;
+    mpDisplayList[1] = b;
+    mMaxSize = newMax;
+    mSize = 0;
+    mOwnMask = 0;
 }
 
 // GameSystem::frameLoop, before a picture is drawn. The counters, per picture over the last 300 pictures.
@@ -411,8 +451,11 @@ u32 J3DDisplayListObj::endDiffDL() {
     const u32 size = GDGetGDLObjOffset(&sGDLObj);
     GDSetCurrent(NULL);
     if (size > mMaxSize && J3DPortDLGuardOn()) {
-        J3DPortDLOverflow(this, size, mMaxSize, false);
-        return mSize;
+        if (!J3DPortRegrowDiffDL(this, size)) {
+            J3DPortDLOverflow(this, size, mMaxSize, false);
+            return mSize;
+        }
+        // (grown: mSize is 0 and both buffers are new: the list is stored below, nothing to compare it with)
     }
     if (sDiffScratchKeep && size == mSize && memcmp(mpDisplayList[0], sDiffScratch, size) == 0) {
         // The bytes the current buffer holds: it stays the one called, unwritten (what endDL would have stored, in the other buffer,

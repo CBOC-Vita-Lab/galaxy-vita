@@ -153,6 +153,19 @@ void port_input_use_tilt(float neutralPitchDeg);
 #define PORT_BB_PUT_BEGIN 4
 #define PORT_BB_PUT_END 5
 #define PORT_BB_DEAD 6
+// gpu-beach (GXV_TILESAVE): the next EFB copy is a tile save: a 1:1 colour copy of an EFB rectangle that the same picture puts back with ONE unblended draw of that
+// texture over the same rectangle, texel for pixel, colour unchanged (BloomEffectSimple's _20). Written into the vgx GX stream only with GXV_TILESAVE on, never while a
+// 60 Assist pair is open or a rehearsal runs; ignored by every other renderer. The vgx front end (vgx_tilesave.h) leaves the copy and the put-back out when nothing
+// drew into the rectangle in between.
+#define PORT_GX_MARK_TILE_SAVE 41
+// prewarm312 (GXV_PREWARM312): inside a PORT_GX_MARK_WARM_BEGIN / _END scope, after a J3D shape's vertex description list: four markers in a row name one of the shape's
+// geometry lists (16 bits each in bits 8-23: address high, address low, size high, size low). The vgx front end builds and promotes the list's display-list cache entry
+// under the registers the scope has set, without drawing it (vgx_dlcache.cpp DlPrewarm312List; port/prewarm312.h). Written into the vgx GX stream only with GXV_PREWARM312
+// on; ignored by every other renderer.
+#define PORT_GX_MARK_PREWARM312_ADDR_HI 43
+#define PORT_GX_MARK_PREWARM312_ADDR_LO 44
+#define PORT_GX_MARK_PREWARM312_SIZE_HI 45
+#define PORT_GX_MARK_PREWARM312_SIZE_LO_GO 46
 #define PORT_HRW_OWN_MARIO 1
 #define PORT_HRW_OWN_POINTER 2
 #define PORT_HRW_OWN_SKY 0xFE

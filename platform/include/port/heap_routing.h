@@ -24,6 +24,10 @@ void port_host_free(void* p);
 // and the vertex decoder stored through address 0x002F1080.)
 void port_host_alloc_failed(size_t size, int align) __attribute__((noreturn));
 
+// mem312: installs a std::terminate handler that writes the uncaught exception's type and the heap's state to the basic log (the stock one prints
+// to stderr, which the console loses), then aborts. Call once at start-up.
+void port_install_terminate_log(void);
+
 // One log line with the C heap's state (Vita; elsewhere nothing): arena, in use, free.
 void port_host_heap_log(const char* when);
 

@@ -436,6 +436,9 @@ public:
     }
 
     void calcTransform(f32, u16, J3DTransformInfo*) const;
+#ifdef TARGET_PC
+    void calcTransformRaw(f32, u16, J3DTransformInfo*) const;  // (GXV_BCK_SHARE: the evaluation itself; calcTransform may answer from port/bck_share.h)
+#endif
 
     virtual ~J3DAnmTransformKey() {
     }

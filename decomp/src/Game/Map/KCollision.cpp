@@ -189,6 +189,30 @@ bool KCollisionServer::isBinaryInitialized(const void* pData) NO_INLINE {
 #endif
 }
 
+static inline s32* searchBlockFast(const KCLFile* file, s32* pShift, u32 x, u32 y, u32 z) {
+    const u8* octree = reinterpret_cast< const u8* >(file->mOctree.get());
+    s32 shift = file->mBlockWidthShift;
+
+    const s32 xyShift = file->mBlockXYShift;
+    const s32 xShift = file->mBlockXShift;
+    s32 offset;
+    if (xyShift == -1 && xShift == -1) {
+        offset = 0;
+    } else {
+        offset = (((z >> shift) << xyShift) | ((y >> shift) << xShift) | (x >> shift)) * 4;
+    }
+
+    while ((offset = *reinterpret_cast< const s32* >(octree + offset)) >= 0) {
+        octree += offset;
+        shift--;
+
+        offset = ((((z >> shift) & 1) << 2) | (((y >> shift) & 1) << 1) | ((x >> shift) & 1)) * 4;
+    }
+
+    *pShift = shift;
+    return const_cast< s32* >(reinterpret_cast< const s32* >(octree + (offset & 0x7FFFFFFF)));
+}
+
 KC_PrismData* KCollisionServer::checkPoint(Fxyz* pPoint, f32 param, f32* pDist) {
     f32 maxDist = mFile->mThickness * param;
     u32 x = (s32)(pPoint->x - mFile->mMin.x);
@@ -210,7 +234,7 @@ KC_PrismData* KCollisionServer::checkPoint(Fxyz* pPoint, f32 param, f32* pDist) 
     }
 
     s32 shift;
-    u16* prismList = (u16*)searchBlock(&shift, x, y, z);
+    u16* prismList = reinterpret_cast< u16* >(searchBlockFast(mFile, &shift, x, y, z));
 
     while (*++prismList != 0) {
         KC_PrismData* prism = &mFile->mPrisms[*prismList];
@@ -305,9 +329,7 @@ u32 KCollisionServer::checkArea3DWalk(Fxyz* pMin, Fxyz* pMax, KC_PrismData** pOu
     // GXV_KCL_MEMO (top of file): the prisms this walk has looked at (memo: the caller's choice, see the wrappers)
     KclSeen seen;
     u32 portTested = 0, portPassed = 0;
-    if (memo) {
-        seen.clear();
-    }
+    bool seenReady = false;  // (cpu31: the 512-byte table is cleared at the first prism this walk looks at, not for walks over empty cells)
 
     u32 x;
     u32 y;
@@ -326,7 +348,7 @@ u32 KCollisionServer::checkArea3DWalk(Fxyz* pMin, Fxyz* pMax, KC_PrismData** pOu
             bestRemY = 0;
 
             do {
-                list = reinterpret_cast< u16* >(searchBlock(&shift, x, y, z));
+                list = reinterpret_cast< u16* >(searchBlockFast(mFile, &shift, x, y, z));
                 shift = 1 << shift;
                 s32 blockSize = shift;
                 s32 remZ;
@@ -350,7 +372,7 @@ u32 KCollisionServer::checkArea3DWalk(Fxyz* pMin, Fxyz* pMax, KC_PrismData** pOu
 
                 if (skipList == nullptr || list != skipList) {
                     while (*++list != 0) {
-                        if (memo && seen.testAndPut(*list)) {
+                        if (memo && (seenReady || (seen.clear(), seenReady = true)) && seen.testAndPut(*list)) {
                             portPassed++;
                             continue;
                         }
@@ -464,9 +486,7 @@ u32 KCollisionServer::checkSphereWalk(Fxyz* pCenter, f32 radius, f32 param, u32 
     // GXV_KCL_MEMO (top of file): the prisms this walk has looked at (memo: the caller's choice, see the wrappers)
     KclSeen seen;
     u32 portTested = 0, portPassed = 0;
-    if (memo) {
-        seen.clear();
-    }
+    bool seenReady = false;  // (cpu31: the 512-byte table is cleared at the first prism this walk looks at, not for walks over empty cells)
 
     z = pointMin.z;
 
@@ -480,7 +500,7 @@ u32 KCollisionServer::checkSphereWalk(Fxyz* pCenter, f32 radius, f32 param, u32 
             bestRemY = 0;
 
             do {
-                list = reinterpret_cast< u16* >(searchBlock(&shift, x, y, z));
+                list = reinterpret_cast< u16* >(searchBlockFast(mFile, &shift, x, y, z));
                 s32 remZ;
                 s32 blockSize = 1 << shift;
                 s32 mask = blockSize - 1;
@@ -503,7 +523,7 @@ u32 KCollisionServer::checkSphereWalk(Fxyz* pCenter, f32 radius, f32 param, u32 
 
                 if (skipList == nullptr || list != skipList) {
                     while (*++list != 0) {
-                        if (memo && seen.testAndPut(*list)) {
+                        if (memo && (seenReady || (seen.clear(), seenReady = true)) && seen.testAndPut(*list)) {
                             portPassed++;
                             continue;
                         }
@@ -594,9 +614,7 @@ u32 KCollisionServer::checkSphereWithThicknessWalk(Fxyz* pCenter, f32 radius, f3
     // GXV_KCL_MEMO (top of file): the prisms this walk has looked at (memo: the caller's choice, see the wrappers)
     KclSeen seen;
     u32 portTested = 0, portPassed = 0;
-    if (memo) {
-        seen.clear();
-    }
+    bool seenReady = false;  // (cpu31: the 512-byte table is cleared at the first prism this walk looks at, not for walks over empty cells)
 
     z = pointMin.z;
 
@@ -610,7 +628,7 @@ u32 KCollisionServer::checkSphereWithThicknessWalk(Fxyz* pCenter, f32 radius, f3
             bestRemY = 0;
 
             do {
-                list = reinterpret_cast< u16* >(searchBlock(&shift, x, y, z));
+                list = reinterpret_cast< u16* >(searchBlockFast(mFile, &shift, x, y, z));
                 s32 remZ;
                 s32 blockSize = 1 << shift;
                 s32 mask = blockSize - 1;
@@ -633,7 +651,7 @@ u32 KCollisionServer::checkSphereWithThicknessWalk(Fxyz* pCenter, f32 radius, f3
 
                 if (skipList == nullptr || list != skipList) {
                     while (*++list != 0) {
-                        if (memo && seen.testAndPut(*list)) {
+                        if (memo && (seenReady || (seen.clear(), seenReady = true)) && seen.testAndPut(*list)) {
                             portPassed++;
                             continue;
                         }
@@ -775,41 +793,11 @@ searchStart:
     foundCount = 0;
 
     s32 shift;
-    s32 deltaPosX;
-    s32 deltaPosY;
-    s32 deltaPosZ;
-    s32 deltaNegX;
-    s32 deltaNegY;
-    s32 deltaNegZ;
-    s32* pDeltaX;
-    s32* pDeltaY;
-    s32* pDeltaZ;
-    s32 stepX;
-    s32 stepY;
-    s32 stepZ;
-    if (dir.x < 0.0f) {
-        pDeltaX = &deltaNegX;
-        stepX = -1;
-    } else {
-        pDeltaX = &deltaPosX;
-        stepX = 1;
-    }
-
-    if (dir.y < 0.0f) {
-        pDeltaY = &deltaNegY;
-        stepY = -1;
-    } else {
-        pDeltaY = &deltaPosY;
-        stepY = 1;
-    }
-
-    if (dir.z < 0.0f) {
-        pDeltaZ = &deltaNegZ;
-        stepZ = -1;
-    } else {
-        pDeltaZ = &deltaPosZ;
-        stepZ = 1;
-    }
+    const bool negX = dir.x < 0.0f;
+    const bool negY = dir.y < 0.0f;
+    const bool negZ = dir.z < 0.0f;
+    // (cpu31) the near-zero tests of the direction, once per walk instead of once per octree cell (dir is not changed in the walk)
+    const bool nzX = MR::isNearZero(dir.x), nzY = MR::isNearZero(dir.y), nzZ = MR::isNearZero(dir.z);
 
     KC_PrismData* bestPrism;
     f32 accumT = startT;
@@ -826,27 +814,25 @@ searchStart:
     f32 nearestHit = 1.0f;
 
     do {
-        prismList = reinterpret_cast< u16* >(searchBlock(&shift, cell.x, cell.y, cell.z));
-        u32 blockSize = 1 << shift;
-        u32 mask = blockSize - 1;
+        prismList = reinterpret_cast< u16* >(searchBlockFast(mFile, &shift, cell.x, cell.y, cell.z));
+        const u32 blockSize = 1 << shift;
+        const u32 mask = blockSize - 1;
 
-        deltaPosX = blockSize - (cell.x & mask);
-        deltaPosY = blockSize - (cell.y & mask);
-        deltaPosZ = blockSize - (cell.z & mask);
-        deltaNegX = -(s32)(cell.x & mask);
-        deltaNegY = -(s32)(cell.y & mask);
-        deltaNegZ = -(s32)(cell.z & mask);
+        const u32 offX = cell.x & mask;
+        const u32 offY = cell.y & mask;
+        const u32 offZ = cell.z & mask;
+        s32 dX = negX ? -(s32)offX : (s32)(blockSize - offX);
+        s32 dY = negY ? -(s32)offY : (s32)(blockSize - offY);
+        s32 dZ = negZ ? -(s32)offZ : (s32)(blockSize - offZ);
 
-        if (*pDeltaX == 0) {
-            *pDeltaX = stepX;
+        if (dX == 0) {
+            dX = negX ? -1 : 1;
         }
-
-        if (*pDeltaY == 0) {
-            *pDeltaY = stepY;
+        if (dY == 0) {
+            dY = negY ? -1 : 1;
         }
-
-        if (*pDeltaZ == 0) {
-            *pDeltaZ = stepZ;
+        if (dZ == 0) {
+            dZ = negZ ? -1 : 1;
         }
 
         f32 bestFraction = 1.0f;
@@ -911,9 +897,9 @@ searchStart:
             break;
         }
 
-        f32 tX = MR::isNearZero(dir.x) ? 1.0e9f : (f32)*pDeltaX / dir.x;
-        f32 tY = MR::isNearZero(dir.y) ? 1.0e9f : (f32)*pDeltaY / dir.y;
-        f32 tZ = MR::isNearZero(dir.z) ? 1.0e9f : (f32)*pDeltaZ / dir.z;
+        f32 tX = nzX ? 1.0e9f : (f32)dX / dir.x;
+        f32 tY = nzY ? 1.0e9f : (f32)dY / dir.y;
+        f32 tZ = nzZ ? 1.0e9f : (f32)dZ / dir.z;
 
         f32 tMin = tX;
 
@@ -1158,11 +1144,16 @@ KC_PrismData* KCollisionServer::checkArrow(const TVec3f& rOrigin, const TVec3f& 
 }
 
 bool KCollisionServer::KCHitSphere(KC_PrismData* pPrism, Fxyz* pCenter, f32 radius, f32 param, f32* pDist, u8* pFlag) {
-    f32 radiusSq = radius * radius;
-    f32 threshold = mFile->mThickness * param;
-    *pFlag = 0;
-
-    TVec3f* v0 = &mFile->mPos[pPrism->mPositionIndex];
+    const f32 radiusSq = radius * radius;
+    const f32 threshold = mFile->mThickness * param;
+    const TVec3f* const pos = mFile->mPos;
+    const TVec3f* const norms = mFile->mNorms;
+    const u16 e0 = pPrism->mEdgeIndices[0];
+    const u16 e1 = pPrism->mEdgeIndices[1];
+    const u16 e2 = pPrism->mEdgeIndices[2];
+    const u16 fnIdx = pPrism->mNormalIndex;
+    const f32 height = pPrism->mHeight;
+    const TVec3f* const v0 = &pos[pPrism->mPositionIndex];
 
     Fxyz dir;
     f32 distances[4];
@@ -1170,32 +1161,36 @@ bool KCollisionServer::KCHitSphere(KC_PrismData* pPrism, Fxyz* pCenter, f32 radi
     dir.y = pCenter->y - v0->y;
     dir.z = pCenter->z - v0->z;
 
-    TVec3f* n0 = &mFile->mNorms[pPrism->mEdgeIndices[0]];
+    const TVec3f* const n0 = &norms[e0];
     distances[1] = dir.x * n0->x + dir.y * n0->y + dir.z * n0->z;
 
     if (distances[1] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n1 = &mFile->mNorms[pPrism->mEdgeIndices[1]];
+    const TVec3f* const n1 = &norms[e1];
     distances[2] = dir.x * n1->x + dir.y * n1->y + dir.z * n1->z;
 
     if (distances[2] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n2 = &mFile->mNorms[pPrism->mEdgeIndices[2]];
-    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - pPrism->mHeight;
+    const TVec3f* const n2 = &norms[e2];
+    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - height;
 
     if (distances[3] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* faceNormal = &mFile->mNorms[pPrism->mNormalIndex];
+    const TVec3f* const faceNormal = &norms[fnIdx];
     distances[0] = dir.x * faceNormal->x + dir.y * faceNormal->y + dir.z * faceNormal->z;
-    *pDist = radius - distances[0];
+    f32 hitDist = radius - distances[0];
 
-    if (*pDist < 0.0f) {
+    if (hitDist < 0.0f) {
+        *pFlag = 0;
         return false;
     }
 
@@ -1215,7 +1210,8 @@ bool KCollisionServer::KCHitSphere(KC_PrismData* pPrism, Fxyz* pCenter, f32 radi
 
 side0:
     if (distances[1] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1243,7 +1239,8 @@ side0:
 
 side1:
     if (distances[2] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1272,7 +1269,8 @@ side1:
 side2:
 
     if (distances[3] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1300,28 +1298,31 @@ side2:
 
 vertex2:
     if (distances[1] > distances[0]) {
+        *pFlag = 0;
         return false;
     }
 
-    *pDist = radiusSq - distances[1] * distances[1];
+    hitDist = radiusSq - distances[1] * distances[1];
     *pFlag = 2;
     goto finish;
 
 vertex3:
     if (distances[2] > distances[0]) {
+        *pFlag = 0;
         return false;
     }
 
-    *pDist = radiusSq - distances[2] * distances[2];
+    hitDist = radiusSq - distances[2] * distances[2];
     *pFlag = 3;
     goto finish;
 
 vertex4:
     if (distances[3] > distances[0]) {
+        *pFlag = 0;
         return false;
     }
 
-    *pDist = radiusSq - distances[3] * distances[3];
+    hitDist = radiusSq - distances[3] * distances[3];
     *pFlag = 4;
     goto finish;
 
@@ -1363,27 +1364,33 @@ edgeFinish: {
         return false;
     }
 
-    *pDist = radiusSq - closestSq;
+    hitDist = radiusSq - closestSq;
 }
 
 finish:
-    *pDist = MR::sqrt(*pDist) - distances[0];
+    hitDist = MR::sqrt(hitDist) - distances[0];
 
-    if (*pDist < 0.0f || threshold < *pDist) {
+    if (hitDist < 0.0f || threshold < hitDist) {
         *pFlag = 0;
         return false;
     }
 
 success:
+    *pDist = hitDist;
     return true;
 }
 
 bool KCollisionServer::KCHitSphereWithThickness(KC_PrismData* pPrism, Fxyz* pCenter, f32 radius, f32 param, f32* pDist, u8* pFlag, f32 thickness) {
-    f32 radiusSq = radius * radius;
-    f32 threshold = thickness * param;
-    *pFlag = 0;
-
-    TVec3f* v0 = &mFile->mPos[pPrism->mPositionIndex];
+    const f32 radiusSq = radius * radius;
+    const f32 threshold = thickness * param;
+    const TVec3f* const pos = mFile->mPos;
+    const TVec3f* const norms = mFile->mNorms;
+    const u16 e0 = pPrism->mEdgeIndices[0];
+    const u16 e1 = pPrism->mEdgeIndices[1];
+    const u16 e2 = pPrism->mEdgeIndices[2];
+    const u16 fnIdx = pPrism->mNormalIndex;
+    const f32 height = pPrism->mHeight;
+    const TVec3f* const v0 = &pos[pPrism->mPositionIndex];
 
     Fxyz dir;
     f32 distances[4];
@@ -1391,32 +1398,36 @@ bool KCollisionServer::KCHitSphereWithThickness(KC_PrismData* pPrism, Fxyz* pCen
     dir.y = pCenter->y - v0->y;
     dir.z = pCenter->z - v0->z;
 
-    TVec3f* n0 = &mFile->mNorms[pPrism->mEdgeIndices[0]];
+    const TVec3f* const n0 = &norms[e0];
     distances[1] = dir.x * n0->x + dir.y * n0->y + dir.z * n0->z;
 
     if (distances[1] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n1 = &mFile->mNorms[pPrism->mEdgeIndices[1]];
+    const TVec3f* const n1 = &norms[e1];
     distances[2] = dir.x * n1->x + dir.y * n1->y + dir.z * n1->z;
 
     if (distances[2] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* n2 = &mFile->mNorms[pPrism->mEdgeIndices[2]];
-    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - pPrism->mHeight;
+    const TVec3f* const n2 = &norms[e2];
+    distances[3] = dir.x * n2->x + dir.y * n2->y + dir.z * n2->z - height;
 
     if (distances[3] >= radius) {
+        *pFlag = 0;
         return false;
     }
 
-    TVec3f* faceNormal = &mFile->mNorms[pPrism->mNormalIndex];
+    const TVec3f* const faceNormal = &norms[fnIdx];
     distances[0] = dir.x * faceNormal->x + dir.y * faceNormal->y + dir.z * faceNormal->z;
-    *pDist = radius - distances[0];
+    f32 hitDist = radius - distances[0];
 
-    if (*pDist < 0.0f) {
+    if (hitDist < 0.0f) {
+        *pFlag = 0;
         return false;
     }
 
@@ -1436,7 +1447,8 @@ bool KCollisionServer::KCHitSphereWithThickness(KC_PrismData* pPrism, Fxyz* pCen
 
 side0:
     if (distances[1] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1464,7 +1476,8 @@ side0:
 
 side1:
     if (distances[2] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1493,7 +1506,8 @@ side1:
 side2:
 
     if (distances[3] <= 0.0f) {
-        if (threshold < *pDist) {
+        if (threshold < hitDist) {
+            *pFlag = 0;
             return false;
         }
 
@@ -1520,17 +1534,17 @@ side2:
     goto vertex4;
 
 vertex2:
-    *pDist = radiusSq - distances[1] * distances[1];
+    hitDist = radiusSq - distances[1] * distances[1];
     *pFlag = 2;
     goto finish;
 
 vertex3:
-    *pDist = radiusSq - distances[2] * distances[2];
+    hitDist = radiusSq - distances[2] * distances[2];
     *pFlag = 3;
     goto finish;
 
 vertex4:
-    *pDist = radiusSq - distances[3] * distances[3];
+    hitDist = radiusSq - distances[3] * distances[3];
     *pFlag = 4;
     goto finish;
 
@@ -1572,26 +1586,27 @@ edgeFinish: {
         return false;
     }
 
-    *pDist = radiusSq - closestSq;
+    hitDist = radiusSq - closestSq;
 }
 
 finish:
     f32 distance;
-    distance = MR::sqrt(*pDist);
+    distance = MR::sqrt(hitDist);
 
     if (distances[0] + distance < 0.0f) {
         *pFlag = 0;
         return false;
     }
 
-    *pDist = distance - distances[0];
+    hitDist = distance - distances[0];
 
-    if (*pDist < 0.0f || threshold < *pDist) {
+    if (hitDist < 0.0f || threshold < hitDist) {
         *pFlag = 0;
         return false;
     }
 
 success:
+    *pDist = hitDist;
     return true;
 }
 
@@ -1610,8 +1625,13 @@ bool KCollisionServer::isNearParallelNormal(const KC_PrismData* pPrism) const {
 }
 
 bool KCollisionServer::KCHitArrow(KC_PrismData* pPrism, const TVec3f& rOrigin, const TVec3f& rDir, f32* pDist, u8* pFlag) const {
-    TVec3f* v0 = &mFile->mPos[pPrism->mPositionIndex];
-    TVec3f* faceNormal = &mFile->mNorms[pPrism->mNormalIndex];
+    const TVec3f* const norms = mFile->mNorms;
+    const TVec3f* const v0 = &mFile->mPos[pPrism->mPositionIndex];
+    const TVec3f* const faceNormal = &norms[pPrism->mNormalIndex];
+    const u16 e0Idx = pPrism->mEdgeIndices[0];
+    const u16 e1Idx = pPrism->mEdgeIndices[1];
+    const u16 e2Idx = pPrism->mEdgeIndices[2];
+    const f32 height = pPrism->mHeight;
 
     TVec3f rel;
     PSVECSubtract(rOrigin, v0, rel);
@@ -1635,42 +1655,32 @@ bool KCollisionServer::KCHitArrow(KC_PrismData* pPrism, const TVec3f& rOrigin, c
     TVec3f hit = rDir * t;
     hit += rel;
 
-    bool onEdge0 = false;
-    bool onEdge1 = false;
-    bool onEdge2 = false;
-
-    f32 e0 = PSVECDotProduct(hit, mFile->mNorms[pPrism->mEdgeIndices[0]]);
+    const f32 e0 = PSVECDotProduct(hit, &norms[e0Idx]);
 
     if (0.01f < e0) {
         *pFlag = 0;
         return false;
     }
 
-    if (0.0f <= e0 && e0 <= 0.01f) {
-        onEdge0 = true;
-    }
+    const bool onEdge0 = (e0 >= 0.0f);
 
-    f32 e1 = PSVECDotProduct(hit, mFile->mNorms[pPrism->mEdgeIndices[1]]);
+    const f32 e1 = PSVECDotProduct(hit, &norms[e1Idx]);
 
     if (0.01f < e1) {
         *pFlag = 0;
         return false;
     }
 
-    if (0.0f <= e1 && e1 <= 0.01f) {
-        onEdge1 = true;
-    }
+    const bool onEdge1 = (e1 >= 0.0f);
 
-    f32 e2 = PSVECDotProduct(hit, mFile->mNorms[pPrism->mEdgeIndices[2]]);
+    const f32 e2 = PSVECDotProduct(hit, &norms[e2Idx]);
 
-    if (0.01f + pPrism->mHeight < e2) {
+    if (0.01f + height < e2) {
         *pFlag = 0;
         return false;
     }
 
-    if (0.0f <= e2 && e2 <= 0.01f) {
-        onEdge2 = true;
-    }
+    const bool onEdge2 = (0.0f <= e2 && e2 <= 0.01f);
 
     *pDist = t;
 
@@ -1798,27 +1808,7 @@ JMapInfoIter KCollisionServer::getAttributes(u32 index) const {
 }
 
 s32* KCollisionServer::searchBlock(s32* pShift, const u32& rX, const u32& rY, const u32& rZ) const {
-    KCLFile* file = mFile;
-    u8* octree = reinterpret_cast< u8* >(file->mOctree.get());
-    s32 blockWidthShift = *pShift = file->mBlockWidthShift;
-
-    s32 xyShift = file->mBlockXYShift;
-    s32 xShift = file->mBlockXShift;
-    s32 offset = (((rZ >> blockWidthShift) << xyShift) | ((rY >> blockWidthShift) << xShift) | (rX >> blockWidthShift)) * 4;
-
-    if (xyShift == -1 && xShift == -1) {
-        offset = 0;
-    }
-
-    while ((offset = *reinterpret_cast< s32* >(octree + offset)) >= 0) {
-        octree += offset;
-        (*pShift)--;
-        s32 shift = *pShift;
-
-        offset = ((((rZ >> shift) & 1) << 2) | (((rY >> shift) & 1) << 1) | ((rX >> shift) & 1)) * 4;
-    }
-
-    return reinterpret_cast< s32* >(octree + (offset & 0x7FFFFFFF));
+    return searchBlockFast(mFile, pShift, rX, rY, rZ);
 }
 
 void KCollisionServer::V3u::setUsingCast(const TVec3f& rPos) {

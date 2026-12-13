@@ -6,12 +6,8 @@
 // (lost at a scene change). At every draw it checks that the bytes the GPU would read for each of the draw's uniform blocks are
 // the draw's own (the arena's), and prints a digest of what the GPU reads, so that two runs (glUniform*, shadow) can be compared.
 // A third of the programs say their u_tev is not F32 (a half precision shader), so that block keeps glUniform4fv in shadow mode.
-// Build (host, g++):
-//   g++ -std=c++17 -O1 -DNDEBUG -D__VGX_VITA__=1 -Iarmhf/glstub -Itests/autoq_clock_stubs -Iplatform/include -Iplatform/vgx/src
-//       -Iplatform/vgx/third_party tests/vgx_uni_shadow.cpp platform/vgx/src/vgx_shadergen.cpp platform/vgx/src/vgx_autoq.cpp
-//       -o /tmp/uni-shadow -lpthread
-//   /tmp/uni-shadow 0 0 > a; /tmp/uni-shadow 1 1 > b; /tmp/uni-shadow 0 1 > c; /tmp/uni-shadow 1 0 > d; cmp a b && cmp a c && cmp a d
-//   (arguments: GXV_UNI_SHADOW, GXV_BE_FAST2; the last line of each run gives its counts and differs between runs)
+// Run with tools/test_vgx_uni_shadow.sh. Compare the digest and number of checks,
+// not the per-path counters, which must differ between runs.
 #include <GLES2/gl2.h>
 #include <cstdarg>
 #include <cstdint>
@@ -92,6 +88,12 @@ void Mix(const void* p, size_t n) {
 }
 }
 extern "C" {
+uint32_t port_scene_key(void) { return 1; }
+uint32_t port_scene_loading_key(void) { return 0; }
+int port_scene_loading_active(void) { return 0; }
+int port_screen_quiet(void) { return 0; }
+int64_t port_host_time_ns(void) { static int64_t t = 0; return t += 1000; }
+int64_t port_thread_cpu_us(void) { static int64_t t = 0; return t += 1; }
 void port_log(const char*, ...) {}
 void port_log_summary(const char* fmt, ...) {
     char text[2048];
@@ -102,7 +104,14 @@ void port_log_summary(const char* fmt, ...) {
     lines.emplace_back(text);
 }
 }
-namespace vgx { bool LogEnabled() { return false; } }
+namespace vgx {
+bool LogEnabled() { return false; }
+bool VtxPackOn() { return false; }
+bool PrepassAny() { return false; }
+bool PrepassPair(uint16_t, uint16_t&, uint16_t&) { return false; }
+int HrwMode() { return 0; }
+int TailFoldMode() { return 0; }
+}
 #include <psp2/kernel/threadmgr.h>
 extern "C" {
 std::uint64_t sceKernelGetProcessTimeWide() {
@@ -153,6 +162,10 @@ void vglUniformShadowWritten(unsigned int prog, uint32_t stages) {
     }
 }
 // vitaGL's draw: a scene begun since the last draw has lost the context's uniform buffers; dirty stages are uploaded (or re-pointed)
+#ifdef __APPLE__
+// The backend imports this exact linker name, without Mach-O's C prefix.
+unsigned char vglDrawElementsDirect(unsigned, int, uint32_t, unsigned, uint32_t, const void*) __asm__("vglDrawElementsDirect");
+#endif
 unsigned char vglDrawElementsDirect(unsigned, int, uint32_t, unsigned, uint32_t, const void*) {
     using namespace model;
     if (sceneDue) { ctxV = ctxF = nullptr; sceneDue = false; }
@@ -191,7 +204,10 @@ unsigned char vglDrawElementsDirect(unsigned, int, uint32_t, unsigned, uint32_t,
     check("u_tev", UB_TEV, 0, "u_tev is not the draw's");
     return 1;
 }
-const void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<const void*>(1); }
+void* vglGetTexDataPointer(unsigned) { return reinterpret_cast<void*>(1); }
+#ifdef __VGX_VITA__
+void sceGxmFinish(SceGxmContext*) {}
+#endif
 void vglSetNextSceneDepthModes(unsigned char, unsigned char) {}
 void vglUseLowPrecisionFragmentOnly(unsigned char) {}
 int vglFramebufferDepthTexture(unsigned) { return 0; }
@@ -231,6 +247,7 @@ int main(int argc, char** argv) {
     }
     g_beFast2 = fast2;
     g_uniShadow = shadow;
+    g_uniSmall = argc > 3 ? std::atoi(argv[3]) : 0;
     g_gxmDirect = 1;
     g_rtW = 640;
     g_rtH = 528;
@@ -312,6 +329,11 @@ int main(int argc, char** argv) {
     std::fprintf(stdout, "# shadow=%d fast2=%d draws %llu: glUniform calls %llu, shadow calls %llu, ring copies vertex %llu fragment %llu\n", shadow, fast2,
                  static_cast<unsigned long long>(draws), static_cast<unsigned long long>(model::uniCalls), static_cast<unsigned long long>(model::shadowCalls),
                  static_cast<unsigned long long>(model::copiesV), static_cast<unsigned long long>(model::copiesF));
-    if (!g_checked) model::Fail("nothing checked");
+    if (!g_checked || g_directDraws.load() != draws) model::Fail("not all draws were checked");
+    if ((model::shadowCalls != 0) != shadow) model::Fail("unexpected shadow path");
+    if (g_uniSmall == 2) {
+        if (!g_uniSmallChecks || g_uniSmallMismatches) model::Fail("small uniform verification");
+        std::printf("# small uniform checks %llu, no differences\n", static_cast<unsigned long long>(g_uniSmallChecks));
+    }
     return 0;
 }

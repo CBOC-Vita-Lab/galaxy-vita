@@ -1,0 +1,77 @@
+Subject: [PATCH] vp39: three hardening fixes taken from the Strikers port's vitaGL series (its 0014, 0019, 0032), no new option and no new call
+
+0014: SAMPLERS_SPEEDHACK (on in nhustdx and wave7) loops over a program's texture units without a null test; a sampler the shader compiler optimised out leaves a
+gap in the units, which then holds a null pointer. A gap now holds a dummy sampler record (unit 0, nothing is sampled from it). Programs without a gap: no change.
+0019: a failed sceGxmCreateRenderTarget ends the scene entry by its result, not by the pointer it may have left (the console leaves NULL; an emulator does not).
+0032: glDeleteFramebuffers ignores a framebuffer that is not active (a stale or repeated name queued its render target and depth surface for the collector a second
+time) and clears the pointers it has handed on.
+Compiled shaders, draws and the shader-cache identity are unchanged. Host check: tools/test_vitagl_hardening.sh --vitagl-source <patched tree>.
+
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -3271,6 +3271,12 @@
+ 	}
+ }
+ 
++// 0051 (Strikers 0014): SAMPLERS_SPEEDHACK loops over the texture units of a program without asking whether a unit has a sampler. The units are indexed by the
++// resource index the shader compiler gave the sampler, which has a gap when a sampler was optimised out. A gap holds this record (unit 0, nothing is sampled
++// from it) so the loop never meets a null pointer. The arrays are cleared at every link: a program slot that is made again must not keep the pointers of the
++// program that was in it. No change for a program without a gap.
++static uniform vgl_dummy_texunit = { .type = UNIFORM_SAMPLER, .sampler_index = 0 };
++
+ void glLinkProgram(GLuint progr) {
+ 	THREAD_SAFE()
+ 	if (!progr || progr > MAX_CUSTOM_PROGRAMS)
+@@ -3617,6 +3623,15 @@
+ 			}
+ 		}
+ 	}
++#ifdef SAMPLERS_SPEEDHACK
++	// 0051 (Strikers 0014): a unit whose sampler the compiler optimised out holds the dummy record, never a null pointer (see vgl_dummy_texunit)
++	for (i = 0; i < p->max_frag_texunit_idx; i++)
++		if (!p->frag_texunits[i])
++			p->frag_texunits[i] = &vgl_dummy_texunit;
++	for (i = 0; i < p->max_vert_texunit_idx; i++)
++		if (!p->vert_texunits[i])
++			p->vert_texunits[i] = &vgl_dummy_texunit;
++#endif
+ 	p->status = PROG_LINKED;
+ 	return;
+ link_failed:
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -285,7 +285,9 @@
+ #endif
+ 	while (n > 0) {
+ 		framebuffer *fb = (framebuffer *)ids[--n];
+-		if (fb) {
++		// 0051 (Strikers 0032): a framebuffer that is not active was deleted already (a stale or repeated name): its render target and depth surface went to the
++		// garbage collector then, and a second delete queued both again (a double free when the collector ran)
++		if (fb && fb->active) {
+ 			// Check if the framebuffer is currently bound
+ 			if (fb == active_read_fb) {
+ 				active_read_fb = NULL;
+@@ -310,6 +312,10 @@
+ 				VGL_MARK_DS_DIRTY(fb->depthbuffer_ptr);
+ 			}
+ #endif
++			// 0051: what the collector holds now is not this object's any more
++			fb->target = NULL;
++			fb->depthbuffer_ptr = NULL;
++			fb->depthbuffer_state = DEPTHBUFFER_MISSING;
+ 		}
+ 	}
+ }
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -1563,6 +1563,10 @@
+ 					vgl_log("%s:%d Failed to create a rendertarget of size %dx%d for framebuffer 0x%08X (%s).\n", __FILE__, __LINE__, active_write_fb->width, active_write_fb->height, active_write_fb, get_gxm_error_literal(r));
+ 				}
+ #endif
++				// 0051 (Strikers 0019): the result decides, not the pointer: nothing promises what a failed call leaves there (Vita3K leaves a pointer to the block it has just freed).
++				// The console leaves it alone (NULL), so nothing changes there.
++				if (r)
++					active_write_fb->target = NULL;
+ #endif
+ 			}
+ #ifdef RECYCLE_RENDERTARGETS

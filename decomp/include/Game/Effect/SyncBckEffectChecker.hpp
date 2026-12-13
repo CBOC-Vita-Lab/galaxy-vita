@@ -1,6 +1,9 @@
 #pragma once
 
 #include <revolution/types.h>
+#ifdef TARGET_PC
+#include "port/bck_active.h"
+#endif
 
 class SyncBckEffectInfo;
 class XanimePlayer;
@@ -14,6 +17,8 @@ public:
     void reset();
     bool isCreate(const SyncBckEffectInfo* pInfo, bool checkFrame) const;
     bool isDelete(const SyncBckEffectInfo* pInfo) const;
+    bool isCreateRegistered(const SyncBckEffectInfo* pInfo) const;
+    bool isDeleteUnregistered(const SyncBckEffectInfo* pInfo) const;
     bool checkPass(f32 frame) const;
     bool checkPassIfRate0(f32 frame) const;
 
@@ -22,4 +27,7 @@ public:
     /* 0x08 */ bool mIsReset;
     /* 0x0C */ const char* mCurrentBckName;
     /* 0x10 */ const char* mPrevBckName;
+#ifdef TARGET_PC
+    port::bck::Plan mPortActive;
+#endif
 };

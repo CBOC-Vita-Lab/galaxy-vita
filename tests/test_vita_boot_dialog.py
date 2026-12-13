@@ -109,6 +109,8 @@ namespace direct { void Close() { ++directCloses; } }
 }
 namespace vgx::backend {
 bool SetPicture(const uint32_t*, int, int) { return true; }
+unsigned blackMask = 0;
+bool SetBootPicture(const uint32_t*, int, int, bool black) { blackMask = (blackMask << 1) | black; return true; }
 bool DrawPicture() { ++splashPresents; return true; }
 unsigned pending = 0;
 unsigned WarmPending() { return pending; }
@@ -143,8 +145,14 @@ uint32_t g_picBuf[2]{1, 1};
 uint32_t* g_pic[2]{&g_picBuf[0], &g_picBuf[1]};
 int g_front = 0, g_blackPresents = 0;
 uint32_t g_uploadedId = 0;
+bool g_uploadedDark = false;
+bool g_frontBlack = false;
 uint64_t g_upUs = 0, g_drawUs = 0, g_swapUs = 0, g_presented = 0;
+uint64_t g_lastUpUs = 0, g_lastDrawUs = 0, g_lastSwapUs = 0;
 uint64_t g_lastPresentUs = 0, g_freeBlockAtUs = 0;
+std::atomic<bool> g_directBusy{false};
+std::atomic<uint64_t> g_directLastShowUs{0};
+@DIRECT_IDLE@
 @ACTIVE@
 void Enter(int) {}
 void TaskProgress(const char*, int, int, bool = true) {}
@@ -181,6 +189,17 @@ void PresentDisplayDecision() {
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     splash::ConfigureDialog();
+    if (std::string(argv[1]) == "published-black") {
+        splash::g_faded = true;  // not a certificate for the currently published picture
+        for (unsigned i = 0; i < 5; ++i) {
+            splash::g_frontBlack = i != 0;
+            splash::g_failed = i == 4;
+            ++splash::g_frameId;
+            splash::Service();
+        }
+        std::printf("%u %u %u %d\n", vgx::backend::blackMask, splashPresents, swaps, splash::g_blackPresents);
+        return 0;
+    }
     if (std::string(argv[1]) == "cross-tu") {
         std::printf("%d %d ", OtherEnabled(), OtherRequested());
         OtherDrawn();
@@ -312,6 +331,7 @@ class BootDialogTests(unittest.TestCase):
                 ("ENV_LONG", "void EnvLong(const char* name, long& value, long lo, long hi)", ""),
                 ("SECONDS", "long ReadSeconds(const char* name, long fallback)", ""),
                 ("ACTIVE", "inline bool Active()", ""),
+                ("DIRECT_IDLE", "bool DirectBlockIdle()", ""),
                 ("TITLE", "void NoteTitleVisible(const char* how, bool genuineTitle = false)"
                  if "void NoteTitleVisible(const char* how, bool genuineTitle = false)" in host else "void NoteTitleVisible(const char* how)", ""),
                 ("ENDIFDUE", "bool EndIfDue(const char* where)", "inline bool EndIfDue(const char*) { return false; }"),
@@ -365,6 +385,9 @@ class BootDialogTests(unittest.TestCase):
 
     def test_yield_survives_all_render_entries_without_fake_readiness(self):
         self.assertEqual(self.run_adapter(["cycle"]), "2 0 0 0 0 0 4 | 0 1 0 3\n0")
+
+    def test_only_published_black_is_reusable_and_all_swaps_survive(self):
+        self.assertEqual(self.run_adapter(["published-black"]), "14 5 5 3")
 
     def test_existing_title_shader_hold_still_delays_completion(self):
         self.assertEqual(self.run_adapter(["hold-cycle"]), "2 0 0 0 0 0 4 | 0 0 | 0 1 0 3")

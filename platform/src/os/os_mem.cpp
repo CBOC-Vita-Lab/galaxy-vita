@@ -337,6 +337,15 @@ extern "C" int port_mem_init(void) {
     return 1;
 }
 
+extern "C" void port_os_mem_bounds(uintptr_t* mem1, size_t* mem1_sz, uintptr_t* mem2, size_t* mem2_sz) {
+    const uintptr_t m1 = __atomic_load_n(&sMem1, __ATOMIC_RELAXED);
+    const uintptr_t m2 = __atomic_load_n(&sMem2, __ATOMIC_RELAXED);
+    if (mem1) *mem1 = m1;
+    if (mem1_sz) *mem1_sz = m1 ? (size_t)PORT_MEM1_SIZE : 0;
+    if (mem2) *mem2 = m2;
+    if (mem2_sz) *mem2_sz = m2 ? (size_t)PORT_MEM2_SIZE : 0;
+}
+
 extern "C" void port_mem_set_disc_id(const char* id) { memcpy(port_phys_to_host(0), id, 6); }
 extern "C" void* port_low_alloc(size_t size) {
     const size_t page = 0x4000;

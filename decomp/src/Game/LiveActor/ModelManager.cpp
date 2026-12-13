@@ -91,6 +91,7 @@ PortHostVector< StaleDL > sStaleDL;  // (host heap: it outlives the scene; port/
 PORT_HEAP_GUARD(sStaleDL);
 }  // namespace
 #include "port/hot_knob.h"
+#include "port/flush_pf.h"  // (GXV_FLUSH_PF2)
 #include <cstdlib>
 // GXV_DL_LAZY_KEY (dlcrash, 8 Nov; default 1, vita/vgx-game/entry.cpp). The Bee Mushroom crash (2.0 .. 2.3, Honeyhive's crystal, two
 // c3 dumps and the shipped 2.2's): a listed refresh is "updateDL(true) of this model manager", but what that call computes depends on
@@ -288,7 +289,13 @@ void DlStaticSysState(J3DModel* model) {
         J3D_MSYS.offFlag(8);
     }
     J3DModelData* data = model->getModelData();
-    data->syncJ3DSysFlags();
+    // syncJ3DSysFlags writes the global draw state. Like calcMaterial(),
+    // update the worker's private material state during a parallel flush.
+    if (data->checkFlag(0x20)) {
+        J3D_MSYS.onFlag(J3DSysFlag_PostTexMtx);
+    } else {
+        J3D_MSYS.offFlag(J3DSysFlag_PostTexMtx);
+    }
     J3D_MSYS.setTexture(data->getTexture());
     const u16 matNum = data->getMaterialNum();
     if (matNum != 0) {
@@ -302,6 +309,52 @@ inline J3DModel* DlStaticModelOf(ModelManager* mm) {
 // which model the memo is for: 0 with XANIM off (nothing mixed in), else a non-zero mix of the pointer
 inline u64 DlStaticIdent(J3DModel* model) {
     return port_dl_static_xanim_on() != 0 ? ((static_cast< u64 >(reinterpret_cast< uintptr_t >(model)) * 0x9E3779B97F4A7C15ull) | 1ull) : 0ull;
+}
+// (GXV_DL_STATIC=2, verify only: out of line and cold, so that the flush loop's code does not carry a second inlined updateDL(true) (the whole
+// refresh is inlined into port_dl_flush_stale by the LTO link; this body is never run with the switch at 1.) Same statements as before.
+__attribute__((noinline, cold)) bool DlStaticVerify(ModelManager* mm, const StaleDL& e, J3DModel* model, bool hasTex, u8 want, u64 ident, u64 tmNow, unsigned* verified, unsigned* bad) {
+    const J3DModelData* data = model->getModelData();
+    const u16 matNum = data->getMaterialNum();
+    u32 before[64][4];
+    const bool fits = matNum <= 64;
+    if (fits) {
+        for (u16 i = 0; i < matNum; i++) {
+            J3DMaterial* m = data->getMaterialNodePointer(i);
+            before[i][0] = m->mCurrentMtx.mMtxIdxRegA;
+            before[i][1] = m->mCurrentMtx.mMtxIdxRegB;
+            before[i][2] = m->getShape()->mCurrentMtx.mMtxIdxRegA;
+            before[i][3] = m->getShape()->mCurrentMtx.mMtxIdxRegB;
+        }
+    }
+    mm->updateDL(true);
+    if (hasTex && (DlStaticTmHash(model, want) ^ ident) != tmNow) {
+        ++*bad;
+        static unsigned sTmLogged = 0;
+        if (sTmLogged < 8) {
+            ++sTmLogged;
+            port_log_summary("dl-static: verify MISMATCH \"%s\": the full computation changed a plain texture matrix (or its texgen) that GXV_DL_STATIC_TM would have left", e.owner->getName());
+        }
+    }
+    if (fits) {
+        ++*verified;
+        for (u16 i = 0; i < matNum; i++) {
+            J3DMaterial* m = data->getMaterialNodePointer(i);
+            if (before[i][0] != m->mCurrentMtx.mMtxIdxRegA || before[i][1] != m->mCurrentMtx.mMtxIdxRegB ||
+                before[i][2] != m->getShape()->mCurrentMtx.mMtxIdxRegA || before[i][3] != m->getShape()->mCurrentMtx.mMtxIdxRegB) {
+                ++*bad;
+                static unsigned sLogged = 0;
+                if (sLogged < 8) {
+                    ++sLogged;
+                    port_log_summary("dl-static: verify MISMATCH \"%s\" material %u: material words %08x %08x -> %08x %08x, shape words %08x %08x -> %08x %08x",
+                                     e.owner->getName(), static_cast< unsigned >(i), before[i][0], before[i][1], m->mCurrentMtx.mMtxIdxRegA,
+                                     m->mCurrentMtx.mMtxIdxRegB, before[i][2], before[i][3], m->getShape()->mCurrentMtx.mMtxIdxRegA,
+                                     m->getShape()->mCurrentMtx.mMtxIdxRegB);
+                }
+                break;
+            }
+        }
+    }
+    return true;
 }
 bool DlStaticTry(ModelManager* mm, const StaleDL& e, int mode, unsigned* left, unsigned* verified, unsigned* bad, unsigned* why9) {
     J3DModel* model = DlStaticModelOf(mm);
@@ -334,48 +387,7 @@ bool DlStaticTry(ModelManager* mm, const StaleDL& e, int mode, unsigned* left, u
         }
     }
     if (mode == 2) {
-        const J3DModelData* data = model->getModelData();
-        const u16 matNum = data->getMaterialNum();
-        u32 before[64][4];
-        const bool fits = matNum <= 64;
-        if (fits) {
-            for (u16 i = 0; i < matNum; i++) {
-                J3DMaterial* m = data->getMaterialNodePointer(i);
-                before[i][0] = m->mCurrentMtx.mMtxIdxRegA;
-                before[i][1] = m->mCurrentMtx.mMtxIdxRegB;
-                before[i][2] = m->getShape()->mCurrentMtx.mMtxIdxRegA;
-                before[i][3] = m->getShape()->mCurrentMtx.mMtxIdxRegB;
-            }
-        }
-        mm->updateDL(true);
-        if (hasTex && (DlStaticTmHash(model, want) ^ ident) != tmNow) {
-            ++*bad;
-            static unsigned sTmLogged = 0;
-            if (sTmLogged < 8) {
-                ++sTmLogged;
-                port_log_summary("dl-static: verify MISMATCH \"%s\": the full computation changed a plain texture matrix (or its texgen) that GXV_DL_STATIC_TM would have left", e.owner->getName());
-            }
-        }
-        if (fits) {
-            ++*verified;
-            for (u16 i = 0; i < matNum; i++) {
-                J3DMaterial* m = data->getMaterialNodePointer(i);
-                if (before[i][0] != m->mCurrentMtx.mMtxIdxRegA || before[i][1] != m->mCurrentMtx.mMtxIdxRegB ||
-                    before[i][2] != m->getShape()->mCurrentMtx.mMtxIdxRegA || before[i][3] != m->getShape()->mCurrentMtx.mMtxIdxRegB) {
-                    ++*bad;
-                    static unsigned sLogged = 0;
-                    if (sLogged < 8) {
-                        ++sLogged;
-                        port_log_summary("dl-static: verify MISMATCH \"%s\" material %u: material words %08x %08x -> %08x %08x, shape words %08x %08x -> %08x %08x",
-                                         e.owner->getName(), static_cast< unsigned >(i), before[i][0], before[i][1], m->mCurrentMtx.mMtxIdxRegA,
-                                         m->mCurrentMtx.mMtxIdxRegB, before[i][2], before[i][3], m->getShape()->mCurrentMtx.mMtxIdxRegA,
-                                         m->getShape()->mCurrentMtx.mMtxIdxRegB);
-                    }
-                    break;
-                }
-            }
-        }
-        return true;
+        return DlStaticVerify(mm, e, model, hasTex, want, ident, tmNow, verified, bad);
     }
     DlStaticSysState(model);
     ++*left;
@@ -471,7 +483,7 @@ u32 SbDlListHash(J3DModel* model) {
     return h;
 }
 // The refresh of one eligible star bit: left out, or computed (and memoed), or (mode 2) computed and compared.
-void SbDlRefresh(ModelManager* mm, const LiveActor* o, int mode) {
+__attribute__((noinline, cold)) void SbDlRefresh(ModelManager* mm, const LiveActor* o, int mode) {
     J3DModel* model = mm->getJ3DModel();
     ++sSbDl[0];
     const u64 key = SbDlKey(model, o);
@@ -651,13 +663,57 @@ void CalmLog(int n) {
     k = CalmCounts();
     k.t0 = now;
 }
-}  // namespace
-// port_dl_flush_stale's work for one listed entry (not dropping) whose actor is still one of the scene's and still owns the manager (the
-// caller has checked both). GXV_PAR_DL runs the same function on its worker, with the knobs read on the game thread.
-void PortDlRefreshOne(const StaleDL& e, int staticMode, bool lazyKey, DlCounts& c) {
-    bool calmOwed = false;  // (GXV_MATCALM fix1: the refresh was left out and the entry listed again)
-    if (e.model->mStaleDL && lazyKey && !PortDlTargetSame(e.model)) {
-        // (GXV_DL_LAZY_KEY: the manager points at another model since the request; see above)
+// GXV_MATCALM's bookkeeping, out of line and cold (the switch is 0 unless asked: the refresh loop keeps only its tests). The same statements, in the
+// same order, as they were inline in PortDlRefreshOne.
+__attribute__((noinline, cold)) bool CalmDecide(const StaleDL& e, int calmN, bool* calmDry) {
+    ++sCalm.asked;
+    bool calmSkip = CalmWouldSkip(e, calmN);
+    if (calmSkip && CalmDry()) {
+        calmSkip = false;
+        *calmDry = true;
+    }
+    return calmSkip;
+}
+// returns calmOwed (true)
+__attribute__((noinline, cold)) bool CalmLeaveOut(const StaleDL& e) {
+    ++e.model->mCalmSkip;
+    ++sCalm.left;
+    // (fix1: owed. The entry is listed again and mStaleDL stays set, so the next flushes come back to this model even if
+    // its calcAnim no longer runs; port_dl_flush_stale took its work list out before this loop, so this is the new list.)
+    sStaleDL.push_back(e);
+    ++sCalm.owed;
+    J3DModel* calmModel = e.model->getJ3DModel();
+    if (calmModel != nullptr) {
+        DlStaticSysState(calmModel);
+    }
+    return true;
+}
+__attribute__((noinline, cold)) void CalmMade(const StaleDL& e, unsigned stored0, bool calmDry, int64_t calmT0) {
+    const bool changed = CalmStored() != stored0;
+    ++sCalm.made;
+    sCalm.changed += changed ? 1u : 0u;
+    if (calmDry) {
+        ++sCalm.dryLeft;
+        sCalm.dryChanged += changed ? 1u : 0u;
+        sCalm.dryNs += port_host_time_ns() - calmT0;
+        ++e.model->mCalmSkip;  // (the phase the rule would have: the n-th asks for a real refresh)
+    } else {
+        e.model->mCalmSkip = 0;
+    }
+    if (changed) {
+        e.model->mCalmRun = 0;
+        e.model->mCalmSkip = 0;
+    } else if (static_cast< int >(e.model->mCalmRun) + 1 >= CalmRuns() && CalmTexDriven(e.model)) {
+        // (fix1: about to be, or already, calm, but its refresh feeds the draw outside the stored lists: never calm)
+        e.model->mCalmRun = 0;
+        e.model->mCalmSkip = 0;
+        ++sCalm.exTex;
+    } else if (e.model->mCalmRun < 255) {
+        ++e.model->mCalmRun;
+    }
+}
+// (GXV_DL_LAZY_KEY: a stale entry whose manager now points at another model; the count and the first few log lines, out of line and cold)
+__attribute__((noinline, cold)) void PortDlRetargetNote(const StaleDL& e) {
         ++sDlRetargeted;
         if (sDlRetargeted <= 8 || (sDlRetargeted & 1023) == 0) {
             port_log_summary("dl-lazy: stale entry \"%s\" left out (%u so far): its model manager now points at model %p / maker %p, "
@@ -666,6 +722,15 @@ void PortDlRefreshOne(const StaleDL& e, int staticMode, bool lazyKey, DlCounts& 
                              static_cast< void* >(PortDlDiffModel(e.model)), static_cast< void* >(e.model->mStaleDLModel),
                              static_cast< void* >(e.model->mStaleDLDiffModel));
         }
+}
+}  // namespace
+// port_dl_flush_stale's work for one listed entry (not dropping) whose actor is still one of the scene's and still owns the manager (the
+// caller has checked both). GXV_PAR_DL runs the same function on its worker, with the knobs read on the game thread.
+__attribute__((noinline)) void PortDlRefreshOne(const StaleDL& e, int staticMode, bool lazyKey, DlCounts& c) {
+    bool calmOwed = false;  // (GXV_MATCALM fix1: the refresh was left out and the entry listed again)
+    if (e.model->mStaleDL && lazyKey && !PortDlTargetSame(e.model)) {
+        // (GXV_DL_LAZY_KEY: the manager points at another model since the request; see above)
+        PortDlRetargetNote(e);
         ++c.notModel;
     } else if (e.model->mStaleDL) {
         gPortDLOwner = e.owner;
@@ -680,29 +745,14 @@ void PortDlRefreshOne(const StaleDL& e, int staticMode, bool lazyKey, DlCounts& 
         } else if (staticMode != 0 && DlStaticTry(e.model, e, staticMode, &c.leftOut, &c.verified, &c.bad, c.why)) {
             // (left out, or computed and compared)
         } else {
-            // (GXV_MATCALM, above)
+            // (GXV_MATCALM, above; its bookkeeping is out of line: with the switch at 0 only the three tests below are made)
             const int calmN = gPortParDlRun ? 0 : port_matcalm_n();
             bool calmSkip = false, calmDry = false;
             if (__builtin_expect(calmN >= 2, 0)) {
-                ++sCalm.asked;
-                calmSkip = CalmWouldSkip(e, calmN);
-                if (calmSkip && CalmDry()) {
-                    calmSkip = false;
-                    calmDry = true;
-                }
+                calmSkip = CalmDecide(e, calmN, &calmDry);
             }
             if (calmSkip) {
-                ++e.model->mCalmSkip;
-                ++sCalm.left;
-                // (fix1: owed. The entry is listed again and mStaleDL stays set, so the next flushes come back to this model even if
-                // its calcAnim no longer runs; port_dl_flush_stale took its work list out before this loop, so this is the new list.)
-                sStaleDL.push_back(e);
-                calmOwed = true;
-                ++sCalm.owed;
-                J3DModel* calmModel = e.model->getJ3DModel();
-                if (calmModel != nullptr) {
-                    DlStaticSysState(calmModel);
-                }
+                calmOwed = CalmLeaveOut(e);
             } else {
                 const unsigned stored0 = calmN >= 2 ? CalmStored() : 0;
                 const int64_t calmT0 = calmDry ? port_host_time_ns() : 0;
@@ -711,29 +761,8 @@ void PortDlRefreshOne(const StaleDL& e, int staticMode, bool lazyKey, DlCounts& 
                 if (staticMode != 0) {
                     DlStaticDone(e.model);
                 }
-                if (calmN >= 2) {
-                    const bool changed = CalmStored() != stored0;
-                    ++sCalm.made;
-                    sCalm.changed += changed ? 1u : 0u;
-                    if (calmDry) {
-                        ++sCalm.dryLeft;
-                        sCalm.dryChanged += changed ? 1u : 0u;
-                        sCalm.dryNs += port_host_time_ns() - calmT0;
-                        ++e.model->mCalmSkip;  // (the phase the rule would have: the n-th asks for a real refresh)
-                    } else {
-                        e.model->mCalmSkip = 0;
-                    }
-                    if (changed) {
-                        e.model->mCalmRun = 0;
-                        e.model->mCalmSkip = 0;
-                    } else if (static_cast< int >(e.model->mCalmRun) + 1 >= CalmRuns() && CalmTexDriven(e.model)) {
-                        // (fix1: about to be, or already, calm, but its refresh feeds the draw outside the stored lists: never calm)
-                        e.model->mCalmRun = 0;
-                        e.model->mCalmSkip = 0;
-                        ++sCalm.exTex;
-                    } else if (e.model->mCalmRun < 255) {
-                        ++e.model->mCalmRun;
-                    }
+                if (__builtin_expect(calmN >= 2, 0)) {
+                    CalmMade(e, stored0, calmDry, calmT0);
                 }
             }
         }
@@ -799,6 +828,70 @@ extern "C" int port_matcalm_n(void) {
         return v < 2 ? 0 : v > 4 ? 4 : v;
     }());
 }
+// GXV_FLUSH_PF2 (gamedraw, 12 Dec; default 0; a prefetch, nothing it does can change a value): the chain of loads the flush makes for a listed
+// model, started a few entries ahead, one dependent level a step. GXV_FLUSH_PREFETCH's own hints ask for the actor (6 entries ahead) and, three
+// entries ahead, for the manager and the model; but they read the manager's model field the moment they ask for the manager (a stall on the very
+// line asked for), and a manager with a BCK (most animated models) has no mModel: its model is the Xanime player's, which was never asked for. So
+// per entry the cache sees: the manager's lines 2 and 3 (mDlTmHash, mDlStatic, the stale-model pair: read and written by the repeat test),
+// the Xanime player, the model's first line (flags, data) and the line of its material-packet pointer (0xC0; getMatPacket(last) is read by every
+// left-out model too). Stages, in entries ahead: 10 the actor's four lines; 7 ask the snapshot once (the answer is kept for the later stages) and
+// the manager's four lines; 5 the Xanime player (or the plain model); 3 the model's two lines. Each stage reads only what an earlier stage asked for,
+// at least two entries before (one entry is ~3-11 us, a miss ~0.5 us). The snapshot is the one the flush took at its start (never changed by
+// the loop), so the kept answer is the answer the loop's own test will give. Reads only fields of an actor the snapshot holds (as the existing hints do).
+namespace {
+inline bool PortFlushPf2() {
+    return PORT_HOT_KNOB(bool, [] {
+        const char* e = getenv("GXV_FLUSH_PF2");
+        return e != nullptr && *e != '\0' && atoi(e) != 0;
+    }());
+}
+inline void Pf2Lines(const void* p, unsigned n) {
+    const char* c = static_cast< const char* >(p);
+    for (unsigned k = 0; k < n; ++k) {
+        __builtin_prefetch(c + 32u * k, 0, 3);
+    }
+}
+// port/flush_pf.h's ops over the real objects (tests/flush_pf2_test.cpp runs the same stage logic over stand-ins)
+struct Pf2Ops {
+    const PortHostVector< StaleDL >& work;
+    size_t Count() const { return work.size(); }
+    const LiveActor* Actor(size_t j) const { return work[j].owner; }
+    bool Valid(const LiveActor* a) const { return port_live_actor_valid(a); }
+    const ModelManager* Manager(const LiveActor* a) const { return a->mModelManager; }
+    const XanimePlayer* Xanime(const ModelManager* mm) const { return mm->mXanimePlayer; }
+    const J3DModel* XanimeModel(const XanimePlayer* xp) const { return xp->mModel; }
+    const J3DModel* PlainModel(const ModelManager* mm) const { return mm->mModel; }
+    void AskActor(const LiveActor* a) const { port_prefetch_actor(a); }
+    void AskManager(const ModelManager* mm) const {
+        Pf2Lines(mm, 3);
+        __builtin_prefetch(reinterpret_cast< const char* >(mm) + 0x5F, 0, 3);
+    }
+    void AskXanime(const XanimePlayer* xp) const { __builtin_prefetch(xp, 0, 3); }
+    void AskModel(const J3DModel* m, bool) const {
+        Pf2Lines(m, 1);
+        __builtin_prefetch(reinterpret_cast< const char* >(m) + 0xC0, 0, 3);
+    }
+};
+// (GXV_LOGIC_PROF=3, a sampled turn: this model's refresh timed under its owner's class; out of line so that the loop carries one copy of the refresh)
+__attribute__((noinline, cold)) void PortDlRefreshProf(const StaleDL& e, int staticMode, bool lazyKey, DlCounts& c) {
+    const unsigned leftBefore = c.leftOut + c.notModel;
+    port_logic_prof_flush_begin(0, e.owner, e.owner->getName());
+    PortDlRefreshOne(e, staticMode, lazyKey, c);
+    port_logic_prof_flush_end(c.leftOut + c.notModel != leftBefore ? 1 : 0);
+}
+// (the end of a flush: the census lines and counts; once a flush, out of line and cold)
+__attribute__((noinline, cold)) void PortDlFlushEpilogue(bool drop, int staticMode, const DlCounts& c) {
+    if (!drop && port_draw_prof_on()) {
+        PortDlProfCounts(c);
+    }
+    if (!drop && staticMode != 0) {
+        PortDlCensus(c, staticMode);  // (dead26)
+    }
+    if (!drop && port_matcalm_n() >= 2) {
+        CalmLog(port_matcalm_n());  // (GXV_MATCALM)
+    }
+}
+}  // namespace
 extern "C" void port_dl_flush_stale(int drop) {
     if (sStaleDL.empty()) {
         return;
@@ -808,17 +901,27 @@ extern "C" void port_dl_flush_stale(int drop) {
     PortHostVector< StaleDL > work;
     work.swap(sStaleDL);
     const bool prefetch = !drop && port_flush_prefetch_on() != 0;
+    const bool pf2 = prefetch && PortFlushPf2();
     const int staticMode = drop ? 0 : port_dl_static_on();
     const bool lazyKey = PortDlLazyKeyOn();
     DlCounts c;
     const size_t count = work.size();
-    if (prefetch) {
+    port::flushpf::Ring ring;
+    const Pf2Ops pf2Ops{work};
+    if (pf2) {
+        memset(&ring, 0, sizeof ring);
+        for (long k = -10; k < 0; ++k) {  // (the steps before entry 0: they start the stages of the first entries)
+            port::flushpf::Step(pf2Ops, k, ring);
+        }
+    } else if (prefetch) {
         for (size_t k = 0; k < 6 && k < count; ++k) {
             port_prefetch_actor(work[k].owner);
         }
     }
     for (size_t i = 0; i < count; ++i) {
-        if (prefetch) {
+        if (pf2) {
+            port::flushpf::Step(pf2Ops, static_cast< long >(i), ring);
+        } else if (prefetch) {
             if (i + 6 < count) {
                 port_prefetch_actor(work[i + 6].owner);
             }
@@ -836,24 +939,12 @@ extern "C" void port_dl_flush_stale(int drop) {
             continue;
         }
         if (__builtin_expect(::port::LogicProfOn(2), 0)) {
-            // (update25, GXV_LOGIC_PROF=3, a sampled turn: this model's refresh timed under its owner's class)
-            const unsigned leftBefore = c.leftOut + c.notModel;
-            port_logic_prof_flush_begin(0, e.owner, e.owner->getName());
-            PortDlRefreshOne(e, staticMode, lazyKey, c);
-            port_logic_prof_flush_end(c.leftOut + c.notModel != leftBefore ? 1 : 0);
+            PortDlRefreshProf(e, staticMode, lazyKey, c);
             continue;
         }
         PortDlRefreshOne(e, staticMode, lazyKey, c);
     }
-    if (!drop && port_draw_prof_on()) {
-        PortDlProfCounts(c);
-    }
-    if (!drop && staticMode != 0) {
-        PortDlCensus(c, staticMode);  // (dead26)
-    }
-    if (!drop && port_matcalm_n() >= 2) {
-        CalmLog(port_matcalm_n());  // (GXV_MATCALM)
-    }
+    PortDlFlushEpilogue(drop != 0, staticMode, c);
     work.clear();
     if (sStaleDL.empty() && sStaleDL.capacity() < work.capacity()) {
         sStaleDL.swap(work);  // (keep the larger buffer when nothing was listed meanwhile)
@@ -928,6 +1019,7 @@ extern "C" int port_par_dl_help_on(void);                                 // (pe
 extern "C" int port_par_view_help_one(void);                              // (below)
 extern "C" int64_t port_host_time_ns(void);
 #include "port/par_dl.h"
+#include "port/memeq.h"  // (GXV_MEMEQ, core0: the memo compares below)
 #include "Game/LiveActor/ParDlSnap.hpp"
 #include <atomic>
 #include <JSystem/J3DGraphAnimator/J3DModelData.hpp>
@@ -1375,6 +1467,7 @@ extern "C" unsigned port_dl_stale_count(void) { return static_cast< unsigned >(s
 extern "C" int port_anim_memo_on(void);
 extern "C" int port_anim_prof_on(void);
 extern "C" void port_anim_prof_count(int what);
+extern "C" int port_memokey_pf_on(void);
 #include <JSystem/J3DGraphAnimator/J3DMtxBuffer.hpp>
 #include <JSystem/J3DGraphAnimator/J3DJoint.hpp>
 #include <JSystem/J3DGraphAnimator/J3DAnimation.hpp>
@@ -1483,7 +1576,16 @@ u32 MemoKey(ModelManager* mm, J3DModel* model, u32* key, const f32* frames = nul
     }
     ParCb cbFound;
     cbFound.kind = 0;
+    // GXV_MEMOKEY_PF (core0-fast; default 0): the walk reads two cache lines of every joint (mCallBack at +4, mMtxCalc at +0x54: 32-byte
+    // lines on the Cortex-A9) of a joint array that is cold in L1/L2 by the time the actor's turn comes. The joints a few steps ahead
+    // are prefetched. A prefetch changes no value, so the walk, the key and the result are the same as without it.
+    const bool memoKeyPf = port_memokey_pf_on() != 0;
     for (u16 i = 0; i < jointNum && !(ov != nullptr && ov->noScan); i++) {
+        if (memoKeyPf && i + 3u < jointNum) {
+            const char* ahead = reinterpret_cast< const char* >(data->getJointNodePointer(i + 3));
+            __builtin_prefetch(ahead);
+            __builtin_prefetch(ahead + 0x10);  // (anim312: mMtxCalc is at +0x08 now; this is the line after mCallBack / mMtxCalc / mChild / mYounger, for an unaligned joint)
+        }
         J3DJoint* joint = data->getJointNodePointer(i);
         if (joint->getCallBack() != nullptr && ov != nullptr && ov->cbMode && frames == nullptr && cbFound.kind == 0 &&
             joint->getMtxCalc() == (i == 0 ? static_cast< J3DMtxCalc* >(core) : nullptr) && ParRecogniseCb(model, joint, joint->mCallBackUserData, &cbFound)) {
@@ -1552,6 +1654,16 @@ u32 MemoKey(ModelManager* mm, J3DModel* model, u32* key, const f32* frames = nul
     }
     return w;  // (at most 2 + 1 + 3 + 12 + 1 + 4 + 3 * 8 + 1 + 6 = 54 < kMemoKeyMax)
 }
+// GXV_MEMEQ (core0, 11 Dec; default 0; port/memeq.h): the memos' "same bytes?" tests (MemoSame below, the key compares of the joint memo, the
+// view memo and par-anim's take) 64 bytes a step with NEON instead of memcmp's word a step. The answer is memcmp(...) == 0 exactly;
+// 2 = verify (both, memcmp's answer used; the "memeq:" line counts differences).
+static inline int PortMemEqMode() {
+    const int m = ::port::memeq::g_mode.load(std::memory_order_relaxed);
+    return __builtin_expect(m >= 0, 1) ? m : ::port::memeq::ModeSlow(getenv("GXV_MEMEQ"));
+}
+static inline bool PortMemSame(const void* a, const void* b, size_t n) {
+    return ::port::memeq::Same(PortMemEqMode(), a, b, n);
+}
 // The bytes the joint computation writes into the buffer: anm matrices, envelopes and both scale flag arrays.
 u32 MemoSnapBytes(J3DMtxBuffer* buf) {
     const u32 joints = buf->mJointTree->getJointNum(), envelopes = buf->mJointTree->getWEvlpMtxNum();
@@ -1575,20 +1687,20 @@ void MemoCopy(J3DMtxBuffer* buf, u8* out) {
 }
 bool MemoSame(J3DMtxBuffer* buf, const u8* in) {
     const u32 joints = buf->mJointTree->getJointNum(), envelopes = buf->mJointTree->getWEvlpMtxNum();
-    if (memcmp(in, buf->mpAnmMtx, joints * sizeof(Mtx)) != 0) {
+    if (!PortMemSame(in, buf->mpAnmMtx, joints * sizeof(Mtx))) {
         return false;
     }
     in += joints * sizeof(Mtx);
-    if (memcmp(in, buf->mpScaleFlagArr, joints) != 0) {
+    if (!PortMemSame(in, buf->mpScaleFlagArr, joints)) {
         return false;
     }
     in += joints;
     if (envelopes != 0 && buf->mpWeightEvlpMtx != nullptr && buf->mpEvlpScaleFlagArr != nullptr) {
-        if (memcmp(in, buf->mpWeightEvlpMtx, envelopes * sizeof(Mtx)) != 0) {
+        if (!PortMemSame(in, buf->mpWeightEvlpMtx, envelopes * sizeof(Mtx))) {
             return false;
         }
         in += envelopes * sizeof(Mtx);
-        if (memcmp(in, buf->mpEvlpScaleFlagArr, envelopes) != 0) {
+        if (!PortMemSame(in, buf->mpEvlpScaleFlagArr, envelopes)) {
             return false;
         }
     }
@@ -1725,7 +1837,7 @@ static bool PortViewKeepCalc(ModelManager* mm) {
         mm->mViewMemoGen = sViewGen;
     }
     J3DMtxBuffer* buf = model->getMtxBuffer();
-    const bool sameKey = memo->keyWords == words && memcmp(memo->key, key, words * sizeof(u32)) == 0;
+    const bool sameKey = memo->keyWords == words && PortMemSame(memo->key, key, words * sizeof(u32));
     if (sameKey && memo->snapValid && buf->mPortSerial == memo->serial && buf->mpDrawMtxArr[1][0] == memo->draw &&
         buf->mpNrmMtxArr[1][0] == memo->nrm && MemoSame(buf, memo->snap)) {
         model->prepareShapePackets();  // (what viewCalc does last: the packets' buffer and base matrix pointers)
@@ -1820,7 +1932,7 @@ static bool PortAnimMemoCalc(ModelManager* mm) {
         mm->mAnimMemoGen = sMemoGen;
     }
     J3DMtxBuffer* buf = model->getMtxBuffer();
-    const bool sameKey = memo->keyWords == words && memcmp(memo->key, key, words * sizeof(u32)) == 0;
+    const bool sameKey = memo->keyWords == words && PortMemSame(memo->key, key, words * sizeof(u32));
     if (sameKey && memo->snapValid && MemoSame(buf, memo->snap)) {
         MemoPrologue(model);
 #if PORT_LOGGING
@@ -2677,14 +2789,14 @@ int ParBuild(ParAnimRec* rec, ParAnimJob& job, ParArena& arena, LiveActor* flush
         u32 tail[kParKeyMax];
         memcpy(tail, job.key, words * sizeof(u32));
         const u32 w2 = ParKeyTail(sParJobs[rec->job].in.initKind, tail, words);
-        if (sParJobs[rec->job].keyWords == w2 && memcmp(sParJobs[rec->job].key, tail, w2 * sizeof(u32)) == 0) {
+        if (sParJobs[rec->job].keyWords == w2 && PortMemSame(sParJobs[rec->job].key, tail, w2 * sizeof(u32))) {
             return 3;  // (par-anim's job will hit: nothing to add)
         }
     }
     if (flushActor != nullptr && mm->mAnimMemoGen == sMemoGen && mm->mAnimMemo != nullptr) {
         // (the memo's key is the plain one: equal to this prediction, with its copy valid, the memo keeps the model at the flush)
         const AnimMemo* memo = static_cast< const AnimMemo* >(mm->mAnimMemo);
-        if (memo->snapValid && memo->keyWords == words && memcmp(memo->key, job.key, words * sizeof(u32)) == 0) {
+        if (memo->snapValid && memo->keyWords == words && PortMemSame(memo->key, job.key, words * sizeof(u32))) {
             if (workerSide) {
                 job.refuse = kPlRefuseMemo;
             }
@@ -2859,7 +2971,7 @@ TakeResult ParTakeJob(ParAnimJob& job, std::atomic< uint8_t >& item, ModelManage
     const u32 realWords = ParKeyTail(job.in.initKind, real, words);
     J3DMtxBuffer* buf = model->getMtxBuffer();
     XanimeCore* core = mm->mXanimePlayer != nullptr ? mm->mXanimePlayer->mCore : nullptr;
-    if (realWords != job.keyWords || memcmp(real, job.key, realWords * sizeof(u32)) != 0 || buf->mJointTree != job.in.bufTree || core == nullptr ||
+    if (realWords != job.keyWords || !PortMemSame(real, job.key, realWords * sizeof(u32)) || buf->mJointTree != job.in.bufTree || core == nullptr ||
         model->getModelData()->getJointTree().getBasicMtxCalc() != job.basic ||
         (job.in.prev != nullptr && !xspec::SamePrev(core, job.in.jointNum, job.in.prev))) {
         uint8_t v = port::par::kJobPending;
@@ -3021,7 +3133,7 @@ const char* const kPwName[kPwN] = {"all", "no joint buffer/tree mismatch", "mode
                                    "transform list / mode _6 / tracks > 8", "blend (BLEND off)", "joint callback (not recognised / CB off)",
                                    "joint calc other than the core", "model vtable / flag / core fields", "tree not rooted at joint 0",
                                    "non-BCK track / weight 0", "basic calc kind", "qualified, not taken (miss / limit / switch)", "no XanimePlayer (static pose)"};
-struct PwRow { char name[28]; u32 n; u64 ns; u8 why; };
+struct PwRow { char name[28]; u32 n; u64 ns; u8 why; const char* namePtr; };  // (namePtr: the actor's own name pointer, compared before the text)
 struct PwState { u32 n[kPwN]; u64 ns[kPwN]; PwRow top[40]; int nTop; int64_t t0; u32 calls; };
 PwState sPw;
 int PwClassify(ModelManager* mm, J3DModel* model) {
@@ -3062,11 +3174,12 @@ void PwRecord(ModelManager* mm, J3DModel* model, u64 ns) {
     const LiveActor* a = gPortCalcAnimOwner != nullptr && gPortCalcAnimOwner->mModelManager == mm ? gPortCalcAnimOwner : nullptr;
     const char* nm = a != nullptr ? a->getName() : "?";
     int k = 0;
-    for (; k < sPw.nTop; ++k) if (sPw.top[k].why == why && strncmp(sPw.top[k].name, nm, sizeof sPw.top[k].name - 1) == 0) break;
+    // (gamehot: census only, GXV_PAR_ANIM_WHY=1: a row made for this very name pointer is the row; the text compare, a 27-byte strncmp for each of up to 40 rows per full computation, is a likely source of the sampler's strncmp rows in a census run; a freed name's address reused by another actor within one 5 s window can only mis-file a row of this diagnostic)
+    for (; k < sPw.nTop; ++k) if (sPw.top[k].why == why && (sPw.top[k].namePtr == nm || strncmp(sPw.top[k].name, nm, sizeof sPw.top[k].name - 1) == 0)) break;
     if (k == sPw.nTop) {
         if (sPw.nTop == 40) return;
         PwRow& r = sPw.top[sPw.nTop++];
-        strncpy(r.name, nm, sizeof r.name - 1); r.name[sizeof r.name - 1] = 0; r.n = 0; r.ns = 0; r.why = static_cast< u8 >(why);
+        strncpy(r.name, nm, sizeof r.name - 1); r.name[sizeof r.name - 1] = 0; r.n = 0; r.ns = 0; r.why = static_cast< u8 >(why); r.namePtr = nm;
     }
     ++sPw.top[k].n; sPw.top[k].ns += ns;
     const int64_t now = port_host_time_ns();

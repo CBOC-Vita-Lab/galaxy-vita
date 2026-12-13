@@ -79,13 +79,13 @@ target_compile_definitions(vita_source_options INTERFACE ${MP_BUILD_DEFS})   # s
 # calls to wcslen, and newlib's wcslen counts 32-bit characters (the pause menu's settings labels drawn as dotted lines).
 # -fno-math-errno: sqrt / sqrtf compile to the bare vsqrt.f32 (no compare and call that would set errno; nothing reads errno after a math call).
 target_compile_options(vita_source_options INTERFACE
-  -O2 -fshort-wchar -fno-builtin-wcslen -fsigned-char -fno-strict-aliasing -fwrapv -ffp-contract=on
+  -O2 -fomit-frame-pointer -fshort-wchar -fno-builtin-wcslen -fsigned-char -fno-strict-aliasing -fwrapv -ffp-contract=on
   -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
   # The decompiled game passes uninitialised values around where the original did (harmless there). Without this the compiler
   # may treat such a call as unreachable and drop the code after it (JASChannel, 11 Nov): arguments and returns are not
   # marked "never undefined".
   "SHELL:-Xclang -no-enable-noundef-analysis"
-  -fno-fast-math -fno-math-errno -fms-extensions -ferror-limit=0
+  -fno-fast-math -fno-math-errno -fno-trapping-math -fms-extensions -ferror-limit=0
   "-ffile-prefix-map=${GALAXY_ROOT}/=" "-ffile-prefix-map=${GALAXY_ROOT}=."
   "-ffile-prefix-map=${VITASDK}=vitasdk"
   "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/vita_source_prelude.h"

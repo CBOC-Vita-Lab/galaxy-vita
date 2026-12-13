@@ -729,6 +729,13 @@ inline constexpr char kBuiltinText[] =
     "TriLegLv1Galaxy class=base\n";
 
 inline void LoadBuiltin(Table& t, Diag& dg) { ParseText(t, kBuiltinText, sizeof kBuiltinText - 1, dg); }
+// lite312 (GXV_PERF_LITE=2, Performance only; the caller checks the mode): the base class with the hub's level-3 draw cuts, the values the Comet Observatory, Beach Bowl, Galaxy
+// Reactor, Dreadnought and Melty Molten rows already carry as their own keys (a farther / smaller LOD model, plant, emitter, fur layer and shadow cut, thinner far particles
+// and star bits). The classes inherit base by name at resolution, so every class and row that names no key of its own gets them; a row's own keys, and a presets file read
+// after this, still win. Nothing else of `base` changes.
+inline constexpr char kLiteStrongBase[] =
+    "@class base start=6 floor=6 ceil=6 size=fixed fx=down clip_skipempty=1 cpulod=3 pb_lod=0.3 pb_decor=3000 pb_ptcl=0.3 pb_fur=1500 pb_shadow=1500 ptcl_thin=0.2 ptcl_thin_d0=1500 ptcl_thin_d1=4000 piecethin_dist=3500\n";
+inline int LoadLite(Table& t, Diag& dg, int level) { return level >= 2 ? ParseText(t, kLiteStrongBase, sizeof kLiteStrongBase - 1, dg) : 0; }
 
 // One line for the log: "stage-preset: <stage> class <c>: start <rung> floor <rung> ceil <rung> ..." (the back end adds what it applied).
 inline int Describe(const Spec& s, const char* stage, int scenario, char* out, size_t cap) {

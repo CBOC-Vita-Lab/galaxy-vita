@@ -67,6 +67,8 @@ static const uint64_t kDepartCtrBase = (0xFFull << 40) + (1ull << 39);
 // integ: mp_netglue.cpp (a strong reference: it pulls the glue, and with it the strong np_glue.h functions, out of the Vita
 // runtime archive); mp_service.cpp's build tag (weak: the core's host tests link without the service).
 extern "C" void mp_netglue_frame(void);
+extern "C" bool mp_netglue_closing(void) __attribute__((weak));
+extern "C" bool mp_dialog_active(void) __attribute__((weak));
 extern "C" void mp_service_set_build(uint32_t fingerprint) __attribute__((weak));
 #include "port/mp_diag.h"   // beta diagnostics: the session summary (weak functions)
 // (tsan) written by whichever thread pumps (under that core's lock; mp_bot --loopback has several cores), read by the game thread's
@@ -600,6 +602,7 @@ void MpCore::setPhase(MpUiPhase p) {
         }
         m_phase = p;
         m_phaseAt = now();
+        m_nearbyDialogSeen = false;
     }
 }
 
@@ -971,6 +974,7 @@ void MpCore::finishEnd() {
     setActive(false);
     m_rejoining = false;   // (MP3 lodgate: this attempt is over; m_reconnect, set below, keeps the hold across the next one)
     m_rejoinDirectActive = false;
+    m_nearbyDialogSeen = false;
     m_connKind = MP_CONN_NONE;
     m_error = rcOver && err == MP_ERR_ROOM_NOT_FOUND ? MP_ERR_HOST_LEFT : err;   // fix3 (the room is gone: the host's session ended)
     m_phase = MP_UI_IDLE;
@@ -1078,6 +1082,15 @@ void MpCore::onWatch(int bits) {
         requestEnd(MP_ERR_NO_WIFI, (bits & MP_WATCH_RESUMED) ? "resumed from sleep" : "Wi-Fi lost", true);
     } else if (m_phase != MP_UI_IDLE && m_phase != MP_UI_LEAVING && !(m_reconnect && !m_conn)) {
         requestEnd(MP_ERR_NO_WIFI, (bits & MP_WATCH_RESUMED) ? "resumed from sleep" : "Wi-Fi lost");
+    } else if (m_scanConn && m_phase == MP_UI_IDLE && (bits & (MP_WATCH_RESUMED | MP_WATCH_WIFI_LOST))) {
+        const char* why = (bits & MP_WATCH_RESUMED) ? "resumed from sleep" : "Wi-Fi lost";
+        mp_log("scan: %s (%s)", why, m_scanConn->name());
+        delete m_scanConn;
+        m_scanConn = 0;
+        m_scan.clear();
+        m_scanFailed = true;
+        m_scanError = MP_ERR_NO_WIFI;
+        snprintf(m_scanWhy, sizeof m_scanWhy, "%s", why);
     }
     if (m_dying) finishEnd();
 }
@@ -1427,7 +1440,8 @@ void MpCore::pump() {
 void MpCore::pumpLocked(uint64_t t) {
     // integ: net/ once per ~frame while multiplayer uses the network (a session, a scan, a reconnect) and 10 s after (the leave
     // message, the radio closing). Under m_mutex: the game thread and the helper thread both pump, net/ sees one at a time.
-    if (m_phase != MP_UI_IDLE || m_conn || m_scanConn || m_reconnect) __atomic_store_n(&g_netTailUntil, t + 10000, __ATOMIC_RELAXED);
+    if (m_phase != MP_UI_IDLE || m_conn || m_scanConn || m_reconnect || (mp_netglue_closing && mp_netglue_closing()))
+        __atomic_store_n(&g_netTailUntil, t + 10000, __ATOMIC_RELAXED);
     const uint64_t tailUntil = __atomic_load_n(&g_netTailUntil, __ATOMIC_RELAXED);
     if (tailUntil && t < tailUntil && t - __atomic_load_n(&g_netFrameAt, __ATOMIC_RELAXED) >= 15) {
         __atomic_store_n(&g_netFrameAt, t, __ATOMIC_RELAXED);
@@ -1446,7 +1460,10 @@ void MpCore::pumpLocked(uint64_t t) {
         }
         return;
     }
-    if (m_reconnect && m_conn && !m_dying && t - m_reconnectStart > m_reconnectWindow) {
+    if (m_conn && m_connKind == MP_CONN_NEARBY && mp_dialog_active && mp_dialog_active()) m_nearbyDialogSeen = true;
+    const uint32_t rcWindow = (m_connKind == MP_CONN_NEARBY && m_nearbyDialogSeen && m_reconnectWindow < MP_NEARBY_DIALOG_TIMEOUT_MS)
+        ? MP_NEARBY_DIALOG_TIMEOUT_MS : m_reconnectWindow;
+    if (m_reconnect && m_conn && !m_dying && t - m_reconnectStart > rcWindow) {
         // corefix D1: the window is over while an attempt is still running (an attempt may take up to MP_LINK_TIMEOUT_MS): end now
         const MpUiError why = m_reconnectErr != MP_ERR_NONE ? m_reconnectErr : MP_ERR_NO_WIFI;
         mp_log("reconnect: gave up (%s)", ErrName(why));
@@ -1629,9 +1646,21 @@ void MpCore::pumpScan(uint64_t t) {
         return;
     }
     if (r != MP_CONNECTOR_READY) return;
+    MpTransport* d = m_scanConn->discovery();
+    MpTransport* s = m_scanConn->session();
+    if ((d && d->lost()) || (s && s->lost())) {
+        if (!m_scanFailed) {
+            m_scanError = MP_ERR_NO_WIFI;
+            snprintf(m_scanWhy, sizeof m_scanWhy, "%s", "link lost");
+            mp_log("scan: %s link lost", m_scanConn->name());
+        }
+        m_scanFailed = true;
+        m_scan.clear();
+        return;
+    }
     uint8_t buf[256];
     MpAddr from;
-    if (MpTransport* d = m_scanConn->discovery()) {
+    if (d) {
         // netx: active discovery: a probe a second; hosts answer with their beacon unicast (mp_lan.h)
         if (!m_lastProbe || t - m_lastProbe >= MP_PROBE_MS) {
             m_lastProbe = t;
@@ -1649,7 +1678,7 @@ void MpCore::pumpScan(uint64_t t) {
             m_scan.add(from, b, t, m_fingerprint);
         }
     }
-    if (MpTransport* s = m_scanConn->session()) {
+    if (s) {
         for (int i = 0; i < 64; i++)
             if (s->recv(&from, buf, sizeof buf) <= 0) break;   // nothing for a console that is not in a session
     }
@@ -4755,9 +4784,12 @@ void MpCore::pumpTimers(uint64_t t) {
     case MP_UI_SIGNING_IN:
     case MP_UI_CREATING:
     case MP_UI_JOINING:
-    case MP_UI_SEARCHING:
-        if (Since(t, m_phaseAt) > MP_LINK_TIMEOUT_MS) requestEnd(MP_ERR_TIMEOUT, "bring-up took too long");
+    case MP_UI_SEARCHING: {
+        if (m_connKind == MP_CONN_NEARBY && mp_dialog_active && mp_dialog_active()) m_nearbyDialogSeen = true;
+        const uint32_t linkTimeoutMs = (m_connKind == MP_CONN_NEARBY && m_nearbyDialogSeen) ? MP_NEARBY_DIALOG_TIMEOUT_MS : MP_LINK_TIMEOUT_MS;
+        if (Since(t, m_phaseAt) > linkTimeoutMs) requestEnd(MP_ERR_TIMEOUT, "bring-up took too long");
         return;
+    }
     case MP_UI_CONNECTING:
         if (Since(t, m_phaseAt) > MP_CONNECT_TIMEOUT_MS) {
             if (m_rejoining && m_wantSession && m_rejoinDirectActive) {
@@ -5439,7 +5471,8 @@ void MpCore::tick(uint32_t turn) {
     // thread only this thread changes these fields.
     const bool idle = m_phase == MP_UI_IDLE && !m_conn && !m_scanConn && !m_reconnect && !m_dying && !m_mem;
     bool threadRuns = false;
-    if (!idle || (__atomic_load_n(&g_netTailUntil, __ATOMIC_RELAXED) != 0 && now() < __atomic_load_n(&g_netTailUntil, __ATOMIC_RELAXED))) {
+    if (!idle || (mp_netglue_closing && mp_netglue_closing()) ||
+        (__atomic_load_n(&g_netTailUntil, __ATOMIC_RELAXED) != 0 && now() < __atomic_load_n(&g_netTailUntil, __ATOMIC_RELAXED))) {
         CoreLock l(*this);
         pumpLocked(now());
         threadRuns = m_threadAlive && !m_threadExiting;
@@ -5447,6 +5480,9 @@ void MpCore::tick(uint32_t turn) {
     if (!threadRuns && mp_service_pump) {
         MpLock l(m_svcMutex);
         mp_service_pump();
+    }
+    if (!threadRuns && mp_portmap_busy && mp_portmap_busy() && mp_portmap_pump) {
+        mp_portmap_pump();
     }
 }
 
@@ -5814,6 +5850,10 @@ int MpCore::uiLocalScan(MpConn conn) {
         if (conn != MP_CONN_WIFI && conn != MP_CONN_NEARBY && conn != MP_CONN_LOOPBACK) return -1;
         if (m_phase != MP_UI_IDLE) return 0;
         const uint64_t t = now();
+        if (m_scanFailed && m_scanKind == conn && (m_scanConn || t - m_scanLastCall <= 5000)) {
+            m_scanLastCall = t;
+            return -1;
+        }
         if (!m_scanConn || m_scanKind != conn) {
             delete m_scanConn;
             MpConnectorParams p;

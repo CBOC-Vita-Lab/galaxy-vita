@@ -81,12 +81,31 @@ public:
         mpDisplayList[1] = nullptr;
         mSize = 0;
         mMaxSize = 0;
+        mOwnMask = 0;
 #ifdef TARGET_PC
         mPortVer = 0;
         mPortKinds = 0;
 #endif
     }
 
+    J3DDisplayListObj(const J3DDisplayListObj&) = delete;
+    J3DDisplayListObj& operator=(const J3DDisplayListObj&) = delete;
+
+    ~J3DDisplayListObj() {
+        freeOwnedDL();
+    }
+
+    void freeOwnedDL() {
+        if ((mOwnMask & 2) != 0 && mpDisplayList[1] != nullptr && mpDisplayList[1] != mpDisplayList[0]) {
+            delete[] static_cast< char* >(mpDisplayList[1]);
+        }
+        if ((mOwnMask & 1) != 0 && mpDisplayList[0] != nullptr) {
+            delete[] static_cast< char* >(mpDisplayList[0]);
+        }
+        mpDisplayList[0] = nullptr;
+        mpDisplayList[1] = nullptr;
+        mOwnMask = 0;
+    }
 
     J3DError newDisplayList(u32);
     J3DError newSingleDisplayList(u32);
@@ -103,6 +122,7 @@ public:
     // only when its bytes differ from the current one's.
     void beginDiffDL();
     u32 endDiffDL();
+    void portRegrow(u32 newMax);  // (endDiffDL: a differed list longer than its buffer: both buffers made larger)
 #endif
 
     u8* getDisplayList(int idx) {
@@ -118,6 +138,7 @@ public:
     /* 0x0 */ void* mpDisplayList[2];
     /* 0x8 */ u32 mSize;
     /* 0xC */ u32 mMaxSize;
+    /* 0x10 */ u8 mOwnMask;
 #ifdef TARGET_PC
     // (GXV_J3DNATIVE, J3DPortNative.hpp) the list's version: bumped at every writer of its bytes (all go through this class), and the
     // kinds of the animation of the write that last made it (J3DMaterial::diff's flags). Relaxed atomics: a worker may write (GXV_PAR_DL).

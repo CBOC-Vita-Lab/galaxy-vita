@@ -11,6 +11,7 @@
 #include <psp2/net/netctl.h>
 #include <psp2/sysmodule.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +35,17 @@ uint32_t ParseDotted(const char* text) {
 }
 
 // The network stack up (idempotent, shares what the Wi-Fi LAN backend started). The console's own address, or 0 when Wi-Fi is not connected.
+// triage-5 bug 11: the game thread (VitaUdp::Open) and the resolver thread (ResolveIpv4) both come here, and the first-time steps (module load, sceNetInit with its
+// malloc'd pool, sceNetCtlInit, the g_state flags) were unsynchronised: a double sceNetInit / a leaked pool. One lock around the whole body (a few syscalls, rarely contended).
+static pthread_mutex_t g_netUpLock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t NetUpLocked();
 uint32_t NetUp() {
+    pthread_mutex_lock(&g_netUpLock);
+    const uint32_t ip = NetUpLocked();
+    pthread_mutex_unlock(&g_netUpLock);
+    return ip;
+}
+uint32_t NetUpLocked() {
     if (sceSysmoduleIsLoaded(SCE_SYSMODULE_NET) != SCE_SYSMODULE_LOADED) {
         const int rc = sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
         if (rc < 0 && sceSysmoduleIsLoaded(SCE_SYSMODULE_NET) != SCE_SYSMODULE_LOADED) { NPN_LOG("net module not loaded (0x%08X)\n", unsigned(rc)); return 0; }   // rev32 F3: re-test: another thread may have loaded it meanwhile

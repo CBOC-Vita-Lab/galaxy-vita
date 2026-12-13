@@ -101,7 +101,14 @@ public:
 
     /* 0x00 */ void* mCallBackUserData;
     /* 0x04 */ J3DJointCallBack mCallBack;
+#ifdef TARGET_PC
+    // (anim312: mMtxCalc beside mCallBack, field_0x8 where it was. The joint memo's walk (ModelManager.cpp MemoKey) and recursiveCalc read both
+    // of every joint of a model each turn: at 0x04 and 0x54 that was two cache lines of a joint array that is cold by then, one now.
+    // Nothing reads a joint by byte offset.)
+    /* 0x08 */ J3DMtxCalc* mMtxCalc;
+#else
     /* 0x08 */ void* field_0x8;
+#endif
     /* 0x0C */ J3DJoint* mChild;
     /* 0x10 */ J3DJoint* mYounger;
     /* 0x14 */ u16 mJntNo;
@@ -111,7 +118,11 @@ public:
     /* 0x38 */ f32 mBoundingSphereRadius;
     /* 0x3C */ Vec mMin;
     /* 0x48 */ Vec mMax;
+#ifdef TARGET_PC
+    /* 0x54 */ void* field_0x8;
+#else
     /* 0x54 */ J3DMtxCalc* mMtxCalc;
+#endif
     /* 0x58 */ J3DMaterial* mMesh;
 };
 

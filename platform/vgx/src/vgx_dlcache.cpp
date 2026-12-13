@@ -29,11 +29,20 @@
 #include "vgx_fesplit.h"
 #include "vgx_guestmem.h"
 #include "vgx_state.h"
+#include "vgx_dl_ranges.h"
+#include "vgx_rowbounds.h"
 #include "vgx_direct.h"
 #include "vgx_vcache.h"
+#include "vgx_tiefree.h"
+#include <chrono>
 #include "vgx_facecull.h"
 #include "vgx_dlkeep.h"
 #include "vgx_twocore.h"
+#include "vgx_vtxpack_shift.h"
+#include "port/prewarm312.h" // (GXV_PREWARM312: the pure parts; see "prewarm312" below)
+#include "port/safe_replace.h" // (the stage manifest's file)
+#include <string>
+#include <unordered_set>
 
 #define XXH_INLINE_ALL
 #include <xxhash.h>
@@ -48,6 +57,24 @@ namespace vgx {
 
 // (endwait26) display-list builds, cumulative: time (ns) and count; read by the front end's per-picture record (vgx_galaxy.cpp)
 static std::atomic<uint64_t> g_dlBuildNs{0}, g_dlBuildN{0};
+struct ColdLists {
+    uint32_t lists = 0, segments = 0, vertices = 0, batches = 0, grouped = 0;
+    uint32_t maxBytes = 0;
+    uint64_t largestHash = 0, listHash = 0, buildNs = 0, emitNs = 0;
+};
+static ColdLists g_cold;
+void DlColdFrame(uint64_t frame) {
+    if (!g_cold.lists) return;
+    if (g_cold.segments >= 256 && port_log_summary) {
+        static uint32_t lines = 0;
+        if (++lines <= 20 || g_cold.segments >= 1024)
+            port_log_summary("cold-lists: picture %llu pure %u segments %u vertices %u grouped %u in %u batches largest %u bytes id %016llx build_us %llu emit_us %llu",
+                             static_cast<unsigned long long>(frame), g_cold.lists, g_cold.segments, g_cold.vertices,
+                             g_cold.grouped, g_cold.batches, g_cold.maxBytes, static_cast<unsigned long long>(g_cold.largestHash),
+                             static_cast<unsigned long long>(g_cold.buildNs / 1000), static_cast<unsigned long long>(g_cold.emitNs / 1000));
+    }
+    g_cold = {};
+}
 void DlBuildCounters(uint64_t out[2]) { out[0] = g_dlBuildNs.load(std::memory_order_relaxed); out[1] = g_dlBuildN.load(std::memory_order_relaxed); }
 
 // (vgx_draw.cpp, GXV_FE_CENSUS: the static runs and those that repeat the run before them; see StaticRepeatCounters there)
@@ -79,6 +106,7 @@ struct Seg {
 struct Run {
     uint8_t primKind = 0;
     uint8_t occ = 0; // (GXV_OCCLCULL / GXV_GEOPASS, in what was padding: 1 = Entry::occ[this run's index] holds its analysis)
+    uint8_t tieFree = 0; // (GXV_DLVCACHE_EXACT, in what was padding: 1 = the run's triangles are proven never to cover one sample twice under a culling draw)
     uint32_t layoutMask = 0;
     uint32_t vtxByteOffset = 0, vtxFirst = 0, vtxCount = 0;
     uint32_t idxOffset = 0, idxCount = 0;
@@ -118,20 +146,21 @@ struct Entry {
     uint64_t lastUse = 0;
     // validity
     uint64_t genList = 0;
+    uint64_t checkedEpoch = ~0ull;
     uint8_t vcd[24] = {};          // (21 used; whole words, to compare them as such)
     Entry* next = nullptr;         // other variants of the same list
     // content a hit emits
     std::vector<Run> runs;         // once promoted
     std::vector<ta27::RunSet> t27; // (GXV_TA27: per run, in the run's index; empty with the switch off)
     std::vector<RowBox> clusters;  // (GXV_CLUSTERCULL: the rigid triangle runs' cluster boxes, see BuildClusters; empty with the switch off)
-    std::vector<RowBox> rowBoxes;  // (GXV_CHARAA) model-space bounds of the vertices per position-matrix row, [0] = all (RowBoxesOf)
+    std::vector<RowBox> rowBoxes;  // (GXV_CHARAA) model-space bounds of the vertices per position-matrix row, [0] = all (RowBounds)
     ArrUse arr[12];                // (the indexed attributes: idxMask >> 9)
     VtxAttrFmt vat[8][12] = {};    // rows of the formats in fmtMask (attributes POS..TEX7)
     // ---- the rest
     uint64_t hash = 0;
     std::vector<Seg> segs;
-    std::vector<uint8_t> verts;    // decoded vertices (handed to the back end when promoted)
-    std::vector<uint16_t> idx;     // only kept for GXV_HASH=2
+    NoInitBytes verts;             // decoded vertices (handed to the back end when promoted)
+    NoInitU16 idx;                 // only kept for GXV_HASH=2
     uint32_t bufBytes = 0;
     uint32_t ticket = 0;           // (GXV_SPLIT_COPY) its last copies into the arena: split::Settle before verts change or go
     uint32_t keptBytes = 0;        // (learned copies)
@@ -142,6 +171,9 @@ struct Entry {
     uint32_t instFrame = 0;        // the last frame a use of the entry followed a use of it with no job between
     uint8_t instWant = 0;          // 0: not asked, 1: rebuilt for an instance buffer (made at the promotion), 2: not to be had (refused)
     uint8_t instSeen = 0;          // frames in which that happened (counts to the threshold)
+    // (GXV_PREWARM312, in what was padding: 0 = built at a draw; 1 = built ahead of its first draw (DlPrewarm312List) and not seen drawn yet: not aged out while its stage
+    // is the current one; 2 = prewarmed and drawn since; 3 = verify mode: prewarmed, and its first draw builds it again and compares)
+    uint8_t pw312 = 0;
     std::vector<OccShape> occ;     // (GXV_OCCLCULL / GXV_GEOPASS: per run, OcclAnalyse at the promotion; empty with both off)
     std::vector<facecull::Run> face; // (GXV_FACECULL: per run, what a view list is made from and the list's state; empty with the switch off or no eligible run)
 };
@@ -448,6 +480,7 @@ enum OtherWhy : unsigned { OwNotGuest, OwBypassStateReplay, OwBypassStream, OwRe
 uint64_t g_otherWhy[OwCount] = {};
 
 int g_mode = -1; // 0 off, 1 on, 2 verify
+int g_pwMode = 0;       // GXV_PREWARM312 (0 off, 1 on, 2 verify; read in InitSlow; see "prewarm312" at the end)
 bool g_static = true;   // GXV_STATICBUF=0: never promote (decoded vertices are copied into the arena every time)
 bool g_boundsGuard = false;
 bool g_keepCopy = false; // GXV_HASH=2: keep the bytes of promoted entries for hashing
@@ -458,6 +491,8 @@ struct Counters {
     // (GXV_DLVCACHE) runs reordered, their triangles, degenerate triangles left out, runs skipped (budget / no gain), and the modelled
     // vertex-shader runs (FIFO of the switch's size) of those runs: unwelded (every strip vertex), welded in the lists' order, reordered
     uint64_t vcRuns = 0, vcTris = 0, vcDegen = 0, vcSkipBudget = 0, vcSkipGain = 0, vcRaw = 0, vcWelded = 0, vcOut = 0;
+    // (GXV_DLVCACHE_EXACT) runs looked at by the proof, by verdict (vgx_tiefree.h), and the triangles of the proven ones; proof time in microseconds
+    uint64_t tfRuns[vgx::tiefree::VERDICTS] = {}, tfTris = 0, tfUs = 0;
 } g_ctr;
 
 // ---- learned copies (GXV_RIGIDMERGE_DLLEARN)
@@ -528,8 +563,7 @@ void ReleaseFace(Entry& e);
 // With GXV_STATIC_INST the instance buffer is shared the same way (one per static buffer), so that a run of instances can span the entries.
 // Not for GXV_HASH=2 copies, learned copies (GXV_RIGIDMERGE_DLLEARN) or GXV_FACECULL buffers.
 int DedupMode() {
-    static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_DL_DEDUP", 0), 0, 2));
-    return m;
+    return VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_DL_DEDUP", 0), 0, 2))); // (an emit asks: no guard barrier)
 }
 struct DedupKey {
     uint64_t h[6] = {};
@@ -606,6 +640,19 @@ int VcacheMode() {
     static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_DLVCACHE", 0), 0, 2));
     return m;
 }
+// GXV_DLVCACHE_EXACT (default 0; read once; with GXV_DLVCACHE and GXV_DLWELD): 1 reorders only the runs whose triangles are PROVEN never to
+// cover one sample twice (vgx_tiefree.h: a closed convex body of whole-number coordinates on one matrix), and uses that order only under
+// a draw with back- or front-face culling, in any render state: then no depth tie and no blend can show the order, and the picture is
+// the same (exact). 2: census (the proof is made and counted for every run, "dlvcache:" line; nothing else changes).
+// GXV_DLVCACHE_EXACT_WORK (default 200000): triangles x welded vertices the proof may spend on one run.
+int VcacheExact() {
+    static const int m = static_cast<int>(std::clamp<long>(EnvInt("GXV_DLVCACHE_EXACT", 0), 0, 2));
+    return m;
+}
+uint32_t VcacheExactWork() {
+    static const uint32_t n = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_DLVCACHE_EXACT_WORK", 200000), 1000, 1L << 26));
+    return n;
+}
 uint32_t VcacheSize() {
     static const uint32_t n = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_DLVCACHE_SIZE", 16), 4, 32));
     return n;
@@ -640,7 +687,20 @@ void VcacheRuns(Entry& e, BufUpload& up, const std::vector<uint32_t>& raw) {
             local.push_back(static_cast<uint16_t>(a)); local.push_back(static_cast<uint16_t>(b)); local.push_back(static_cast<uint16_t>(c));
         }
         if (bad || local.empty()) continue;
-        g_vcUsed += tris;
+        bool proven = false;
+        if (VcacheExact()) {
+            g_vcUsed += tris; // (the proof's work is in the budget too)
+            static vgx::tiefree::Scratch proof;
+            const auto t0 = std::chrono::steady_clock::now();
+            const vgx::tiefree::Verdict vd = vgx::tiefree::Prove(up.vtx.data() + r.vtxByteOffset, MakeLayout(r.layoutMask).stride, r.vtxCount,
+                                                                local.data(), static_cast<uint32_t>(local.size()), VcacheExactWork(), proof);
+            g_ctr.tfUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+            ++g_ctr.tfRuns[vd];
+            proven = vd == vgx::tiefree::PROVEN;
+            if (proven) g_ctr.tfTris += tris;
+            if (VcacheExact() == 1 && !proven) continue; // (only proven runs are reordered: nothing else could be used exactly)
+        }
+        if (!VcacheExact()) g_vcUsed += tris;
         out.resize(local.size());
         const bool made = VcacheMode() == 2 ? vcache::Optimize(local.data(), static_cast<uint32_t>(local.size()), r.vtxCount, size, out.data(), scratch)
                                             : vcache::Tipsify(local.data(), static_cast<uint32_t>(local.size()), r.vtxCount, size, out.data(), scratch);
@@ -649,6 +709,7 @@ void VcacheRuns(Entry& e, BufUpload& up, const std::vector<uint32_t>& raw) {
         if (!degen && after * 100u > before * 97u) { ++g_ctr.vcSkipGain; continue; }
         r.idxAlt = static_cast<uint32_t>(up.idx.size());
         r.idxAltCount = static_cast<uint32_t>(out.size());
+        r.tieFree = proven && VcacheExact() == 1 ? 1 : 0;
         for (uint16_t v : out) up.idx.push_back(static_cast<uint16_t>(v + r.vtxFirst));
         ++g_ctr.vcRuns;
         g_ctr.vcTris += tris;
@@ -662,17 +723,21 @@ void VcacheRuns(Entry& e, BufUpload& up, const std::vector<uint32_t>& raw) {
 // g30 Wave 5 (ported from Strikers 2.0 int28): 32-bit word-mix FNV-1a + finalizer, cap-sized mask (L1/L2 friendly),
 // pre-sized cursor writes (zero vector::insert), and nextSlot counter (zero ARMv7 __aeabi_uidiv).
 struct Welder {
-    std::vector<uint32_t> stamp, slot;
+    struct Bucket { uint32_t stamp, slot, tag; };
+    std::vector<Bucket> buckets;
     uint32_t mask = 0, cur = 0, nextSlot = 0;
     void Init(uint32_t maxVerts) {
         const uint32_t runMax = maxVerts > 0x10000u ? 0x10000u : maxVerts; // runs cut at 0xFFFF raw verts
         uint32_t cap = 256;
         while (cap < runMax * 2u) cap <<= 1;
-        if (stamp.size() < cap) { stamp.assign(cap, 0); slot.assign(cap, 0); cur = 0; }
+        if (buckets.size() < cap) { buckets.assign(cap, Bucket{0, 0, 0}); cur = 0; }
         mask = cap - 1u; // keep small lists inside L1/L2 instead of scattering across a huge table grown by one giant list
     }
     void NewRun() {
-        if (++cur == 0) { std::fill(stamp.begin(), stamp.end(), 0u); cur = 1; }
+        if (++cur == 0) {
+            for (Bucket& b : buckets) b.stamp = 0;
+            cur = 1;
+        }
         nextSlot = 0;
     }
     static inline uint32_t HashVert(const uint8_t* v, uint32_t stride) {
@@ -696,17 +761,21 @@ struct Welder {
     // The slot (index among the run's distinct vertices, from 0) of vertex `v` (`stride` bytes);
     // the run's block starts `block` bytes into `outData`; new vertices write at `outPos` (pre-sized buffer).
     uint32_t Find(uint8_t* outData, size_t& outPos, size_t block, const uint8_t* v, uint32_t stride) {
-        uint32_t h = HashVert(v, stride) & mask;
+        const uint32_t rawHash = HashVert(v, stride);
+        uint32_t h = rawHash & mask;
+        Bucket* const tbl = buckets.data();
         for (;;) {
-            if (stamp[h] != cur) {
+            Bucket& b = tbl[h];
+            if (b.stamp != cur) {
                 const uint32_t n = nextSlot++;
                 std::memcpy(outData + outPos, v, stride);
                 outPos += stride;
-                stamp[h] = cur;
-                slot[h] = n;
+                b.stamp = cur;
+                b.slot = n;
+                b.tag = rawHash;
                 return n;
             }
-            if (std::memcmp(outData + block + static_cast<size_t>(slot[h]) * stride, v, stride) == 0) return slot[h];
+            if (b.tag == rawHash && std::memcmp(outData + block + static_cast<size_t>(b.slot) * stride, v, stride) == 0) return b.slot;
             h = (h + 1u) & mask;
         }
     }
@@ -750,14 +819,14 @@ void ReleaseFace(Entry& e) {
     e.face = std::vector<facecull::Run>();
 }
 // Promote, step 1 (the buffer's vertices still floats: before GXV_VTXPACK): the triangles and planes of the eligible runs.
-void FacePlanes(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint16_t>& idx) {
+void FacePlanes(Entry& e, const uint8_t* vb, size_t vbSize, const std::vector<uint16_t>& idx) {
     static std::vector<uint16_t> local;
     for (size_t i = 0; i < e.runs.size(); ++i) {
         const Run& r = e.runs[i];
         if (r.primKind != PRIM_TRIANGLES || r.idxCount < FaceMinIdx() || r.idxCount % 3 != 0 || r.vtxCount < 3 || r.vtxCount > 0xFFFF) continue;
         if (static_cast<size_t>(r.idxOffset) + r.idxCount > idx.size()) continue;
         const uint32_t rs = MakeLayout(r.layoutMask).stride;
-        if ((r.layoutMask & VL_QALL) || rs < 16 || static_cast<size_t>(r.vtxByteOffset) + static_cast<size_t>(r.vtxCount) * rs > vb.size()) continue;
+        if ((r.layoutMask & VL_QALL) || rs < 16 || static_cast<size_t>(r.vtxByteOffset) + static_cast<size_t>(r.vtxCount) * rs > vbSize) continue;
         const uint64_t need = static_cast<uint64_t>(r.idxCount) * 2u + static_cast<uint64_t>(r.idxCount / 3) * sizeof(facecull::Plane) + static_cast<uint64_t>(r.vtxCount) * rs;
         if (g_face.cpuBytes + need > FaceBudgetBytes()) { ++g_face.refusedBudget; continue; }
         local.resize(r.idxCount);
@@ -770,12 +839,12 @@ void FacePlanes(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint
         if (!ok) continue;
         if (e.face.empty()) e.face.resize(e.runs.size());
         facecull::Run& f = e.face[i];
-        if (!facecull::BuildPlanes(vb.data() + r.vtxByteOffset, r.vtxCount, rs, local.data(), r.idxCount, f.planes, f.c, &f.r)) { f = facecull::Run(); continue; }
+        if (!facecull::BuildPlanes(vb + r.vtxByteOffset, r.vtxCount, rs, local.data(), r.idxCount, f.planes, f.c, &f.r)) { f = facecull::Run(); continue; }
         f.idx.assign(local.begin(), local.end());
     }
 }
 // Promote, step 2 (the buffer as it is uploaded): the runs' vertex blocks.
-void FaceVerts(Entry& e, const std::vector<uint8_t>& vb) {
+void FaceVerts(Entry& e, const NoInitBytes& vb) {
     bool any = false;
     for (size_t i = 0; i < e.face.size() && i < e.runs.size(); ++i) {
         facecull::Run& f = e.face[i];
@@ -822,38 +891,9 @@ bool PackSwitch() {
 // (written by the player thread only, read by the back end's report: relaxed)
 std::atomic<uint64_t> g_vpLists{0}, g_vpRuns{0}, g_vpRunsSeen{0}, g_vpVerts{0}, g_vpBytesIn{0}, g_vpBytesOut{0}, g_vpAbsRefused{0};
 inline void VpAdd(std::atomic<uint64_t>& a, uint64_t v) { a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed); }
-// The fraction bits of the float with bits u: the smallest f >= 0 for which value * 2^f is a whole number; false for -0, a subnormal,
-// an infinity or a NaN.
-inline bool FracBits(uint32_t u, int& f) {
-    if (u == 0) { f = 0; return true; }
-    const uint32_t e = (u >> 23) & 0xFFu;
-    if (e == 0 || e == 0xFFu) return false; // (-0 has e == 0 too)
-    const uint32_t m = (u & 0x7FFFFFu) | 0x800000u;
-    f = 150 - static_cast<int>(e) - __builtin_ctz(m);
-    if (f < 0) f = 0;
-    return true;
-}
-// The smallest shift k (0..30) that makes each of `comps` floats at `off` of `n` vertices (`stride` bytes apart) a whole number in
-// [lo, hi]; -1 when there is none.
-int ShiftOf(const uint8_t* v, uint32_t n, uint32_t stride, uint32_t off, int comps, int lo, int hi) {
-    int k = 0;
-    for (uint32_t i = 0; i < n; ++i)
-        for (int c = 0; c < comps; ++c) {
-            uint32_t u;
-            std::memcpy(&u, v + static_cast<size_t>(i) * stride + off + 4u * c, 4);
-            int f;
-            if (!FracBits(u, f) || f > 30) return -1;
-            if (f > k) k = f;
-        }
-    for (uint32_t i = 0; i < n; ++i)
-        for (int c = 0; c < comps; ++c) {
-            float x;
-            std::memcpy(&x, v + static_cast<size_t>(i) * stride + off + 4u * c, 4);
-            const double q = std::ldexp(static_cast<double>(x), k);
-            if (q < lo || q > hi) return -1;
-        }
-    return k;
-}
+// The exact-range shift search is shared with its host-only boundary regression test.
+using vgx_vtxpack::FracBits;
+using vgx_vtxpack::ShiftOf;
 // q = x * 2^k (a whole number by ShiftOf), checked back: float(q) * 2^-k must be x, bit for bit.
 inline bool Quant(const uint8_t* s, int k, int32_t& q) {
     float x;
@@ -957,7 +997,7 @@ bool PackVertices(const uint8_t* s, uint8_t* d, uint32_t n, const VtxLayout& fro
 void PackRuns(Entry& e, BufUpload& up) {
     static std::vector<PackPlan> plans;
     static std::vector<uint32_t> offs;
-    static std::vector<uint8_t> out;
+    static NoInitBytes out;
     plans.assign(e.runs.size(), PackPlan{});
     offs.assign(e.runs.size(), 0);
     bool any = false;
@@ -1010,7 +1050,7 @@ void PackRuns(Entry& e, BufUpload& up) {
     VpAdd(g_vpVerts, verts);
     VpAdd(g_vpBytesIn, up.vtx.size());
     VpAdd(g_vpBytesOut, out.size());
-    up.vtx.assign(out.begin(), out.end());
+    up.vtx.swap(out);
 }
 
 // Moves the entry's geometry into a static buffer of the back end.
@@ -1022,7 +1062,7 @@ void MakeInstBuffer(Entry& e, const BufUpload& up);
 // triangles are inside the convex hull of the box's corners in any affine transform: vgx_draw.cpp "clusters of a static run" tests the box
 // with BoxOutMask, as the whole run's box is tested. A run with a non-finite coordinate or an index outside the buffer gets no clusters.
 // With GXV_CLUSTERCULL=3 every vertex of every triangle is looked up again and compared with its cluster's box (the counter "box bad").
-void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint16_t>& idx, bool abs) {
+void BuildClusters(Entry& e, const uint8_t* vb, size_t vbSize, const std::vector<uint16_t>& idx, bool abs) {
     const uint32_t T = ClusterTris(), minRun = ClusterMinRun();
     const bool check = ClusterMode() == 3;
     uint32_t nRuns = 0, bad = 0;
@@ -1042,9 +1082,9 @@ void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<u
             RowBox b{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, s0, {}, 0};
             for (uint32_t i = s0; i < s1 && ok; ++i) {
                 const size_t at = base + static_cast<size_t>(idx[r.idxOffset + i]) * rs;
-                if (at + 12 > vb.size()) { ok = false; break; }
+                if (at + 12 > vbSize) { ok = false; break; }
                 float q[3];
-                std::memcpy(q, vb.data() + at, sizeof q);
+                std::memcpy(q, vb + at, sizeof q);
                 if (!(std::isfinite(q[0]) && std::isfinite(q[1]) && std::isfinite(q[2]))) { ok = false; break; }
                 for (int a = 0; a < 3; ++a) { b.mn[a] = std::min(b.mn[a], q[a]); b.mx[a] = std::max(b.mx[a], q[a]); }
             }
@@ -1061,7 +1101,7 @@ void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<u
                 if (s0 % 3 != 0 || s1 <= s0 || s1 > r.idxCount || (c == 0 && s0 != 0)) ++bad;
                 for (uint32_t i = s0; i < s1 && i < r.idxCount; ++i) {
                     float q[3];
-                    std::memcpy(q, vb.data() + base + static_cast<size_t>(idx[r.idxOffset + i]) * rs, sizeof q);
+                    std::memcpy(q, vb + base + static_cast<size_t>(idx[r.idxOffset + i]) * rs, sizeof q);
                     for (int a = 0; a < 3; ++a) bad += (q[a] < b.mn[a] || q[a] > b.mx[a]) ? 1u : 0u;
                 }
             }
@@ -1073,7 +1113,7 @@ void BuildClusters(Entry& e, const std::vector<uint8_t>& vb, const std::vector<u
 // GXV_TA27 (ta27, vgx_ta27.h): for each big rigid triangle run, the clusters of its triangles in the list's own order and after a Morton sort
 // of the triangles, each with its box and normal cone, for the census in vgx_draw.cpp. Same conditions and vertex addressing as BuildClusters.
 // GXV_TA27=2 also checks, per cluster, every vertex against the box and every triangle's unit normal against the cone ("box bad" / "cone bad").
-void BuildTa27(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint16_t>& idx, bool abs) {
+void BuildTa27(Entry& e, const uint8_t* vb, size_t vbSize, const std::vector<uint16_t>& idx, bool abs) {
     const uint32_t T = Ta27Tris(), minRun = Ta27MinRun();
     const bool check = Ta27Mode() == 2;
     e.t27.assign(e.runs.size(), ta27::RunSet{});
@@ -1087,13 +1127,13 @@ void BuildTa27(Entry& e, const std::vector<uint8_t>& vb, const std::vector<uint1
         const size_t base = abs ? 0 : r.vtxByteOffset;
         const uint16_t* ix = idx.data() + r.idxOffset;
         bool ok = true;
-        for (uint32_t i = 0; i < r.idxCount && ok; ++i) ok = base + static_cast<size_t>(ix[i]) * rs + 12 <= vb.size();
+        for (uint32_t i = 0; i < r.idxCount && ok; ++i) ok = base + static_cast<size_t>(ix[i]) * rs + 12 <= vbSize;
         if (!ok) continue;
         float tmp[4][3];   // (tls40: stack locals, not thread_local: the lambda lives only inside this iteration; a thread_local is a call on the console)
         unsigned rot = 0;
         auto pos = [&](uint16_t i) -> const float* {
             float* d = tmp[rot++ & 3u];
-            std::memcpy(d, vb.data() + base + static_cast<size_t>(i) * rs, 12); // (unaligned reads: memcpy)
+            std::memcpy(d, vb + base + static_cast<size_t>(i) * rs, 12); // (unaligned reads: memcpy)
             return d;
         };
         ta27::RunSet& rsw = e.t27[ri];
@@ -1226,22 +1266,23 @@ void Promote(Entry& e) {
     }
     if (weld) up.vtx.resize(outPos);
     if (weld && VcacheMode()) VcacheRuns(e, up, rawOf); // (GXV_DLVCACHE: after every run's own indices)
+    const uint8_t* const vbPtr = weld ? up.vtx.data() : e.verts.data();
+    const size_t vbSize = weld ? up.vtx.size() : e.verts.size();
     if ((OcclCullMode() || GeoPassMode()) && !e.vcd[0]) {
         // (GXV_OCCLCULL: each rigid triangle run's surface; the vertices are the buffer's: welded into up.vtx, or still e.verts)
-        const std::vector<uint8_t>& vb = weld ? up.vtx : e.verts;
         e.occ.assign(e.runs.size(), OccShape{});
         for (size_t i = 0; i < e.runs.size(); ++i) {
             Run& r = e.runs[i];
             if (r.primKind != PRIM_TRIANGLES) continue;
             const uint32_t rs = MakeLayout(r.layoutMask).stride;
-            OcclAnalyse(e.occ[i], vb.data(), vb.size(), rs, abs ? 0u : r.vtxByteOffset, up.idx.data() + r.idxOffset, r.idxCount);
+            OcclAnalyse(e.occ[i], vbPtr, vbSize, rs, abs ? 0u : r.vtxByteOffset, up.idx.data() + r.idxOffset, r.idxCount);
             r.occ = e.occ[i].analysed ? 1 : 0;
         }
     }
-    if (ClusterMode() != 0 && StaticCullEnabled() && !e.vcd[0] && !g_keepCopy) BuildClusters(e, weld ? up.vtx : e.verts, up.idx, abs); // (GXV_CLUSTERCULL)
-    if (Ta27Mode() != 0 && !e.vcd[0] && !g_keepCopy) BuildTa27(e, weld ? up.vtx : e.verts, up.idx, abs); // (GXV_TA27: census sets)
+    if (ClusterMode() != 0 && StaticCullEnabled() && !e.vcd[0] && !g_keepCopy) BuildClusters(e, vbPtr, vbSize, up.idx, abs); // (GXV_CLUSTERCULL)
+    if (Ta27Mode() != 0 && !e.vcd[0] && !g_keepCopy) BuildTa27(e, vbPtr, vbSize, up.idx, abs); // (GXV_TA27: census sets)
     const bool face = FaceCullMode() != 0 && !e.vcd[0] && !g_keepCopy && !e.copyable && e.instWant != 1; // (GXV_FACECULL: rigid runs of plain static lists)
-    if (face) FacePlanes(e, weld ? up.vtx : e.verts, up.idx);
+    if (face) FacePlanes(e, vbPtr, vbSize, up.idx);
     if (weld) {
         g_ctr.weldIn += e.totalVerts;
         g_ctr.weldOut += weldedVerts;
@@ -1254,17 +1295,16 @@ void Promote(Entry& e) {
     e.bufBytes = static_cast<uint32_t>((weld ? up.vtx.size() : e.verts.size()) + up.idx.size() * 2);
     g_ctr.liveBytes -= e.verts.capacity();
     if (g_keepCopy) {
-        up.vtx = e.verts;
-        e.idx = up.idx;
+        up.vtx.assign(e.verts.begin(), e.verts.end());
+        e.idx.assign(up.idx.begin(), up.idx.end());
         g_ctr.liveBytes += e.verts.capacity();
     } else if (e.copyable) {
-        if (!weld) up.vtx = e.verts; // (GXV_RIGIDMERGE_DLLEARN: the entry keeps its vertices too, for the copies into the arena; welded: the buffer has its own)
+        if (!weld) up.vtx.assign(e.verts.begin(), e.verts.end()); // (GXV_RIGIDMERGE_DLLEARN: the entry keeps its vertices too, for the copies into the arena; welded: the buffer has its own)
         g_ctr.liveBytes += e.verts.capacity();
     } else if (weld) {
-        e.verts = std::vector<uint8_t>(); // (the welded buffer is up.vtx; this entry is not copied from)
+        e.verts = NoInitBytes(); // (the welded buffer is up.vtx; this entry is not copied from)
     } else {
         up.vtx = std::move(e.verts);
-        e.verts = std::vector<uint8_t>();
     }
     // (GXV_VTXPACK: the runs' vertices in their compact form where that is exact; not for a buffer whose bytes are kept or copied as floats)
     if (PackSwitch() && !g_keepCopy && !e.copyable && e.instWant != 1) {
@@ -1338,6 +1378,9 @@ __attribute__((noinline)) void InitSlow() {
     // Default off: reject cached decodes with incompletely readable indexed data.
     g_boundsGuard = EnvInt("GXV_DLCACHE_BOUNDS_GUARD", 0) != 0;
     g_keepCopy = diag::Int("GXV_HASH", 0) == 2;
+#if !defined(VGX_CLONE_B)
+    g_pwMode = g_mode != 0 ? port::prewarm312::ClampMode(EnvInt("GXV_PREWARM312", 0)) : 0; // (the second worker's instance never prewarms: 0 there)
+#endif
     // GXV_RIGIDMERGE_DLLEARN_MB (read once, default 6): the most the kept copies of the learned lists may take (megabytes).
     g_learnMax = g_static ? RigidMergeLearnMax() : 0u;
     g_keptBudget = static_cast<uint64_t>(EnvInt("GXV_RIGIDMERGE_DLLEARN_MB", 6)) << 20;
@@ -1368,14 +1411,45 @@ bool Build(Entry& e, const uint8_t* p, uint32_t nbytes) {
     e.promotable = true;
     e.fmtMask = 0;
     e.idxMask = 0;
+    e.checkedEpoch = ~0ull;
     e.genList = GuestWriteGeneration(list, nbytes);
     if (e.genList == kNotGuest) { g_buildWhy = BrNotGuestList; return false; }
     // If a new generation was observed, its source write must precede the hash and decode.
     std::atomic_thread_fence(std::memory_order_acquire);
     e.hash = XXH3_64bits(list, nbytes);
+    g_cold.listHash = e.hash; // before the array spans are folded in
     uint64_t vertexBytes = 0;
     const Plan* plans[8] = {};
     for (int i = 0; i < 12; ++i) { e.arr[i].lo = 0xFFFFFFFFu; e.arr[i].hi = 0; }
+    const int x4 = g_boundsGuard ? DecodeX4Mode() : 0;
+    DlRanges4 ranges;
+    const Plan* rangePlan = nullptr;
+    // Accumulate only the initial single-format run. Flush before any
+    // different format, always before sampling the arrays' generations.
+    const auto finishRanges = [&](bool referenceOK) {
+        ArraySpans sp;
+        const bool ok = ranges.Finish(*rangePlan, g.arrays, sp);
+        rangePlan = nullptr;
+        if (x4 == 2) {
+            static unsigned checked = 0, errors = 0;
+            bool same = ok == referenceOK;
+            if (same && ok) {
+                same = sp.mask == e.idxMask;
+                for (int i = 0; i < 12; ++i)
+                    if (sp.mask & (1u << (i + 9))) same &= sp.lo[i] == e.arr[i].lo && sp.hi[i] == e.arr[i].hi;
+            }
+            ++checked;
+            if (!same) ++errors;
+            if ((!same || checked == 1 || !(checked % 16)) && port_log_summary)
+                port_log_summary("dl-ranges-x4: %u checked, %u differ", checked, errors);
+            return referenceOK;
+        }
+        if (!ok) { g_buildWhy = BrBounds; return false; }
+        e.idxMask = sp.mask;
+        for (int i = 0; i < 12; ++i)
+            if (sp.mask & (1u << (i + 9))) { e.arr[i].lo = sp.lo[i]; e.arr[i].hi = sp.hi[i]; }
+        return true;
+    };
     while (p < end) {
         const uint8_t cmd = *p++;
         if (cmd == 0x00) continue;
@@ -1402,16 +1476,25 @@ bool Build(Entry& e, const uint8_t* p, uint32_t nbytes) {
             if (count > 0xFFFF) e.promotable = false;
             vertexBytes += static_cast<size_t>(count) * plan.layout.stride;
             if (vertexBytes > 0xFFFFFFFFu) { g_buildWhy = BrVertBytes; return false; }
-            bool complete = true;
-            const ArraySpans sp = MeasureArraySpans(plan, p, count, g_boundsGuard ? &complete : nullptr);
-            // Fallback-zero elements are absent from the spans, so they cannot safely define a cache entry.
-            if (g_boundsGuard && !complete) { g_buildWhy = BrBounds; return false; }
-            for (int a = 9; a <= 20; ++a)
-                if (sp.mask & (1u << a)) {
-                    e.idxMask |= 1u << a;
-                    if (sp.lo[a - 9] < e.arr[a - 9].lo) e.arr[a - 9].lo = sp.lo[a - 9];
-                    if (sp.hi[a - 9] > e.arr[a - 9].hi) e.arr[a - 9].hi = sp.hi[a - 9];
+            if (!e.fmtMask && x4 && DlRanges4::Eligible(plan)) rangePlan = &plan;
+            if (rangePlan && rangePlan != &plan && !finishRanges(true)) return false;
+            if (rangePlan) ranges.Add(p, count);
+            if (!rangePlan || x4 == 2) {
+                bool complete = true;
+                const ArraySpans sp = MeasureArraySpans(plan, p, count, g_boundsGuard ? &complete : nullptr);
+                // Fallback-zero elements are absent from the spans, so they cannot safely define a cache entry.
+                if (g_boundsGuard && !complete) {
+                    if (rangePlan) finishRanges(false);
+                    g_buildWhy = BrBounds;
+                    return false;
                 }
+                for (int a = 9; a <= 20; ++a)
+                    if (sp.mask & (1u << a)) {
+                        e.idxMask |= 1u << a;
+                        if (sp.lo[a - 9] < e.arr[a - 9].lo) e.arr[a - 9].lo = sp.lo[a - 9];
+                        if (sp.hi[a - 9] > e.arr[a - 9].hi) e.arr[a - 9].hi = sp.hi[a - 9];
+                    }
+            }
             e.segs.push_back(s);
             e.totalVerts += count;
             if (!(e.fmtMask & (1u << fmt))) {
@@ -1421,6 +1504,7 @@ bool Build(Entry& e, const uint8_t* p, uint32_t nbytes) {
         }
         p += used;
     }
+    if (rangePlan && !finishRanges(true)) return false;
     for (int a = 9; a <= 20; ++a)
         if (e.idxMask & (1u << a)) {
             const int i = a - 9;
@@ -1438,12 +1522,22 @@ bool Build(Entry& e, const uint8_t* p, uint32_t nbytes) {
     // The range pass already visited the indices. Decode once, into one allocation,
     // with the generations and hash describing bytes no newer than this decode.
     e.verts.resize(static_cast<size_t>(vertexBytes));
-    e.rowBoxes.clear();
+    const bool bounds = !e.segs.empty() && (CharaAAMode() || EdgeAAMode() || StaticCullEnabled() || OcclCullMode());
+    RowBounds boxes(e.rowBoxes, !g.vcd[0]);
+    DlX4Decoder decoder;
+    const bool prepared = x4 && e.fmtMask && !(e.fmtMask & (e.fmtMask - 1)) &&
+                          decoder.Prepare(*plans[e.segs.front().fmt], x4);
     for (Seg& s : e.segs) {
-        DecodeVertices(*plans[s.fmt], list + s.idxOffset, s.count, e.verts.data() + s.offset, nullptr);
-        s.posMtxMax = LastDecodedPosMtxMax();
-        if (CharaAAMode() || EdgeAAMode() || StaticCullEnabled() || OcclCullMode()) RowBoxesOf(e.verts.data() + s.offset, s.count, s.stride, e.rowBoxes); // (GXV_CHARAA, GXV_EDGE_AA's HUD bounds, GXV_STATICCULL, GXV_OCCLCULL)
+        if (prepared) {
+            decoder.Decode(list + s.idxOffset, s.count, e.verts.data() + s.offset);
+            s.posMtxMax = 0;
+        } else {
+            DecodeVertices(*plans[s.fmt], list + s.idxOffset, s.count, e.verts.data() + s.offset, nullptr);
+            s.posMtxMax = LastDecodedPosMtxMax();
+        }
+        if (bounds) boxes.Add(e.verts.data() + s.offset, s.count, s.stride);
     }
+    if (bounds) boxes.Finish();
     // A list whose vertices all fit the CPU-transform path (a particle's quad, a glyph) stays
     // in the frame's arena, where draws that differ only in their matrix merge into one record;
     // anything larger becomes a static buffer the second time it is drawn unchanged.
@@ -1478,6 +1572,17 @@ bool ReadGenerations(const Entry& e, uint64_t& genList, uint64_t genArr[12]) {
     for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1) { // (the indexed attributes only)
         const int i = __builtin_ctz(m);
         genArr[i] = GuestWriteGeneration(e.arr[i].p + e.arr[i].lo, e.arr[i].hi - e.arr[i].lo);
+        ok = ok && genArr[i] != kNotGuest;
+    }
+    return ok;
+}
+// (GXV_GEN_RELAX: the hit paths' reading, after GuestFenceAfterEpoch(): the counters without a barrier each)
+bool ReadGenerationsFe(const Entry& e, uint64_t& genList, uint64_t genArr[12]) {
+    genList = GuestWriteGenerationFe(e.list, e.nbytes);
+    bool ok = genList != kNotGuest;
+    for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1) { // (the indexed attributes only)
+        const int i = __builtin_ctz(m);
+        genArr[i] = GuestWriteGenerationFe(e.arr[i].p + e.arr[i].lo, e.arr[i].hi - e.arr[i].lo);
         ok = ok && genArr[i] != kNotGuest;
     }
     return ok;
@@ -1578,6 +1683,7 @@ void InstNote(Entry& e) {
     // draw replay and of the retained records move, so that both take the normal path to the rebuild)
     e.instWant = 1;
     e.raced = true;
+    e.checkedEpoch = ~0ull;
     ++e.rpStamp;
     ++g_ic.rebuilds;
 }
@@ -1681,7 +1787,7 @@ void ReleaseInstBuffer(Entry& e) {
     e.instWant = 1; // (rebuilt or freed: a rebuild makes it again, while it fits)
 }
 
-void Emit(Entry& e, uint32_t nbytes) {
+void Emit(Entry& e, uint32_t nbytes, bool batchFirstUse = false) {
     stats::Frame& fr = stats::Cur();
     ++fr.streams;
     fr.streamBytes += nbytes;
@@ -1697,7 +1803,7 @@ void Emit(Entry& e, uint32_t nbytes) {
             if (inst) SetPendingStaticInst(r.instBuf);
             SetPendingPosMtxMax(r.posMtxMax);
             if (!e.rowBoxes.empty()) SetPendingBounds(e.rowBoxes.data(), static_cast<uint32_t>(e.rowBoxes.size()));
-            if (r.idxAlt != ~0u) SetPendingIdxAlt(r.idxAlt, r.idxAltCount); // (GXV_DLVCACHE)
+            if (r.idxAlt != ~0u) SetPendingIdxAlt(r.idxAlt, r.idxAltCount, r.tieFree != 0); // (GXV_DLVCACHE)
             if (!e.face.empty() && !learn && !r.instBuf) { // (GXV_FACECULL: not a learned copy, not a run with an instance buffer)
                 facecull::Run& fc = e.face[static_cast<size_t>(&r - e.runs.data())];
                 if (!fc.vtx.empty()) SetPendingFace(&fc);
@@ -1723,7 +1829,38 @@ void Emit(Entry& e, uint32_t nbytes) {
         // (GXV_SPLIT_COPY: the finishing thread makes the copies, from e.verts, which stay until Settle(e.ticket); EmitDraw copies a
         // segment itself where the player reads its vertices)
         const bool deferred = split::CopiesVertices();
-        for (const Seg& s : e.segs) {
+        // A first-use list can contain hundreds of 3-8 vertex strips.
+        // Stay on one side of the CPU transform threshold; the first
+        // strip establishes the real draw state before we batch others.
+        const bool cold = batchFirstUse && e.promotable && !e.raced && !e.bufId && !deferred &&
+                          !learn && !e.rigidCopy && !g.vcd[0] && e.segs.size() >= 16 && !TraceFrame();
+        unsigned limit = cold ? std::min(SoftXformLimit(), 32u) : 0u;
+        for (size_t at = 0; at < e.segs.size(); ++at) {
+            const Seg& s = e.segs[at];
+            if (at && limit >= 6 && s.prim == 0x98 && e.segs[at - 1].prim == s.prim &&
+                e.segs[at - 1].fmt == s.fmt && e.segs[at - 1].count <= limit) {
+                unsigned n = 0, count = 0, ends = 0;
+                while (at + n < e.segs.size()) {
+                    const Seg& next = e.segs[at + n];
+                    if (next.prim != s.prim || next.fmt != s.fmt || next.layoutMask != s.layoutMask ||
+                        next.stride != s.stride || next.offset != s.offset + count * s.stride ||
+                        next.posMtxMax || next.count < 3 || next.count > limit - count) break;
+                    count += next.count;
+                    ends |= 1u << (count - 1);
+                    ++n;
+                }
+                if (n > 1 && TryColdStrips(e.verts.data() + s.offset, s.layoutMask, s.stride, ends)) {
+                    ++g_cold.batches;
+                    g_cold.grouped += n;
+                    fr.primsDL += n;
+                    fr.vertsDL += count;
+                    at += n - 1;
+                    continue;
+                }
+                // No state commands in a pure list. Once rejected, stop
+                // scanning overlapping runs; use ordinary emission instead.
+                if (n > 1) limit = 0;
+            }
             uint8_t* out = BeginVertices(s.layoutMask, s.count);
             if (!out) continue; // (BeginVertices' guard refused the arena: this segment is not drawn)
             const uint8_t* const src = e.verts.data() + s.offset;
@@ -1750,7 +1887,14 @@ void Emit(Entry& e, uint32_t nbytes) {
     if (learn && DlJobSeq() != j0) g_uses.push_back(Use{&e, j0, DlJobSeq(), key, static_cast<uint8_t>(!e.bufId ? 0 : (copy ? 2 : 1))});
 }
 
+// (GXV_PREWARM312, see "prewarm312" below; all cold paths)
+void Pw312Forget(const Entry* e);       // an entry goes: its verify record with it
+void Pw312SweepMark();                  // before a sweep: prewarmed entries drawn since become ordinary ones
+bool Pw312Held(const Entry& e);         // a prewarmed entry not drawn yet, of the current stage: not aged out
+void Pw312Rebuilt(Entry& e, bool pure); // the play path built a prewarmed entry again (verify mode: compared here)
+void Pw312PlayBuild(const Entry& e, const ListInfo& li); // the play path built a list at a draw
 void Free(Entry* e) {
+    if (__builtin_expect(e->pw312 != 0, 0)) Pw312Forget(e);
     split::Settle(e->ticket); // (GXV_SPLIT_COPY)
     if (g_instPrevE == e) { g_instPrevE = nullptr; g_instPrevBuf = 0; } // (GXV_STATIC_INST)
     RpBump();
@@ -1831,6 +1975,7 @@ void Sweep(uint64_t frame, uint64_t age) {
     if (StaticInstSlots()) InstReport(frame); // (GXV_STATIC_INST)
     if (DedupMode()) DedupReport(); // (GXV_DL_DEDUP)
     bool erasedAny = false;
+    if (__builtin_expect(g_pwMode != 0, 0)) Pw312SweepMark(); // (GXV_PREWARM312)
     // (GXV_DL_KEEP_MIB: the due entries that stay: with a cap, the oldest are chosen to go when the due bytes are over it)
     std::vector<const Entry*> stay;
     const uint64_t cap = KeepCapBytes();
@@ -1839,7 +1984,7 @@ void Sweep(uint64_t frame, uint64_t age) {
         std::vector<std::pair<uint64_t, const Entry*>> due;
         g_map.ForEach([&](const uint8_t*, ListInfo& li) {
             for (const Entry* e = li.head; e; e = e->next)
-                if (age - e->lastUse > kRetainFrames) { due.emplace_back(e->lastUse, e); dueBytes += KeepEntryBytes(*e); }
+                if (age - e->lastUse > kRetainFrames && !Pw312Held(*e)) { due.emplace_back(e->lastUse, e); dueBytes += KeepEntryBytes(*e); }
         });
         std::sort(due.begin(), due.end(), [](const std::pair<uint64_t, const Entry*>& a, const std::pair<uint64_t, const Entry*>& b) { return a.first < b.first; });
         std::vector<dlkeep::Due> dueInfo;
@@ -1859,7 +2004,8 @@ void Sweep(uint64_t frame, uint64_t age) {
         Entry** link = &li.head;
         while (*link) {
             Entry* e = *link;
-            if (age - e->lastUse > kRetainFrames && !(cap && std::binary_search(stay.begin(), stay.end(), static_cast<const Entry*>(e)))) {
+            // (GXV_PREWARM312: a list built ahead of its first draw waits for that draw while its stage is the current one, within the pass's byte cap)
+            if (age - e->lastUse > kRetainFrames && !Pw312Held(*e) && !(cap && std::binary_search(stay.begin(), stay.end(), static_cast<const Entry*>(e)))) {
                 *link = e->next;
                 if (census) { SweptNote(key, age); ++g_keep.swept; }
                 Free(e);
@@ -2008,6 +2154,16 @@ void DlCacheReport(FILE* f) {
                      VcacheMode(), (unsigned long long)g_ctr.vcRuns, (unsigned long long)g_ctr.vcTris, (unsigned long long)g_ctr.vcDegen,
                      (unsigned long long)g_ctr.vcSkipBudget, (unsigned long long)g_ctr.vcSkipGain, VcacheSize(), (unsigned long long)g_ctr.vcRaw,
                      (unsigned long long)g_ctr.vcWelded, (unsigned long long)g_ctr.vcOut, 100.0 * (double)g_ctr.vcOut / (double)(g_ctr.vcRaw ? g_ctr.vcRaw : 1));
+    if (VcacheExact()) {
+        const auto* n = g_ctr.tfRuns;
+        std::fprintf(f, "GXV_DLVCACHE_EXACT=%d: runs looked at %llu: proven %llu (%llu triangles), not convex %llu, not closed %llu, not manifold %llu, not rigid %llu, "
+                        "not fixed point %llu, degenerate %llu, face coverage %llu, too big %llu; proof time %.1f ms\n",
+                     VcacheExact(), (unsigned long long)(n[0] + n[1] + n[2] + n[3] + n[4] + n[5] + n[6] + n[7] + n[8]), (unsigned long long)n[0],
+                     (unsigned long long)g_ctr.tfTris, (unsigned long long)n[vgx::tiefree::NOT_CONVEX], (unsigned long long)n[vgx::tiefree::NOT_CLOSED],
+                     (unsigned long long)n[vgx::tiefree::NOT_MANIFOLD], (unsigned long long)n[vgx::tiefree::NOT_RIGID], (unsigned long long)n[vgx::tiefree::NOT_FIXED],
+                     (unsigned long long)n[vgx::tiefree::DEGENERATE], (unsigned long long)n[vgx::tiefree::FACE_COVERAGE], (unsigned long long)n[vgx::tiefree::TOO_BIG],
+                     g_ctr.tfUs / 1000.0);
+    }
     if (g_learnMax)
         std::fprintf(f,
                      "learned copies (up to %u vertices): %llu copies (%.1f MB), %llu joined, %llu did not; %llu static uses, %llu of them could have joined; "
@@ -2213,14 +2369,21 @@ bool RpReplay(const RpRec& r, uint32_t nbytes, workload::FeScope& cls) {
     }
     SyncVertexArrays(); // (as CallListBody before its lookup: SameState reads g.arrays)
     if (!SameState(e)) return false;
-    uint64_t gl, ga[12] = {};
-    if (!ReadGenerations(e, gl, ga)) return false;
-    // (no acquire fence here with GXV_FE_KNOBS=1: a replayed hit reads no guest bytes after the generations, only the entry's own
-    // decode; a miss goes the normal way, which reads the generations again and fences before it hashes or decodes guest memory)
-    knob::HitFence();
-    if (gl != e.genList) return false;
-    for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1)
-        if (ga[__builtin_ctz(m)] != e.arr[__builtin_ctz(m)].gen) return false;
+    const uint64_t epoch = GuestWriteEpochFe();
+    if (e.checkedEpoch != epoch) {
+        uint64_t gl, ga[12] = {};
+        GuestFenceAfterEpoch();
+        if (!ReadGenerationsFe(e, gl, ga)) return false;
+        // (no acquire fence here with GXV_FE_KNOBS=1: a replayed hit reads no guest bytes after the generations, only the entry's own
+        // decode; a miss goes the normal way, which reads the generations again and fences before it hashes or decodes guest memory)
+        knob::HitFence();
+        if (gl != e.genList) return false;
+        for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1)
+            if (ga[__builtin_ctz(m)] != e.arr[__builtin_ctz(m)].gen) return false;
+        e.checkedEpoch = epoch;
+    } else {
+        knob::HitFence();
+    }
     const uint64_t frame = CurrentFrame();
     const uint64_t age = AgeAndSweep(frame);
     if (r.epoch != g_rpEpoch) return false; // (the sweep freed something: the normal path decides)
@@ -2448,7 +2611,7 @@ void DecodeList(const uint8_t* list, uint32_t nbytes) {
     for (const Run& r : runs) {
         SetPendingPosMtxMax(r.posMtxMax);
         if (!boxes.empty()) SetPendingBounds(boxes.data(), static_cast<uint32_t>(boxes.size()));
-        if (r.idxAlt != ~0u) SetPendingIdxAlt(r.idxAlt, r.idxAltCount); // (GXV_DLVCACHE)
+        if (r.idxAlt != ~0u) SetPendingIdxAlt(r.idxAlt, r.idxAltCount, r.tieFree != 0); // (GXV_DLVCACHE)
         EmitStaticRun(r.primKind, r.layoutMask, r.vtxCount, r.idxCount, r.prims, bufId, abs ? 0 : r.vtxByteOffset, r.idxOffset, r.vtxFirst);
         SetPendingBounds(nullptr, 0);
         fr.primsDL += r.prims;
@@ -2644,18 +2807,27 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
     if (e && e->raced) {
         // Built while the game thread was flushing something: not trusted, build again.
     } else if (e) {
-        uint64_t gl, ga[12] = {};
-        bool tracked = ReadGenerations(*e, gl, ga);
-        bool same = tracked && gl == e->genList;
-        for (uint32_t m = (e->idxMask >> 9) & 0xFFFu; m && same; m &= m - 1) same = ga[__builtin_ctz(m)] == e->arr[__builtin_ctz(m)].gen;
-        // The generations are read before any guest byte the hash (or a rebuild) reads: an acquire fence between them. A hit reads
-        // none (it emits the entry's own decode), so with GXV_FE_KNOBS=1 it has no fence (a barrier on the console's processor).
-        if (!same || g_mode == 2) std::atomic_thread_fence(std::memory_order_acquire);
-        else knob::HitFence();
-        if (same && g_mode == 2 && ContentHash(*e) != e->hash) {
-            ++g_ctr.staleNoNotify;
-            VGX_LOG_N(32, "dl cache: list %p (%u bytes, %u verts) changed without a write notification\n", (const void*)list, nbytes, e->totalVerts);
-            same = false;
+        const uint64_t epoch = GuestWriteEpochFe();
+        bool same = (e->checkedEpoch == epoch && g_mode != 2);
+        uint64_t gl = 0, ga[12] = {};
+        bool tracked = false;
+        if (!same) {
+            GuestFenceAfterEpoch();
+            tracked = ReadGenerationsFe(*e, gl, ga);
+            same = tracked && gl == e->genList;
+            for (uint32_t m = (e->idxMask >> 9) & 0xFFFu; m && same; m &= m - 1) same = ga[__builtin_ctz(m)] == e->arr[__builtin_ctz(m)].gen;
+            // The generations are read before any guest byte the hash (or a rebuild) reads: an acquire fence between them. A hit reads
+            // none (it emits the entry's own decode), so with GXV_FE_KNOBS=1 it has no fence (a barrier on the console's processor).
+            if (!same || g_mode == 2) std::atomic_thread_fence(std::memory_order_acquire);
+            else knob::HitFence();
+            if (same && g_mode == 2 && ContentHash(*e) != e->hash) {
+                ++g_ctr.staleNoNotify;
+                VGX_LOG_N(32, "dl cache: list %p (%u bytes, %u verts) changed without a write notification\n", (const void*)list, nbytes, e->totalVerts);
+                same = false;
+            }
+            if (same && g_mode != 2) e->checkedEpoch = epoch;
+        } else {
+            knob::HitFence();
         }
         if (same) {
             const bool afterChange = e->fails != 0;
@@ -2680,6 +2852,7 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
             const bool afterChange = e->fails != 0;
             e->genList = gl;
             for (uint32_t m = (e->idxMask >> 9) & 0xFFFu; m; m &= m - 1) e->arr[__builtin_ctz(m)].gen = ga[__builtin_ctz(m)];
+            e->checkedEpoch = (g_mode != 2) ? epoch : ~0ull;
             e->lastUse = age;
             e->fails = 0;
             ++g_ctr.rehashOk;
@@ -2769,8 +2942,11 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
     static const bool ewOn = EnvInt("GXV_ENDWAIT_LOG", 0) != 0 && port_host_time_ns;
     const int64_t ewT0 = ewOn ? port_host_time_ns() : 0;
     const bool pure = Build(*e, list, nbytes);
+    if (__builtin_expect(e->pw312 != 0, 0)) Pw312Rebuilt(*e, pure); // (GXV_PREWARM312: a prewarmed entry built again at a draw: an ordinary entry from here; verify compares)
     if (ewOn) {
-        g_dlBuildNs.fetch_add(static_cast<uint64_t>(port_host_time_ns() - ewT0), std::memory_order_relaxed);
+        const uint64_t ns = static_cast<uint64_t>(port_host_time_ns() - ewT0);
+        g_dlBuildNs.fetch_add(ns, std::memory_order_relaxed);
+        if (pure) g_cold.buildNs += ns;
         g_dlBuildN.fetch_add(1, std::memory_order_relaxed);
     }
     e->stateTag = StateTagOf(*e); // (GXV_DL_VARIANTS: the walk's first test)
@@ -2806,11 +2982,26 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
     e->lastUse = age;
     ++g_otherWhy[OwBuild];
     ++g_ctr.builds;
+    if (__builtin_expect(g_pwMode != 0, 0)) Pw312PlayBuild(*e, li); // (GXV_PREWARM312: the census of what play still builds)
     if (g_keep.swept) SweptBuilt(list, age); // (GXV_DL_KEEP_LOG: a list swept before and built again)
     ++stats::Cur().dlBuild;
     g_ctr.builtVerts += e->totalVerts;
+    const bool batchFirstUse = VGX_KNOB(EnvInt("GXV_DL_STRIP_RUN", 0) == 1) != 0;
+    if (batchFirstUse || ewOn) {
+        ++g_cold.lists;
+        g_cold.segments += static_cast<uint32_t>(e->segs.size());
+        g_cold.vertices += e->totalVerts;
+        if (nbytes > g_cold.maxBytes) {
+            g_cold.maxBytes = nbytes;
+            g_cold.largestHash = ewOn ? g_cold.listHash : 0;
+        }
+    }
     if (e == li.head && !e->raced) g_rpOutE = e; // (GXV_DRAWREPLAY: recorded)
-    Emit(*e, nbytes);
+    // The endwait parser includes emission, not just list traversal.
+    // Bracket whole pure lists, never take a clock per primitive.
+    const int64_t startEmit = ewOn ? port_host_time_ns() : 0;
+    Emit(*e, nbytes, batchFirstUse);
+    if (ewOn) g_cold.emitNs += static_cast<uint64_t>(port_host_time_ns() - startEmit);
 }
 
 // ------------------------------------------------------------------------------------------------ retained shapes (GXV_RETAINED)
@@ -2926,9 +3117,10 @@ inline bool RtTest(const RtSlot& s, const uint8_t* list, uint32_t nbytes, uint32
         { g_rtFailWhy = RfVertex; return false; }
     }
     SyncVertexArrays();
-    if (GuestWriteGeneration(list, nbytes) != s.genList) { g_rtFailWhy = RfGenList; return false; }
+    // (GXV_GEN_RELAX: the counters without a barrier each; a hit reads no guest byte after them, a miss goes the normal path, which reads them again and fences)
+    if (GuestWriteGenerationFe(list, nbytes) != s.genList) { g_rtFailWhy = RfGenList; return false; }
     for (uint32_t k = 0; k < s.nArr; ++k)
-        if (GuestWriteGeneration(s.arr[k].p, s.arr[k].n) != s.arr[k].gen) { g_rtFailWhy = RfGenArr; return false; }
+        if (GuestWriteGenerationFe(s.arr[k].p, s.arr[k].n) != s.arr[k].gen) { g_rtFailWhy = RfGenArr; return false; }
     return true;
 }
 // The record of the call the normal path just made, when it ended at a hit or build of the entry e (CallList's g_rpOutE).
@@ -3191,8 +3383,8 @@ void CallListRetained(const uint8_t* list, uint32_t nbytes, uint32_t handle) {
         const bool ok = sameState && out == before && before->rpStamp == stampBefore;
         if (out && before && out != before) { // (another entry: the bytes its decode holds, and the primitives' index structure, compared)
             ++g_rtDiffEntries;
-            const std::vector<uint8_t>& a = before->verts;
-            const std::vector<uint8_t>& b = out->verts;
+            const NoInitBytes& a = before->verts;
+            const NoInitBytes& b = out->verts;
             const size_t n = std::min(a.size(), b.size());
             for (size_t i = 0; i < n; ++i) g_rtDiffBytes += a[i] != b[i];
             g_rtDiffBytes += (a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());
@@ -3284,6 +3476,412 @@ void VtxPackCounters(uint64_t out[7]) {
     out[5] = g_vpBytesOut.load(std::memory_order_relaxed);
     out[6] = g_vpAbsRefused.load(std::memory_order_relaxed);
 }
+
+// ==================================================================== prewarm312 (GXV_PREWARM312; platform/include/port/prewarm312.h)
+// What a J3D shape's geometry list costs at its first draws (CallListBody above) is paid behind the closed screen instead:
+//   call 1   Build: the list is decoded (every index resolved against the guest arrays) into a new variant of its ListInfo; drawn from the arena strip by strip;
+//   call 2   Promote: the decoded vertices become a static buffer of the back end; drawn from it from then on.
+// Console, R18 trace18, Beach Bowl's entry picture 496: 78 lists, 16459 strips, 89391 vertices: 77 ms of Build and 140 ms of strip-by-strip emission in picture 496, then
+// 135 ms of "parse" in picture 497 (the promotions). TwinFallLakePlanet's first sight in play: 15 lists, 27012 vertices, 26-46 ms of Build + 52-57 ms of parse in ONE picture.
+//
+// DlPrewarm312List(list, nbytes) is called for a list the game named (the four markers, DlPrewarm312Marker) inside a warm-up scope, after the game wrote the shape's own
+// vertex description list into the stream: the registers (g.vcd, g.vat, g.arrays) are then what they are at the shape's draw. It makes the entry the first draw would make:
+//   - the same map, the same ListInfo, the same variant walk (SameState: an entry found is left alone), the same place in the chain (the head, with the stamps of the
+//     records the draw replay / the retained shapes keep moved on, as a new variant at a draw moves them);
+//   - the same Build (the function the draw calls), with the same race test against the game's writes; then, where the hit branch would promote (promotable, static
+//     buffers on), the same Promote. The static buffer's upload goes into this picture's command buffer, as a promotion at a draw does.
+//   - nothing is emitted: no draw, no arena bytes, no record. The scope's end puts the registers back (WarmScopeMarker).
+// WHY THE FIRST DRAW THEN DRAWS WHAT IT DID BEFORE. The draw's variant walk finds the entry exactly when SameState holds for the draw's registers, i.e. when the entry was
+// built from the very descriptor, formats and arrays the draw has; the generations (or, when a write landed near, the content hash) say the bytes are those the entry was
+// decoded from; then the hit branch emits the entry: the path every later draw of the list takes anyway. If the registers at the draw are not the walk's (a model with
+// its own vertex buffer), SameState fails and the draw builds its own variant as before: the prewarmed one is unused, never drawn. If the bytes changed, the draw
+// rebuilds. What is NOT the same as before: the first two draws come from the static buffer instead of the arena; that the two draw the same vertices is the cache's own
+// premise (GXV_DLCACHE=verify), not a new one.
+// What differs in bookkeeping only: the list's "new variant every picture" streak is not counted for a prewarm (it is no draw); a list the cache would refuse (Build
+// false) is not put into the bypass table by a prewarm (its first draw decides, as before); a full variant chain is left alone (no eviction for a prewarm).
+// The hold: an entry made here and not drawn yet (pw312 == 1) is not aged out by Sweep while its stage is the current one (TwinFallLakePlanet is first seen 24-48 s into
+// the stage: a 600-picture age would have let it go at 10 s). The pass stops at GXV_PREWARM312_DL_KIB (default 6144 KiB of entry + static buffer bytes; Beach Bowl's
+// entry lists are 2.5 MiB) and GXV_PREWARM312_DL_MAX lists. When the stage is left the marks are dropped and the entries age like any other.
+// GXV_PREWARM312=2 (verify): the entry is made as above, its Build is folded into a signature (source hash, decoded vertices, primitive table, formats, array spans), and
+// it is marked raced, which is the cache's own word for "do not trust, build again": the first draw that finds it (SameState: the key matched) builds it again with the
+// draw's registers and the two signatures are compared (Pw312Rebuilt): "prewarm312: N checked, M differ".
+// Player thread only (the map is the player's; under the second worker's lock where the draw's build takes it).
+extern "C" uint32_t port_scene_key(void) __attribute__((weak));
+extern "C" uint32_t port_scene_loading_key(void) __attribute__((weak));
+extern "C" int port_scene_loading_active(void) __attribute__((weak));
+extern "C" int port_screen_quiet(void) __attribute__((weak));
+extern "C" int port_card_write_async(const char* path, int mode, const void* data, unsigned bytes) __attribute__((weak)); // (platform/src/os/os_alarm.cpp, the card-write queue)
+#if !defined(VGX_CLONE_B)
+void TexWarmSnapshot(unsigned* planned, unsigned* closedN, unsigned long long* closedKiB, double* closedMs, unsigned* openReplay, unsigned* firstN, unsigned long long* firstKiB,
+                     double* firstMs, unsigned* missed, unsigned* gaveUp, double* msPerKiB) __attribute__((weak)); // (vgx_texcache.cpp)
+#endif
+namespace {
+namespace pw = port::prewarm312;
+struct Pw312State {
+    pw::Tally t;
+    pw::Caps caps;
+    bool capsRead = false;
+    bool hold = false;            // entries with pw312 == 1 are this stage's
+    bool openLogged = false, lateLogged = false;
+    uint64_t lastAge = 0;         // the cache's age at the last prewarm: an entry used later has a larger lastUse
+    uint64_t openFrame = 0;
+    unsigned verifySaid = 0;      // the checked count of the last verify line
+    unsigned verifySeen = 0;      // the checked count at the last picture, and the picture it last moved in
+    uint64_t verifyMoved = 0;
+    pw::Assembler asmb;
+    std::unordered_map<const Entry*, pw::Sig> sigs; // (mode 2 only)
+    // the stage manifest (GXV_PREWARM312_BOOK; port/prewarm312.h): lists the stage drew, by the hash of their bytes
+    pw::Manifest man;
+    bool manOn = false, manRead = false;
+    std::unordered_map<const Entry*, uint64_t> ids;  // a prewarmed entry's list id, until it is seen drawn (then noted) or goes
+    std::unordered_set<uint32_t> manLoaded;          // stages whose file was read this run
+    int64_t openNs = 0;                              // when the stage's screen opened (0: closed)
+    // the game's walk (port_prewarm312_walk: the game thread writes, the player reads for the log line)
+    std::atomic<uint32_t> walkKey{0}, walkShapes{0}, walkLists{0}, walkScopes{0}, walkDone{0};
+};
+Pw312State g_pw;
+inline bool Pw312ScreenOpen() {
+    if (!port_screen_quiet || !port_scene_key) return true; // (host tests: every picture is play)
+    if (port_scene_loading_active && port_scene_loading_active() != 0) return false;
+    return port_scene_key() != 0 && port_screen_quiet() == 0;
+}
+pw::Sig Pw312SigOf(const Entry& e) {
+    pw::Sig s;
+    s.content = e.hash;
+    s.decoded = XXH3_64bits(e.verts.data(), e.verts.size());
+    uint64_t h = XXH3_64bits(e.segs.data(), e.segs.size() * sizeof(Seg)); // (a Seg has no padding: 1 + 1 + 2 + 6 * 4 bytes)
+    h = XXH3_64bits_withSeed(&e.nbytes, sizeof e.nbytes, h);
+    h = XXH3_64bits_withSeed(e.vcd, 21, h);
+    h = XXH3_64bits_withSeed(&e.idxMask, sizeof e.idxMask, h);
+    h = XXH3_64bits_withSeed(&e.fmtMask, sizeof e.fmtMask, h);
+    for (int f = 0; f < 8; ++f)
+        if (e.fmtMask & (1u << f)) h = XXH3_64bits_withSeed(e.vat[f], sizeof e.vat[f], h);
+    for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1) {
+        const ArrUse& a = e.arr[__builtin_ctz(m)];
+        const uint64_t w[4] = {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a.p)), a.stride, a.lo, a.hi};
+        h = XXH3_64bits_withSeed(w, sizeof w, h);
+    }
+    if (!e.rowBoxes.empty()) h = XXH3_64bits_withSeed(e.rowBoxes.data(), e.rowBoxes.size() * sizeof(RowBox), h); // (the bounds the decode made; "drawn" is clear in both)
+    s.shape = h;
+    s.verts = e.totalVerts;
+    s.segs = static_cast<uint32_t>(e.segs.size());
+    s.promotable = e.promotable ? 1 : 0;
+    s.rigidCopy = e.rigidCopy ? 1 : 0;
+    return s;
+}
+void Pw312VerifyLine(const char* detail) {
+    char line[320];
+    pw::FormatVerify(line, sizeof line, g_pw.t, detail);
+    if (port_log_summary) port_log_summary("%s", line);
+    else std::fprintf(stderr, "[vgx] %s\n", line);
+}
+__attribute__((noinline, cold)) void Pw312Forget(const Entry* e) {
+    if (!g_pw.sigs.empty()) g_pw.sigs.erase(e);
+    if (!g_pw.ids.empty()) g_pw.ids.erase(e);
+}
+// ---- the stage manifest's file (one a stage; read when the stage's tally begins, written behind a closed screen or when the stage is left, never in play)
+std::string Pw312ManPath(uint32_t stage) {
+    const char* p = std::getenv("GXV_PREWARM312_FILE");
+    if (!p || !*p) return std::string();
+    char suf[16];
+    std::snprintf(suf, sizeof suf, ".%08x", static_cast<unsigned>(stage));
+    return std::string(p) + suf;
+}
+void Pw312ManRead(const std::string& path) {
+    if (path.empty()) return;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return;
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && text.size() < (1u << 20)) text.append(buf, n);
+    std::fclose(f);
+    g_pw.man.Parse(text.data(), text.size());
+}
+void Pw312ManLoad(uint32_t stage) {
+    if (!g_pw.manRead) {
+        g_pw.manRead = true;
+        g_pw.manOn = g_pwMode != 0 && EnvInt("GXV_PREWARM312_BOOK", 1) != 0;
+        if (g_pw.manOn) { const char* seed = std::getenv("GXV_PREWARM312_SEED"); if (seed && *seed) Pw312ManRead(seed); } // (the shipped manifest: every stage, once)
+    }
+    if (!g_pw.manOn || !stage || !g_pw.manLoaded.insert(stage).second) return;
+    Pw312ManRead(Pw312ManPath(stage));
+}
+// `final`: the stage is being left (a load: the write may be made here when the queue refuses it); else only the card queue is asked.
+void Pw312ManSave(uint32_t stage, bool final) {
+    if (!g_pw.manOn || !g_pw.man.StageDirty(stage)) return;
+    const std::string path = Pw312ManPath(stage);
+    if (path.empty()) { g_pw.man.CleanStage(stage); return; }
+    const std::string text = g_pw.man.SerializeStage(stage);
+    static const bool queueOn = EnvInt("GXV_CARD_ASYNC", 1) != 0 && port_card_write_async != nullptr;
+    if (queueOn && text.size() <= (64u << 10) && port_card_write_async(path.c_str(), 0, text.data(), static_cast<unsigned>(text.size())) != 0) { g_pw.man.CleanStage(stage); return; }
+    if (!final) return; // (a full queue: still dirty, asked again)
+    port::fsafe::ReplaceFile(path.c_str(), text.data(), text.size());
+    g_pw.man.CleanStage(stage);
+}
+// A list the stage drew: into its manifest, with the time since the screen opened.
+void Pw312ManNote(uint64_t id, uint32_t nbytes) {
+    if (!g_pw.manOn || !g_pw.t.stage || !id) return;
+    const uint32_t tMs = (g_pw.openNs && port_host_time_ns) ? static_cast<uint32_t>(std::min<int64_t>((port_host_time_ns() - g_pw.openNs) / 1000000, 4000000000ll)) : 0u;
+    if (!g_pw.man.Has(g_pw.t.stage, id, nbytes)) ++g_pw.t.manifestAdded;
+    g_pw.man.Note(g_pw.t.stage, id, nbytes, tMs);
+}
+bool Pw312Held(const Entry& e) { return e.pw312 == 1 && g_pw.hold; }
+// (Sweep, the stage's end, the "+30 s" line) the prewarmed entries the game has drawn since become ordinary entries, counted
+__attribute__((noinline, cold)) void Pw312SweepMark() {
+    if (!g_pw.t.n[pw::kBuilt]) return;
+    g_map.ForEach([&](const uint8_t*, ListInfo& li) {
+        for (Entry* e = li.head; e; e = e->next)
+            if (e->pw312 == 1 && e->lastUse > g_pw.lastAge) {
+                e->pw312 = 2;
+                ++g_pw.t.usedInPlay;
+                const auto f = g_pw.ids.find(e); // (the manifest: a prewarmed list the game drew)
+                if (f != g_pw.ids.end()) { Pw312ManNote(f->second, e->nbytes); g_pw.ids.erase(f); }
+            }
+    });
+}
+__attribute__((noinline, cold)) void Pw312Rebuilt(Entry& e, bool pure) {
+    const uint8_t was = e.pw312;
+    e.pw312 = 0; // (built at a draw now: an ordinary entry; the caller frees it when the build failed)
+    if (was != 3) return;
+    const auto f = g_pw.sigs.find(&e);
+    if (f == g_pw.sigs.end()) return;
+    const pw::Sig before = f->second;
+    g_pw.sigs.erase(f);
+    ++g_pw.t.checked;
+    pw::Sig now;
+    if (pure) now = Pw312SigOf(e);
+    const bool same = pure && now == before;
+    if (!same) {
+        ++g_pw.t.differ;
+        if (g_pw.t.differ <= 8) {
+            char d[200];
+            std::snprintf(d, sizeof d, "(MISMATCH: list %p, %u bytes, %u vertices: %s)", static_cast<const void*>(e.list), e.nbytes, before.verts,
+                          pure ? pw::SigDiff(before, now) : "the draw's build refused the list");
+            Pw312VerifyLine(d);
+        }
+    }
+}
+__attribute__((noinline, cold)) void Pw312PlayBuild(const Entry& e, const ListInfo& li) {
+    Pw312ManNote(g_cold.listHash, e.nbytes); // (the manifest: a list built at a draw, behind the closed screen or in play; Build has just left the hash of its bytes there)
+    if (!Pw312ScreenOpen()) return;
+    ++g_pw.t.playBuilds;
+    g_pw.t.playBuildVerts += e.totalVerts;
+    for (const Entry* v = li.head; v; v = v->next)
+        if (v != &e && v->pw312 != 0) { ++g_pw.t.playBuildsHadPrewarm; break; }
+}
+void Pw312PlayLine(const char* when) {
+    Pw312SweepMark();
+    char line[700];
+    pw::FormatPlay(line, sizeof line, g_pw.t, g_pwMode, when);
+    if (port_log_summary) port_log_summary("%s", line);
+    else std::fprintf(stderr, "[vgx] %s\n", line);
+}
+// The stage is left (or another is being loaded): its tally is said, the marks go (the entries then age like any other), the next stage's tally begins.
+void Pw312StageEnd(uint32_t next) {
+    if (g_pw.t.stage && (g_pw.t.Any() || g_pw.t.playBuilds)) {
+        Pw312PlayLine("left");
+        if (g_pwMode == 2) Pw312VerifyLine("(the stage's total)");
+    }
+    if (g_pw.t.n[pw::kBuilt]) {
+        two::AGuard l; // (the second worker reads entries; the mark is the player's, but the walk of the map is under the lock as every walk that may meet a build)
+        g_map.ForEach([&](const uint8_t*, ListInfo& li) {
+            for (Entry* e = li.head; e; e = e->next)
+                if (e->pw312 == 1 || e->pw312 == 2) e->pw312 = 0;
+        });
+    }
+    Pw312ManSave(g_pw.t.stage, true);
+    g_pw.ids.clear();
+    g_pw.t.Reset(next);
+    Pw312ManLoad(next);
+    g_pw.t.manifestItems = static_cast<unsigned>(g_pw.man.Count(next));
+    g_pw.openNs = 0;
+    g_pw.hold = false;
+    g_pw.openLogged = g_pw.lateLogged = false;
+    g_pw.verifySaid = g_pw.verifySeen = 0;
+    g_pw.asmb.Reset();
+}
+// The tally is the stage's: the stage being loaded until its scene starts, then the scene's (the same key). Asked before a list is counted and once a picture.
+void Pw312SyncStage() {
+    uint32_t key = port_scene_key ? port_scene_key() : 0;
+    if (port_scene_loading_key) { const uint32_t lk = port_scene_loading_key(); if (lk) key = lk; }
+    if (key != g_pw.t.stage && key != 0) Pw312StageEnd(key);
+}
+} // namespace
+
+// One list the game named. Returns a port::prewarm312::Outcome.
+uint8_t DlPrewarm312List(const uint8_t* list, uint32_t nbytes) {
+    Init();
+    Pw312SyncStage();
+    pw::Tally& t = g_pw.t;
+    const auto out = [&](pw::Outcome o) { ++t.n[o]; return static_cast<uint8_t>(o); };
+    if (g_pwMode == 0 || g_mode == 0 || TraceFrame()) return out(pw::kOff);
+    if (nbytes <= TinyListBytes()) return out(pw::kTiny);
+    if (!g_pw.capsRead) {
+        g_pw.capsRead = true;
+        g_pw.caps.maxBytes = static_cast<uint64_t>(std::clamp<long>(EnvInt("GXV_PREWARM312_DL_KIB", 6144), 0, 65536)) << 10;
+        g_pw.caps.maxLists = static_cast<unsigned>(std::clamp<long>(EnvInt("GXV_PREWARM312_DL_MAX", 4096), 0, 65536));
+    }
+    SyncVertexArrays();
+    if (!IsGuestRam(list, nbytes)) return out(pw::kNotGuest);
+    const uint64_t frame = CurrentFrame();
+    if (!g_bypass.empty()) {
+        const Bypass* b = g_bypass.Find(list);
+        if (b && frame < b->until) return out(pw::kBypassed);
+    }
+    // (the draw's walk: the first variant of this size that passes SameState; with GXV_DL_VARIANTS > 8 the draw skips entries by their tag first, which finds the same entry)
+    ListInfo* li = g_map.Find(list);
+    int n = 0;
+    if (li) {
+        for (Entry* v = li->head; v; v = v->next) {
+            ++n;
+            if (v->nbytes == nbytes && SameState(*v)) return out(pw::kAlready);
+        }
+        if (n >= VariantCap()) return out(pw::kVariantsFull);
+    }
+    const pw::Outcome gate = pw::Gate(g_pw.caps, t);
+    if (gate != pw::kBuilt) return out(gate);
+    // (the stage manifest: with one for the stage, a list it does not name is taken only while the pass is under half its byte cap)
+    uint64_t id = 0;
+    bool listed = false;
+    if (t.manifestItems) {
+        id = XXH3_64bits(list, nbytes);
+        listed = g_pw.man.Has(t.stage, id, nbytes);
+        if (!listed && !pw::UnlistedAllowed(g_pw.caps, t)) return out(pw::kNotListed);
+    }
+    const int64_t t0 = port_host_time_ns ? port_host_time_ns() : 0;
+    const uint64_t age = AgeOf(frame);
+    two::AGuard changing; // (GXV_FE_TWOCORE: as the draw's build)
+    two::Bump(VGX2_EP_DL);
+    if (!li) li = &g_map[list];
+    MapFrontClear(); // (the front table holds ListInfo addresses: a new list in the map may have moved them; the draw's own insert goes through the front table)
+    if (RtInstMode() != 0) { for (Entry* v = li->head; v; v = v->next) ++v->rpStamp; } // (GXV_RT_INST: as a new variant at a draw)
+    else if (li->head) ++li->head->rpStamp;                                             // (GXV_DRAWREPLAY: no longer the first variant)
+    Entry* e = new Entry();
+    e->next = li->head;
+    li->head = e;
+    const uint64_t epoch0 = GuestWriteEpoch();
+    e->list = list;
+    e->nbytes = nbytes;
+    std::memcpy(e->vcd, g.vcd, 21);
+    const uint64_t coldHash = g_cold.listHash; // (GXV_ENDWAIT_LOG's "cold-lists" id is the draws': Build writes it)
+    const bool pure = Build(*e, list, nbytes);
+    if (!id) id = g_cold.listHash; // (Build hashes the list's bytes first: the manifest's id)
+    g_cold.listHash = coldHash;
+    e->stateTag = StateTagOf(*e);
+    g_ctr.liveBytes += e->verts.capacity();
+    if (!pure) {
+        // (the draw's build would now put the list into the bypass table and parse it; the prewarm leaves that to the draw)
+        Unlink(*li, e);
+        if (!li->head) { g_map.Erase(list); MapFrontClear(); }
+        return out(pw::kNotPure);
+    }
+    e->raced = false;
+    const uint64_t epoch1 = GuestWriteEpoch();
+    if (epoch1 != epoch0) {
+        HostRange used[13];
+        int nUsed = 0;
+        used[nUsed++] = {e->list, e->nbytes};
+        for (int a = 9; a <= 20; ++a)
+            if (e->idxMask & (1u << a)) used[nUsed++] = {e->arr[a - 9].p + e->arr[a - 9].lo, e->arr[a - 9].hi - e->arr[a - 9].lo};
+        e->raced = GuestWritesTouch(epoch0, epoch1, used, nUsed);
+    }
+    e->lastUse = age;
+    if (e->raced) return out(pw::kRaced); // (the entry stays as a draw's raced build stays: the first draw builds it again)
+    if (g_pwMode == 2) g_pw.sigs[e] = Pw312SigOf(*e); // (before the promotion moves the vertices to the back end)
+    t.verts += e->totalVerts;
+    t.listBytes += nbytes;
+    // (the hit branch's promotion: "used again unchanged: worth a static buffer")
+    if (!e->bufId && e->promotable && g_static) {
+        Promote(*e);
+        if (e->bufId) ++t.promoted;
+    }
+    t.bytes += KeepEntryBytes(*e);
+    if (listed) ++t.manifestHits;
+    if (g_pw.manOn && g_pwMode != 2) g_pw.ids[e] = id; // (noted in the manifest when the game is seen to have drawn it; in verify mode its draw's build notes it)
+    if (g_pwMode == 2) { e->pw312 = 3; e->raced = true; } // (verify: the first draw that finds it builds it again; Pw312Rebuilt compares)
+    else e->pw312 = 1;
+    g_pw.hold = true;
+    g_pw.lastAge = age;
+    if (port_host_time_ns) t.ms += static_cast<double>(port_host_time_ns() - t0) / 1e6;
+    return out(pw::kBuilt);
+}
+// PORT_GX_MARK_PREWARM312_* (BP 0xFF kinds 43-46, 16 bits of payload each) arriving in the stream: the fourth names a list. Only inside a warm-up scope (the registers
+// are then the shape's, and are put back at its end).
+void DlPrewarm312Marker(uint32_t kind, uint32_t payload) {
+    uint32_t addr = 0, size = 0;
+    if (!g_pw.asmb.Feed(kind, payload, addr, size)) return;
+    if (!WarmScopeActive()) { ++g_pw.t.n[pw::kNoScope]; return; }
+    uint32_t avail = 0;
+    const uint8_t* list = Hooks().resolve ? Hooks().resolve(addr, &avail) : nullptr;
+    if (!list || avail < size) { ++g_pw.t.n[pw::kNotGuest]; return; }
+    DlPrewarm312List(list, size);
+}
+// Once a picture (FrontPresent): the stage's tally begins and ends with the stage; the lines.
+void DlPrewarm312Frame(uint64_t frame) {
+    Init();
+    if (g_pwMode == 0) return;
+    Pw312SyncStage();
+    if (!g_pw.t.stage && port_scene_key) return;
+    const bool open = Pw312ScreenOpen();
+    if (!open) { g_pw.openNs = 0; Pw312ManSave(g_pw.t.stage, false); } // (the manifest goes to the card queue behind a closed screen, never in play)
+    else if (!g_pw.openNs && port_host_time_ns) g_pw.openNs = port_host_time_ns();
+    if (open && !g_pw.openLogged && (g_pw.t.Any() || g_pw.walkLists.load(std::memory_order_relaxed) != 0)) {
+        g_pw.openLogged = true;
+        g_pw.openFrame = frame;
+        unsigned planned = 0, closedN = 0, openReplay = 0, firstN = 0, missed = 0, gaveUp = 0;
+        unsigned long long closedKiB = 0, firstKiB = 0;
+        double closedMs = 0, firstMs = 0, msPerKiB = 0;
+#if !defined(VGX_CLONE_B)
+        if (TexWarmSnapshot) TexWarmSnapshot(&planned, &closedN, &closedKiB, &closedMs, &openReplay, &firstN, &firstKiB, &firstMs, &missed, &gaveUp, &msPerKiB);
+#endif
+        g_pw.t.scopes = g_pw.walkScopes.load(std::memory_order_relaxed);
+        const bool walkMine = g_pw.walkKey.load(std::memory_order_relaxed) == g_pw.t.stage || !port_scene_key;
+        char line[1500];
+        pw::FormatOpen(line, sizeof line, g_pw.t, g_pwMode, g_pw.caps, walkMine ? g_pw.walkShapes.load(std::memory_order_relaxed) : 0u,
+                       walkMine ? g_pw.walkLists.load(std::memory_order_relaxed) : 0u, walkMine && g_pw.walkDone.load(std::memory_order_relaxed) != 0, closedN, closedKiB, closedMs,
+                       planned);
+        if (port_log_summary) port_log_summary("%s", line);
+        else std::fprintf(stderr, "[vgx] %s\n", line);
+    }
+    if (g_pwMode == 2) {
+        // (the verify line once the count has stood for 120 pictures: a burst of first draws is one line, with its total)
+        if (g_pw.t.checked != g_pw.verifySeen) { g_pw.verifySeen = g_pw.t.checked; g_pw.verifyMoved = frame; }
+        else if (g_pw.t.checked != g_pw.verifySaid && frame - g_pw.verifyMoved >= 120) { g_pw.verifySaid = g_pw.t.checked; Pw312VerifyLine("(GXV_PREWARM312=2: each prewarmed list's build against the build its first draw made)"); }
+    }
+    if (open && g_pw.openLogged && !g_pw.lateLogged && frame - g_pw.openFrame >= 1800) { // (about 30 s of pictures at 60: past the lake's first sight in R17 / R18)
+        g_pw.lateLogged = true;
+        Pw312PlayLine("+1800 pictures");
+        if (g_pwMode == 2) Pw312VerifyLine("(so far)");
+    }
+}
+// (tests, logs) [0] built, [1] promoted, [2] already there, [3] lists built at a draw with the screen open, [4] verify checked, [5] verify differing, [6] bytes of the pass,
+// [7] prewarmed entries seen drawn since (as of the last sweep / line)
+// [8] left for their first draw because the manifest does not name them, [9] prewarmed lists the manifest named, [10] lists this visit added to it, [11] its size at the pass
+void DlPrewarm312Counters(uint64_t out[12]) {
+    const pw::Tally& t = g_pw.t;
+    out[8] = t.n[pw::kNotListed]; out[9] = t.manifestHits; out[10] = t.manifestAdded; out[11] = t.manifestItems;
+    out[0] = t.n[pw::kBuilt]; out[1] = t.promoted; out[2] = t.n[pw::kAlready]; out[3] = t.playBuilds; out[4] = t.checked; out[5] = t.differ; out[6] = t.bytes; out[7] = t.usedInPlay;
+}
+// (read once, on whichever thread asks first: the game thread asks for its markers, so this must not run the cache's own Init)
+int Prewarm312Mode() {
+    static const int m = [] {
+        const char* c = std::getenv("GXV_DLCACHE");
+        return (c && *c == '0') ? 0 : port::prewarm312::ClampMode(EnvInt("GXV_PREWARM312", 0)); // (no cache: nothing to prewarm)
+    }();
+    return m;
+}
+#if !defined(VGX_CLONE_B)
+// The game's half (decomp/src/Game/System/PortDlEnum.cpp): whether to walk at all, and what its walk has named so far (for the stage's line). Game thread.
+extern "C" int port_prewarm312_mode(void) { return Prewarm312Mode(); }
+extern "C" void port_prewarm312_walk(uint32_t key, unsigned shapes, unsigned lists, unsigned scopes, int done) {
+    g_pw.walkKey.store(key, std::memory_order_relaxed);
+    g_pw.walkShapes.store(shapes, std::memory_order_relaxed);
+    g_pw.walkLists.store(lists, std::memory_order_relaxed);
+    g_pw.walkScopes.store(scopes, std::memory_order_relaxed);
+    g_pw.walkDone.store(done ? 1u : 0u, std::memory_order_relaxed);
+}
+#endif
 
 // ---- GXV_FE_TWOCORE (vgx_twocore.cpp)
 #if !defined(VGX_CLONE_B)

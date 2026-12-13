@@ -1,13 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.0.4",
-  "sourceRevision": "3.0.4",
+  "releaseId": "galaxy-v3.1.2",
+  "sourceRevision": "3.1.2",
   "driver": "python3 -I tools/vgx_build/build.py all --pgo-profile tools/pgo/smg.profdata.gz",
-  "note": "SHA-256 of the release build's artifacts. tools/update-checksums.py fills `runtime` from the VPK's eboot.bin; the others are recorded from the build directory. A value that is not a SHA-256 is not checked by `build.py verify`.",
+  "note": "3.1.2 build, ThinLTO and the existing compiler profile.",
   "sha256": {
-    "runtimeArchive": "abc09e87da46d125ecace87b67624dbc0007d682522726445cc72b6d695a016d",
-    "elf": "b60617a46713dff1aa26717ec962d39995e6ae8fec6985a2542d1962d89ba0d7",
-    "velf": "ccd426c3597e2d749108994a06fd324fb428a25b22dc08f1ecc26b0623516d29",
-    "runtime": "18988865de8c467e7c52f4ac51cf787d7b9538e61a280c6d74ecb1085d9a870d"
+    "gameArchiveLto": "3dd0effeafc2dc8f20eada5dac5abba1bb543613cfdd52454a48e8c9c6c70d50",
+    "runtimeArchive": "a43fc9eda38f5b0bbc118da6a0ecb65b6e36a9fbe391f080de977c3b2d434009",
+    "elf": "5f9fba43d0ef560f305f42e7bdbafef82fac0e37cdb597574e1ca435955da267",
+    "velf": "51eed4ec2ae4d018ecb734e764e01b96476b6ab5315dfca7dd9038c4721508f8",
+    "runtime": "1ac917c4f3756dceeb2c781a50d4b320dd500da56b1ffd2f6aca422c3249c266"
   }
 }

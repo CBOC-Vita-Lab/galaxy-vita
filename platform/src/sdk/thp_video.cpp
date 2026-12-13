@@ -58,6 +58,7 @@ namespace port { namespace core3 { struct Worker { explicit Worker(int) {} void 
 #include <condition_variable>
 #include <chrono>
 #include <mutex>
+#include "../../include/port/vita_fastclock.h" // (port::SteadyNow, port::NapUs)
 #include <thread>
 #include <vector>
 
@@ -1468,7 +1469,7 @@ bool hwDecode(HwCtx& ctx, Decoder& d, Slot& s, u32 w, u32 h, s32& status) {
     if (gHw.state.load() == 2 || !hwEnsureInit() || !hwEnsureMemory(ctx, w, h)) {
         return false;
     }
-    const auto t0 = Clock::now();
+    const auto t0 = port::SteadyNow();
     u32 fixSize = 0, fw = 0, fh = 0;
     const s32 fixStatus = thpToStandardJpeg(d, s.in.data(), s.inSize, ctx.fix.data(), ctx.inCap, &fixSize, &fw, &fh);
     if (fixStatus != 0 || fw != w || fh != h) {
@@ -1480,13 +1481,13 @@ bool hwDecode(HwCtx& ctx, Decoder& d, Slot& s, u32 w, u32 h, s32& status) {
         return false;
     }
     memcpy(ctx.in, ctx.fix.data(), fixSize);
-    const auto t1 = Clock::now();
+    const auto t1 = port::SteadyNow();
     int r;
     {
         std::lock_guard<std::mutex> lock(gHw.engine);
         r = sceJpegDecodeMJpegYCbCr(ctx.in, fixSize, 0, ctx.out, ctx.outCap, ctx.coef, ctx.coefCap);
     }
-    const auto t2 = Clock::now();
+    const auto t2 = port::SteadyNow();
     if (r < 0) {
         if (!gHw.loggedCall.exchange(true)) {
             THP_LOG("THP hardware JPEG: sceJpegDecodeMJpegYCbCr failed 0x%08x (%ux%u, %u bytes); software for failed frames", (unsigned)r, w, h, fixSize);
@@ -1512,7 +1513,7 @@ bool hwDecode(HwCtx& ctx, Decoder& d, Slot& s, u32 w, u32 h, s32& status) {
         return hwProbe(ctx, d, s, fixSize, status, r);
     }
     hwConvert(ctx, L, s);
-    const auto t3 = Clock::now();
+    const auto t3 = port::SteadyNow();
     gHw.usFix += us(t0, t1);
     gHw.usCall += us(t1, t2);
     gHw.usConv += us(t2, t3);
@@ -1578,6 +1579,9 @@ struct Pipeline {
     u64 periodN = 0, mvPeriodN0 = 0;
     double mvPeriodSum0 = 0;
     u32 sizeOver = 0;  // frames larger than kFrameCap (cut: they cannot be decoded)
+    const void* lastTileY = nullptr;
+    const void* lastTileU = nullptr;
+    const void* lastTileV = nullptr;
 };
 
 Pipeline* gPipe = nullptr;
@@ -1591,6 +1595,8 @@ u32 gNoFrame0 = 0;
 std::mutex gPipeInitMu;
 bool gPipeInitDone = false;
 u32 gFrameSizeHint = 0;
+bool gHeldSkipHint = false;
+bool gLastDecodeHeld = false;
 
 void pinWorker(int index) {
 #if defined(__vita__) && !defined(THP_STANDALONE)
@@ -1656,7 +1662,7 @@ void workerMain(Pipeline* p, int index) {
             u64 seqs[kRing];
             for (int i = 0; i < p->queued; i++) seqs[i] = p->slots[p->queue[i]].seq;
             const int64_t usSinceCall =
-                (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - p->lastCall).count();
+                (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(port::SteadyNow() - p->lastCall).count();
             best = thpPickJob(seqs, p->queued, p->calls, p->delay, usSinceCall, (int64_t)p->periodUs, (int64_t)(p->needUs * 1.25));
         } else {
             for (int i = 1; i < p->queued; i++) {
@@ -1674,7 +1680,7 @@ void workerMain(Pipeline* p, int index) {
         c3.Wake();
         static const int testDelayUs = envInt("PETARI_THP_TEST_DELAY_US", 0);  // (tests: a slow decoder)
         if (testDelayUs > 0) {
-            std::this_thread::sleep_for(std::chrono::microseconds(testDelayUs));
+            port::NapUs(static_cast<uint32_t>(testDelayUs));
         }
         {
             // width and height come from the SOF marker, read by decodeFrame; allocate to the largest the frame says
@@ -1698,7 +1704,7 @@ void workerMain(Pipeline* p, int index) {
                     s.u.assign(chromaBytes(w, h), 0x80);
                     s.v.assign(chromaBytes(w, h), 0x80);
                 }
-                const auto d0 = std::chrono::steady_clock::now();
+                const auto d0 = port::SteadyNow();
                 const int64_t c0 = port_thread_cpu_us ? port_thread_cpu_us() : 0;
                 bool done = false;
 #if defined(THP_HW)
@@ -1710,7 +1716,7 @@ void workerMain(Pipeline* p, int index) {
                 if (!done) {
                     status = decodeFrame(d, s.in.data(), s.inSize, s.y.data(), s.u.data(), s.v.data());
                 }
-                decodeMsLocal = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d0).count();
+                decodeMsLocal = std::chrono::duration<double, std::milli>(port::SteadyNow() - d0).count();
                 if (port_thread_cpu_us) decodeCpuLocal = (double)(port_thread_cpu_us() - c0) / 1000.0;
             } else {
                 status = kErrBadSyntax;
@@ -1765,7 +1771,7 @@ void initPipeline() {
         for (int i = 0; i < kRing; i++) {
             p->slots[i].in.assign(kFrameCap + 64, 0);
         }
-        p->lastCall = std::chrono::steady_clock::now();
+        p->lastCall = port::SteadyNow();
         for (int i = 0; i < n; i++) {
             p->threads[i] = std::thread(workerMain, p, i);
         }
@@ -1875,8 +1881,7 @@ void movieSummary(Pipeline* p) {
 }
 
 s32 decodePipelined(Pipeline* p, const void* file, void* tileY, void* tileU, void* tileV) {
-    using Clock = std::chrono::steady_clock;
-    const auto now = Clock::now();
+    const auto now = port::SteadyNow();
     std::unique_lock<std::mutex> lock(p->mu);
 
     // A pause of more than a quarter second means a new movie (or a seek): start over, discarding what is in flight.
@@ -1901,6 +1906,7 @@ s32 decodePipelined(Pipeline* p, const void* file, void* tileY, void* tileU, voi
         p->base = p->calls;
         p->anyShown = false;
         p->haveFreshAt = false;
+        p->lastTileY = p->lastTileU = p->lastTileV = nullptr;
     }
     p->lastCall = now;
 
@@ -1966,18 +1972,22 @@ s32 decodePipelined(Pipeline* p, const void* file, void* tileY, void* tileU, voi
     int use = choose();
     if (use < 0) {
         // Nothing finished yet (the first call of a movie): wait for the first picture.
-        const auto t0 = Clock::now();
+        const auto t0 = port::SteadyNow();
         p->done.wait_for(lock, std::chrono::milliseconds(500), [&] { return choose() >= 0; });
         p->waits++;
-        p->waitMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        p->waitMs += std::chrono::duration<double, std::milli>(port::SteadyNow() - t0).count();
         use = choose();
     }
     if (use < 0) {
+        gHeldSkipHint = false;
+        gLastDecodeHeld = false;
         return kErrNoInput;  // the player retries on its next turn
     }
     const Slot& src = p->slots[use];
     const bool dueIsReal = seq >= p->base + p->delay;  // (GXV_THP_DELAY: false during the first `delay` calls of a movie)
+    bool isHeld = false;
     if (p->anyShown && src.seq == p->lastShownSeq) {
+        isHeld = true;
         if (p->delay && thpDue(p->base, seq, p->delay) <= p->lastShownSeq) {
             p->held++;  // (the due picture is the one on the screen: the first, until the delay line has filled; not the decoder's doing)
         } else {
@@ -2013,13 +2023,24 @@ s32 decodePipelined(Pipeline* p, const void* file, void* tileY, void* tileU, voi
         p->anyShown = true;
     }
     p->shown++;
+    const bool sameTiles = (tileY == p->lastTileY && tileU == p->lastTileU && tileV == p->lastTileV);
+    const bool skipUpload = isHeld && (sameTiles || gHeldSkipHint);
+    if (!skipUpload) {
+        p->lastTileY = tileY;
+        p->lastTileU = tileU;
+        p->lastTileV = tileV;
+    }
     lock.unlock();
-    memcpy(tileY, src.y.data(), src.y.size());
-    memcpy(tileU, src.u.data(), src.u.size());
-    memcpy(tileV, src.v.data(), src.v.size());
-    port_gpu_memory_written(tileY, (u32)src.y.size());
-    port_gpu_memory_written(tileU, (u32)src.u.size());
-    port_gpu_memory_written(tileV, (u32)src.v.size());
+    gHeldSkipHint = false;
+    gLastDecodeHeld = skipUpload;
+    if (!skipUpload) {
+        memcpy(tileY, src.y.data(), src.y.size());
+        memcpy(tileU, src.u.data(), src.u.size());
+        memcpy(tileV, src.v.data(), src.v.size());
+        port_gpu_memory_written(tileY, (u32)src.y.size());
+        port_gpu_memory_written(tileU, (u32)src.u.size());
+        port_gpu_memory_written(tileV, (u32)src.v.size());
+    }
     if ((p->shown % 600) == 0 && thpLogOn()) {
         thpLog("THP: %llu turns, %llu new pictures (on average %.1f turns old), %llu shown again (decoder behind), %llu not decoded in time, "
                  "%llu decoded (%.2f ms each, %.2f ms of processor time), %llu not submitted",
@@ -2039,6 +2060,8 @@ BOOL THPInit(void) { return TRUE; }
 
 // The size of the video component about to be decoded (the movie player knows it; the SDK's decoder did not need it).
 void port_thp_frame_size(u32 size) { gFrameSizeHint = size; }
+void port_thp_held_skip_hint(int allow) { gHeldSkipHint = (allow != 0); }
+int port_thp_last_decode_held(void) { return gLastDecodeHeld ? 1 : 0; }
 
 // The movie player found no frame to decode (THPSimplePlayerWrapper::decode returned 2: the card has not delivered it; for
 // the sound-only frame of PETARI_MOVIE_INHAND too). Counted for the movie's summary line: with a full-size movie this is
@@ -2081,17 +2104,25 @@ s32 THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, void* work
     // (vita/vgx-game/entry.cpp): a movie is up to 169 s without a press, and the system's automatic standby would stop the game in it.
     if (port_movie_awake_note) port_movie_awake_note();
     if (!file) {
+        gHeldSkipHint = false;
+        gLastDecodeHeld = false;
         return kErrNoInput;
     }
     if (!tileY || !tileU || !tileV) {
+        gHeldSkipHint = false;
+        gLastDecodeHeld = false;
         return kErrNoOutput;
     }
     if (!work) {
+        gHeldSkipHint = false;
+        gLastDecodeHeld = false;
         return kErrNoWork;
     }
     if (Pipeline* p = pipeline()) {
         return decodePipelined(p, file, tileY, tileU, tileV);
     }
+    gHeldSkipHint = false;
+    gLastDecodeHeld = false;
     const u32 limit = gFrameSizeHint ? gFrameSizeHint : (4u << 20);
     s32 status = decodeFrame(sDec, file, limit, (u8*)tileY, (u8*)tileU, (u8*)tileV);
     if (status == 0) {

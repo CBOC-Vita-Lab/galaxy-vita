@@ -100,6 +100,9 @@ int main() {
     hg_init(threshold);
     int fails = 0;
     for (int n = 1; n <= frames; ++n) {
+        const bool alternate = std::getenv("BF_SWITCH_SAMPLES") != nullptr;
+        const bool msaa = n == 3 || n == 4;
+        if (alternate) backend::ForceQualityRung(msaa ? 7 : 6);
         const int glow = (std::getenv("BF_NOGLOW") || n == frames + 1) ? 0 : 1;
         hg_frame(n, glow);
         CmdBuf& b = Pending();
@@ -107,6 +110,10 @@ int main() {
         for (const Cmd& c : b.cmds)
             if (c.type == CMD_COPY_TEX) readId = b.copyTex[c.arg].texId; // (the last texture copy: the read-back)
         FrontPresent(false, nullptr);
+        if (alternate && (backend::EfbSamples() > 1) != msaa) {
+            std::printf("FAIL: frame %d did not run the requested sample count: %d\n", n, backend::EfbSamples());
+            ++fails;
+        }
         unsigned kinds[5] = {};
         backend::DebugLastFrameSceneKinds(kinds);
         std::vector<uint8_t> pic;

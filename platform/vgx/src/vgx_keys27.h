@@ -26,7 +26,7 @@
 namespace vgx::keys27 {
 
 constexpr uint32_t kMaxIds = 8192; // fragment shader ids tracked (a tour makes ~2,400)
-enum Kind : uint8_t { kNone = 0, kRejectZero = 1, kAlphaDead = 2, kAtPass = 3, kColorDead = 4 }; // the exact back-end siblings
+enum Kind : uint8_t { kNone = 0, kRejectZero = 1, kAlphaDead = 2, kAtPass = 3, kColorDead = 4, kWaterDiagonal = 5, kScalarWarp = 6 }; // the exact back-end siblings
 // Value-driven bits of a key (ValueMask).
 enum : uint8_t { kVmWrap = 1, kVmPreWrap = 2, kVmDualWrap = 4, kVmFold = 8, kVmRejectZero = 16, kVmAtPass = 32, kVmAlphaDead = 64, kVmDstAlpha = 128 };
 
@@ -63,6 +63,8 @@ inline FsKey Canonical(const FsKey& k) {
     c.setAtPass(0);
     c.setAlphaDead(0);
     c.setColorDead(0);
+    c.setWaterDiagonal(false);
+    c.setScalarWarp(0);
     return c;
 }
 inline uint32_t Fnv(const void* p, size_t n) {
@@ -75,8 +77,10 @@ inline uint32_t Shape(const FsKey& k) { const FsKey c = Canonical(k); return Fnv
 
 // The exact general form of a key: rejectZero, alphaDead and atPass cleared. Returns false when there is nothing to clear.
 inline bool ExactGeneral(const FsKey& k, FsKey& out) {
-    if (!k.rejectZero() && !k.alphaDead() && !k.atPass() && !k.colorDead()) return false;
+    if (!k.rejectZero() && !k.alphaDead() && !k.atPass() && !k.colorDead() && !k.waterDiagonal() && !k.scalarWarp()) return false;
     out = k;
+    out.setWaterDiagonal(false);
+    out.setScalarWarp(0);
     out.setRejectZero(0);
     out.setAlphaDead(0);
     out.setAtPass(0);

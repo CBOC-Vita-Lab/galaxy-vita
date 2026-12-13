@@ -35,7 +35,7 @@ void BgCatName(unsigned c, char* out, size_t n) {
     else std::snprintf(out, n, "cat%u", c);
 }
 inline int64_t BgNowNs() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(port::SteadyNow().time_since_epoch()).count();
 }
 } // namespace
 

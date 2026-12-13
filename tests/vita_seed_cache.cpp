@@ -19,8 +19,11 @@ size_t readChunk = ~size_t(0), writeChunk = ~size_t(0);
 unsigned directoryOpens = 0, inputOpens = 0, outputOpens = 0;
 unsigned packageReads = 0;
 unsigned shaderSources = 0;
-constexpr const char* cache = "ux0:data/smg/shadercache/c0477cd7";
-const std::string seed = std::string(kSeedDir) + "/c0477cd7";
+// The folder keys come from the code under test (ShaderCacheKey(): FNV-1a of GXV_VGL_ID|ABI|gen), never a hard-coded constant: a pinned key goes
+// stale with every vitaGL / generator change and the scenarios would look in a folder the production code never opens.
+const std::string cacheDir = std::string(kShaderCacheDir) + ShaderCacheKey();
+const char* const cache = cacheDir.c_str();
+const std::string seed = std::string(kSeedDir) + ShaderCacheKey();
 const std::string packageList = std::string(kSeedDir) + "/vgx_shaderlist.bin";
 const std::string marker = std::string(cache) + "/seeded";
 void Require(bool ok, const char* why) {

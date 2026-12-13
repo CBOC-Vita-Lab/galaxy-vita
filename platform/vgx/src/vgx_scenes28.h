@@ -70,6 +70,19 @@ struct Item {
     bool cornerCand = false;    // copy: a plain A8 corner copy the front end may plan for
     bool zeroBefore = false;    // copy: alpha over its source is provably 0 before the first alpha-writing draw that touches it (ShadowFillPass's N)
 };
+// Alpha before cornerFrom has already been certified. The first draw sets
+// the insertion point. Other earlier draws can matter only as readers.
+template <class Draw> inline void PrefixDraw(std::vector<Item>& items, const Draw& d, uint32_t dest) {
+    bool reads = false;
+    for (unsigned mask = d.texMask & 255u; mask; mask &= mask - 1) {
+        if (d.tex[__builtin_ctz(mask)].texId == dest) { reads = true; break; }
+    }
+    if (!items.empty() && !reads) return;
+    items.emplace_back();
+    Item& x = items.back();
+    x.kind = IK_DRAW;
+    if (reads) x.tex[x.nTex++] = dest;
+}
 // (W_PLANNED, not W_OK: <unistd.h> defines W_OK as a macro, and the back end includes this header)
 enum Why : int { W_PLANNED = 0, W_NOTCAND, W_NOTZERO, W_NODRAW, W_ORDER, W_TARGET, W_RES, W_TEXWRITTEN, W_DEST, W_DEPTH, W_UNSAFE, W_EMPTY, W_TOOMANY, W_FILL, W_DESTCOPY, W_DESTRES, W_COUNT };
 inline const char* WhyName(int w) {

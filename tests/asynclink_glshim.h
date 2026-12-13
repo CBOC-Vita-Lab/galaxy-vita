@@ -8,3 +8,4 @@
 #ifndef __VGX_VITA__
 enum { VGL_MEM_RAM = 1, VGL_MEM_PHYCONT = 2, VGL_MEM_BUDGET = 3, VGL_MEM_EXTERNAL = 4 };
 #endif
+// glIsEnabled (the alpha-to-coverage probe, aa312) is defined by the stub itself (armhf/glstub/GLES2/gl2.h); a second definition here is a redefinition error.

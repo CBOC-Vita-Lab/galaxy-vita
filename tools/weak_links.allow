@@ -1,2 +1,4 @@
 # symbols that are meant to be undefined in the final Vita link
 vglRtGpuFrameSize   # vgx_autoq.cpp: only newer vitaGL has it; absent = old 16-byte struct, handled by `!vglRtGpuFrameSize`
+port_console_attach_writer   # os_alarm.cpp: weak diagnostic hook; defined only by stdio_safe.cpp, which a PORT_SILENT_STDIO=ON (release) build leaves out
+port_console_configure       # entry.cpp: weak diagnostic hook, the same: stdio_safe.cpp is a diagnostic-build unit

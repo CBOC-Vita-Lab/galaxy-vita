@@ -69,6 +69,7 @@ namespace {
 // unit). What the filter draws is the capture warped by a 5 % indirect offset, tinted and blended: a soft low-frequency picture, read back bilinear at full size. Decided once when the
 // stage's filter is made (the texture is made then): no switch-over in play, so nothing to fade; a stage loaded after a mode change picks the new value.
 extern "C" int port_water_halfcap_mode(void) __attribute__((weak));
+extern "C" void port_log_summary(const char* fmt, ...);
 static bool WaterHalfCap() {
     if (port_water_halfcap_mode) {
         return port_water_halfcap_mode() != 0;
@@ -84,6 +85,7 @@ void WaterCameraFilter::initScreenTex() {
     if (WaterHalfCap()) {
         mHalfCap = true;
         mScreenTex = new JUTTexture(::getFrameBufferWidth() / 2, ::getScreenHeight() / 2, GX_TF_RGB565);
+        port_log_summary("water-halfcap: GXV_WATER_HALFCAP: this stage's underwater filter captures at %dx%d", static_cast<int>(::getFrameBufferWidth() / 2), static_cast<int>(::getScreenHeight() / 2));  // (lite312: once a stage's filter)
         return;
     }
 #endif

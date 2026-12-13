@@ -35,6 +35,10 @@
 #include "Game/Screen/SysInfoWindow.hpp"
 #include "Game/System/Language.hpp"
 #include "Game/Util/GamePadUtil.hpp"
+namespace MR {
+    bool testCorePadButtonLeft(s32 channel);
+    bool testCorePadButtonRight(s32 channel);
+}  // namespace MR
 #include "Game/Util/LayoutUtil.hpp"
 #include "Game/Util/MemoryUtil.hpp"
 #include "Game/Util/MessageUtil.hpp"
@@ -232,8 +236,8 @@ MpMenu::Input ReadInput() {
     const float sy = MR::getSubPadStickY(0), sx = MR::getSubPadStickX(0);
     in.up = Repeat(0, MR::testCorePadButtonUp(0) || sy > 0.6f, MR::testCorePadTriggerUp(0) || MR::testSubPadStickTriggerUp(0));
     in.down = Repeat(1, MR::testCorePadButtonDown(0) || sy < -0.6f, MR::testCorePadTriggerDown(0) || MR::testSubPadStickTriggerDown(0));
-    in.left = Repeat(2, sx < -0.6f, MR::testCorePadTriggerLeft(0) || MR::testSubPadStickTriggerLeft(0));
-    in.right = Repeat(3, sx > 0.6f, MR::testCorePadTriggerRight(0) || MR::testSubPadStickTriggerRight(0));
+    in.left = Repeat(2, MR::testCorePadButtonLeft(0) || sx < -0.6f, MR::testCorePadTriggerLeft(0) || MR::testSubPadStickTriggerLeft(0));
+    in.right = Repeat(3, MR::testCorePadButtonRight(0) || sx > 0.6f, MR::testCorePadTriggerRight(0) || MR::testSubPadStickTriggerRight(0));
     in.ok = MR::testCorePadTriggerA(0);
     in.back = MR::testCorePadTriggerB(0);
     in.tri = MR::testSubPadTriggerC(0);   // (Triangle is the Nunchuk's C on the handhelds)
@@ -612,6 +616,7 @@ void updateSystem() {
         else if (port_settings_open_take) port_settings_open_take();   // (a request made before a session started is dropped, never taken later)
     }
     if ((!mp_entered() && !sSettingsLive && !MpDemo::live()) || !sCreated) return;   // (MP3 demo: the puppet demo shows toasts, the card and the strip without a session)   // MP3 netpack: never entered in this boot: no menu, toast or session to watch
+    if (mp_entered()) MpChat::sessionTick();   // chat: keep polling any open chat keyboard across title/menu/disconnect transitions
     HostAllocScope hostScope(sSettingsLive);   // (the Settings' memory is the host's)
     MP_PROF_SCOPE(MP_PROF_TOTAL);
     MP_PROF_SCOPE(MP_PROF_UI_UPDATE);

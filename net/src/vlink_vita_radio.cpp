@@ -602,6 +602,7 @@ extern "C" void np_vita_radio_pump() {
 }
 extern "C" void np_vita_radio_close() { close_with(NP_RADIO_CLOSED); }
 extern "C" void np_vita_radio_suspend() { close_with(NP_RADIO_CLOSED); }
+extern "C" bool np_vita_radio_closing() { return p.phase == NP_RADIO_CLOSING; }
 extern "C" void np_vita_radio_snapshot(NpRadioSnapshot *out) {
     if (out) *out = {p.phase, p.status, p.phase == NP_RADIO_CLOSING ? p.cleanup_stage : names[p.step],
                     p.error ? p.error : p.cleanup_error, p.dropped.load(std::memory_order_relaxed), p.cleanup_stalled,

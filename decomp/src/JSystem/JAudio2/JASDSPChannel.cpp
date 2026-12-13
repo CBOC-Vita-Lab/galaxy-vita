@@ -119,6 +119,9 @@ JASDSPChannel* JASDSPChannel::getLowestActiveChannel() {
 }
 
 void JASDSPChannel::updateProc() {
+    if (mStatus == STATUS_INACTIVE && (mFlags & 3) == 0) {
+        return;
+    }
     int ret = 0;
     bool flush;
     if (mChannel->isFinish()) {
@@ -200,7 +203,12 @@ void JASDSPChannel::updateAll() {
         if ((i & 0xf) == 0 && i != 0) {
             JASDsp::releaseHalt((i - 1) >> 4);
         }
-        sDspChannels[i].updateProc();
+        JASDSPChannel& ch = sDspChannels[i];
+        // (cpu31) updateProc's own first test, here: most of the 64 channels are idle every sub-frame and skip the call entirely
+        if (ch.mStatus == STATUS_INACTIVE && (ch.mFlags & 3) == 0) {
+            continue;
+        }
+        ch.updateProc();
     }
     JASDsp::releaseHalt(3);
 }

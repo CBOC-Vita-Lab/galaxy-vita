@@ -50,7 +50,7 @@ struct Ctr {
 } g_c;
 
 // shadow copies of the static buffers (read-only mirrors made at CMD_BUF_UPLOAD)
-struct Shadow { std::vector<uint8_t> vtx; std::vector<uint16_t> idx; bool have = false; };
+struct Shadow { NoInitBytes vtx; std::vector<uint16_t> idx; bool have = false; };
 std::vector<Shadow> g_shadow;
 size_t g_shadowBytes = 0;
 uint64_t g_shadowRefused = 0;

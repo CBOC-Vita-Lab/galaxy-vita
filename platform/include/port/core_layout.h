@@ -19,7 +19,7 @@
 // The fourth core (1.3). An application may use the system core only when the console's owner has installed a kernel plug-in that
 // opens it to game-mode applications (GrapheneCt's CapUnlocker); the game neither needs nor looks for one. Every use below is gated
 // by one probe per process (ProveSystemCore, run by vita/runtime/memory.cpp port_vita_core3_available): a thread made for the
-// system core must run, end within 200 ms, report CPU 3 and the mask 0x80000 alone, and get at least half of a 10 ms spin.
+// system core must run, end within 200 ms, report CPU 3 and the mask 0x80000 alone, and get at least half of a 4 ms spin.
 // Anything else is "not available" and nothing moves (the basic log says which, in a "clocks/cores: fourth core" line).
 //   GXV_CORE3=0          nothing uses the fourth core, whatever the part switches say, and there is no probe.
 //   GXV_CORE3 unset/auto (default) the parts below as their own switches say: GXV_CORE3_IO (entry.cpp sets 1), the audio output
@@ -187,8 +187,25 @@ template <class Kernel> Placement PlaceIoThread(Kernel& kernel, const Switches& 
 // ---- the probe that proves the fourth core (once per process; vita/runtime/memory.cpp port_vita_core3_available)
 constexpr int kProofStartMask = kUser2;            // the second route: a thread made on core 2, then moved
 constexpr unsigned kProofTimeoutUs = 200 * 1000;   // a probe thread that has not ended in 200 ms has no usable core
-constexpr unsigned kProofSpinUs = 10 * 1000;       // the probe spins this long by the clock, measuring its own CPU time
+constexpr unsigned kProofSpinUs = 4 * 1000;        // the probe spins this long by the clock, measuring its own CPU time
 constexpr unsigned kProofMinSharePct = 50;         // and must get at least this share of it
+
+// runClocks on this kernel can omit the slice still executing. Only yield
+// after an otherwise low measurement. Charge the entire yield to wall time.
+template <class Api> bool FinishSample(Api& api, unsigned long long cpu0, unsigned long long wall0,
+                                      unsigned long long& cpuUs, unsigned long long& wallUs) {
+    for (int i = 0; i < 2; ++i) {
+        unsigned long long cpu = 0;
+        if (!api.Read(cpu) || cpu < cpu0) return false;
+        const unsigned long long wall = api.Wall();
+        if (wall < wall0) return false;
+        cpuUs = cpu - cpu0;
+        wallUs = wall - wall0;
+        if (i || wallUs < kProofSpinUs || cpuUs * 100 >= wallUs * kProofMinSharePct) return true;
+        if (!api.Yield()) return false;
+    }
+    return false;
+}
 
 struct Proof {
     bool proven = false;
@@ -230,7 +247,7 @@ template <class Api> Proof ProveSystemCore(Api& api) {
     return r;
 }
 
-// The share is a 10 ms sample taken at start-up, while the system core is busy with the launch itself. On the console (6 Nov,
+// The share is a 4 ms sample taken at start-up, while the system core is busy with the launch itself. On the console (6 Nov,
 // CapUnlocker) one launch measured 3 % and ran its whole session without the fourth core (the t82 tour; other launches 53-91 %).
 // A low share alone is therefore retried, up to kProofTries probes kProofRetryGapUs apart; every other failure (a refused mask, the
 // wrong core, no report, a thread that did not end ...) is final at once. Api also needs void Sleep(unsigned us). *tries: probes run.
@@ -247,6 +264,25 @@ template <class Api> Proof ProveSystemCoreRetry(Api& api, int* tries = nullptr) 
     }
     if (tries) *tries = n;
     return r;
+}
+
+// On a busy launch the entire first train can land in one burst of OS work.
+// Only six complete, correctly placed but under-budget samples qualify for a
+// delayed check. Require two consecutive full proofs before pinning anything.
+// Resume has a separate recovery policy; never sleep here during play.
+constexpr unsigned kBootSettleUs = 500000;
+constexpr int kBootProofTries = kProofTries + 2;
+template <class Api> Proof ProveBootCore(Api& api, int& tries, unsigned& lastLowShare) {
+    Proof r = ProveSystemCoreRetry(api, &tries);
+    if (!r.lowShareOnly || tries != kProofTries) return r;
+    lastLowShare = r.sharePct;
+    api.Sleep(kBootSettleUs);
+    ++tries;
+    r = ProveSystemCore(api);
+    if (!r.proven) return r;
+    api.Sleep(kProofRetryGapUs);
+    ++tries;
+    return ProveSystemCore(api);
 }
 
 // ---- the finishing thread on the fourth core: back to its planned core when the player waits for it

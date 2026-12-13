@@ -157,6 +157,7 @@ struct Conn {
     char host[256];
     uint16_t port;
     int64_t last_used;
+    int64_t last_used_wall;     // WallSeconds() at last_used: MonoMs stops while the console sleeps, the wall clock does not
     int sys;                    // the last system error seen by the socket callbacks
     uint32_t version;
 };
@@ -408,6 +409,7 @@ int Connect(Ctx& c) {
     g_conn.host[sizeof g_conn.host - 1] = 0;
     g_conn.port = s->port;
     g_conn.last_used = MonoMs();
+    g_conn.last_used_wall = WallSeconds();
     c.connecting = false;
     return 0;
 }
@@ -799,7 +801,8 @@ void RunRequest(Slot* s) {
         if (g_conn.open) {
             // a kept connection serves only the same host and port, while fresh; drain post-handshake TLS 1.3 NewSessionTicket records
             // (non-app-data -> T_WANT_READ, got == 0) so Cloudflare's tickets do not poison keep-alive reuse.
-            const bool fresh = s->keep_alive && (MonoMs() - g_conn.last_used) < 30000 && g_conn.port == s->port && strcmp(g_conn.host, s->host) == 0;
+            const int64_t idleWall = WallSeconds() - g_conn.last_used_wall;  // (a sleep in between: the NAT / server dropped it, no RST arrives)
+            const bool fresh = s->keep_alive && (MonoMs() - g_conn.last_used) < 30000 && idleWall >= 0 && idleWall < 30 && g_conn.port == s->port && strcmp(g_conn.host, s->host) == 0;
             if (fresh && attempt == 0 && tls::Pending(g_conn.tls) == 0) {
                 int w = SockWait(&g_conn.sock, false, 0);
                 for (int tries = 0; w > 0 && tries < 4; tries++) {
@@ -829,7 +832,7 @@ void RunRequest(Slot* s) {
         bool any = false, keep = false;
         const int rc = Exchange(c, &any, &keep);
         if (rc != 0) {
-            const bool dead_reuse = reused && !any && s->res.error == NP_HTTPS_E_IO && !s->cancel;
+            const bool dead_reuse = reused && !any && (s->res.error == NP_HTTPS_E_IO || s->res.error == NP_HTTPS_E_TIMEOUT) && !s->cancel;
             ConnClose(false);
             if (dead_reuse && attempt == 0) {   // the server had closed the idle connection: once more on a fresh one
                 free(s->resp);
@@ -841,7 +844,7 @@ void RunRequest(Slot* s) {
             }
             goto done;
         }
-        if (keep && s->res.error != NP_HTTPS_E_REDIRECT) { g_conn.last_used = MonoMs(); }
+        if (keep && s->res.error != NP_HTTPS_E_REDIRECT) { g_conn.last_used = MonoMs(); g_conn.last_used_wall = WallSeconds(); }
         else ConnClose(true);
         break;
     }
