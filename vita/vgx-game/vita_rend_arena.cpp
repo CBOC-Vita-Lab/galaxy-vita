@@ -399,17 +399,17 @@ extern "C" {
 void port_vita_rend_arena_init(void) {
     if (__atomic_exchange_n(&g_initDone, 1, __ATOMIC_ACQ_REL) != 0) return;
 
-    if (g_oomReserve == nullptr) {
-        void* res = __real_malloc(512u * 1024u);
-        __atomic_store_n(&g_oomReserve, res, __ATOMIC_RELEASE);
-        std::set_new_handler(OomHandler);
-    }
-
     const char* env = std::getenv("GXV_MALLOC_ARENA");
     const int wantOn = (env && *env) ? std::atoi(env) : 1;
     if (wantOn <= 0) {
         if (port_log_summary) port_log_summary("arena: disabled by GXV_MALLOC_ARENA=0");
         return;
+    }
+
+    if (g_oomReserve == nullptr) {
+        void* res = __real_malloc(512u * 1024u);
+        __atomic_store_n(&g_oomReserve, res, __ATOMIC_RELEASE);
+        std::set_new_handler(OomHandler);
     }
 
     {

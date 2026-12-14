@@ -4607,6 +4607,7 @@ extern "C" void port_gx_select_backend(void) {
         vgx::hdtex::Install(&port_log);
     }
     if (!EnsureThread(!asyncStart)) GraphicsFailed(kNoContext);
+    port_log_flush();
     if (asyncStart) {
         port_log("gx: the render thread starts the graphics while the game boots");
         port_vgx_vita_load_packs();

@@ -44,7 +44,7 @@ inline bool IsStable(uint32_t frames) {
     return frames >= kClearFrames;
 }
 
-// Optional parallel/core and 3.1 runtime switches cleared during a Safe boot
+// Optional parallel/core and 3.1/3.1.2 runtime switches cleared during a Safe boot
 // (ONLY when the previous launch crashed before presenting 300 frames, and ONLY if not explicitly set by env.txt).
 constexpr const char* kSafeDisableKeys[] = {
     "GXV_PAR_VIEW",
@@ -58,6 +58,21 @@ constexpr const char* kSafeDisableKeys[] = {
     "GXV_CTRL_EXT",
     "GXV_FAST_GETTIMEOFDAY",
     "GXV_VGL_LAZY_SHARK",
+    "GXV_RENDER_ASYNC",
+    "GXV_ENVCACHE",
+    "GXV_FAST_TLS",
+    "GXV_PERF312",
+    "GXV_SHADERPACK",
+    "GXV_TEXUP_SCRATCH",
+    "GXV_VITA_CLOCKS",
+    "GXV_VGL_FBO_KEEP",
+    "GXV_VGL_RT_POOL",
+    "GXV_VGL_WRCOPY",
+    "GXV_VGL_TEXCOPY_DMA",
+    "GXV_VGL_TILED_RT",
+    "GXV_VGL_TILED_DEPTH",
+    "GXV_VGL_RES_COMPMIPS",
+    "GXV_AUDIO_CPU1",
 };
 
 } // namespace port::launchguard

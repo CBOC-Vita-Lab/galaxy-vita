@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.1.2",
-  "sourceRevision": "3.1.2",
+  "releaseId": "galaxy-v3.1.3",
+  "sourceRevision": "3.1.3",
   "driver": "python3 -I tools/vgx_build/build.py all --pgo-profile tools/pgo/smg.profdata.gz",
-  "note": "3.1.2 build, ThinLTO and the existing compiler profile.",
+  "note": "3.1.3 build, ThinLTO and the 21-route compiler profile (0 mismatches).",
   "sha256": {
-    "gameArchiveLto": "3dd0effeafc2dc8f20eada5dac5abba1bb543613cfdd52454a48e8c9c6c70d50",
-    "runtimeArchive": "a43fc9eda38f5b0bbc118da6a0ecb65b6e36a9fbe391f080de977c3b2d434009",
-    "elf": "5f9fba43d0ef560f305f42e7bdbafef82fac0e37cdb597574e1ca435955da267",
-    "velf": "51eed4ec2ae4d018ecb734e764e01b96476b6ab5315dfca7dd9038c4721508f8",
-    "runtime": "1ac917c4f3756dceeb2c781a50d4b320dd500da56b1ffd2f6aca422c3249c266"
+    "gameArchiveLto": "b2a1f2606af754af5b09b0b65a08d8cafa05cd71feea1ca3a5c5900c4aa8bb74",
+    "runtimeArchive": "8a4387c9cf61438d5df6867c8d4c7143f18b0b67ef7f8c02b4b43000b1649525",
+    "elf": "d9f1ab4398074f959f74e211fbc0a08243d2a4c8debe05383beec750de010e8a",
+    "velf": "5439b869802431fce1a20ebe6b66ed4936f1ff92524edcee5c383540c03a34f2",
+    "runtime": "a2e788979d65ba27279115d24dd082961382294360b249a98979be8180aeeb2e"
   }
 }

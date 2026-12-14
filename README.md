@@ -1,4 +1,4 @@
-# Super Mario Galaxy for PS Vita — Version 3.1.2
+# Super Mario Galaxy for PS Vita — Version 3.1.3
 
 **The full Nintendo Wii classic running natively on PlayStation Vita — now with Wave 7 FP16 shaders, zero-mismatch ARMv7 PGO, full-resolution 60 FPS in most galaxies (the very heaviest moments, like Beach Bowl's busiest stretch, step down to a locked, even 30), live auto-mipmapping, smooth analog right-stick Free Camera, and Super Mario Galaxy multiplayer for local and online play.**
 
@@ -8,9 +8,13 @@ No emulator, no PC streaming, no compromises on portability: Super Mario Galaxy'
 
 [3.0 Showcase & Release Notes](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
 
-> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install the new VPK over your existing install — your saves and settings stay intact, the new 5,651-shader Wave 7 FP16 cache is pre-packaged inside the VPK (`0` cold compiles), and 3.1.2 stays fully cross-compatible with 3.0–3.1.1 multiplayer. The first boot after updating rebuilds some caches, so it can take a little longer.
+> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install the new VPK over your existing install — your saves and settings stay intact, the 5,651-shader Wave 7 FP16 cache is pre-packaged inside the VPK (`0` cold compiles), and 3.1.3 stays fully cross-compatible with 3.0–3.1.2 multiplayer. The first boot after updating rebuilds some caches, so it can take a little longer.
 
 ---
+
+## New in Version 3.1.3
+
+**Start-up crash and Safe Mode hotfix for 3.1.2:** fixes the early launch crash reported on some consoles in 3.1.2 (including non-`kubridge` and stock 444 MHz setups) and makes automatic Launch Guard Safe Mode cleanly fall back to a 3.0.4-safe runtime baseline — with zero change to normal-boot performance, visuals, the 5,651-shader package seed, or the 21-route PGO profile.
 
 ## New in Version 3.1.2
 

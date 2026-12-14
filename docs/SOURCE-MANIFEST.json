@@ -1,5 +1,5 @@
 {
-  "release": "galaxy-v3.1.2",
+  "release": "galaxy-v3.1.3",
   "scope": "Every source file of the release (decomp/, platform/, vita/, tests/, tools/, armhf/ and the root build files) with its SHA-256",
   "files": [
     {
@@ -19780,7 +19780,7 @@
     },
     {
       "path": "platform/include/port/launch_guard.h",
-      "sha256": "9245bd6f74bc9b63688d84a81122a018bfc0c3fe3aaf246c0d52dadd9884ef6a"
+      "sha256": "2a63cc3fb16a6a01be659ede116e1828fe6b1d832c3179945f38acf216f0037b"
     },
     {
       "path": "platform/include/port/light_memo.h",
@@ -20480,7 +20480,7 @@
     },
     {
       "path": "platform/src/gx/vgx_galaxy.cpp",
-      "sha256": "0f627665237f13d6f25ff08757c157d693e8df0da0f8e9a817c78181c27a8b46"
+      "sha256": "7e01aaf6c3638a9a689f2803a9e07b6f474a6db411e9d994ba6c31349c0daa89"
     },
     {
       "path": "platform/src/gx/vgx_galaxy.h",
@@ -21708,7 +21708,7 @@
     },
     {
       "path": "platform/vgx/vita/vgx_host_galaxy_vita.cpp",
-      "sha256": "7afc9968ae83d68b33e9211ac23f357cf82f481a784fe8bfce066378a8d1854d"
+      "sha256": "319f09927df6b7602ef0b24e490b314a2625390413642110518e247799cd4c76"
     },
     {
       "path": "platform/vgx/vita/vgx_host_vita.cpp",
@@ -31968,7 +31968,7 @@
     },
     {
       "path": "vita/vgx-game/CMakeLists.txt",
-      "sha256": "de59e6c94b0578072f0aa7c8da83dd3a814a4f402617bb5c8bd5b8819fd8a64c"
+      "sha256": "b60f0f199c11d8ea6e6d0338505e92621d6f1c2ab68c092fa6c50d5188f244de"
     },
     {
       "path": "vita/vgx-game/alloc_wrap.cpp",
@@ -32056,11 +32056,11 @@
     },
     {
       "path": "vita/vgx-game/smallcopy_aeabi.S",
-      "sha256": "332b77ecc6c27c6c174a90beca55a7fbd25234c0eaee954a0d1808f6e061c939"
+      "sha256": "171f3f410f4fffbf7d07d92f7f88e6b860cbd895704932335eb5724348f76e47"
     },
     {
       "path": "vita/vgx-game/smallcopy_wrap.cpp",
-      "sha256": "2610bb774b8db116ffd4d8a22f4023e39dbd197aa843f26bd7f1dee45b2a2ed9"
+      "sha256": "3aaba0150e771519fb37779f37e212abf03e12786ee1cd8c31a869bdaac9b797"
     },
     {
       "path": "vita/vgx-game/stdio_safe.cpp",
@@ -32080,7 +32080,7 @@
     },
     {
       "path": "vita/vgx-game/vita_rend_arena.cpp",
-      "sha256": "756d23206add34c4f80aa424b4992d5169c2f36fe3188c4a07f36adf166205c1"
+      "sha256": "3224cc4b6cb00c5d4b3b1543e31b19557086c133bb815f14d539cada5731efd1"
     },
     {
       "path": "vita/vgx-game/vita_rend_arena.h",

@@ -1,16 +1,16 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.1.2",
-  "version": "3.1.2",
-  "date": "2026-12-13",
+  "releaseId": "galaxy-v3.1.3",
+  "version": "3.1.3",
+  "date": "2026-12-14",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "071db7f34688addc2f6e00dd3d0c852ba4fb6f20381b90587e2c15b271152c58",
-    "runtimeSha256": "1ac917c4f3756dceeb2c781a50d4b320dd500da56b1ffd2f6aca422c3249c266"
+    "sha256": "1409dd9897fa9dea3ac7fd9168ef099c9f12a896a1163200bd60c8857f2a1eb9",
+    "runtimeSha256": "a2e788979d65ba27279115d24dd082961382294360b249a98979be8180aeeb2e"
   },
   "source": {
-    "revision": "3.1.2",
+    "revision": "3.1.3",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
@@ -37,7 +37,7 @@
     "emulator": "Compiler profile recorded on the final code under qemu-arm, 21 routes (every galaxy in Performance, six again in Quality), 19,008 functions; shader seed: the 3.1.1 seed + 118 programs from the test console's cache + 24 from the 3.1.2 console harvest (5,651), closure checked by tools/pack24/refill_pack.py.",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "12 Dec 2026, PS Vita at 500 MHz with the 4th core, player builds, 5-stage tour, 2 rounds each (pix23 10 s picture counts): Comet Observatory 3.1.1 56.6 -> 3.1.2 57.7 fps, Good Egg 58.4 -> 59.0, Honey Hive 52.1 -> 52.8, Beach Bowl 41.3 -> 44.1 (41.3-48.5 over three runs), Freezeflame 58.5 -> 58.7; Beach Bowl pictures over the limit 74 -> 56 per visit. Logging-build A/B rounds ab5-ab9, a verify run (DLCACHE/TEXTRUST verify, ocean mesh compare: 0 differences) and the release checks (rc312) on the same console. 13 Dec 2026: console shader harvest of the final code (GXV_SEEDWALK=1 + GXV_STAGE_ENUM=2, every stop of tools/pack24/tour_legs.txt in Performance 131/131, every galaxy in Quality 43/43, domes, library, Multiplayer menus, 2P demo); A/B ab10-ab12 (finisher poll, Honey Hive census and switches, flight 30 / flush prefetch / state-list prefetch): left off; N12 front end and game thread 0.7-0.8 ms lighter in Honey Hive."
+    "consoleRuns": "14 Dec 2026 (3.1.3): verified on real PS Vita across four console runs (0 crashes, 0 psp2core dumps): (1) normal cold boot with clean 8ab5b3ee cache and no env.txt (498 MHz, 4 cores, 5,651-shader package seed, 48 MiB vitaGL main pool + cached stream), (2) stock 444 MHz / 3-core / non-kubridge path (GXV_CORE3=0, GXV_VGL_STREAM_CACHED=0: 64 MiB vitaGL main pool / 16 MiB circular, zero kubridge calls), (3) forced Launch Guard Safe Mode on stock 444 MHz (26 optional switches suppressed, scalar __aeabi_mem*, untouched 96 MiB heap, synchronous boot), and (4) 2-stage Performance tour (AstroGalaxy + HeavenlyBeachGalaxy) matching 3.1.2 frame rates. Earlier 3.1.2 measurements (12-13 Dec 2026): PS Vita at 500 MHz with the 4th core, player builds, 5-stage tour, 2 rounds each: Comet Observatory 57.7 fps, Good Egg 59.0, Honey Hive 52.8, Beach Bowl 44.1 (41.3-48.5), Freezeflame 58.7; full 5,651-shader console harvest and 21-route PGO profile."
   },
   "publicReleaseAccepted": true
 }

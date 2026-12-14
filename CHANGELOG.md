@@ -1,3 +1,18 @@
+# Version 3.1.3 — December 2026
+
+**Start-up crash and Safe Mode hotfix for 3.1.2.** Fixes the early start-up crash reported by some players on 3.1.2 (GitHub #53) and makes Launch Guard Safe Mode fall back cleanly to a 3.0.4-safe runtime baseline — with zero performance or visual quality changes on normal boots. Upgrading keeps all saves and settings intact, preserves the full 5,651-shader Wave 7 FP16 package seed and 21-route ARMv7 PGO profile, and stays compatible with 3.0–3.1.2 multiplayer (`build id 3.0.0`, protocol 5).
+
+### Fixes
+- **Fixed start-up race during shader-pack preload.** On asynchronous render start (`GXV_RENDER_ASYNC=1`), the render thread could read the shader RAM pack before the main thread finished populating it. The render thread now waits for the acquire flag before reading the pack.
+- **Fixed vitaGL memory pool sizing without `kubridge` / in Safe Mode.** When cached vertex streaming is unavailable or disabled (consoles without `kubridge >= 0.3.1` or in Safe Mode), vitaGL now keeps the full 16 MiB circular / 64 MiB main pool instead of running with the tighter 6 MiB / 48 MiB pool, and skips calling `kuPowerGetSysClockFrequency()` when cached streaming is off.
+- **Fixed `__aeabi_mem*` wrappers ignoring `GXV_SMALLCOPY=0`.** The ARM RTABI copy/move/set wrappers now stay on their strict 4-byte-aligned scalar path during early C runtime start-up and whenever `GXV_SMALLCOPY=0` (including Safe Mode).
+- **Complete Launch Guard Safe Mode.** If a console ever crashes early on boot, Safe Mode now disables all 26 optional 3.1/3.1.2 runtime switches (including async render start, `fasttls`, `envcache`, `perf312`, `shaderpack`, clock requests, and `GXV_VGL_*` switches) and skips the 512 KiB OOM reserve / `new` handler when `GXV_MALLOC_ARENA=0`, leaving newlib's 96 MiB heap untouched while keeping the precompiled `8ab5b3ee` shader cache key active.
+- **Flushed early-boot log checkpoints.** Added immediate log flushes around render-thread start and `vglInitWithCustomSizes()` so any start-up failure is never hidden behind the log flusher's 100 ms interval.
+
+Full engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-313-changes).
+
+---
+
 # Version 3.1.2 — December 2026
 
 **The Beach Bowl and crash-fix update.** Less work under the water, a quicker front end, and fixes for a boot crash and the Honey Hive Bee Mushroom crash. Upgrading keeps all saves and settings intact, and online play and multiplayer still work with 3.0–3.1.1 players.

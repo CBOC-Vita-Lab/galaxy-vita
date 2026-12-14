@@ -2548,6 +2548,7 @@ void PrepareFrontEnd() {
              std::getenv("GXV_NO_SHADERLIST") ? "off (GXV_NO_SHADERLIST)" : (std::getenv("GXV_SHADERLIST") ? std::getenv("GXV_SHADERLIST") : kShaderListFile),
              Exists(kShaderListFile) ? "found: all known shaders are compiled during the first frame" : "not there yet: shaders are compiled as the game needs them",
              std::getenv("GXV_TEXBUDGET") ? "GXV_TEXBUDGET (MiB)" : "32 MiB");
+    port_log_flush();
 
 }
 
@@ -2575,24 +2576,24 @@ bool StartGl(char* error, size_t errorSize) {
     sceKernelGetFreeMemorySize(&free);
     // Decide stream-buffer strategy before sizing vitaGL's RAM & circular pools:
     // Weak stub archives resolve kuKernel* to a non-null fallback stub returning -1 when kubridge.skprx is absent;
-    // probe kuPowerGetSysClockFrequency() (> 0 only when kubridge.skprx is loaded) before enabling cached writes.
+    // probe kuPowerGetSysClockFrequency() (> 0 only when kubridge.skprx is loaded) ONLY when cached stream is enabled
+    // so Safe Mode (GXV_VGL_STREAM_CACHED=0) never invokes any kubridge import.
     long streamCached = 1, streamCachedKib = 1024;
     EnvLong("GXV_VGL_STREAM_CACHED", streamCached, 0, 1);
     EnvLong("GXV_VGL_STREAM_CACHED_KIB", streamCachedKib, 256, 8192);
-    const bool kubridgeReady = (kuKernelFlushCaches != nullptr) &&
+    const bool kubridgeReady = (streamCached != 0) && (vglSetupCachedStream != nullptr) &&
+                               (kuKernelFlushCaches != nullptr) &&
                                (kuPowerGetSysClockFrequency != nullptr) &&
                                (kuPowerGetSysClockFrequency() > 0);
     const bool useCachedStream = streamCached && vglSetupCachedStream && kubridgeReady;
     long scratchStream = useCachedStream ? 1 : 0;
     EnvLong("GXV_VITA_SCRATCH", scratchStream, 0, 1);
-    // vitaGL's default circular_data_pool is 32 MiB inside VGL_MEM_RAM, which goes mostly unused
-    // whenever GL_STREAM_DRAW uses either vglSetupCachedStream (separate cached arena) or ordinary
-    // VGL_MEM_RAM allocations (scratchStream == 0). Shrinking it to 6 MiB (2 MiB/frame slice) and
-    // rebalancing VGL_MEM_RAM to 48 MiB more than doubles VGL_MEM_RAM headroom (7.6 -> ~17.5 MiB,
-    // preventing IceVolcanoGalaxy phycont spills) AND returns +16 MiB to OS main RAM (keeping
-    // GXV_HEAP_BIG well above its 16 MiB floor across long sessions).
-    const bool circularDrivesStream = (scratchStream != 0) && !useCachedStream;
-    long circularMib = circularDrivesStream ? 16 : 6;
+    // vitaGL's default circular_data_pool is 32 MiB inside VGL_MEM_RAM. When vglSetupCachedStream
+    // owns GL_STREAM_DRAW (kubridge >= 0.3.1), shrinking circular_data_pool to 6 MiB and rebalancing
+    // VGL_MEM_RAM to 48 MiB increases headroom and returns +16 MiB to OS main RAM. When cached stream
+    // is unavailable (no/old kubridge or Safe Mode), keep 3.0.4's proven 64 MiB RAM / 16 MiB circular
+    // headroom instead of tightening pools on untested non-kubridge paths.
+    long circularMib = useCachedStream ? 6 : 16;
     EnvLong("GXV_VITA_CIRCULAR_MIB", circularMib, 2, 64);
 #pragma weak vglSetCircularPoolSize // (a weak reference whatever vitaGL.h declares: a vitaGL build without the call keeps its default pool instead of failing to link)
     if (vglSetCircularPoolSize) vglSetCircularPoolSize(static_cast<uint32_t>(circularMib) * 1024u * 1024u);
@@ -2601,7 +2602,7 @@ bool StartGl(char* error, size_t errorSize) {
     // vitaGL's general pool (its rings and uniform ring, vertex and index data, everything it
     // allocates "for the CPU"): free main memory minus what is left to the system and sceGxm's
     // own buffers, capped. The plan and its reasons are in notes/vita-bringup.md (memory table).
-    long ramLimitMib = circularDrivesStream ? 64 : 48, ramReserveMib = 40;
+    long ramLimitMib = useCachedStream ? 48 : 64, ramReserveMib = 40;
     EnvLong("GXV_VITA_VGL_RAM_MIB", ramLimitMib, 16, 192); // (vitaGL caps an uncached pool at 200 MiB)
     EnvLong("GXV_VITA_RAM_RESERVE_MIB", ramReserveMib, 4, 200);
     int64_t ram = static_cast<int64_t>(free.size_user) - ramReserveMib * 1024 * 1024;
@@ -2879,7 +2880,10 @@ bool StartGl(char* error, size_t errorSize) {
     long lazyShark = 1;
     EnvLong("GXV_VGL_LAZY_SHARK", lazyShark, 0, 1);
 #if defined(GXV_SHADER_CACHE_PACK) && GXV_SHADER_CACHE_PACK
-    const bool havePack = g_compactConfigured.load(std::memory_order_acquire) || (g_shaderPack.Entries() > 0);
+    // Never read g_shaderPack.Entries() unlocked while PrepareShaderPack() may be loading it on the main thread
+    // under GXV_RENDER_ASYNC=1; check g_shaderPackDone (acquire) before reading g_shaderPack.
+    const bool havePack = g_compactConfigured.load(std::memory_order_acquire) ||
+                          (g_shaderPackDone.load(std::memory_order_acquire) && g_shaderPack.Entries() > 0);
 #else
     const bool havePack = false;
 #endif
@@ -2889,6 +2893,7 @@ bool StartGl(char* error, size_t errorSize) {
     g_lazySharkActive.store(useLazyShark, std::memory_order_release);
     port_log("[vgx-vita] vp38 lazy shader compiler: %s (GXV_VGL_LAZY_SHARK=%ld, seed=%d, symbol=%s)",
              useLazyShark ? "on" : "off", lazyShark, haveSeedPack ? 1 : 0, vglSetLazyShaderCompiler ? "present" : "absent");
+    port_log_flush();
     // g30 Wave 7: temporarily lift the render thread above Core 1's 0x4F audio worker during vglInitWithCustomSizes
     // (~2 s GPU/GXM bring-up) so boot audio setup does not preempt vitaGL init for +1.2-1.36 s.
     GLboolean fellBack = GL_FALSE;
@@ -2910,6 +2915,7 @@ bool StartGl(char* error, size_t errorSize) {
         fellBack = vglInitWithCustomSizes(0, kScreenW, kScreenH, static_cast<int>(ram), static_cast<int>(cdram), static_cast<int>(phycont), 0,
                                           msaaMode);
     }
+    port_log_flush();
     if (fellBack) port_log("[vgx-vita] vitaGL could not set %dx%d and fell back to a smaller display mode", kScreenW, kScreenH);
     // (strikersrev25) The back end reads GXV_MSAA itself (vgx_backend_gl.cpp MsaaProbe: whether the per-framebuffer rungs exist; GlobalSamples: the
     // depth-memory estimates). What vitaGL was started with is the truth: written back when it is not what the environment says (a later start-up guard

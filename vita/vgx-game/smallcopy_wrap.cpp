@@ -38,6 +38,12 @@ void* __real_memset(void* dst, int c, size_t n);
 SceUID __real_sceKernelAllocMemBlock(const char* name, SceKernelMemBlockType type, SceSize size, SceKernelAllocMemBlockOpt* opt);
 int __real_sceKernelFreeMemBlock(SceUID uid);
 
+// Exported gate for smallcopy_aeabi.S: 0 during early CRT init and Safe Mode (GXV_SMALLCOPY=0)
+// so __aeabi_mem* stays strictly 4-byte-aligned single-word/byte integer (no ldmia/stmia or
+// unaligned ldr/str on unknown Sony .suprx uncached/device memblocks). Set to 1 by
+// port_smallcopy_init() only when GXV_SMALLCOPY > 0.
+alignas(4) uint32_t g_smallcopy_aeabi_enabled = 0u;
+
 // Exported 512-byte 1-MiB uncached bitmap shared with smallcopy_aeabi.S.
 // Words 48..63 cover 0x60000000..0x7FFFFFFF (Vita CDRAM) from instruction 0.
 alignas(64) uint32_t g_smallcopy_uncached_mb[128] = {
@@ -882,6 +888,7 @@ static void ConfigureFromEnv() {
     const int census = env("GXV_COPY_CENSUS", 0);
     const int kinds = env("GXV_SMALLCOPY_KINDS", 7);
     g_enabled.store(mode > 0 ? 1 : 0, std::memory_order_release);
+    __atomic_store_n(&g_smallcopy_aeabi_enabled, mode > 0 ? 1u : 0u, __ATOMIC_RELEASE);
     g_kinds.store(static_cast<uint32_t>(kinds), std::memory_order_release);
     g_census.store(census > 0 ? 1 : 0, std::memory_order_release);
     g_render = sceKernelGetThreadId();
