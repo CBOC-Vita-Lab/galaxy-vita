@@ -1,16 +1,16 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.1.3",
-  "version": "3.1.3",
+  "releaseId": "galaxy-v3.1.4",
+  "version": "3.1.4",
   "date": "2026-12-14",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "1409dd9897fa9dea3ac7fd9168ef099c9f12a896a1163200bd60c8857f2a1eb9",
-    "runtimeSha256": "a2e788979d65ba27279115d24dd082961382294360b249a98979be8180aeeb2e"
+    "sha256": "23cb8d2170fe267aaa11b5c2148ba7cb5c384bd4333349ca5323282322f708f9",
+    "runtimeSha256": "f5aff5e741ec0720457623278ab18cc9958285dbb4a466cca2cad6a7213361d9"
   },
   "source": {
-    "revision": "3.1.3",
+    "revision": "3.1.4",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
@@ -37,7 +37,7 @@
     "emulator": "Compiler profile recorded on the final code under qemu-arm, 21 routes (every galaxy in Performance, six again in Quality), 19,008 functions; shader seed: the 3.1.1 seed + 118 programs from the test console's cache + 24 from the 3.1.2 console harvest (5,651), closure checked by tools/pack24/refill_pack.py.",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "14 Dec 2026 (3.1.3): verified on real PS Vita across four console runs (0 crashes, 0 psp2core dumps): (1) normal cold boot with clean 8ab5b3ee cache and no env.txt (498 MHz, 4 cores, 5,651-shader package seed, 48 MiB vitaGL main pool + cached stream), (2) stock 444 MHz / 3-core / non-kubridge path (GXV_CORE3=0, GXV_VGL_STREAM_CACHED=0: 64 MiB vitaGL main pool / 16 MiB circular, zero kubridge calls), (3) forced Launch Guard Safe Mode on stock 444 MHz (26 optional switches suppressed, scalar __aeabi_mem*, untouched 96 MiB heap, synchronous boot), and (4) 2-stage Performance tour (AstroGalaxy + HeavenlyBeachGalaxy) matching 3.1.2 frame rates. Earlier 3.1.2 measurements (12-13 Dec 2026): PS Vita at 500 MHz with the 4th core, player builds, 5-stage tour, 2 rounds each: Comet Observatory 57.7 fps, Good Egg 59.0, Honey Hive 52.8, Beach Bowl 44.1 (41.3-48.5), Freezeflame 58.7; full 5,651-shader console harvest and 21-route PGO profile."
+    "consoleRuns": "14 Dec 2026 (3.1.4): verified on real PS Vita (500 MHz, 4th core, 5,651-shader package seed, 0 compiler runs, 0 psp2core dumps) including Rolling Green Galaxy (TamakoroExLv1Galaxy:1, 59.8 fps, p99 16.7 ms). Earlier 14 Dec 2026 (3.1.3): verified across normal clean-cache boot, stock 444 MHz / 3-core / non-kubridge path (64 MiB main / 16 MiB circular vitaGL pools), forced Launch Guard Safe Mode (26 optional switches suppressed), and 2-stage Performance tour. Earlier 3.1.2 measurements (12-13 Dec 2026): Comet Observatory 57.7 fps, Good Egg 59.0, Honey Hive 52.8, Beach Bowl 44.1 (41.3-48.5), Freezeflame 58.7; full 5,651-shader console harvest and 21-route PGO profile."
   },
   "publicReleaseAccepted": true
 }

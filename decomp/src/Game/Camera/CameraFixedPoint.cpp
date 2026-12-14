@@ -22,7 +22,9 @@ void CameraFixedPoint::reset() {
 
 CameraTargetObj* CameraFixedPoint::calc() {
     TVec3f prevWatchDir = CameraLocalUtil::getWatchPos(this) - CameraLocalUtil::getPos(this);
-    MR::normalize(&prevWatchDir);
+    if (MR::normalizeOrZero(&prevWatchDir)) {
+        prevWatchDir.set(0.0f, 0.0f, 1.0f);
+    }
 
     TVec3f watchPos;
     CameraLocalUtil::makeWatchPoint(&watchPos, this, CameraLocalUtil::getTarget(this), 0.1f / 15.0f);
@@ -33,7 +35,9 @@ CameraTargetObj* CameraFixedPoint::calc() {
     CameraLocalUtil::setPos(this, pos);
 
     TVec3f watchDir = CameraLocalUtil::getWatchPos(this) - CameraLocalUtil::getPos(this);
-    MR::normalize(&watchDir);
+    if (MR::normalizeOrZero(&watchDir)) {
+        watchDir.set(prevWatchDir);
+    }
 
     switch (mCameraType) {
     case CameraType_ZoneUp: {

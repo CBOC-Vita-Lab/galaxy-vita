@@ -294,7 +294,13 @@ bool Tamakoro::receiveOtherMsg(u32 msg, HitSensor* pSender, HitSensor* pReceiver
     }
 
     if (msg == ACTMES_RUSH_FORCE_CANCEL) {
-        setNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByBind));
+        if (!isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindEnd))) {
+            MR::onBind(this);
+            MR::validateHitSensor(this, "Bind");
+            MR::validateClipping(this);
+            mAccelSensorCtrl->notifyDeactivate();
+            setNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByBind));
+        }
         return true;
     }
 
@@ -607,7 +613,9 @@ void Tamakoro::exeBindStartLand() {
             mTutorial->requestStart();
             setNerve(GET_NERVE(Tamakoro, TamakoroNrvTutorial));
         } else {
-            mTutorial->requestEnd();
+            if (mTutorial != nullptr) {
+                mTutorial->requestEnd();
+            }
             setNerve(GET_NERVE(Tamakoro, TamakoroNrvWait));
         }
     }

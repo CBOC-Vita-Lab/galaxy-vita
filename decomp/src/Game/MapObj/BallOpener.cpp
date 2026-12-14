@@ -37,7 +37,7 @@ BallOpener::~BallOpener() {
 }
 
 BallOpener::BallOpener(const char* pName)
-    : LiveActor(pName), mBoundSensor(), _A0(0, 0, 0), mInitialVelocity(0, 0, 0), mBindVelocity(0, 0, 0), mSettledFrames() {
+    : LiveActor(pName), mBoundSensor(), mHoleGravity(0, -1, 0), _A0(0, 0, 0), mInitialVelocity(0, 0, 0), mBindVelocity(0, 0, 0), mSettledFrames() {
     mCone = new BindCone(mPosition, TVec3f(0.0f, 1.0f, 0.0f), ::sHoleDepth, ::sHoleRadius);
 }
 
@@ -58,6 +58,9 @@ void BallOpener::init(const JMapInfoIter& rIter) {
 
 void BallOpener::initAfterPlacement() {
     MR::calcGravityVector(this, &mHoleGravity, nullptr, 0);
+    if (MR::isNearZero(mHoleGravity)) {
+        mHoleGravity.set(0.0f, -1.0f, 0.0f);
+    }
     mCone->setDirection(mHoleGravity);
 }
 
@@ -65,7 +68,7 @@ void BallOpener::control() {
 }
 
 bool BallOpener::receiveOtherMsg(u32 msg, HitSensor* pSender, HitSensor* pReceiver) {
-    if (msg == ACTMES_SPHERE_PLAYER_BINDED) {
+    if (msg == ACTMES_SPHERE_PLAYER_BINDED && isNerve(GET_NERVE(BallOpener, BallOpenerNrvWait)) && mBoundSensor == nullptr) {
         f32 radiusSquared = pReceiver->mRadius * pReceiver->mRadius;
 
         TVec3f offset = pReceiver->mPosition - pSender->mPosition;
@@ -96,6 +99,12 @@ void BallOpener::exeWait() {
 }
 
 void BallOpener::exeSetCenter() {
+    if (mBoundSensor == nullptr || MR::isDead(mBoundSensor->mHost)) {
+        mBoundSensor = nullptr;
+        setNerve(GET_NERVE(BallOpener, BallOpenerNrvWait));
+        return;
+    }
+
     if (MR::isFirstStep(this)) {
         mSettledFrames = 0;
         MR::invalidateClipping(this);
@@ -116,16 +125,25 @@ void BallOpener::exeSetCenter() {
     MR::startLevelSound(this, "SE_OJ_LV_BALL_OPN_SETTING");
 
     if (mSettledFrames > ::sLaunchFixTime || MR::isGreaterStep(this, ::sForceSetCenterTime)) {
+        mBindVelocity.zero();
+        MR::zeroVelocity(mBoundSensor->mHost);
         setNerve(GET_NERVE(BallOpener, BallOpenerNrvOpen));
     }
 }
 
 void BallOpener::exeOpen() {
+    if (mBoundSensor == nullptr || MR::isDead(mBoundSensor->mHost)) {
+        mBoundSensor = nullptr;
+        setNerve(GET_NERVE(BallOpener, BallOpenerNrvWait));
+        return;
+    }
+
     if (MR::isFirstStep(this)) {
+        MR::zeroVelocity(mBoundSensor->mHost);
         mBoundSensor->receiveMessage(ACTMES_SET_UP_JUMP_HOLE, getSensor("body"));
     }
 
-    if (MR::isStep(this, ::sSetUpTime)) {
+    if (MR::isGreaterEqualStep(this, ::sSetUpTime)) {
         MR::zeroVelocity(mBoundSensor->mHost);
         mBoundSensor->receiveMessage(ACTMES_END_BALL_BIND, getSensor("body"));
         mBoundSensor = nullptr;

@@ -1,3 +1,17 @@
+# Version 3.1.4 — December 2026
+
+**Rolling Green Galaxy / Star Ball & launch-physics bugfix update.** Fixes the Rolling Green Galaxy blue-sky teleport when jumping into the first hole (GitHub #54), along with a codebase-wide audit and fix of similar Star Ball, launcher, Big Bubble, and camera math bugs — with **zero performance or visual quality changes**, keeping the full 5,651-shader Wave 7 FP16 package seed, 21-route ARMv7 PGO profile, and 3.0–3.1.3 multiplayer compatibility (`build id 3.0.0`, protocol 5).
+
+### Fixes
+- **Fixed Rolling Green Galaxy blue-sky teleport when jumping into a Star Ball hole (`JumpHole` / `BallOpener`, GitHub #54).** In `MR::bindSpereToCone` (`GeometryBindUtil.cpp`), crossing the cone wall computed the corrected sphere position but never assigned it to `pResult->mPosition`, leaving the output at `(0, 0, 0)` and flinging Mario and the Star Ball thousands of units away into empty blue sky. Also normalized `BindCone::setDirection`, added zero-gravity and dead-host guards in `JumpHole` and `BallOpener`, and stopped stale velocity drift when entering the launch setup state.
+- **Fixed Star Ball (`Tamakoro`) null-pointer crash and force-cancel softlock.** Guarded `mTutorial->requestEnd()` when `mTutorial` is null (non-tutorial Star Balls), and restored map collision (`onBind`), `"Bind"` sensor, and clipping if `Tamakoro` is force-cancelled mid-hole.
+- **Fixed divide-by-zero / `NaN` launch and Big Bubble traps.** Added the missing `return;` in `OctahedronBezierSurface::calcBezierHandlePoint` (preventing `0/0 -> NaN` on Big Bubbles), guarded `t == 0` in `MR::calcParabolicFunctionParam`, and added safe duration/length guards in `JumpHole`, `DragonHeadFlower`, `SpinDriver`, and `SphereRailDash`.
+- **Hardened fixed-point cameras against `NaN` / singular matrices.** Initialized the inverse view matrix before `invert()` in `CameraViewInterpolator`, and switched `CameraFixedPoint` and `CameraFixedThere` to safe `normalizeOrZero` with fallbacks so coincident camera/target vectors cannot poison the camera with `NaN`.
+
+Full engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-314-changes).
+
+---
+
 # Version 3.1.3 — December 2026
 
 **Start-up crash and Safe Mode hotfix for 3.1.2.** Fixes the early start-up crash reported by some players on 3.1.2 (GitHub #53) and makes Launch Guard Safe Mode fall back cleanly to a 3.0.4-safe runtime baseline — with zero performance or visual quality changes on normal boots. Upgrading keeps all saves and settings intact, preserves the full 5,651-shader Wave 7 FP16 package seed and 21-route ARMv7 PGO profile, and stays compatible with 3.0–3.1.2 multiplayer (`build id 3.0.0`, protocol 5).

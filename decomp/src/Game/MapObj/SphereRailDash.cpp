@@ -69,7 +69,12 @@ void SphereRailDash::exeWait() {
         }
 
         f32 endSpeed = _A0;
-        f32 duration = 3.0f * MR::getRailTotalLength(this) / (speed + 2.0f * endSpeed);
+        f32 railLen = MR::getRailTotalLength(this);
+        f32 denom = speed + 2.0f * endSpeed;
+        f32 duration = (railLen > 0.0f && denom > 0.0001f) ? (3.0f * railLen / denom) : 1.0f;
+        if (!(duration >= 1.0f)) {
+            duration = 1.0f;
+        }
         f32 acceleration = 2.0f * (endSpeed - speed) / duration;
         _B0 = -acceleration / (2.0f * duration) / 3.0f;
         _B4 = acceleration / 2.0f;
@@ -96,7 +101,8 @@ void SphereRailDash::exeRailMove() {
         MR::setRailCoord(this, time * (_B8 + time * (_B4 + _B0 * time)));
     }
 
-    f32 progress = MR::getRailCoord(this) / MR::getRailTotalLength(this);
+    f32 railLen = MR::getRailTotalLength(this);
+    f32 progress = (railLen > 0.0f) ? (MR::getRailCoord(this) / railLen) : 1.0f;
     _90 += _A4;
     _A4.mult(0.85f);
     TVec3f previousPosition(_8C->mHost->mPosition);

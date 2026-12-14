@@ -1,5 +1,5 @@
 {
-  "release": "galaxy-v3.1.3",
+  "release": "galaxy-v3.1.4",
   "scope": "Every source file of the release (decomp/, platform/, vita/, tests/, tools/, armhf/ and the root build files) with its SHA-256",
   "files": [
     {
@@ -10788,11 +10788,11 @@
     },
     {
       "path": "decomp/src/Game/Camera/CameraFixedPoint.cpp",
-      "sha256": "876d1a229a572b1cf4ded76a76dd15634837143bfff40fd9d6bcf8f2e62a98b7"
+      "sha256": "e9ee356f9d5c7ad858fdd60cb58eaebc71b8a5cff76baeb47bbeb12f2288ac60"
     },
     {
       "path": "decomp/src/Game/Camera/CameraFixedThere.cpp",
-      "sha256": "b85befbb28206a124db1c903a3303631aabd275966eca8a3267f31c66c766513"
+      "sha256": "264da691a447646c47ba92cb182267755420445b5ad2bc9ede9d0decba139867"
     },
     {
       "path": "decomp/src/Game/Camera/CameraFollow.cpp",
@@ -11016,7 +11016,7 @@
     },
     {
       "path": "decomp/src/Game/Camera/CameraViewInterpolator.cpp",
-      "sha256": "3591506735393b647fe29c835144deb175fff4ab2c25d112f50f2a7aa4b4bf3c"
+      "sha256": "b452443f09c914a64a3d5d6ebac05af5ad972976d838b2ea6c254472b235928d"
     },
     {
       "path": "decomp/src/Game/Camera/CameraWaterFollow.cpp",
@@ -12648,7 +12648,7 @@
     },
     {
       "path": "decomp/src/Game/MapObj/BallOpener.cpp",
-      "sha256": "ec36d744a3ce0fbdfee46eebfa08071487044b7484c58e169f393c719ae1fdc9"
+      "sha256": "72d61483cdf415fa733a742940815baaf9a7e97e9c877e5196c6ddb74e7b1d33"
     },
     {
       "path": "decomp/src/Game/MapObj/BallRail.cpp",
@@ -12892,7 +12892,7 @@
     },
     {
       "path": "decomp/src/Game/MapObj/DragonHeadFlower.cpp",
-      "sha256": "55b83fbe3e5a849dc0c4829cf2ce76345870054278adeeb4d81ef25dbe673cb6"
+      "sha256": "31c89f140212aab7b3f2dce2601fb8218b7c97d77726dd8c148296aff3334b64"
     },
     {
       "path": "decomp/src/Game/MapObj/DriftWood.cpp",
@@ -13092,7 +13092,7 @@
     },
     {
       "path": "decomp/src/Game/MapObj/JumpHole.cpp",
-      "sha256": "2b8a8d1e5c36a5127e34799fb62cd9058d89748042f45876a5f8c0be6f9e9feb"
+      "sha256": "7ad2e278ab7c374bc7c7425b188214f72123d7a912972eb7e3e5e5e1373bb8da"
     },
     {
       "path": "decomp/src/Game/MapObj/JumpStand.cpp",
@@ -13592,7 +13592,7 @@
     },
     {
       "path": "decomp/src/Game/MapObj/SphereRailDash.cpp",
-      "sha256": "2219355f0bf8a194c0fa233f4931e06d3eba2687a2ed343cbd1c9d9336d9444a"
+      "sha256": "ac0a3d5734b74ee075d02a87a050251efe84733a961440fdb96c25decb7f240e"
     },
     {
       "path": "decomp/src/Game/MapObj/SpiderCoin.cpp",
@@ -13632,7 +13632,7 @@
     },
     {
       "path": "decomp/src/Game/MapObj/SpinDriver.cpp",
-      "sha256": "3db19d6c6cb48b46e6541f436bffccbd0b19717957b821668e2065b6b2fbff39"
+      "sha256": "ba678ea4aeffc01e032b6687d308a02a87d24b0ba9d8a7ba81f064ce78791f0c"
     },
     {
       "path": "decomp/src/Game/MapObj/SpinDriverCamera.cpp",
@@ -14780,7 +14780,7 @@
     },
     {
       "path": "decomp/src/Game/Ride/Tamakoro.cpp",
-      "sha256": "5f49c68373c914351c6081306c19835059c3d667b147216d323116569449be54"
+      "sha256": "46ef4506b07921aec09ec0c01e69dc432056b3b7a778ea3208f1237204b088d3"
     },
     {
       "path": "decomp/src/Game/Ride/TamakoroTutorial.cpp",
@@ -15992,7 +15992,7 @@
     },
     {
       "path": "decomp/src/Game/Util/GeometryBindUtil.cpp",
-      "sha256": "006f015132542bde34ce4a172f3b2f33afc37ae349f504a1f984ee8d932ba95a"
+      "sha256": "52296f5737f39d3b9c4e4790f2efec1a460a20f57a3101e3f3a9f7fbe68a7564"
     },
     {
       "path": "decomp/src/Game/Util/GravityUtil.cpp",
@@ -16056,7 +16056,7 @@
     },
     {
       "path": "decomp/src/Game/Util/MathUtil.cpp",
-      "sha256": "26859245a0903b231f0ac4f9e0e4c2999668e06913102f350855ca3bd6dd75e8"
+      "sha256": "ac42ebf02fa9bdea1ee87c4bf56ca74d8d57913a7b4632e54a72f626b3d2c0f1"
     },
     {
       "path": "decomp/src/Game/Util/MemoryUtil.cpp",
@@ -16092,7 +16092,7 @@
     },
     {
       "path": "decomp/src/Game/Util/OctahedronBezierSurface.cpp",
-      "sha256": "16f5e867e7c95e6e5c2c2503c47516a6f822249976e17172e7bbf0f0b95f39d6"
+      "sha256": "21407591ed6e17243adf602daffa14867bdc981d72858edb9020787e7a407e43"
     },
     {
       "path": "decomp/src/Game/Util/ParabolicPath.cpp",
@@ -31968,7 +31968,7 @@
     },
     {
       "path": "vita/vgx-game/CMakeLists.txt",
-      "sha256": "b60f0f199c11d8ea6e6d0338505e92621d6f1c2ab68c092fa6c50d5188f244de"
+      "sha256": "4c46f2f6636ff32264c28583dda37f3d9779b29519aafdd97e9c7de217233668"
     },
     {
       "path": "vita/vgx-game/alloc_wrap.cpp",

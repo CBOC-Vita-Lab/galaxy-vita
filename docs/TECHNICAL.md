@@ -70,6 +70,16 @@ start), 720x480, 800x504, 880x520, 960x544, then 960x544 with the EFB multisampl
 
 The package has no LiveArea Settings tile (`template.xml` has no `liveitem`, content-rev 4; `settings.png` stays in the tree but is not in the VPK; `tools/handheld/check_livearea.py` requires the tile to be absent). Settings open inside the game: a **Settings** choice on the Single Player / Multiplayer screen and **△ Settings** in the pause menu. An updated console keeps the old tile (the Vita does not refresh LiveArea); its `psla:-settings` request opens the in-game Settings. Rows that were removed are forced to their defaults for the run (file lines kept) and env.txt still wins: [TESTER-SWITCHES.md](TESTER-SWITCHES.md). Safe saves is always on (`SMG_ATOMIC_SAVES=0` still turns it off for a test).
 
+## Version 3.1.4 changes
+
+3.1.4 fixes the Rolling Green Galaxy blue-sky teleport when jumping into the first `JumpHole` (GitHub #54) and closes a codebase-wide audit of similar cone-bind, Star Ball, parabolic launcher, Big Bubble, and camera `NaN` / divide-by-zero bugs (same 21-route PGO profile, same 5,651-shader Wave 7 FP16 package seed, same normal-boot performance and rendering).
+
+- **Star Ball hole cone-bind teleport (`decomp/src/Game/Util/GeometryBindUtil.cpp`):** added missing `pResult->mPosition = correction;` in `MR::bindSpereToCone` when `within && wasInside != isInside` (previously left `BindResult::mPosition` at `(0, 0, 0)`, teleporting `Tamakoro` + Mario into empty skybox when jumping into the rim of a `JumpHole` or `BallOpener`), and normalized `mDirection` in `BindCone::setDirection`.
+- **Launcher & hole hardening (`JumpHole.cpp`, `BallOpener.cpp`, `DragonHeadFlower.cpp`, `MathUtil.cpp`, `SpinDriver.cpp`, `SphereRailDash.cpp`):** guarded `t <= 0.0001f` in `MR::calcParabolicFunctionParam` against `Inf`/`NaN`; clamped `JumpHole::mLaunchDuration` and `DragonHeadFlower::mParabolaSteps` to `>= 1` (catching `0` and `NaN`); initialized launch/gravity fields, added zero-gravity and dead-host guards, zeroed host velocity on `SetCenter` timeout, and guarded zero-step/zero-length divisions in `SpinDriver` and `SphereRailDash`.
+- **Star Ball state hardening (`decomp/src/Game/Ride/Tamakoro.cpp`):** null-checked `mTutorial->requestEnd()` in `exeBindStartLand()` (for non-tutorial Star Balls), and restored `MR::onBind`, `"Bind"` sensor, clipping, and tilt controller deactivation on `ACTMES_RUSH_FORCE_CANCEL`.
+- **Big Bubble `NaN` fix (`decomp/src/Game/Util/OctahedronBezierSurface.cpp`):** added the missing `return;` inside `if (MR::isNearZero(distAB) || MR::isNearZero(distCB))` in `calcBezierHandlePoint` so `distCB / distAB` does not divide `0/0` and overwrite handles with `NaN`.
+- **Camera `NaN` / singular-matrix guards (`CameraViewInterpolator.cpp`, `CameraFixedPoint.cpp`, `CameraFixedThere.cpp`):** initialized `TPos3f inv` to identity before `inv.invert(mMtx)` so a singular `mMtx` cannot send stack garbage to `MR::setCameraViewMtx`, and replaced unguarded `MR::normalize` calls with `MR::normalizeOrZero` + safe fallbacks.
+
 ## Version 3.1.3 changes
 
 3.1.3 is a targeted start-up stability and Launch Guard Safe Mode hotfix on top of 3.1.2 (same 21-route PGO profile, same 5,651-shader Wave 7 FP16 package seed, same normal-boot performance and rendering).

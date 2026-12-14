@@ -15,7 +15,7 @@ namespace {
         if (MR::isNearZero(distAB) || MR::isNearZero(distCB)) {
             pHandle1->set(rPointB + v1 * diagonalRate);
             pHandle2->set(rPointB + v2 * diagonalRate);
-            // no return??
+            return;
         }
 
         TVec3f v3;

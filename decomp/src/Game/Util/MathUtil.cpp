@@ -407,9 +407,9 @@ namespace MR {
         f32 t2 = (max - discRoot) / end;
 
         f32 t;
-        if (0.0f <= t1 && t1 <= 1.0f) {
+        if (0.0001f < t1 && t1 <= 1.0f) {
             t = t1;
-        } else if (0.0f <= t2 && t2 <= 1.0f) {
+        } else if (0.0001f < t2 && t2 <= 1.0f) {
             t = t2;
         } else {
             t = 1.0f;

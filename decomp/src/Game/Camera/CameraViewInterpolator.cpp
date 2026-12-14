@@ -57,6 +57,7 @@ void CameraViewInterpolator::updateCameraMtx(MtxPtr pMtx, const TVec3f& rPos, co
     reduceOscillation();
 
     TPos3f inv;
+    inv.identity();
     inv.invert(mMtx);
     MR::setCameraViewMtx(inv, mInterpolateTime > 0, isUpdated, mTargetPosition);
     MR::setFovy(mFovy);

@@ -726,7 +726,7 @@ void SpinDriver::cancelBind() {
 }
 
 void SpinDriver::updateBindPosition() {
-    f32 progress = static_cast< f32 >(getNerveStep()) / _124;
+    f32 progress = (_124 > 0) ? (static_cast< f32 >(getNerveStep()) / _124) : 1.0f;
 
     TVec3f oldPos(_B8);
 

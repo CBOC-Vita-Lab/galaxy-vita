@@ -14,9 +14,9 @@ Thanks for playing! If something here bothers you, or you find something new, op
 - **Stock consoles (444 MHz, 3 cores) run at lower frame rates.** The game boots and plays, but expect fewer fps than on a Vita with CapUnlocker and a 500 MHz overclock.
 - **The first boot after updating rebuilds some caches.** It can take a little longer than usual. Later starts are quick again.
 
-## Multiplayer (3.0–3.1.3)
+## Multiplayer (3.0–3.1.4)
 
-Version 3.1.3 uses multiplayer build id `3.0.0` (MP protocol `5`), so it plays seamlessly with 3.0–3.1.2 consoles.
+Version 3.1.4 uses multiplayer build id `3.0.0` (MP protocol `5`), so it plays seamlessly with 3.0–3.1.3 consoles.
 
 **Multiplayer has been verified live on a real PS Vita** (25–27 November 2026): Play Together on Wi-Fi with a second player joining from a computer (5–16 ms ping). Menus, gathering screen, fly-in, play, bubble rescue, checkpoints, even 60/30 pacing, smooth remote movement, full Luigi face-first fly-in, bubble-follow camera, and leaving all passed on hardware. Everything else (two physical Vitas together, Nearby ad hoc, far-away codes on real routers, four players on hardware) has been tried only on computers.
 The checklist for additional console tests is in [docs/MULTIPLAYER-HARDWARE-TEST.md](docs/MULTIPLAYER-HARDWARE-TEST.md). Expect rough edges in untested paths, and please report them.

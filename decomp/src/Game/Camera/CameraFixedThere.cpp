@@ -136,7 +136,9 @@ void CameraFixedThere::updateNormalUpVec(const TVec3f& rFront) {
     TVec3f side = up.cross(rFront);
     up.cross(mAxis, side);
 
-    MR::normalize(&up);
+    if (MR::normalizeOrZero(&up)) {
+        up.set(mUp);
+    }
 
     TPos3f rot;
     rot.makeRotate(rFront, -mRoll);

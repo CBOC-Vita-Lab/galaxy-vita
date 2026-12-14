@@ -51,6 +51,7 @@ void BindCone::setPosition(const TVec3f& rPosition) {
 
 void BindCone::setDirection(const TVec3f& rDirection) {
     mDirection = rDirection;
+    MR::normalizeOrZero(&mDirection);
     calcVertexPosition();
 }
 
@@ -138,6 +139,7 @@ namespace MR {
         if (within && wasInside != isInside) {
             if (pResult != nullptr) {
                 TVec3f correction(nextPosition - contactDirection * (distance + rSphere.getRadius()));
+                pResult->mPosition = correction;
                 pResult->mContactPosition = closest;
                 pResult->mNormal = -contactDirection;
                 pResult->mIsBound = true;

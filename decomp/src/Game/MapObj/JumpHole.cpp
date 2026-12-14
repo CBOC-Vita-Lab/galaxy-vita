@@ -42,7 +42,9 @@ namespace NrvJumpHole {
 };  // namespace NrvJumpHole
 
 JumpHole::JumpHole(const char* pName)
-    : LiveActor(pName), mBoundSensor(), mLaunchStart(0, 0, 0), mBindVelocity(0, 0, 0), mHoleGravity(0, 0, 0), mSettledFrames() {
+    : LiveActor(pName), mBoundSensor(), mLaunchTime(0.0f), mLaunchStart(0, 0, 0), mBindVelocity(0, 0, 0), mHoleGravity(0, -1, 0),
+      mLaunchGravity(0, -1, 0), mLaunchDirection(0, 0, 0), mLaunchDuration(1), mLaunchDistance(0.0f), mLaunchQuadratic(0.0f), mLaunchLinear(0.0f),
+      mSettledFrames() {
     mCone = new BindCone(mPosition, TVec3f(0.0f, 1.0f, 0.0f), ::sHoleDepth, ::sHoleRadius);
 }
 
@@ -68,6 +70,9 @@ void JumpHole::init(const JMapInfoIter& rIter) {
 
 void JumpHole::initAfterPlacement() {
     MR::calcGravityVector(this, &mHoleGravity, nullptr, 0);
+    if (MR::isNearZero(mHoleGravity)) {
+        mHoleGravity.set(0.0f, -1.0f, 0.0f);
+    }
     mCone->setDirection(mHoleGravity);
 }
 
@@ -76,7 +81,7 @@ void JumpHole::control() {
 }
 
 bool JumpHole::receiveOtherMsg(u32 msg, HitSensor* pSender, HitSensor* pReceiver) {
-    if (msg == ACTMES_SPHERE_PLAYER_BINDED) {
+    if (msg == ACTMES_SPHERE_PLAYER_BINDED && isNerve(GET_NERVE(JumpHole, JumpHoleNrvWait)) && mBoundSensor == nullptr) {
         f32 radiusSquared = pReceiver->mRadius * pReceiver->mRadius;
         TVec3f offset = pReceiver->mPosition - pSender->mPosition;
         TVec3f lateral;
@@ -102,6 +107,13 @@ void JumpHole::exeWait() {
 }
 
 void JumpHole::exeSetCenter() {
+    if (mBoundSensor == nullptr || MR::isDead(mBoundSensor->mHost)) {
+        mBoundSensor = nullptr;
+        setNerve(GET_NERVE(JumpHole, JumpHoleNrvWait));
+        MR::validateClipping(this);
+        return;
+    }
+
     if (MR::isFirstStep(this)) {
         mSettledFrames = 0;
     }
@@ -119,11 +131,20 @@ void JumpHole::exeSetCenter() {
     if (mSettledFrames > ::sLaunchFixTime || MR::isGreaterStep(this, ::sForceSetCenterTime)) {
         setNerve(GET_NERVE(JumpHole, JumpHoleNrvSetUp));
         mBindVelocity.zero();
+        MR::zeroVelocity(mBoundSensor->mHost);
     }
 }
 
 void JumpHole::exeSetUp() {
+    if (mBoundSensor == nullptr || MR::isDead(mBoundSensor->mHost)) {
+        mBoundSensor = nullptr;
+        setNerve(GET_NERVE(JumpHole, JumpHoleNrvWait));
+        MR::validateClipping(this);
+        return;
+    }
+
     if (MR::isFirstStep(this)) {
+        MR::zeroVelocity(mBoundSensor->mHost);
         mBoundSensor->receiveMessage(ACTMES_SET_UP_JUMP_HOLE, getSensor("body"));
     }
 
@@ -133,6 +154,13 @@ void JumpHole::exeSetUp() {
 }
 
 void JumpHole::exeRailMove() {
+    if (mBoundSensor == nullptr || MR::isDead(mBoundSensor->mHost)) {
+        mBoundSensor = nullptr;
+        setNerve(GET_NERVE(JumpHole, JumpHoleNrvWait));
+        MR::validateClipping(this);
+        return;
+    }
+
     if (MR::isFirstStep(this)) {
         mLaunchTime = 0.0f;
         initParabola(mBoundSensor->mHost->mPosition);
@@ -216,5 +244,6 @@ void JumpHole::initParabola(const TVec3f& rPosition) {
     MR::separateScalarAndDirection(&mLaunchDistance, &mLaunchDirection, mLaunchDirection);
     MR::calcParabolicFunctionParam(&mLaunchQuadratic, &mLaunchLinear, startHeight, endHeight);
     mLaunchStart = rPosition;
-    mLaunchDuration = MR::fastSqrtf(MR::abs(2.0f * mLaunchQuadratic / ::sGravityAcc));
+    f32 rawDuration = MR::fastSqrtf(MR::abs(2.0f * mLaunchQuadratic / ::sGravityAcc));
+    mLaunchDuration = (rawDuration >= 1.0f && rawDuration < 6000.0f) ? static_cast< u32 >(rawDuration) : 1u;
 }
