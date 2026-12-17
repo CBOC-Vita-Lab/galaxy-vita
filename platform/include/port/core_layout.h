@@ -83,6 +83,9 @@ template <class Get> Switches ReadSwitches(Get get) {
     const char* clockCore = get("GXV_CLOCK_CORE");
     const int cc = clockCore && *clockCore ? std::atoi(clockCore) : 0;
     s.clockCore = cc == 1 || cc == 2 ? cc : 0;
+    // GXV_STOCK_SIM=1 simulates a stock 3-core console: keep everything off the fourth core and skip the probe.
+    const char* stock = get("GXV_STOCK_SIM");
+    if (stock && *stock && std::atoi(stock) != 0) return s;
     // GXV_CORE3: 0 off, 1 every part, anything else (unset, "auto") each part's own default.
     const int all = PartSwitch(get("GXV_CORE3"), 1);
     if (all == 0) return s;

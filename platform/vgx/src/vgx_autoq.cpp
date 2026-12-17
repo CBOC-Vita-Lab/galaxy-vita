@@ -385,6 +385,8 @@ void Controller::ResetHolds() {
     missGpuSum_ = 0;
     missGpuN_ = 0;
     shedCalmT_ = 0;
+    ovT_ = ovGpuSum_ = ovBackendSum_ = ovSpanSum_ = 0;
+    ovN_ = 0;
     fastN_ = 0; // (Config::fast60: the pictures before a change, a stall or a quiet moment are not those of the next size)
 }
 
@@ -2093,10 +2095,14 @@ bool Controller::Add(const FrameTimes& in) {
         p23Hold = f.presentUs < p23SettleUntil_;
         if (p23Hold && !stall && !f.quiet) ++p23_.settleHeld;
     }
+    bool picBackendKnown = false;
+    uint64_t picBackendUs = 0;
     if (Target()) {
         bool currentRoom = false;
         const bool backendKnown = f.backendRunUs > 0 && prevRun > 0 && f.backendRunUs >= prevRun &&
             f.backendRunUs <= INT64_MAX && prevRun <= INT64_MAX;
+        picBackendKnown = backendKnown;
+        picBackendUs = backendKnown ? (f.backendRunUs - prevRun) : 0;
         // (GXV_PACE23: a picture whose own busy time was not delivered yet uses the last one, if it is recent)
         const bool p23Recent = P23() && f.timers && !f.busyKnown && p23BusyAge_ <= 6;
         const bool gpuKnown = f.timers ? (f.busyKnown || p23Recent) : !f.paced && f.gpuDoneUs != 0 && prevDone != 0;
@@ -2138,7 +2144,7 @@ bool Controller::Add(const FrameTimes& in) {
             const bool p23Span = P23() && gameOk && static_cast<double>(gameRun) >= cfg_.p23GameShare * static_cast<double>(interval);
             if (p23Span && picLate_ && cause != 1) ++p23_.gameSpan;
             picLateGpu_ = picLate_ && (cause == 0 || gpuByElimination) && (!gameOk || static_cast<double>(gameUs) <= fits) &&
-                (!backendKnown || static_cast<double>(backendUs) <= fits) && (lastFrontUs_ == 0 || static_cast<double>(lastFrontUs_) <= fits) &&
+                backendKnown && static_cast<double>(backendUs) <= fits && (lastFrontUs_ == 0 || static_cast<double>(lastFrontUs_) <= fits) &&
                 !(P23() && (p23Span || p23Hold));
             // (Config::cadenceUp: a picture on the steady 30 that the census, judging it against 33.3 ms, blames on the GPU, or with the
             // GPU's own time unknown and nothing else measured that made it late: the size may have cost it)
@@ -2146,7 +2152,7 @@ bool Controller::Add(const FrameTimes& in) {
             // (Config::fast60: the picture goes into the ring of the last ones, with its GPU time and its largest other stage)
             if (Fast60())
                 FastNote(f, interval, picLateGpu_, P23() ? gpuStageUs : (f.timers ? f.gpuBusyUs : fenceBusy), // (the 2.2 log's "GPU load 0 %": a picture with no busy time of its own counted as 0 ms)
-                         std::max({gameUs, backendUs, FrontStage() ? uint64_t(lastFrontUs_) : uint64_t(0)}));
+                         std::max({gameUs, backendUs, FrontStage() ? uint64_t(lastFrontUs_) : uint64_t(0)}), backendKnown, backendUs);
         }
         if (!gameKnown || !gameTurns || !backendKnown || !gpuKnown) {
             hintKnown_ = false;
@@ -2465,21 +2471,28 @@ bool Controller::Add(const FrameTimes& in) {
         // each reaches the budget, with a mean far over it.
         const double gms = static_cast<double>(f.gpuBusyUs) / 1000.0;
         // (Config::hold30: under the fixed cap the GPU timer counts waits as busy time: only a picture that came late for the GPU counts)
-        if (gms >= SevereBudgetMs() && (!Hold30() || picLateGpu_)) {
+        if (gms >= SevereBudgetMs() && (!Hold30() || picLateGpu_) && picBackendKnown) {
             ovT_ += static_cast<double>(interval) / 1e6;
             ovGpuSum_ += gms;
+            ovBackendSum_ += static_cast<double>(picBackendUs);
+            ovSpanSum_ += static_cast<double>(interval);
             ++ovN_;
         } else {
-            ovT_ = ovGpuSum_ = 0;
+            ovT_ = ovGpuSum_ = ovBackendSum_ = ovSpanSum_ = 0;
             ovN_ = 0;
         }
         const double mean = ovN_ ? ovGpuSum_ / ovN_ : 0.0;
+        const double ovCpu = ovSpanSum_ > 0.0 ? ovBackendSum_ / ovSpanSum_ : -1.0;
+        const double ovMeanIntervalMs = ovN_ ? (ovSpanSum_ / ovN_ / 1000.0) : 0.0;
         if (ovT_ >= cfg_.overloadSec && mean >= cfg_.overloadFrac * SevereBudgetMs() && sinceChange_ >= 6 &&
             !p23Hold && QgSettled() && (!P23() || P23ChangeAllowed(f.presentUs, true, 0.5)) &&
             (ovLastAt_ == 0 || f.presentUs >= ovLastAt_ + 1000000u) && (changes_ == 0 || f.presentUs >= last_.atUs + 1000000u)) {
-            ovT_ = ovGpuSum_ = 0;
+            ovT_ = ovGpuSum_ = ovBackendSum_ = ovSpanSum_ = 0;
             ovN_ = 0;
-            if (SevereStep(f.presentUs, mean)) return true;
+            if (ovCpu >= 0.0 && (HonestBusyEnabled() || ovMeanIntervalMs <= 0.0 || mean <= ovMeanIntervalMs * 1.15)) {
+                winCpu_ = ovCpu;
+                if (SevereStep(f.presentUs, mean)) return true;
+            }
         }
     }
     // One slow frame (a hitch): not counted. (Config::overload: unless the GPU was busy for most of it: that is the GPU's work, and at
@@ -2554,7 +2567,7 @@ void Controller::GateNote(const FrameTimes& f, uint64_t interval) {
 
 // Config::fast60: a picture into the ring of the last ones. Not counted (and the ring starts again): a quiet moment, a movie, a stall,
 // a picture on the steady 30 (the pacing's deliberate 30 is not a miss of 60). Not counted (the ring goes on): the settling after a change.
-void Controller::FastNote(const FrameTimes& f, uint64_t interval, bool lateGpu, uint64_t gpuUs, uint64_t otherUs) {
+void Controller::FastNote(const FrameTimes& f, uint64_t interval, bool lateGpu, uint64_t gpuUs, uint64_t otherUs, bool backendKnown, uint64_t backendUs) {
     if (f.quiet || f.movie || f.cadence30 || static_cast<double>(interval) > cfg_.gapResetMs * 1000.0) { fastN_ = 0; return; }
     if (P23() && f.presentUs < p23SettleUntil_) { fastN_ = 0; return; } // (GXV_PACE23: the settle after a load: nothing counts)
     if (f.presentUs < settleUntil_) return;
@@ -2562,7 +2575,9 @@ void Controller::FastNote(const FrameTimes& f, uint64_t interval, bool lateGpu, 
     p.intervalUs = static_cast<uint32_t>(std::min<uint64_t>(interval, 0xFFFFFFFFu));
     p.gpuUs = static_cast<uint32_t>(std::min<uint64_t>(gpuUs, 0xFFFFFFFFu));
     p.otherUs = static_cast<uint32_t>(std::min<uint64_t>(otherUs, 0xFFFFFFFFu));
+    p.backendUs = backendKnown ? static_cast<uint32_t>(std::min<uint64_t>(backendUs, 0xFFFFFFFFu)) : 0u;
     p.lateGpu = lateGpu;
+    p.backendKnown = backendKnown;
     fastHead_ = (fastHead_ + 1) % kFastRing;
     if (fastN_ < kFastRing) ++fastN_;
 }
@@ -2576,26 +2591,34 @@ int Controller::FastStep(uint64_t now) {
     if (fastN_ < k) return 0;
     // (the means are those of the pictures late for the GPU: at the start of a burst the ring still holds pictures from before it)
     unsigned late = 0;
-    double spanUs = 0, gpuUs = 0, otherUs = 0, lateIntervalUs = 0;
+    double spanUs = 0, gpuUs = 0, otherUs = 0, lateIntervalUs = 0, backendSumUs = 0;
+    bool allBackendKnown = true;
     for (unsigned i = 0; i < k; ++i) {
         const FastPic& p = fastRing_[(fastHead_ + kFastRing - 1 - i) % kFastRing];
         spanUs += p.intervalUs;
+        if (!p.backendKnown) allBackendKnown = false;
         if (!p.lateGpu) continue;
         ++late;
         lateIntervalUs += p.intervalUs;
         gpuUs += p.gpuUs;
         otherUs += p.otherUs;
+        backendSumUs += p.backendUs;
     }
     if (late < static_cast<unsigned>(cfg_.fast60Late) || spanUs > cfg_.fast60SpanSec * 1e6) return 0;
+    if (!allBackendKnown || lateIntervalUs <= 0.0) return 0;
     const uint64_t gap = static_cast<uint64_t>(cfg_.fast60GapSec * 1e6);
     if ((changes_ && now < last_.atUs + gap) || (fxEver_ && now < lastFxAt_ + gap) || (anisoAt_ != 0 && now < anisoAt_ + gap)) return 0;
     if (pendingUndo_ >= 0) return 0; // (a series that bought nothing is being undone)
     const double gpuMs = gpuUs / late / 1000.0, otherMs = otherUs / late / 1000.0, intervalMs = lateIntervalUs / late / 1000.0;
+    const double beCpu = backendSumUs / lateIntervalUs;
+    const double gpuLoad = gpuMs / cfg_.budgetMs;
+    if (beCpu < 0.0 || (!HonestBusyEnabled() && gpuMs > intervalMs * 1.15)) return 0;
     // (Config::qg: pictures that came qgGpuHoldFrac slower than the GPU and the other stages, ALL of the last fast60Pics (a late picture alone is
     // always 2+ retraces: with "Up to 60" a 20 ms GPU gives a 1-2 retrace mix, ~22 ms on average), were held by something else (the fixed 30
     // cap, a wait, the pacing): no step buys one of them. Console 491-c9SF1: every picture 33.3 ms, GPU 19-20 ms, 720 -> 664 -> 608 by this rule.)
     if (QG() && spanUs / k / 1000.0 > cfg_.qgGpuHoldFrac * std::max(gpuMs, otherMs)) return 0;
-    winLoad_ = gpuMs / cfg_.budgetMs;
+    winLoad_ = gpuLoad;
+    winCpu_ = beCpu;
     winIntervalMs_ = intervalMs;
     const bool fxHold = presetActive_ && preset_.fx == 2;
     if (aniso_ && !fxHold && !(QG() && now < qgAnisoKeepUntil_)) { // (Config::qg: not while an earlier "off" that bought nothing is remembered)
@@ -2943,7 +2966,8 @@ bool Controller::Evaluate(uint64_t now, bool mayChange) {
     // already demand, so they carry no AND of it; it bites where the verdict is by elimination: hold30's late pictures (the front end or a wait blamed on
     // the GPU) and fast60's, and a step held for a quiet moment.)
     const bool gateOpen = GpuGateOpen();
-    const bool gpuBound = target && wholeKnown && gpuMs >= downMs * cfg_.downBelow &&
+    const bool bogusLoad = target && (cpu < 0.0 || (!HonestBusyEnabled() && gpuMs > winIntervalMs_ * 1.15));
+    const bool gpuBound = target && wholeKnown && !bogusLoad && gpuMs >= downMs * cfg_.downBelow &&
         (gpuMs >= otherMs * 1.05 || (cfg_.overload && gpuMs >= downMs * 1.1 && gpuMs >= std::max(backendMs, frontMs) * 1.05)) &&
         (winIntervalMs_ > downMs * 1.03 || winWorkMs_ > downMs) && !qgNotGpuHeld;
     // (Config::hold30, Quality under the fixed cap: what the player sees decides, not the GPU's busy share: holdMissWindows hold windows in
@@ -3417,7 +3441,7 @@ uint64_t NowUs() { return sceKernelGetProcessTimeWide(); }
 // The watcher runs on the back end's core (1) at priority 0x60, above the game's threads (0x90/0x9F) and below the clocks
 // (0x50): it wakes for a few microseconds per poll.
 // GXV_AUTOQ_TIMERS=0: the frame fence clock even with a vitaGL that has GPU timers (default 1: the timers when there are).
-// The timers' watcher (vitaGL's thread "vgl_rt_gpu") also runs on core 1 at priority 0x60; it blocks in
+// The timers' watcher (vitaGL's thread "vgl_rt_gpu") also runs on core 1 at priority GXV_GPU_TIMER_PRIO (default 0x8F); it blocks in
 // sceGxmNotificationWait once per scene, no polling.
 bool Start() {
     const char* te = std::getenv("GXV_AUTOQ_TIMERS");
@@ -3433,9 +3457,10 @@ bool Start() {
         g_timerRingGuard = guard && vglRtSetRingGuard && vglRtRingDrops;
         if (g_timerRingGuard) vglRtSetRingGuard(1);
         if (guard) Log("[autoq] GPU timer ring guard: %s", g_timerRingGuard ? "on" : "unavailable in this driver");
-        vglRtSetup(kVglRtGpuTimers, 0x60, 0x20000);
+        const int prio = static_cast<int>(std::clamp(EnvInt("GXV_GPU_TIMER_PRIO", 0x8F), 0x40L, 0xBFL));
+        vglRtSetup(kVglRtGpuTimers, prio, 0x20000);
         g_timers = true;
-        Log("[autoq] GPU clock: vitaGL's GPU timers (a notification per scene, watcher on core 1)");
+        Log("[autoq] GPU clock: vitaGL's GPU timers (a notification per scene, watcher on core 1, prio 0x%X)", prio);
         return true;
     }
     if (&query_fence == nullptr || query_fence.address == nullptr) {

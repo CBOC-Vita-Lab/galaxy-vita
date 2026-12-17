@@ -1,10 +1,9 @@
-# Privacy and safety (multiplayer, version 3.0)
+# Privacy and safety (multiplayer, version 3.2)
 
 This page says in plain words what multiplayer shares, with whom, how safe it is, and how to share less. It is about the game's own
 multiplayer and the online service that goes with it. It is not about your PlayStation account, which the game never touches.
 
-It was written by reading the game's code and the service's code. Nothing here has been checked on a real PS Vita. If the code changes,
-this page must be checked again.
+It was written by reading the game's code and the service's code. Local Wi-Fi multiplayer has been verified on a real PS Vita (with a second player on a computer); live online play over the internet, Nearby ad hoc, and two physical Vitas together have only been exercised in computer tests so far. If the code changes, this page must be checked again.
 
 **The short version.**
 
@@ -12,8 +11,7 @@ this page must be checked again.
   address (`https://galaxy.psvita.dev`) first contact it only when you press an online button: **Play with Anyone**, **Invite from Far
   Away**, **Friends**, **Leaderboards**, or **Add Friend** / **Block** on a player's page. The first of those makes your account, if you
   have none: the game sends a display name and the answer to a small puzzle, and gets back a friend code and a secret token. Once you have
-  an account, a finished Star Race time is posted to the leaderboards. Online play is not open to players yet, so the parts of this page
-  about the service describe what *will* happen.
+  an account, a finished Star Race time is posted to the leaderboards. Online play is live on `https://galaxy.psvita.dev` (though live console-to-console sessions have not yet been verified on physical Vita hardware).
 - **Wi-Fi, nearby and far-away-code play never use the online service.** In every kind of game, the other players see the name and
   character you chose. **Your name is your character's name** ("Mario", "Luigi", ...) until you give one of your own, and it follows the character you pick.
   The game does not use your PS Vita's own user name (it can be your real name); it never shows it to other players. There is no menu to type a
@@ -33,7 +31,7 @@ this page must be checked again.
 | When | What is sent, and to whom |
 |---|---|
 | The gathering screen on Wi-Fi, nearby | To the other consoles in the game: what the game needs to play (see [What other players can see](#what-other-players-can-see)). To everyone on the Wi-Fi or in radio range: the announcement of a game you opened (name, mode, number of players). Nothing to any server. |
-| **Invite from Far Away** (a code for a friend) | To the online service: the five-character code, and an encrypted copy of your console's network address and game secret. The service receives the code too, so it could open that copy. To your own router: a request to open one UDP port. To `stun.cloudflare.com` (Cloudflare): a request that asks what your public address is. Then, to the other consoles, as above. |
+| **Invite from Far Away** (a code for a friend) | To the online service: the five-character code, and an encrypted copy of your console's network address and game secret. The service receives the code too, so it could open that copy. To your own router: a request to open one UDP port. To `stun.cloudflare.com` (Cloudflare) — and automatically to Google (`stun.l.google.com:19302` / `stun1.l.google.com:19302`) as a fallback if Cloudflare does not answer in online play — a request that asks what your public address is. Then, to the other consoles, as above. |
 | Any online request to the service | Your console's address (every internet request shows it), the game version, a short fingerprint of the game build (8 letters and digits), the fixed name "GalaxyVita" as the program, and, once you have an account, your secret token. The sections below say what each kind of request adds. |
 | Making an account | Your name (cleaned: letters, numbers, spaces, dots, dashes and underscores, at most 10 characters; "Player" if nothing usable is left) and the answer to a small puzzle. No region, e-mail address, console number, PlayStation ID or anything else. |
 | Changing your name | The new name. |
@@ -199,8 +197,7 @@ This section is about the game as it is today, not as it is planned to be.
   different console, is a new player. It is for ending a disruption in a game among friends, not a permanent ban, and its list (eight
   consoles, the oldest forgotten first) ends with the game.
 - **Typed messages are not filtered** (names are). Hide Messages hides one player on your console only.
-- **Internet games through the service** use an encrypted link between consoles. Only the computer tests have run it, and online play
-  is not open to players yet.
+- **Internet games through the service** use an encrypted link between consoles. Online play is live on `https://galaxy.psvita.dev`, though only computer tests have exercised it so far.
 - **The leaderboard** cannot tell a real race from two accounts of one person who are patient, so a time on it is not proof of a fair race.
 
 Only play with people you know, on a network you trust. If you do not, treat the list above as still true.
@@ -211,9 +208,10 @@ When you press **Invite from Far Away**, the game talks to some things outside t
 
 - **Your router.** It asks, with UPnP and with NAT-PMP / PCP, to forward one UDP port to your console, and names the request "Super Mario Galaxy".
   The request goes to your own router on your own network.
-- **A public STUN server**, `stun.cloudflare.com`, run by Cloudflare. The request says nothing but your address and port; the answer
-  tells the game its own public address. To never contact it, put `stun = 0` in `ux0:data/smg/mp/mp.cfg`.
-- Internet games through the service use the STUN and relay servers the service names, when you open or join one.
+- **Public STUN servers:** by default the game queries `stun.cloudflare.com` (ports `3478` and `53`), run by Cloudflare. In online service rooms (**Play with Anyone** and online **Invite from Far Away**), if Cloudflare STUN gives no answer and **Relay only** is off, the game automatically falls back to Google's public STUN servers (`stun.l.google.com:19302` and `stun1.l.google.com:19302`). A STUN request carries nothing personal beyond your console's public IP address and UDP port so the game can learn its own public address.
+  - Putting `stun = 0` in `ux0:data/smg/mp/mp.cfg` (or `SMG_MP_STUN=0` in `env.txt`) disables STUN for direct **Play by Address** / local far-away codes and the Connection Test; it does **not** disable STUN in online service rooms.
+  - To prevent STUN queries (both Cloudflare and the Google fallback) in online service play as well, enable **Relay only** (`relay_only = 1` in `ux0:data/smg/mp/mp.cfg` or `SMG_NET_RELAY_ONLY=1` in `ux0:data/smg/env.txt`).
+- Internet games through the service also use the relay server the service names (Cloudflare TURN in the default setup) when consoles cannot connect directly or when **Relay only** is on.
 
 ## The Connection Test
 
@@ -225,7 +223,7 @@ delay. It is reachable without an online account. While it runs it contacts:
 - **The online service**: one plain request for its status and version, sent without signing in. It carries no token, name or
   friend code; like any request, it shows the service your address. In a version with no service address, it makes no request.
 - **A third-party STUN server**, `stun.cloudflare.com` (Cloudflare), to learn your public address, unless you put `stun = 0` in `mp.cfg`
-  (or `SMG_MP_STUN=0` in `env.txt`).
+  (or `SMG_MP_STUN=0` in `env.txt`), or turn on **Relay only**. (The Connection Test does not use the Google STUN fallback; that fallback only runs during online service rooms when Cloudflare STUN does not answer and **Relay only** is off.)
 - **Your Wi-Fi's other consoles**, with one broadcast on the local network, to look for a game (the Wi-Fi search).
 
 If **Relay only** is on (see below), the test asks neither your router nor a STUN server, and does not test hosting: the screen says
@@ -237,10 +235,9 @@ If **Relay only** is on (see below), the test asks neither your router nor a STU
 - **Do not press Friends, Leaderboards or Play with Anyone,** and do not press **Add Friend** or **Block** on a player's page. Those ask the service.
 - **Never make an account.** The game makes an online account by itself only when you press something that needs one. Without one, the game makes no
   call to the service. (Your name is your character's name, or the one you set in `mp.cfg`; it stays on your console and in the games you join.)
-- **A far-away code without the lookups:** put `stun = 0` in `mp.cfg`, and `SMG_MP_UPNP=0` and `SMG_MP_NATPMP=0` in `ux0:data/smg/env.txt`.
-  You then forward the port on your router yourself.
-- **Internet play without direct connections ("Relay only"):** put `relay_only = 1` in `ux0:data/smg/mp/mp.cfg`, or `SMG_NET_RELAY_ONLY=1` in
-  `ux0:data/smg/env.txt`. The service then gives out only the relay address, and your console shows other players the relay's, never your own.
+- **A far-away code without the lookups:** put `stun = 0` in `mp.cfg`, and `SMG_MP_UPNP=0` and `SMG_MP_NATPMP=0` in `ux0:data/smg/env.txt` (applies to direct Play by Address mode; forward the port on your router yourself).
+- **Internet play without direct connections or STUN ("Relay only"):** put `relay_only = 1` in `ux0:data/smg/mp/mp.cfg`, or `SMG_NET_RELAY_ONLY=1` in
+  `ux0:data/smg/env.txt`. The service then gives out only the relay address, your console skips both Cloudflare and Google STUN lookups, and other players see only the relay's address, never your own.
   The Connection Test also stops asking your router and a STUN server. **Which one wins:** `relay_only = 1` in `mp.cfg` always forces relay only
   (`SMG_NET_RELAY_ONLY=0` cannot turn it off); `relay_only = 0` (the default) leaves `SMG_NET_RELAY_ONLY` in charge, where any value other than 0 means on.
 

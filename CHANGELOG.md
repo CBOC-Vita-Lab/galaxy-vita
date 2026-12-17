@@ -1,3 +1,40 @@
+# Version 3.2 — December 2026
+
+**A faster engine, a big lift for stock PS Vitas, and a long list of reliability fixes.** It looks the same as 3.1.4: no shader was changed, and the 5,651-shader package is unchanged. Saves, settings and `hdtex.pack` carry over, and multiplayer still uses build id `3.0.0` (protocol 5), the same as 3.0–3.1.4.
+
+### Measured on a PS Vita (alternating 3.2 / 3.1.4 runs, same route, average fps over every window)
+- **Stock (442 MHz, 3 cores, 2 runs each):**
+  - Comet Observatory 45.2 → **52.0 fps**, no longer dropping to the steady 30 (3.1.4 dropped in every run).
+  - Good Egg 56.5 → **58.1**.
+  - Honeyhive and Freezeflame unchanged (53.3, 57.6).
+- **Performance (500 MHz, 4 cores, 3 runs each):**
+  - Comet Observatory 57.6 → **58.0** (16% fewer missed frames).
+  - Good Egg 59.3 → **59.5** (31% fewer).
+  - Honeyhive 54.4 → **54.7** (5% fewer).
+  - Freezeflame 58.6 → **58.7** (10% fewer).
+  - Beach Bowl 44.1 → **48.5** on average; this stage varies a lot from run to run.
+- **Quality (30 fps, 2× MSAA, 1 run):** 29.5–30.1 fps in all five stages.
+- **Reliability:** 0 crashes, 0 new crash dumps, and 0 shaders compiled in Performance play across 12 tours. Safe Mode boot checked on a console.
+
+### Fixes
+- Choosing Play or Restart in Settings soon after launch no longer leaves the crash guard armed, which used to make the next boot run in Safe Mode.
+- Fixed a possible null-pointer crash in the display-list cache after a clean-up sweep. It is reproduced and fixed in a 1,500-frame host test.
+- Beach Bowl's ocean is sent as one grid again. The command publish step is now `GXV_PUBLISH_STEP_KIB`, default 32 KiB, and the ocean reserves its room before writing.
+- After long sleeps, the fast clock re-synchronises and can no longer step backwards.
+- Stencil and alpha-to-coverage are reset before full-screen copies and draw-backs.
+- Fixed a 10-second online keep-alive stall when the server sent a TLS 1.3 session ticket.
+- `GXV_STOCK_SIM=1` now really turns the 4th core off.
+- Vita3K's mask guard now also turns off lazy clear and precompiled draws.
+
+### Under the hood
+- **Graphics library (vitaGL `vdeps-32`):** GXM state cache, lazy clear, direct-draw fast stream path, precompiled static direct draws (6-frame in-flight tracking, full 16-stream invalidation, bounds check, D-cache flush), `vglUseProgramClean`, sampler-switch skip, a 4-entry constant-attribute program MRU, a uniform history capped at 256 B, and OOM, memory-pool and mipmap guards. The source is published as `tools/vitagl/patches-post/0053`–`0060` (LGPL-3.0-or-later).
+- **Renderer and front end:** split render-state tracking, TEV uniform cache, MRU program, packed texture binds, opaque sort, deferred display clear, little-endian XF writes, thread-safe fog memo, texture-matrix bake and matrix-delta checks, a texture memo grown from 256 to 1,024 entries, and a Quality-mode lock-free hand-off ring.
+- **Build and runtime:** ThinLTO across `vgx+gx`, a compiler profile recorded on 3.2 under an emulator (21 routes, 19,028 functions), flush-to-zero off the game thread only, a lock-free 64-bit fast clock, condition-variable waiter coalescing, safer seek, stdio-lock and thread-local-storage paths, non-blocking HTTPS polling, and a `vitagl32:` start-up log line.
+
+Full release notes: [docs/RELEASE-NOTES-3.2.md](docs/RELEASE-NOTES-3.2.md) · Engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-32-changes).
+
+---
+
 # Version 3.1.4 — December 2026
 
 **Rolling Green Galaxy / Star Ball & launch-physics bugfix update.** Fixes the Rolling Green Galaxy blue-sky teleport when jumping into the first hole (GitHub #54), along with a codebase-wide audit and fix of similar Star Ball, launcher, Big Bubble, and camera math bugs — with **zero performance or visual quality changes**, keeping the full 5,651-shader Wave 7 FP16 package seed, 21-route ARMv7 PGO profile, and 3.0–3.1.3 multiplayer compatibility (`build id 3.0.0`, protocol 5).
@@ -460,7 +497,7 @@ The picture-perfect update: a sharper, correct picture, a 30 FPS floor in most o
 - **The loading screen can't hang at 99%,** and a real stall says what it's waiting for.
 - **Clearer errors** if the shader compiler or the graphics fail to start, and running out of graphics memory skips a frame instead of freezing the Vita.
 
-Updating? Install the new VPK over the old one. Your saves and settings are kept. The full engineering list is in [docs/SOURCE.md](docs/SOURCE.md#version-12).
+Updating? Install the new VPK over the old one. Your saves and settings are kept. The full engineering list is in [docs/SOURCE.md](docs/SOURCE.md#version-12-galaxy-v12).
 
 # Version 1.1 — October 26, 2026
 

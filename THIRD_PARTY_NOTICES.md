@@ -413,10 +413,7 @@ licensed under the Apache License 2.0 (below).
 
 The original notices below remain intact. The Vita renderer also carries
 its Aurora, stb and xxHash notices under `platform/vgx/third_party/`.
-The linked vitaGL library is GPL-3.0; its text is in
-`licenses/GPL-3.0.txt`, and the exact recipe that builds it (upstream
-revision, patches and options) is in `tools/vitagl/`. Patches 0033 to 0035 in `tools/vitagl/patches/` contain hunks copied or adapted from upstream vitaGL commits 6647b18, 53cc00f and 74c5a4a
-(Copyright Rinnegatamante / Alessio Tosto, licensed LGPL-3.0-or-later like the rest of vitaGL); the patch headers name each commit.
+The linked vitaGL library is licensed under the GNU Lesser General Public License v3.0 or later (`LGPL-3.0-or-later`, per upstream `COPYING.LESSER` and source file headers); the LGPL-3.0 text is in `licenses/LGPL-3.0.txt` and the incorporated GPL-3.0 text is in `licenses/GPL-3.0.txt`. The exact recipe that builds the shipped 3.2 `vdeps-32` `libvitaGL.a` (upstream commit `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925`, patches `0001`–`0060`, helper scripts, and build options) is in `tools/vitagl/` and is offered under the same `LGPL-3.0-or-later` license. Because `eboot.bin` statically links `libvitaGL.a`, this repository provides the complete application source and vitaGL patch recipe so anyone can rebuild and relink `eboot.bin` with a modified `libvitaGL.a` (LGPL-3.0 §4). Patches 0033 to 0035 in `tools/vitagl/patches/` contain hunks copied or adapted from upstream vitaGL commits `6647b18`, `53cc00f` and `74c5a4a` (Copyright Rinnegatamante / Alessio Tosto, `LGPL-3.0-or-later`); the patch headers name each commit.
 The computer-side
 helper `tools/check-files.py` is MIT licensed (`licenses/CBOC-tools-MIT.txt`).
 The root Unlicense does not relicense those dependencies or the game's assets.

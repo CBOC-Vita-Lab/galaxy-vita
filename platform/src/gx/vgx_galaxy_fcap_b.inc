@@ -422,7 +422,7 @@ void SeriesFrom(Series& s, const std::vector<BackSample>& v, size_t from, size_t
         for (uint64_t h : detHash) { std::snprintf(b, sizeof b, "%s%016llx", hs.empty() ? "" : ",", static_cast<unsigned long long>(h)); hs += b; }
         std::sort(d.begin(), d.end());
         const size_t distinct = d.empty() ? 0 : static_cast<size_t>(std::unique(d.begin(), d.end()) - d.begin());
-        say("framereplay: determinism warm_hashes=%s runs=%zu distinct=%zu %s", hs.c_str(), detHash.size(), distinct, !detOk ? "NO PICTURE READ BACK" : (distinct == 1 ? "STABLE" : "UNSTABLE"));
+        say("framereplay: determinism warm_hashes=%s runs=%u distinct=%u %s", hs.c_str(), static_cast<unsigned>(detHash.size()), static_cast<unsigned>(distinct), !detOk ? "NO PICTURE READ BACK" : (distinct == 1 ? "STABLE" : "UNSTABLE"));
     }
     say("framereplay: hash first=%016llx last=%016llx size=%ux%u %s", static_cast<unsigned long long>(hashFirst), static_cast<unsigned long long>(hashLast), hashW, hashH,
         !hashFirstOk || !detOk ? "NO PICTURE READ BACK" : (hashFirst == hashLast ? "stable" : "first and last differ"));

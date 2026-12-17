@@ -175,6 +175,14 @@ extern "C" void vglAllocTextureMipsLevels(GLenum target, int levels) __attribute
 extern "C" void vglSetupCachedStream(uint32_t slice_bytes, void (*flush)(void*, uint32_t)) __attribute__((weak));
 extern "C" void vglSetStreamFlushAtScene(GLboolean on) __attribute__((weak));
 extern "C" void vglPrecompDirectDraws(int enable, uint32_t max_records) __attribute__((weak));
+extern "C" {
+uint32_t vglSetStateCache(uint32_t mask) __attribute__((weak));
+void vglSetLazyClear(GLboolean on) __attribute__((weak));
+void vglSetUniformRingMem(int cdram) __attribute__((weak));
+void vglSetDirectStreamFast(int enable) __attribute__((weak));
+void vglSetUniHistMaxBytes(uint32_t max_bytes) __attribute__((weak));
+uint32_t vglGetDirectStreamHits(void) __attribute__((weak));
+}
 extern "C" void kuKernelFlushCaches(const void* ptr, SceSize len) __attribute__((weak));
 extern "C" int kuPowerGetSysClockFrequency(void) __attribute__((weak));
 // Start-up watchdog inputs: platform/src/dvd/dvd.cpp
@@ -1311,9 +1319,21 @@ void Finish(const char* why = "the title appeared and the screen faded out") {
     if (g_thread >= 0) {
         SceUInt timeout = 2000000u;
         int status = 0;
-        joined = sceKernelWaitThreadEnd(g_thread, &status, &timeout) >= 0;
-        if (joined) sceKernelDeleteThread(g_thread);
-        g_thread = -1;
+        if (sceKernelWaitThreadEnd(g_thread, &status, &timeout) >= 0) {
+            if (sceKernelDeleteThread(g_thread) >= 0) g_thread = -1;
+            else joined = false;
+        } else {
+            SceKernelThreadInfo info{};
+            info.size = sizeof info;
+            if (sceKernelGetThreadInfo(g_thread, &info) >= 0 &&
+                (info.status & (SCE_THREAD_DORMANT | SCE_THREAD_DEAD | SCE_THREAD_DELETED))) {
+                if (info.status & SCE_THREAD_DELETED) g_thread = -1;
+                else if (sceKernelDeleteThread(g_thread) >= 0) g_thread = -1;
+                else joined = false;
+            } else {
+                joined = false;
+            }
+        }
     }
     if (!joined) GXV_BASIC_LOG("loading screen: its thread did not end within 2 s; its pictures are left in memory (bootscr26)");
     const uint64_t joinedAt = NowUs();
@@ -2701,6 +2721,18 @@ bool StartGl(char* error, size_t errorSize) {
             port_log("[vgx-vita] GXV_VITA_USSE_CDRAM=1 ignored: this vitaGL has no vglUseVramForUSSE");
         }
     }
+    // GXV_VGL_RING_MEM_CDRAM=1 (default 0): put the 8 MiB x 2 ping-pong uniform ring in CDRAM instead of uncached RAM.
+    // Must stay 0 by default (16 MiB CDRAM would starve Quality 30 2x MSAA) and must be called before vglInit*.
+    {
+        long ringCdram = 0;
+        EnvLong("GXV_VGL_RING_MEM_CDRAM", ringCdram, 0, 1);
+        if (vglSetUniformRingMem) {
+            vglSetUniformRingMem(ringCdram != 0 ? 1 : 0);
+            port_log("[vgx-vita] GXV_VGL_RING_MEM_CDRAM=%ld: vglSetUniformRingMem(%d)", ringCdram, ringCdram != 0 ? 1 : 0);
+        } else if (ringCdram) {
+            port_log("[vgx-vita] GXV_VGL_RING_MEM_CDRAM=%ld ignored: this vitaGL has no vglSetUniformRingMem", ringCdram);
+        }
+    }
     // GXV_VGL_MASKKEEP=1 (default 0, console A/B; vitaGL tools/vitagl/patches/0018 built with MASK_KEEP): a framebuffer-object scene
     // that does not load its depth (GXV_DEPTH_SKIP / the depth plan) and begins with the scissor test off starts with its scissor mask set
     // by the depth surface's background value, so vitaGL leaves out the full-target mask quad it draws at the start of such a scene
@@ -2978,25 +3010,55 @@ bool StartGl(char* error, size_t errorSize) {
         }
 
         // vitaGL wave7 (patches 0044/0047): fragment-only fastprecision/fastint, tiled FBO RTs, tiled non-sampled offscreen depth,
-        // reserved compressed mips, and opt-in precomputed static direct draws.
-        long fsFastPrec = 1, tiledRt = 1, tiledDepth = 1, resCompMips = 1, precomp = 0;
+        // reserved compressed mips, and precomputed static direct draws.
+        long fsFastPrec = 1, tiledRt = 1, tiledDepth = 1, resCompMips = 1;
         EnvLong("GXV_FS_FASTPREC", fsFastPrec, 0, 1);
         EnvLong("GXV_VGL_TILED_RT", tiledRt, 0, 2);
         EnvLong("GXV_VGL_TILED_DEPTH", tiledDepth, 0, 1);
         EnvLong("GXV_VGL_RES_COMPMIPS", resCompMips, 0, 1);
-        EnvLong("GXV_VGL_PRECOMP", precomp, 0, 1);
+        const char* mgEnv = std::getenv("GXV_VITA_MASK_GUARD");
+        const bool maskGuardActive = (vgxvita_maskGuardOn != 0) || (mgEnv && std::atoi(mgEnv) != 0);
+        long precomp = vgx::EnvInt("GXV_VGL_PRECOMP", 1) != 0 ? 1 : 0;
+        const long precompCap = std::clamp(vgx::EnvInt("GXV_VGL_PRECOMP_CAP", 2048), 64L, 16384L);
+        if (maskGuardActive) precomp = 0;
         if (vgx_vglSetupRuntimeShaderCompilerFrag)
             vgx_vglSetupRuntimeShaderCompilerFrag(3 /* SHARK_OPT_FAST */, 1, static_cast<int32_t>(fsFastPrec), static_cast<int32_t>(fsFastPrec));
         if (vglSetTiledTargets) vglSetTiledTargets(static_cast<int>(tiledRt));
         if (vglSetTiledOffscreenDepth) vglSetTiledOffscreenDepth(tiledDepth ? GL_TRUE : GL_FALSE);
         if (vglReserveCompressedMips) vglReserveCompressedMips(GL_FALSE); // (3.1: armed per multi-level compressed upload only; saves single-level VRAM)
-        if (vglPrecompDirectDraws) vglPrecompDirectDraws(static_cast<int>(precomp), 1024u);
-        port_log("[vgx-vita] wave7 vitaGL: fsFastPrec=%ld(%s) tiledRt=%ld(%s) tiledDepth=%ld(%s) compMips=%ld(%s, multi-level) precomp=%ld(%s)",
+        if (vglPrecompDirectDraws) vglPrecompDirectDraws(static_cast<int>(precomp), static_cast<uint32_t>(precompCap));
+
+        // 3.2 vitaGL runtime tuning: state cache / lazy clear / precomp (forced off when Vita3K mask guard is active), direct-stream fast path, uniform-history cap.
+        long stateCache = std::clamp(vgx::EnvInt("GXV_VGL_STATE_CACHE", 0x3F), 0L, 0x3FL);
+        if (maskGuardActive) stateCache = 0;
+        if (vglSetStateCache) vglSetStateCache(static_cast<uint32_t>(stateCache));
+
+        long lazyClear = vgx::EnvInt("GXV_VGL_LAZY_CLEAR", 1) != 0 ? 1 : 0;
+        if (maskGuardActive) lazyClear = 0;
+        if (vglSetLazyClear) vglSetLazyClear(lazyClear ? GL_TRUE : GL_FALSE);
+
+        const long directFast = vgx::EnvInt("GXV_VGL_DIRECT_FAST", 1) != 0 ? 1 : 0;
+        if (vglSetDirectStreamFast) vglSetDirectStreamFast(directFast ? 1 : 0);
+
+        const long uniHistMax = std::clamp(vgx::EnvInt("GXV_VGL_UNIHIST_MAX", 256), 64L, 4096L);
+        if (vglSetUniHistMaxBytes) vglSetUniHistMaxBytes(static_cast<uint32_t>(uniHistMax));
+
+        long ringCdramLog = 0;
+        EnvLong("GXV_VGL_RING_MEM_CDRAM", ringCdramLog, 0, 1);
+
+        port_log("[vgx-vita] wave7 vitaGL: fsFastPrec=%ld(%s) tiledRt=%ld(%s) tiledDepth=%ld(%s) compMips=%ld(%s, multi-level) precomp=%ld/%ld(%s)",
                  fsFastPrec, vgx_vglSetupRuntimeShaderCompilerFrag ? "on" : "absent",
                  tiledRt, vglSetTiledTargets ? "on" : "absent",
                  tiledDepth, vglSetTiledOffscreenDepth ? "on" : "absent",
                  resCompMips, vglReserveCompressedMips ? "on" : "absent",
-                 precomp, vglPrecompDirectDraws ? "on" : "absent");
+                 precomp, precompCap, vglPrecompDirectDraws ? "on" : "absent");
+        GXV_BASIC_LOG("vitagl32: state_cache=0x%lX(%s%s) lazy_clear=%ld(%s) direct_fast=%ld(%s) precomp=%ld/%ld(%s) unihist_max=%ld(%s) ring_cdram=%ld(%s)",
+                      stateCache, vglSetStateCache ? (stateCache ? "on" : "off") : "absent", maskGuardActive ? ",maskGuard" : "",
+                      lazyClear, vglSetLazyClear ? (lazyClear ? "on" : "off") : "absent",
+                      directFast, vglSetDirectStreamFast ? (directFast ? "on" : "off") : "absent",
+                      precomp, precompCap, vglPrecompDirectDraws ? (precomp ? "on" : "off") : "absent",
+                      uniHistMax, vglSetUniHistMaxBytes ? "on" : "absent",
+                      ringCdramLog, vglSetUniformRingMem ? (ringCdramLog ? "on" : "off") : "absent");
     }
     if (vglMemTotal(VGL_MEM_VRAM) == 0 && vglMemTotal(VGL_MEM_RAM) == 0) {
         std::snprintf(error, errorSize, "vitaGL started without any memory pool (vglInit gave none).\nRestart the Vita. If this repeats, send log.txt (the [vitaGL] lines).");
@@ -3082,6 +3144,9 @@ bool StartGl(char* error, size_t errorSize) {
     }
     if (const char* e = std::getenv("GXV_VITA_MASK_GUARD"); e && std::atoi(e) != 0) {
         vgxvita_maskGuardOn = std::atoi(e) == 2 ? 2 : 1;
+        if (vglSetStateCache) vglSetStateCache(0);
+        if (vglSetLazyClear) vglSetLazyClear(GL_FALSE);
+        if (vglPrecompDirectDraws) vglPrecompDirectDraws(0, 0);
         if (const char* a = std::getenv("GXV_VITA_MASK_GUARD_ALWAYS"); a && std::atoi(a) != 0) g_guardAlways = true;
         port_log(vgxvita_maskGuardOn == 2
                      ? "[vgx-vita] GXV_VITA_MASK_GUARD=2: every draw and clear is preceded by a mask update and the depth-write state is given again (Vita3K OpenGL only)"
@@ -4046,6 +4111,7 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
         if (vglGetMaskSkips) port_log("[vgx-vita] vitaGL MASK_SKIP: %u full-target scissor-mask quads left out so far", vglGetMaskSkips());
         if (vglGetMaskKeeps) port_log("[vgx-vita] vitaGL MASK_KEEP: %u full-target scissor-mask quads left out so far (GXV_VGL_MASKKEEP)", vglGetMaskKeeps());
         if (vglGetColorLoadsFrom) port_log("[vgx-vita] vitaGL COLOR_LOAD_FROM: %u scenes loaded their colour from another buffer (GXV_VGL_LOADFROM)", vglGetColorLoadsFrom());
+        if (vglGetDirectStreamHits) port_log("[vgx-vita] vitaGL direct-stream fast hits: %u", vglGetDirectStreamHits());
         if (vglGetValidRegionScenes && vglGetValidRegionRefusals)
             port_log("[vgx-vita] vitaGL patch 0028: %u scenes begun with a valid region, %u refused (GXV_VGL_VALIDREGION); %u colour loads from another buffer fell back",
                      vglGetValidRegionScenes(), vglGetValidRegionRefusals(), vglGetColorLoadFromFailures ? vglGetColorLoadFromFailures() : 0u);
@@ -4374,6 +4440,10 @@ extern "C" void port_splash_begin(void) {
 // vgx_galaxy.cpp's render thread: the back end exists. The loading screen moves from the direct display to the renderer's.
 extern "C" void port_vgx_vita_ready(void) {
     using namespace splash;
+    if (vglSetUniHistMaxBytes) {
+        const long uniHistMax = std::clamp(vgx::EnvInt("GXV_VGL_UNIHIST_MAX", 256), 64L, 4096L);
+        vglSetUniHistMaxBytes(static_cast<uint32_t>(uniHistMax));
+    }
     if (g_phase.load() != kDirect) return;
     // (the thread stops writing the display) bootcrash311: sequentially consistent, not just release. With the loading thread's own pair
     // (g_directBusy.store(true), then g_phase.load()) this is a Dekker handshake: a release store could still sit in this core's store

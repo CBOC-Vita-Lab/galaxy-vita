@@ -198,7 +198,7 @@ check() {
   local name=$1 chain=$2 host=$3 date=$4 anchors=$5 expect=$6 hskey=${7:-}
   local extra=(); [ "$anchors" != - ] && extra=(--extra-root "$P/$anchors")
   local out line ok=1
-  out=$("$BIN" verify "$P/$chain" "$host" "$date" "${extra[@]}" 2>&1)
+  out=$("$BIN" verify "$P/$chain" "$host" "$date" ${extra[@]+"${extra[@]}"} 2>&1)
   line=$(echo "$out" | grep -E '^verify: ' | sed -n 1p)
   if [ "$expect" = ACCEPT ]; then [[ "$line" == "verify: ACCEPT" ]] || ok=0
   else

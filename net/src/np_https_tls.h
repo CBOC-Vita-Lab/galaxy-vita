@@ -23,6 +23,7 @@ enum Result {
     T_OK = 0,
     T_WANT_READ,
     T_WANT_WRITE,
+    T_NEW_TICKET,   // TLS 1.3 post-handshake NewSessionTicket consumed (more buffered records may remain inside mbedtls)
     T_CLOSED,   // the peer sent close_notify (a clean end)
     T_EOF,      // the transport closed without close_notify
     T_CERT,     // certificate verification failed (CertFlags / Details say why)

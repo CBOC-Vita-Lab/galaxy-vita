@@ -35,6 +35,7 @@
 #include "vgx_vcache.h"
 #include "vgx_tiefree.h"
 #include <chrono>
+#include "../../include/port/vita_fastclock.h" // (port::SteadyNow)
 #include "vgx_facecull.h"
 #include "vgx_dlkeep.h"
 #include "vgx_twocore.h"
@@ -691,10 +692,10 @@ void VcacheRuns(Entry& e, BufUpload& up, const std::vector<uint32_t>& raw) {
         if (VcacheExact()) {
             g_vcUsed += tris; // (the proof's work is in the budget too)
             static vgx::tiefree::Scratch proof;
-            const auto t0 = std::chrono::steady_clock::now();
+            const auto t0 = port::SteadyNow();
             const vgx::tiefree::Verdict vd = vgx::tiefree::Prove(up.vtx.data() + r.vtxByteOffset, MakeLayout(r.layoutMask).stride, r.vtxCount,
                                                                 local.data(), static_cast<uint32_t>(local.size()), VcacheExactWork(), proof);
-            g_ctr.tfUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+            g_ctr.tfUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(port::SteadyNow() - t0).count());
             ++g_ctr.tfRuns[vd];
             proven = vd == vgx::tiefree::PROVEN;
             if (proven) g_ctr.tfTris += tris;
@@ -1541,7 +1542,17 @@ bool Build(Entry& e, const uint8_t* p, uint32_t nbytes) {
     // A list whose vertices all fit the CPU-transform path (a particle's quad, a glyph) stays
     // in the frame's arena, where draws that differ only in their matrix merge into one record;
     // anything larger becomes a static buffer the second time it is drawn unchanged.
-    if (e.totalVerts <= SoftXformLimit()) e.promotable = false;
+    // GXV_STATICBUF_SMALL (default 3): promote small DLs (<= SoftXformLimit()) that cannot
+    // soft-transform on CPU:
+    //   0: off (never promote <= SoftXformLimit()); 1: skinned or multi-seg; 2: skinned or (multi-seg && >=32 verts); 3: skinned only (g.vcd[0] != 0).
+    const int smallMode = VGX_KNOB(static_cast<int>(EnvInt("GXV_STATICBUF_SMALL", 3)));
+    if (e.totalVerts <= SoftXformLimit()) {
+        bool keepArena = true;
+        if (smallMode == 1) keepArena = (!g.vcd[0] && e.segs.size() <= 1);
+        else if (smallMode == 2) keepArena = (!g.vcd[0] && (e.segs.size() <= 1 || e.totalVerts < 32));
+        else if (smallMode == 3) keepArena = !g.vcd[0];
+        if (keepArena) e.promotable = false;
+    }
     // (GXV_RIGIDMERGE_DLMAX: a rigid list may stay in the arena, to join a palette run with the draws around it)
     if (!g.vcd[0] && e.totalVerts > SoftXformLimit() && e.totalVerts <= RigidMergeListMax()) e.rigidCopy = true;
     if (!g.vcd[0] && e.totalVerts <= RigidMergeListMax()) e.promotable = false;
@@ -1568,34 +1579,45 @@ uint64_t ContentHash(const Entry& e) {
 // it is not tracked guest RAM.
 bool ReadGenerations(const Entry& e, uint64_t& genList, uint64_t genArr[12]) {
     genList = GuestWriteGeneration(e.list, e.nbytes);
-    bool ok = genList != kNotGuest;
+    if (genList == kNotGuest) return false;
     for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1) { // (the indexed attributes only)
         const int i = __builtin_ctz(m);
-        genArr[i] = GuestWriteGeneration(e.arr[i].p + e.arr[i].lo, e.arr[i].hi - e.arr[i].lo);
-        ok = ok && genArr[i] != kNotGuest;
+        const uint64_t gen = GuestWriteGeneration(e.arr[i].p + e.arr[i].lo, e.arr[i].hi - e.arr[i].lo);
+        if (gen == kNotGuest) return false;
+        genArr[i] = gen;
     }
-    return ok;
+    return true;
 }
 // (GXV_GEN_RELAX: the hit paths' reading, after GuestFenceAfterEpoch(): the counters without a barrier each)
 bool ReadGenerationsFe(const Entry& e, uint64_t& genList, uint64_t genArr[12]) {
     genList = GuestWriteGenerationFe(e.list, e.nbytes);
-    bool ok = genList != kNotGuest;
+    if (genList == kNotGuest) return false;
     for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1) { // (the indexed attributes only)
         const int i = __builtin_ctz(m);
-        genArr[i] = GuestWriteGenerationFe(e.arr[i].p + e.arr[i].lo, e.arr[i].hi - e.arr[i].lo);
-        ok = ok && genArr[i] != kNotGuest;
+        const uint64_t gen = GuestWriteGenerationFe(e.arr[i].p + e.arr[i].lo, e.arr[i].hi - e.arr[i].lo);
+        if (gen == kNotGuest) return false;
+        genArr[i] = gen;
     }
-    return ok;
+    return true;
 }
 
 bool SameState(const Entry& e) {
-    if (!SameWords(e.vcd, g.vcd, 5) || e.vcd[20] != g.vcd[20]) return false;
-    for (int f = 0; f < 8; ++f)
-        if ((e.fmtMask & (1u << f)) && !SameWords(e.vat[f], &g.vat[f][9], static_cast<uint32_t>(sizeof e.vat[f] / 4))) return false;
+    // Compare VCD (hot head of Entry, 21 bytes; attributes 9..20 first) and array bindings before touching the larger VAT table.
+    uint64_t ea, ga, eb, gb;
+    uint32_t ec, gc;
+    std::memcpy(&ea, e.vcd + 12, 8); std::memcpy(&ga, g.vcd + 12, 8);
+    if (ea != ga || e.vcd[20] != g.vcd[20]) return false;
+    std::memcpy(&ec, e.vcd + 8, 4); std::memcpy(&gc, g.vcd + 8, 4);
+    std::memcpy(&eb, e.vcd, 8); std::memcpy(&gb, g.vcd, 8);
+    if (((ec ^ gc) != 0) | ((eb ^ gb) != 0)) return false;
     for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1) { // (the indexed attributes only)
         const int i = __builtin_ctz(m);
         const ArrayRef& ar = g.arrays[9 + i];
         if (e.arr[i].p != ar.data || e.arr[i].stride != ar.stride || e.arr[i].hi > ar.size) return false;
+    }
+    for (uint32_t fm = e.fmtMask; fm; fm &= fm - 1) {
+        const int f = __builtin_ctz(fm);
+        if (std::memcmp(e.vat[f], &g.vat[f][9], sizeof e.vat[f]) != 0) return false;
     }
     return true;
 }
@@ -2276,6 +2298,7 @@ Entry* g_rpOutE = nullptr;
 Entry* g_rtOutE = nullptr;
 inline int RtInstMode() { return static_cast<int>(VGX_KNOB(static_cast<int>(EnvInt("GXV_RT_INST", 0)))); }
 uint64_t g_lastSweep = 0; // (CallListBody's sweep schedule)
+uint64_t g_lastSweepFrame = ~0ull;
 inline int RpMode() {
     const int m = static_cast<int>(VGX_KNOB(static_cast<int>(EnvInt("GXV_DRAWREPLAY", 1))));
     return m;
@@ -2350,46 +2373,50 @@ void TraceAhead() {
         }
     }
 }
-// The age and the sweep, as CallListBody has them before its lookup.
+// The age and the sweep, as CallListBody has them before its lookup (hoisted to run at most once per frame).
 inline uint64_t AgeAndSweep(uint64_t frame) {
-    const uint64_t age = AgeOf(frame);
-    if (age - g_lastSweep >= 120) { two::AGuard l; two::Bump(VGX2_EP_DL); g_lastSweep = age; Sweep(frame, age); } // (GXV_FE_TWOCORE: guard, epoch)
-    return age;
+    if (__builtin_expect(frame != g_lastSweepFrame, 0)) {
+        g_lastSweepFrame = frame;
+        const uint64_t age = AgeOf(frame);
+        if (age - g_lastSweep >= 120) { two::AGuard l; two::Bump(VGX2_EP_DL); g_lastSweep = age; Sweep(frame, age); } // (GXV_FE_TWOCORE: guard, epoch)
+        return age;
+    }
+    return g_age;
 }
 // The replay of a recorded hit: true when it was one (and is done), false when the normal path must run (nothing was changed but
 // the age and the sweep, which the normal path does as the first thing after its lookups anyway, idempotently).
 bool RpReplay(const RpRec& r, uint32_t nbytes, workload::FeScope& cls) {
     Entry& e = *r.e;
+    const uint64_t epoch = GuestWriteEpochFe();
+    const bool epochDirty = (e.checkedEpoch != epoch);
     if (FeCutHint()) {
         // (GXV_FECUT_HINT, vgx_state.h: what the hit reads after its tests, from the entry's head: the runs Emit walks, the bounds the
         // static cull and CharaNote read (separate blocks), and the list's generation counter, which ReadGenerations reads first)
         FePrefetchLines(e.runs.data(), static_cast<uint32_t>(e.runs.size() * sizeof(Run)), 4);
         FePrefetchLines(e.rowBoxes.data(), static_cast<uint32_t>(e.rowBoxes.size() * sizeof(RowBox)), 2);
-        GuestWriteGenerationPrefetch(r.list, nbytes);
+        if (epochDirty) GuestWriteGenerationPrefetch(r.list, nbytes);
     }
     SyncVertexArrays(); // (as CallListBody before its lookup: SameState reads g.arrays)
     if (!SameState(e)) return false;
-    const uint64_t epoch = GuestWriteEpochFe();
-    if (e.checkedEpoch != epoch) {
-        uint64_t gl, ga[12] = {};
+    if (__builtin_expect(epochDirty, 0)) {
         GuestFenceAfterEpoch();
-        if (!ReadGenerationsFe(e, gl, ga)) return false;
         // (no acquire fence here with GXV_FE_KNOBS=1: a replayed hit reads no guest bytes after the generations, only the entry's own
         // decode; a miss goes the normal way, which reads the generations again and fences before it hashes or decodes guest memory)
+        if (GuestWriteGenerationFe(e.list, e.nbytes) != e.genList) { knob::HitFence(); return false; }
+        for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1) {
+            const int i = __builtin_ctz(m);
+            if (GuestWriteGenerationFe(e.arr[i].p + e.arr[i].lo, e.arr[i].hi - e.arr[i].lo) != e.arr[i].gen) { knob::HitFence(); return false; }
+        }
         knob::HitFence();
-        if (gl != e.genList) return false;
-        for (uint32_t m = (e.idxMask >> 9) & 0xFFFu; m; m &= m - 1)
-            if (ga[__builtin_ctz(m)] != e.arr[__builtin_ctz(m)].gen) return false;
         e.checkedEpoch = epoch;
     } else {
         knob::HitFence();
     }
-    const uint64_t frame = CurrentFrame();
-    const uint64_t age = AgeAndSweep(frame);
+    const uint64_t age = AgeAndSweep(g_rpFrame);
     if (r.epoch != g_rpEpoch) return false; // (the sweep freed something: the normal path decides)
     // ---- CallListBody's hit branch
     const bool afterChange = e.fails != 0;
-    e.lastUse = age;
+    if (e.lastUse != age) e.lastUse = age;
     if (e.fails) { two::AGuard l; e.fails = 0; } // (GXV_FE_TWOCORE: the second worker reads it; a store only where it changes)
     ++g_ctr.hits;
     ++stats::Cur().dlHit;
@@ -2712,7 +2739,9 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
         return;
     }
     SyncVertexArrays();
-    if (!IsGuestRam(list, nbytes)) {
+    MapFront& mf = g_mapFront[(reinterpret_cast<uintptr_t>(list) >> 5) & 255u];
+    const bool frontHit = (mf.li && mf.list == list);
+    if (!(frontHit && mf.li->head && mf.li->head->nbytes == nbytes) && !IsGuestRam(list, nbytes)) {
         ++g_otherWhy[OwNotGuest];
         ListParse(list, nbytes, 1);
         return;
@@ -2720,8 +2749,7 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
     const uint64_t frame = CurrentFrame();
     const bool census = CensusOn();
     if (census && frame != g_census.lastFrame) CensusReport(frame);
-    const uint64_t age = AgeOf(frame);
-    if (age - g_lastSweep >= 120) { two::AGuard l; two::Bump(VGX2_EP_DL); g_lastSweep = age; Sweep(frame, age); }
+    const uint64_t age = AgeAndSweep(frame);
     if (!g_bypass.empty()) {
         const Bypass* b = g_bypass.Find(list);
         if (b) {
@@ -2760,7 +2788,6 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
             // expired: try caching again (the entry stays, it remembers the back-off level)
         }
     }
-    MapFront& mf = g_mapFront[(reinterpret_cast<uintptr_t>(list) >> 5) & 255u];
     if (!(mf.li && mf.list == list)) {
         ListInfo* found = g_map.Find(list);
         if (!found) { two::AGuard l; found = &g_map[list]; } // (GXV_FE_TWOCORE: a new list in the map; the second worker finds no entry)
@@ -2831,7 +2858,7 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
         }
         if (same) {
             const bool afterChange = e->fails != 0;
-            e->lastUse = age;
+            if (e->lastUse != age) e->lastUse = age;
             if (e->fails) { two::AGuard l; e->fails = 0; }
             ++g_ctr.hits;
             ++stats::Cur().dlHit;
@@ -3285,7 +3312,7 @@ bool CallListRetainedHit(const uint8_t* list, uint32_t nbytes, uint32_t handle) 
     workload::FeScope cls(workload::FeGeomHit);
     // ---- CallListBody's hit branch (as CallListRetained's)
     const bool afterChange = e.fails != 0;
-    e.lastUse = age;
+    if (e.lastUse != age) e.lastUse = age;
     if (e.fails) { two::AGuard l; e.fails = 0; }
     ++g_ctr.hits;
     ++stats::Cur().dlHit;
@@ -3348,7 +3375,7 @@ void CallListRetained(const uint8_t* list, uint32_t nbytes, uint32_t handle) {
                 workload::FeScope cls(workload::FeGeomHit);
                 // ---- CallListBody's hit branch
                 const bool afterChange = e.fails != 0;
-                e.lastUse = age;
+                if (e.lastUse != age) e.lastUse = age;
                 if (e.fails) { two::AGuard l; e.fails = 0; }
                 ++g_ctr.hits;
                 ++stats::Cur().dlHit;

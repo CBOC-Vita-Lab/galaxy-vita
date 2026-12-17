@@ -1,6 +1,6 @@
 // GXV_DRAWPIPE (drawpipe24, 10 Nov 2026; default 0): the first pieces of a pipelined game thread, in which the draw side of a turn
 // (the J3D draw traversal and the other draw lists that write the GX stream) runs on another core while the game thread already
-// runs the next update. DESIGN.md / REPORT.txt of /home/claude/g23/agents/drawpipe24 have the data map and the staged plan.
+// runs the next update. The drawpipe24 design notes have the data map and the staged plan.
 //
 // What a draw running beside the next update needs is that nothing it READS is WRITTEN by that update. J3D keeps two things in
 // double buffers for the graphics processor's sake (the draw / normal matrices, J3DMtxBuffer's swaps; the material and differed
@@ -26,7 +26,7 @@
 //                   the host (tests/draw_pipe.cpp: the frozen passes on a second thread beside the next update).
 //
 //
-// dpengine (11 Nov 2026) continues it (DESIGN.md / REPORT.txt of /home/claude/g23/agents/dpengine):
+// dpengine (11 Nov 2026) continues it (dpengine design notes):
 //   GXV_DRAWPIPE=1  is now the SERIAL REHEARSAL of the overlap's data flow: besides the frozen lists and lights, each pass is drawn
 //                   with the draw side's own J3DSys and J3D statics (j3dSys as it stood at the hand-over, plus the words the game
 //                   thread's draw lists changed up to the pass: Tokens / ApplyChanged below), with the camera's matrices, the

@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <memory>
 #include <cstdarg>
 #include <mutex>
@@ -304,6 +305,7 @@ struct Finisher {
     uint32_t rowMismatches = 0;    // (GXV_SPLIT=2) the matrix rows the player computed differ from the builder's
     std::vector<std::unique_ptr<FsKey>> fsById; // (GXV_FECUT_KEYID) the keys sent with OP_SETFSK / OP_SETVSK, by id (kept for the
     std::vector<std::unique_ptr<VsKey>> vsById; // process's life; one allocation per id sent, a pointer per id below the highest)
+    FogLinCache fogLin;
     void ResetFrame() {
         uni.clear();
         draws.clear();
@@ -316,6 +318,20 @@ struct Finisher {
         rig = RigidRun{};
     }
 };
+#if !defined(VGX_CLONE_B)
+// GXV_MTXDELTA (default 1; 0: every row the vertex shader reads goes in every OP_MTX, as before): the finishing thread keeps the rows it was given (F->gb), so
+// a row the player sent before and has not changed since stays out of the operation. g_mtxSent is the player's copy of what the finisher holds; it is dropped
+// whenever anything else could have written those rows (GXV_FE_TWOCORE's second worker, the Finisher made anew).
+struct MtxSent {
+    uint64_t pos = 0, post = 0;   // valid rows
+    uint32_t nrm = 0;
+    float xfPos[64][4], xfNrm[32][3], xfPost[64][4];
+} g_mtxSent;
+bool MtxDeltaOn() {
+    static const bool on = VGX_KNOB(EnvInt("GXV_MTXDELTA", 1) != 0) != 0;
+    return on;
+}
+#endif
 Finisher* F = nullptr;
 
 // ---- GXV_SPLIT=2: the single-thread code for the moved work, on the player, into shadow buffers
@@ -337,6 +353,7 @@ struct Shadow {
     std::vector<Xf> xf;          // transformed vertex ranges, and where the expected bytes are in xfData
     std::vector<uint8_t> xfData;
     uint32_t rowMismatches = 0;
+    FogLinCache fogLin;
     // totals
     uint64_t frames = 0, badFrames = 0, jobs = 0, badRecords = 0, badCmds = 0, badIdx = 0, badUni = 0, badXf = 0, badRows = 0, badResults = 0;
     void ResetFrame() {
@@ -359,7 +376,7 @@ struct Shadow {
 };
 Shadow* V = nullptr;
 inline bool Verify() { return g_mode == 2; }
-BlockCtx ShadowBlocks(bool stale) { return BlockCtx{&V->uni, V->blockOff, V->blockLen, stale, true, CurrentFrame()}; }
+BlockCtx ShadowBlocks(bool stale) { return BlockCtx{&V->uni, V->blockOff, V->blockLen, stale, true, CurrentFrame(), &V->fogLin}; }
 
 // ---- writing operations (player)
 inline uint32_t* Begin(uint32_t type, uint32_t words) {
@@ -556,7 +573,7 @@ void SendState(const DrawStateRef& st) {
 }
 
 // ---- the finishing thread
-inline BlockCtx FinBlocks(bool stale) { return BlockCtx{&F->uni, F->blockOff, F->blockLen, stale, false, 0}; }
+inline BlockCtx FinBlocks(bool stale) { return BlockCtx{&F->uni, F->blockOff, F->blockLen, stale, false, 0, &F->fogLin}; }
 void Run(uint32_t type, const uint32_t* p) {
     State& s = F->gb;
     switch (type) {
@@ -815,6 +832,9 @@ void Start() {
     return; // (GXV_FE_TWOCORE: never a thread of its own)
 #endif
     F = new Finisher();
+#if !defined(VGX_CLONE_B)
+    g_mtxSent.pos = 0; g_mtxSent.post = 0; g_mtxSent.nrm = 0;
+#endif
     arena::ReserveSplit(F->draws, F->idx, F->uni, arena::Get()); // (they are swapped into the frame buffers: vgx_arena.h)
     if (Verify()) V = new Shadow();
     g_firstChunk = g_wr = TakeChunk();
@@ -1078,22 +1098,50 @@ uint64_t Mtx(uint16_t vsId, const VsKey& vs, bool soft, bool stale) {
             mm.pos = pos; mm.post = post; mm.used = used; mm.nrm = nrm; mm.n = n;
         }
     }
+    uint64_t sPos = pos, sPost = post;
+    uint32_t sNrm = nrm;
+#if !defined(VGX_CLONE_B)
+    if (MtxDeltaOn() && !two::On()) {
+        MtxSent& ms = g_mtxSent;
+        uint32_t k = 0;
+        for (uint64_t m = pos; m; m &= m - 1) {
+            const unsigned r = static_cast<unsigned>(__builtin_ctzll(m));
+            if ((ms.pos >> r & 1) && !std::memcmp(ms.xfPos[r], g.xfPos[r], 16)) sPos &= ~(1ull << r);
+            else { std::memcpy(ms.xfPos[r], g.xfPos[r], 16); ms.pos |= 1ull << r; ++k; }
+        }
+        uint32_t k3 = 0;
+        for (uint32_t m = nrm; m; m &= m - 1) {
+            const unsigned r = static_cast<unsigned>(__builtin_ctz(m));
+            if ((ms.nrm >> r & 1) && !std::memcmp(ms.xfNrm[r], g.xfNrm[r], 12)) sNrm &= ~(1u << r);
+            else { std::memcpy(ms.xfNrm[r], g.xfNrm[r], 12); ms.nrm |= 1u << r; ++k3; }
+        }
+        uint32_t k2 = 0;
+        for (uint64_t m = post; m; m &= m - 1) {
+            const unsigned r = static_cast<unsigned>(__builtin_ctzll(m));
+            if ((ms.post >> r & 1) && !std::memcmp(ms.xfPost[r], g.xfPost[r], 16)) sPost &= ~(1ull << r);
+            else { std::memcpy(ms.xfPost[r], g.xfPost[r], 16); ms.post |= 1ull << r; ++k2; }
+        }
+        n = 18 + 4 * k + 3 * k3 + 4 * k2;
+    } else {
+        g_mtxSent.pos = 0; g_mtxSent.post = 0; g_mtxSent.nrm = 0;
+    }
+#endif
     uint32_t* p = Begin(OP_MTX, n);
     p[0] = (soft ? 1u : 0u) | (stale ? 2u : 0u);
     p[1] = g.matIdxA;
     p[2] = g.matIdxB;
     CopyWords(p + 3, &g.xfReg[0x50], 8);
-    p[11] = static_cast<uint32_t>(pos);
-    p[12] = static_cast<uint32_t>(pos >> 32);
-    p[13] = nrm;
-    p[14] = static_cast<uint32_t>(post);
-    p[15] = static_cast<uint32_t>(post >> 32);
+    p[11] = static_cast<uint32_t>(sPos);
+    p[12] = static_cast<uint32_t>(sPos >> 32);
+    p[13] = sNrm;
+    p[14] = static_cast<uint32_t>(sPost);
+    p[15] = static_cast<uint32_t>(sPost >> 32);
     p[16] = static_cast<uint32_t>(used);
     p[17] = static_cast<uint32_t>(used >> 32);
     uint32_t* q = p + 18;
-    for (uint64_t m = pos; m; m &= m - 1, q += 4) CopyWords(q, g.xfPos[__builtin_ctzll(m)], 4);
-    for (uint32_t m = nrm; m; m &= m - 1, q += 3) CopyWords(q, g.xfNrm[__builtin_ctz(m)], 3);
-    for (uint64_t m = post; m; m &= m - 1, q += 4) CopyWords(q, g.xfPost[__builtin_ctzll(m)], 4);
+    for (uint64_t m = sPos; m; m &= m - 1, q += 4) CopyWords(q, g.xfPos[__builtin_ctzll(m)], 4);
+    for (uint32_t m = sNrm; m; m &= m - 1, q += 3) CopyWords(q, g.xfNrm[__builtin_ctz(m)], 3);
+    for (uint64_t m = sPost; m; m &= m - 1, q += 4) CopyWords(q, g.xfPost[__builtin_ctzll(m)], 4);
     End(n);
     if (Verify()) {
         BlockCtx c = ShadowBlocks(stale);

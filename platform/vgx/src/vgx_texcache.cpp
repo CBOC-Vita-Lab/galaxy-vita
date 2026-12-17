@@ -505,6 +505,7 @@ void InvalidateAllTextures() {
         two::AGuard l; // (GXV_FE_TWOCORE)
         two::Bump(VGX2_EP_TEX);
         for (auto& e : g_cache) { e.second.generation = ~0ull; e.second.checkedEpoch = ~0ull; }
+        ++g_cacheEraseGen;
     }
     for (uint32_t& s : g_tlutSeen) s = 0xFFFFFFFFu;
     g.texDirty = true;
@@ -1499,7 +1500,7 @@ struct TexMemo {
     const void* data = nullptr;
     uint32_t size = 0;
 };
-TexMemo g_texMemo[256];
+TexMemo g_texMemo[1024];
 uint64_t g_texMemoHits = 0, g_texMemoChecked = 0, g_texMemoBad = 0;
 int TexMemoMode() {
     const int m = static_cast<int>(VGX_KNOB([] {
@@ -1515,7 +1516,7 @@ inline void TexRegs(int m, uint32_t r[5]) {
 }
 inline uint32_t TexMemoSlot(const uint32_t r[5]) {
     const uint32_t x = (r[3] * 0x9E3779B1u) ^ (r[2] * 0x85EBCA77u) ^ (r[0] * 0xC2B2AE3Du) ^ r[4];
-    return (x ^ (x >> 16)) & 255u;
+    return (x ^ (x >> 16)) & 1023u;
 }
 // The memo's answer, or false when the full path has to run (nothing has been changed then).
 inline bool TexMemoHit(const TexMemo& t, int m, const uint32_t r[5], TexBind& out, uint16_t& width, uint16_t& height, bool& ret) {
@@ -1524,6 +1525,7 @@ inline bool TexMemoHit(const TexMemo& t, int m, const uint32_t r[5], TexBind& ou
     if (t.e) {
         // ResolveTextureFull's check of the contents, without an upload
         Entry& e = *t.e;
+        if (e.patchGen != g_texPatchGen.load(std::memory_order_relaxed)) return false;
         // (GXV_GEN_RELAX, vgx_guestmem.h: the epoch without a barrier of its own, one fence before the counter it vouches for, none after: a memo hit reads no
         // guest byte after the counter, the full path reads the epoch and the counter again and fences before it hashes)
         const bool relax = HaveGuestRam() && GenRelax();

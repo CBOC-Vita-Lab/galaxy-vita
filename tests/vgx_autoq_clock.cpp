@@ -78,7 +78,11 @@ unsigned port_vgx_pace_divisor(void) { return divisor; }
 void port_log(const char*, ...) {}
 void port_log_summary(const char*, ...) {}
 void vglRtSetup(std::uint32_t flags, int priority, int affinity) {
-    Require(flags == 8 && priority == 0x60 && affinity == 0x20000,
+    int expectedPrio = 0x8F;
+    if (const char* e = std::getenv("GXV_GPU_TIMER_PRIO"); e && *e) {
+        expectedPrio = static_cast<int>(std::clamp(std::strtol(e, nullptr, 0), 0x40L, 0xBFL));
+    }
+    Require(flags == 8 && priority == expectedPrio && affinity == 0x20000,
             "production timer setup retains its watcher configuration");
 }
 void vglRtSetRingGuard(std::uint32_t enabled) { Require(enabled == 1, "guard is enabled explicitly"); ++guardSets; }

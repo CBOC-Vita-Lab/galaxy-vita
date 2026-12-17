@@ -43,6 +43,17 @@ namespace split {
 // ---- the code both paths run (vgx_draw.cpp)
 // Where a uniform block goes: the arena, the offsets / lengths of the blocks current draws refer to,
 // and whether the arena counts as empty for deduplication (the first resolve of a frame).
+struct FogLinCacheEnt {
+    bool valid = false;
+    bool ortho = false;
+    uint32_t bp[4] = {};   // bp[0xEE..0xF1]
+    uint32_t xf[4] = {};   // xf[0x1C], xf[0x1F], xf[0x24], xf[0x25]
+    FogVtxCoef coef{};
+};
+struct FogLinCache {
+    FogLinCacheEnt ent[4]{};
+    uint8_t next = 0;
+};
 struct BlockCtx {
     UniArena* uni;
     uint32_t* blockOff;
@@ -50,6 +61,7 @@ struct BlockCtx {
     bool stale;
     bool census;    // GXV_LIGHTNORM=2 counting (only one thread may do it)
     uint64_t frame; // (census messages)
+    FogLinCache* fogLin = nullptr;
 };
 void BuildProjC(BlockCtx& c, const State& s);
 uint64_t BuildMtxC(BlockCtx& c, const State& s, const VsKey& vs, bool soft); // returns the matrix rows used (as BuildMtx)

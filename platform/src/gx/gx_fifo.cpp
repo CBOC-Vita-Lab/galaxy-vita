@@ -40,6 +40,9 @@ uint8_t* __PortGXFifoLimit;
 #if !defined(PORT_GX_FIFO_BATCH_WEAK)
 int __PortGXFifoBatch = 0;
 #endif
+#if defined(TARGET_PC) && !defined(PORT_GX_NATIVE_XF_WEAK)
+uint8_t __PortGXNativeXfLive = 0;
+#endif
 uint32_t __PortGXFifoOverflowSerial = 0;  // (GXV_REPLAY25, port/gx_fifo.h: one more at every overflow / publish step)
 }
 
@@ -155,7 +158,22 @@ static bool sInFlush;
 static uint8_t* sLinkedPtr;
 // Player thread: the write position is also published every so many bytes between the GX
 // library's own flushes, so that the player can work while the game is still drawing.
-static constexpr size_t kPublishStep = 32u << 10;
+// Configurable once at boot via GXV_PUBLISH_STEP_KIB (default 32 KiB, clamp 4..256 KiB).
+static size_t publishStepBytes() {
+#if defined(TARGET_PC)
+    static const size_t step = [] {
+        const int saved = errno;
+        long kib = vgx::EnvInt("GXV_PUBLISH_STEP_KIB", 32);
+        errno = saved;
+        if (kib < 4) kib = 4;
+        if (kib > 256) kib = 256;
+        return static_cast<size_t>(kib) << 10;
+    }();
+    return step;
+#else
+    return 32u << 10;
+#endif
+}
 
 // ---- GXV_PIPE25 (pipe26): the raw FIFO. While passes wait as tokens, the game thread's writes go into a chain of chunks instead of the
 // staging buffer (the passes will write their bytes into the stream, the chain is copied behind each: port_gx_raw_*, below). The
@@ -175,13 +193,31 @@ static uint8_t *sScratchSavePtr, *sScratchSaveLimit, *sScratchSaveLinked;
 static inline bool rawHolds() { return sRawOn || sRawClosed || sScratchOn; }
 static inline bool inRawRange(const uint8_t* p) { return sRawLo && p >= sRawLo && p < sRawHi; }
 
+static void updateNativeXfLive() {
+#if defined(TARGET_PC) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const bool enabled = PORT_HOT_KNOB(bool, [] {
+        const int saved = errno;
+        const long v = vgx::EnvInt("GXV_NATIVE_XF", 1);
+        errno = saved;
+        return v != 0;
+    }());
+    const bool capOff = (__PortGXCap == 0 && __PortGXCapFifo == 0 && port_gx_capture_mode() == 0);
+    __PortGXNativeXfLive = (enabled && sLinked && sStaging != nullptr &&
+                            !sScratchOn && !sRawOpen && !sRawClosed && capOff
+#if !defined(PORT_GX_VGX_ONLY)
+                            && port_vgx_active()
+#endif
+                            ) ? 1 : 0;
+#endif
+}
+
 static void setLinkedLimit() {
     if (sRawOn) {  // (the chain's chunk: no publish steps)
         __PortGXFifoLimit = sRawChain.Limit();
         return;
     }
     uint8_t* hard = sStaging + kStagingSize - kSlack;
-    uint8_t* soft = port_vgx_player() ? __PortGXFifoPtr + kPublishStep : hard;
+    uint8_t* soft = port_vgx_player() ? __PortGXFifoPtr + publishStepBytes() : hard;
     __PortGXFifoLimit = soft < hard ? soft : hard;
 }
 // The other staging segment (player thread: see vgx_galaxy.cpp).
@@ -232,6 +268,7 @@ static void bindWritePointer() {
         __PortGXFifoPtr = sOverflowSink;
         __PortGXFifoLimit = sOverflowSink + sizeof(sOverflowSink) - 16;
     }
+    updateNativeXfLive();
 }
 
 // Drains the staging buffer through the command processor.
@@ -312,6 +349,34 @@ extern "C" void __PortGXFifoOverflow(void) {
         return;
     }
     fifoOverflow();
+}
+
+extern "C" void __PortGXFifoReserve(size_t n) {
+    if (!sLinked || !sStaging || sInFlush || rawHolds() || __PortGXCapFifo != 0 || !inStaging(__PortGXFifoPtr)) {
+        return;
+    }
+    if (__PortGXFifoLimit > __PortGXFifoPtr && static_cast<size_t>(__PortGXFifoLimit - __PortGXFifoPtr) > n) {
+        return;
+    }
+    if (port_vgx_player()) {
+        ++__PortGXFifoOverflowSerial;
+        uint8_t* hard = sStaging + kStagingSize - kSlack;
+        const bool needFull = (__PortGXFifoPtr >= hard) || (static_cast<size_t>(hard - __PortGXFifoPtr) <= n);
+        const bool carry = needFull && sStagingOther && !sRawOpen && !rawHolds() &&
+                           !sInFlush && !__PortGXCapFifo && inStaging(__PortGXFifoPtr);
+        publishLinked(needFull, carry ? PORT_VGX_CAN_CARRY : 0);
+        hard = sStaging + kStagingSize - kSlack;
+        const size_t step = publishStepBytes();
+        const size_t maxSpan = kStagingSize - kSlack;
+        const size_t want = (n < maxSpan - 64) ? (n + 64) : maxSpan;
+        const size_t span = want > step ? want : step;
+        __PortGXFifoLimit = (__PortGXFifoPtr < hard && static_cast<size_t>(hard - __PortGXFifoPtr) > span)
+                                ? (__PortGXFifoPtr + span)
+                                : hard;
+        return;
+    }
+    ++__PortGXFifoOverflowSerial;
+    fifoFlush();
 }
 #if !defined(TARGET_PC)
 static void rawRoll() {}
@@ -656,6 +721,7 @@ extern "C" int port_gx_raw_open(void) {
 #endif
     if (__PortGXFifoPtr < sStaging || __PortGXFifoPtr >= sStaging + kStagingSize) return 0;  // (the FIFO is not the stream: a display list is recorded)
     sRawOpen = true, sRawOn = false, sRawClosed = false;
+    updateNativeXfLive();
     return 1;
 }
 // 1: the pass is deferred (its place is marked); 0: not possible (the caller runs the pass where it stands).
@@ -685,6 +751,7 @@ extern "C" uint32_t port_gx_raw_close(void) {
     if (!sRawOpen) return 0;
     if (!sRawOn) {
         sRawOpen = false;
+        updateNativeXfLive();
         return 0;
     }
     sRawChain.Close(sLinked ? __PortGXFifoPtr : sLinkedPtr);
@@ -693,6 +760,7 @@ extern "C" uint32_t port_gx_raw_close(void) {
     sRawLo = sRawHi = nullptr;
     __PortGXFifoPtr = sRawSink;
     __PortGXFifoLimit = sRawSink + sizeof(sRawSink) - 16;
+    updateNativeXfLive();
     return sRawChain.Marks();
 }
 extern "C" uint64_t port_gx_raw_bytes(void) { return sRawChain.Total(); }
@@ -708,6 +776,7 @@ extern "C" uint32_t port_gx_raw_splice_begin(void) {
     __PortGXFifoPtr = sRawTail;
     sLinkedPtr = sRawTail;
     setLinkedLimit();
+    updateNativeXfLive();
     return n;
 }
 extern "C" void port_gx_raw_splice_step(uint32_t i, void (*token)(uint32_t id, void* ctx), void* ctx) {
@@ -717,6 +786,7 @@ extern "C" void port_gx_raw_splice_step(uint32_t i, void (*token)(uint32_t id, v
 extern "C" void port_gx_raw_splice_end(void) {
     sRawChain.Release();
     sRawOpen = false;
+    updateNativeXfLive();
     publishLinked(false);  // (as the flush that ended the draw would have: the front end gets the tail)
 }
 extern "C" uint32_t port_gx_seg_flips(void) { return sSegFlips; }
@@ -736,6 +806,7 @@ extern "C" int port_gx_raw_abandon(void (*token)(uint32_t id, void* ctx), void* 
     if (!sRawOpen) return 1;
     if (!sRawOn) {
         sRawOpen = false;
+        updateNativeXfLive();
         return 1;
     }
     if (!sLinked) return 0;
@@ -744,6 +815,7 @@ extern "C" int port_gx_raw_abandon(void (*token)(uint32_t id, void* ctx), void* 
     sRawClosed = true;
     sRawLo = sRawHi = nullptr;
     port_gx_raw_splice(token, ctx);
+    updateNativeXfLive();
     return 1;
 }
 // VERIFY: the pass runs on the calling thread (the worker, with the game thread idle) into `buf`; the FIFO is put back after.
@@ -755,6 +827,7 @@ extern "C" int port_gx_scratch_begin(uint8_t* buf, uint32_t cap) {
     sRawHi = buf + cap;
     __PortGXFifoPtr = buf;
     __PortGXFifoLimit = buf + cap - 64;
+    updateNativeXfLive();
     return 1;
 }
 // The bytes written (the last pass's), or 0xFFFFFFFF when the buffer was too small.
@@ -764,6 +837,7 @@ extern "C" uint32_t port_gx_scratch_end(void) {
     __PortGXFifoPtr = sScratchSavePtr, __PortGXFifoLimit = sScratchSaveLimit, sLinkedPtr = sScratchSaveLinked;
     sRawLo = sRawHi = nullptr;
     sScratchOn = false;
+    updateNativeXfLive();
     return n;
 }
 // The bytes written so far into the scratch buffer (VERIFY: where a model's bytes begin).
@@ -792,4 +866,5 @@ extern "C" void port_gx_init(void) {
     port_irq_set_handler(PORT_IRQ_PE_TOKEN, peTokenIrq);
     port_irq_set_handler(PORT_IRQ_PE_FINISH, peFinishIrq);
     port_gx_capture_init();  // (GX capture: GXV_GXCAPTURE and its neighbours, read once)
+    updateNativeXfLive();
 }

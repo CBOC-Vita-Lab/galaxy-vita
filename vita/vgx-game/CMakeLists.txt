@@ -260,7 +260,7 @@ set_source_files_properties(settings_runtime.cpp PROPERTIES COMPILE_DEFINITIONS 
 target_include_directories(smg_net PUBLIC "${root}/net/include")
 target_compile_options(smg_net PRIVATE -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fsigned-char -fno-short-enums
     -fno-strict-aliasing -fwrapv -fno-trapping-math -fno-math-errno -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
-    -fomit-frame-pointer -munaligned-access
+    -fomit-frame-pointer -munaligned-access -fno-semantic-interposition
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++20 -fno-exceptions -fno-rtti>
     $<$<COMPILE_LANGUAGE:C>:-std=gnu99 -w>)
 set(smg_mbedtls_libs)
@@ -283,7 +283,8 @@ target_compile_features(galaxy_native PRIVATE cxx_std_20)
 target_compile_options(galaxy_native PRIVATE -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb
     -fsigned-char -fshort-wchar -fno-builtin-wcslen -fno-fast-math -fno-trapping-math -fno-math-errno
     -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
-    -fomit-frame-pointer -munaligned-access)
+    -fomit-frame-pointer -munaligned-access
+    $<$<COMPILE_LANGUAGE:C,CXX>:-fno-semantic-interposition>)
 set_source_files_properties(entry.cpp settings_runtime.cpp title_art_runtime.cpp PROPERTIES COMPILE_OPTIONS "-fno-short-enums")
 set_source_files_properties(main.cpp PROPERTIES COMPILE_OPTIONS "-fshort-enums")
 # 3.0.4: optional PGO hot-function link ordering (tools/pgo/gen_section_order.py)
@@ -298,14 +299,21 @@ if(SMG_ORDER_FILE)
 endif()
 # The SDK converter appends SCE metadata to RX before the next load segment.
 target_link_options(galaxy_native PRIVATE -Wl,-O2 -Wl,--gc-sections -Wl,--no-undefined -Wl,-Map,galaxy_native.map
-    -Wl,--defsym=__sce_headroom=0x1000
+    -Wl,-z,nocopyreloc
+    -Wl,--defsym=__sce_headroom=0x2000
     # (main.cpp: the pthread library's polling wait replaced by a blocking one)
     -Wl,--wrap=pte_osSemaphoreCancellablePend)
 # -pthread, NOT -lpthread: VitaSDK's spec turns it into --whole-archive -lpthread (libstdc++ finds its
 # thread functions through weak references; see the Strikers Makefile.vita).
 # libstdc++'s __gthread_active_p() is the test "is pthread_cancel linked" (gthr-posix.h): without it every std::mutex and
 # std::condition_variable silently does nothing (Strikers hit this). The link fails here rather than producing such a program.
-target_link_options(galaxy_native PRIVATE "-Wl,--require-defined=pthread_cancel")
+target_link_options(galaxy_native PRIVATE "-Wl,--require-defined=pthread_cancel"
+    "-Wl,-u,vgxvita_swizzleLeftPending"
+    "-Wl,-u,vgxvita_texupCensusLine"
+    "-Wl,-u,port_vgx_shader_compile_seq"
+    "-Wl,-u,vgx_tex_decode_counts"
+    "-Wl,-u,__PortGXFifoReserve"
+    "-Wl,-u,port_launch_guard_clear")
 set(kubridge_stub_lib "")
 if(EXISTS "${VGL_DEPS}/lib/libkubridge_stub_weak.a")
     set(kubridge_stub_lib "${VGL_DEPS}/lib/libkubridge_stub_weak.a")
@@ -343,7 +351,7 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 # key art and logo, shipped as supplied (owner, 17 Nov; never regenerated). The loading-screen pictures are made from the player's own
 # title screen on the first start (title_art_runtime.cpp, docs/ASSETS.md).
 set(sys "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys")
-vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.14 NAME "Super Mario Galaxy"
+vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.20 NAME "Super Mario Galaxy"
     FILE "${sys}/icon0.png" sce_sys/icon0.png
     FILE "${sys}/pic0.png" sce_sys/pic0.png
     FILE "${sys}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png

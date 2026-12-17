@@ -1,0 +1,172 @@
+Patch 0060 (vp48): vdeps-32 GPU-safety and cache-invalidation fixes:
+- shared.h (gxm_sc_draw_precomputed): invalidate all 16 cached GXM vertex streams (gxm_sc_vstream_valid = 0).
+- custom_shaders.c: raise VGL_PC_INFLIGHT to 6, D-cache flush precomp slot when in cached memory, and guard VBO/IBO OOB bounds in vglDrawElementsDirect.
+- framebuffers.c: clear vgl_direct_tex_prog on blit and depth-texture binds.
+- utils/mem_utils.c: guard mempool_mspace[type] indexing with (unsigned)type bounds checks.
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 92516b4..66f496f 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -2417,7 +2417,7 @@ GLboolean vglDirectPackedTypes(void) {
+ 
+ // Precomputed GXM draws for static-VBO vglDrawElementsDirect hits (Wave 7, opt-in via vglPrecompDirectDraws).
+ #define VGL_PC_SLOT 256
+-#define VGL_PC_INFLIGHT 4
++#define VGL_PC_INFLIGHT 6
+ typedef struct {
+ 	const SceGxmVertexProgram *vprog;
+ 	const void *stream;
+@@ -2516,12 +2516,15 @@ static __attribute__((noinline)) void vgl_precomp_direct_miss(vgl_pc_rec *set_ba
+ 		vgl_pc_stats[5]++;
+ 		goto fallback;
+ 	}
+-	if (sceGxmPrecomputedDrawInit(&rec->draw, vp, vgl_pc_slab + (size_t)(set * 2 + way) * VGL_PC_SLOT) < 0) {
++	uint8_t *pc_slot = vgl_pc_slab + (size_t)(set * 2 + way) * VGL_PC_SLOT;
++	if (sceGxmPrecomputedDrawInit(&rec->draw, vp, pc_slot) < 0) {
+ 		vgl_pc_stats[6]++;
+ 		goto fallback;
+ 	}
+ 	sceGxmPrecomputedDrawSetVertexStream(&rec->draw, 0, stream);
+ 	sceGxmPrecomputedDrawSetParams(&rec->draw, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx, count);
++	if (vgl_addr_needs_dcache_flush(pc_slot))
++		vgl_dcache_flush(pc_slot, VGL_PC_SLOT);
+ 	rec->vprog = vp;
+ 	rec->stream = stream;
+ 	rec->idx = idx;
+@@ -2591,8 +2594,10 @@ GLboolean vglDrawElementsDirect(GLenum mode, GLsizei count, uint32_t idx_offset,
+ 		return vgl_draw_elements_direct_fallback(mode, count, idx_offset, v, base, layout);
+ 	if (__builtin_expect(no_polygons_mode || count < 3, 0))
+ 		return GL_TRUE;
++	if (__builtin_expect(base > (uint32_t)v->size || idx_offset > (uint32_t)ib->size, 0)) return GL_TRUE;
+ 
+ 	const uint32_t tri_count = (uint32_t)count - ((uint32_t)count % 3u);
++	if (__builtin_expect((uint32_t)ib->size - idx_offset < tri_count * 2u, 0)) return GL_TRUE;
+ 	program *p = &progs[cur_program - 1];
+ 	const GLboolean use_precomp = vgl_precomp_direct &&
+ 		((polygon_mode_front | polygon_mode_back) == SCE_GXM_POLYGON_MODE_TRIANGLE_FILL) &&
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 82adac0..77958e2 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -940,6 +940,7 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 	sceGxmSetFragmentTexture(gxm_context, 0, tex);
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_prog = NULL;
+ 	
+ 	// Set stencil func to keep original data
+ 	sceGxmSetFrontStencilFunc(gxm_context,
+@@ -1006,6 +1007,7 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 	}
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_prog = NULL;
+ 	validate_depth_test();
+ 	change_depth_write((depth_mask_state && depth_test_state) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 	refresh_stencil_settings();
+@@ -1061,6 +1063,7 @@ GLint vglFramebufferDepthTexture(GLuint fb) {
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_prog = NULL;
+ 	return row;
+ }
+ #endif
+@@ -1090,6 +1093,7 @@ void vglTexImageDepthBuffer(GLenum target) {
+ 		tex->gxm_tex_ver++;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_prog = NULL;
+ 	} break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+diff --git a/source/shared.h b/source/shared.h
+index 258cb77..8192682 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -1723,7 +1723,7 @@ static inline void gxm_sc_set_precomputed_vertex(SceGxmContext *ctx, const SceGx
+ static inline int gxm_sc_draw_precomputed(SceGxmContext *ctx, const SceGxmPrecomputedDraw *d) {
+ 	int r = sceGxmDrawPrecomputed(ctx, d);
+ 	if (ctx == gxm_context)
+-		gxm_sc_vstream_valid &= ~1u;
++		gxm_sc_vstream_valid = 0;
+ 	return r;
+ }
+ static inline int gxm_sc_force_unregister(SceGxmShaderPatcher *sp, SceGxmShaderPatcherId id) {
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index 0f12757..3a4fb54 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -654,7 +654,7 @@ void vgl_dcache_flush(const void *addr, size_t size) {
+ }
+ 
+ size_t vgl_mem_get_free_space(vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL) {
++	if ((unsigned)type >= VGL_MEM_EXTERNAL) {
+ 		return 0;
+ #ifdef PHYCONT_ON_DEMAND
+ 	} else if (type == VGL_MEM_PHYCONT) {
+@@ -713,7 +713,7 @@ size_t vgl_mem_get_total_space(vglMemType type) {
+ 
+ size_t vgl_malloc_usable_size(void *ptr) {
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ 		return malloc_usable_size(ptr);
+ #ifdef PHYCONT_ON_DEMAND
+ 	else if (type == VGL_MEM_PHYCONT) {
+@@ -741,7 +741,7 @@ void vgl_free(void *ptr) {
+ 	S24_MEM_BEGIN();
+ 	s24_took(type, ptr, -1);
+ #endif
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		__real_free(ptr);
+ #else
+@@ -759,7 +759,7 @@ void vgl_free(void *ptr) {
+ 		tm_max_failed_alloc[type] = tm_free[type] + 1;
+ 	}
+ #else
+-	else if (mempool_mspace[type])
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type])
+ 		sceClibMspaceFree(mempool_mspace[type], ptr);
+ #endif
+ #ifdef VP29_SLOW24
+@@ -782,7 +782,7 @@ static void *vgl_realloc_s24(void *ptr, size_t size);
+ #define vgl_realloc vgl_realloc_s24
+ #endif
+ void *vgl_malloc(size_t size, vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_malloc(size);
+ #else
+@@ -803,7 +803,7 @@ void *vgl_malloc(size_t size, vglMemType type) {
+ }
+ 
+ void *vgl_calloc(size_t num, size_t size, vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_calloc(num, size);
+ #else
+@@ -834,7 +834,7 @@ void *vgl_calloc(size_t num, size_t size, vglMemType type) {
+ }
+ 
+ void *vgl_memalign(size_t alignment, size_t size, vglMemType type) {
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_memalign(alignment, size);
+ #else
+@@ -863,7 +863,7 @@ void *vgl_realloc(void *ptr, size_t size) {
+ #endif
+ 	}
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+-	if (type == VGL_MEM_EXTERNAL) {
++	if ((unsigned)type >= VGL_MEM_EXTERNAL) {
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_realloc(ptr, size);
+ #else

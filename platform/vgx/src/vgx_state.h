@@ -230,6 +230,7 @@ inline void WriteBP(uint8_t reg, uint32_t v) { WriteBP((static_cast<uint32_t>(re
 void SetBPField(uint8_t reg, int shift, int count, uint32_t value); // read-modify-write helper for the API
 void WriteXF(uint32_t addr, uint32_t count, const uint32_t* hostWords);
 void WriteXFBE(uint32_t addr, uint32_t count, const uint8_t* beWords);
+void WriteXFLE(uint32_t addr, uint32_t count, const uint8_t* leWords);
 inline void WriteXFReg(uint32_t addr, uint32_t v) { WriteXF(addr, 1, &v); }
 void WriteCP(uint8_t reg, uint32_t value);
 void SetVcd(int attr, int type);
@@ -330,6 +331,7 @@ bool CallListIsTinyStream(const uint8_t* list, uint32_t nbytes); // (GXV_FXMERGE
 // compared); =3 on (a bracket whose record is trusted skips the list's lookup and validation and replays the recorded delta);
 // =4 stage 2 verify; =5 stage 2 on (see below and vgx_j3native2.inc).
 constexpr uint8_t kJ3nOp = 0x5A, kJ3nEndOp = 0x5B;
+constexpr uint8_t kNativeXfLeOp = 0x5D; // port-private native-LE XF write: u8 0x5D, u16_le addr, u16_le count, count * u32_le
 extern int g_j3nMode;
 int J3nModeSlow();
 inline int J3nMode() { return __builtin_expect(g_j3nMode >= 0, 1) ? g_j3nMode : J3nModeSlow(); }

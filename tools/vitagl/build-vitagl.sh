@@ -23,9 +23,9 @@ VGL_LIBS=${VGL_LIBS:?set VGL_LIBS to the folder with lib/ and include/ of the ot
 SDK=${VITASDK:-/opt/vitasdk}
 OUT=${OUT:-$ROOT/build/vitagl/$name}
 JOBS=${JOBS:-2}
-CC="$SDK/bin/arm-vita-eabi-gcc -std=gnu17"
-AR=$SDK/bin/arm-vita-eabi-ar
-CXX=$SDK/bin/arm-vita-eabi-g++
+CC="$SDK/bin/arm-vita-eabi-gcc"
+AR="$SDK/bin/arm-vita-eabi-ar"
+CXX="$SDK/bin/arm-vita-eabi-g++"
 
 # The base options: the port's shader seed key (GXV_VGL_ID in vgx_host_galaxy_vita.cpp) lists them.
 # Keep NO_DEBUG / SKIP_ERROR_HANDLING OFF: Galaxy relies on OOM/handle early-outs.
@@ -53,7 +53,7 @@ elif [ "${VGL_PGO:-}" = "USE" ]; then
     COMMON_FLAGS="$COMMON_FLAGS -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
   fi
 fi
-CFLAGS="$COMMON_FLAGS -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-incompatible-pointer-types"
+CFLAGS="$COMMON_FLAGS -std=gnu17 -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-incompatible-pointer-types"
 CXXFLAGS="$COMMON_FLAGS -std=gnu++17 -fno-sized-deallocation"
 
 rm -rf "$OUT"
@@ -72,13 +72,31 @@ done
 # call operator delete(void*, size_t)).
 rm -rf "$OUT/src"
 cp -r "$VGL_SRC" "$OUT/src"
-sed -i 's|#define vgl_log sceClibPrintf|#ifdef __cplusplus\nextern "C"\n#endif\nint msc_vgl_printf(const char* format, ...);\n#define vgl_log msc_vgl_printf|' "$OUT/src/utils/debug_utils.h"
+if ! grep -q "define vgl_log msc_vgl_printf" "$OUT/src/utils/debug_utils.h"; then
+  python3 - "$OUT/src/utils/debug_utils.h" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "#define vgl_log sceClibPrintf"
+assert old in s, p
+open(p, "w").write(s.replace(old, '#ifdef __cplusplus\nextern "C"\n#endif\nint msc_vgl_printf(const char* format, ...);\n#define vgl_log msc_vgl_printf', 1))
+PYEOF
+fi
 grep -q "define vgl_log msc_vgl_printf" "$OUT/src/utils/debug_utils.h" || { echo "vgl_log patch did not apply"; exit 1; }
 # ALIGNED_POOL (from the extra options): every reservation in vitaGL's circular pool starts on 16 bytes.
 # The pool hands out exactly the size asked for, so an odd-sized U16 index upload used to leave the next
 # float data unaligned (the Strikers Vita port hit an ARM data abort from it). Only the copy is changed.
 if echo " $extra " | grep -q ' ALIGNED_POOL '; then
-  sed -i 's|^uint8_t \*vgl_reserve_data_pool(uint32_t size) {|&\n\tsize = (size + 15u) \& ~15u; /* ALIGNED_POOL */|' "$OUT/src/vgl.c"
+  if ! grep -q 'ALIGNED_POOL \*/' "$OUT/src/vgl.c"; then
+    python3 - "$OUT/src/vgl.c" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "uint8_t *vgl_reserve_data_pool(uint32_t size) {"
+assert old in s, p
+open(p, "w").write(s.replace(old, old + "\n\tsize = (size + 15u) & ~15u; /* ALIGNED_POOL */", 1))
+PYEOF
+  fi
   grep -q 'ALIGNED_POOL \*/' "$OUT/src/vgl.c" || { echo "ALIGNED_POOL patch did not apply"; exit 1; }
 fi
 # DEPTH_HINT (from the extra options): vglSetNextSceneDepthModes(load, store) tells vitaGL that the next scene begun on the
@@ -87,7 +105,7 @@ fi
 # write of a depth buffer even for a copy target that never tests depth. The hint applies to one scene only: every scene begin
 # sets both modes again (to the hint, or to enabled), so a surface never keeps a mode from an earlier scene. A hint made for
 # another framebuffer object than the one the scene is on is dropped. Only the copy is changed.
-if echo " $extra " | grep -q ' DEPTH_HINT '; then
+if echo " $extra " | grep -q ' DEPTH_HINT ' && ! grep -q 'void vglSetNextSceneDepthModes' "$OUT/src/gxm.c"; then
   python3 - "$OUT/src" <<'PYEOF'
 import sys
 d = sys.argv[1]
@@ -166,7 +184,7 @@ fi
 # open then had value+1, and the fence is the same one the occlusion queries use), so the rollover is a pointer switch and a copy
 # of the cached defaults, without ending the scene. If the GPU has not got that far yet (a burst of uniform data), it does what the
 # stock code does (end the scene, sceGxmFinish), so nothing is ever overwritten while in use. Only the copy is changed.
-if echo " $extra " | grep -q ' UNIFORM_PINGPONG '; then
+if echo " $extra " | grep -q ' UNIFORM_PINGPONG ' && ! grep -q 'unif_spare' "$OUT/src/utils/gxm_utils.c"; then
   python3 - "$OUT/src" <<'PYEOF'
 import sys
 d = sys.argv[1]
@@ -264,7 +282,7 @@ fi
 # load/store mode (the scenes' hints decide; STORE_DEPTH_STENCIL stores by default). The back end samples the EFB's depth this way to
 # give a reduced-size target the scene's depth (GXV_FXHALF). Same layout as the Strikers port's vglStrikersBindFramebufferDepth
 # (160c3f9), which this follows for the row width, the ready check and the storage check. Only the copy is changed.
-if echo " $extra " | grep -q ' DEPTH_SAMPLE '; then
+if echo " $extra " | grep -q ' DEPTH_SAMPLE ' && ! grep -q 'vglFramebufferDepthTexture' "$OUT/src/framebuffers.c"; then
   python3 - "$OUT/src" <<'PYEOF'
 import sys
 d = sys.argv[1]
@@ -316,7 +334,7 @@ fi
 # before the region quad (tests.c update_scissor_test, drawn at the start of every framebuffer-object scene under STORE_DEPTH_STENCIL when
 # the scissor test is on) is left out for it, as upstream vitaGL does at every scene start without STORE_DEPTH_STENCIL. Only at the start
 # of such a scene (the flag is dropped at the end of the scene_reset that set it). vglGetMaskSkips() counts the quads left out.
-if echo " $extra " | grep -q ' MASK_SKIP '; then
+if echo " $extra " | grep -q ' MASK_SKIP ' && ! grep -q 'vgl_mask_skip_next' "$OUT/src/gxm.c"; then
   echo " $extra " | grep -q ' DEPTH_HINT ' || { echo "MASK_SKIP needs DEPTH_HINT"; exit 1; }
   python3 - "$OUT/src" <<'PYEOF'
 import sys
@@ -387,11 +405,38 @@ n=0
 for s in $srcs; do
   o="$OUT/obj/$(echo "$s" | tr '/' '_' | sed 's/\.cpp$/.o/; s/\.c$/.o/')"
   case "$s" in
-    *.cpp) echo "$CXX $CXXFLAGS -I. -Iutils -I\"$ROOT/platform/vgx/vita\" -I$VGL_LIBS/include -c $s -o $o" ;;
-    *)     echo "$CC $CFLAGS -I. -Iutils -I\"$ROOT/platform/vgx/vita\" -I$VGL_LIBS/include -c $s -o $o" ;;
+    *.cpp) echo "\"$CXX\" $CXXFLAGS -I. -Iutils -I\"$ROOT/platform/vgx/vita\" -I\"$VGL_LIBS/include\" -c $s -o \"$o\"" ;;
+    *)     echo "\"$CC\" $CFLAGS -I. -Iutils -I\"$ROOT/platform/vgx/vita\" -I\"$VGL_LIBS/include\" -c $s -o \"$o\"" ;;
   esac
 done > "$OUT/compile.txt"
-# Compile JOBS at a time.
-cat "$OUT/compile.txt" | xargs -P "$JOBS" -I{} sh -c '{} 2>>'"$OUT"'/errors.txt' || { echo "compile failed: see $OUT/errors.txt"; exit 1; }
+# Compile JOBS at a time (avoids BSD xargs -I{} 255-byte limit when many -D flags are passed).
+python3 - "$OUT/compile.txt" "$OUT/errors.txt" "$JOBS" <<'PYEOF' || { echo "compile failed: see $OUT/errors.txt"; exit 1; }
+import subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+compile_list, err_path, jobs = sys.argv[1], sys.argv[2], max(1, int(sys.argv[3]))
+cmds = [line.strip() for line in open(compile_list) if line.strip()]
+errors = []
+failed = False
+
+def run_one(cmd):
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+    return (cmd, r.returncode, r.stderr)
+
+with ThreadPoolExecutor(max_workers=jobs) as ex:
+    for cmd, rc, stderr in ex.map(run_one, cmds):
+        if stderr:
+            errors.append(stderr)
+        if rc != 0:
+            errors.append(f"FAILED ({rc}): {cmd}\n")
+            failed = True
+
+with open(err_path, "w") as f:
+    f.writelines(errors)
+if failed:
+    sys.exit(1)
+PYEOF
 "$AR" rcs "$OUT/lib/libvitaGL.a" "$OUT"/obj/*.o
-echo "built $OUT/lib/libvitaGL.a ($(stat -c %s "$OUT/lib/libvitaGL.a") bytes, $(ls "$OUT"/obj/*.o | wc -l) objects)"
+lib_bytes=$(wc -c < "$OUT/lib/libvitaGL.a" | tr -d ' ')
+obj_count=$(ls "$OUT"/obj/*.o | wc -l | tr -d ' ')
+echo "built $OUT/lib/libvitaGL.a (${lib_bytes} bytes, ${obj_count} objects)"

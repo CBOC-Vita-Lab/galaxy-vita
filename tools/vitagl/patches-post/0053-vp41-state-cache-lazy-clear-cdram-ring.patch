@@ -1,0 +1,783 @@
+Patch 0053 (vp41): 24-setter GXM state cache (vglSetStateCache), lazy scene clears (vglSetLazyClear), opt-in CDRAM uniform ring (vglSetUniformRingMem), empty GC skip, and precomp slab fix.
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 68a656b..9c43e16 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -551,6 +551,7 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
+ // Internal shaders and array
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
++static unsigned program_slots_used;
+ 
+ // ---- vgx draw caches (vglSetDrawCaches; all off unless the caller turns them on: stock behaviour)
+ // VGL_DRAWCACHE_FRAGMEMO: setup_frag_program asks sceGxmShaderPatcherCreateFragmentProgram for a new patched fragment program
+@@ -1388,6 +1389,7 @@ void reset_custom_shaders(void) {
+ 	for (int i = 0; i < MAX_CUSTOM_PROGRAMS; i++) {
+ 		progs[i].status = PROG_INVALID;
+ 	}
++	program_slots_used = 0;
+ }
+ 
+ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *idx_ptr, const GLint *first, const GLsizei *count, GLint lowest, GLsizei highest, GLsizei drawcount) {
+@@ -3061,6 +3063,10 @@ void glGetAttachedShaders(GLuint prog, GLsizei maxCount, GLsizei *count, GLuint
+ 	}
+ }
+ 
++unsigned vglGetFreeProgramSlots(void) {
++	return MAX_CUSTOM_PROGRAMS - program_slots_used;
++}
++
+ GLuint glCreateProgram(void) {
+ 	// Looking for a free program slot
+ 	GLuint i, j, res = 0xFFFFFFFF;
+@@ -3069,6 +3075,7 @@ GLuint glCreateProgram(void) {
+ 		if (!(progs[i - 1].status)) {
+ 			res = i--;
+ 			progs[i].status = PROG_UNLINKED;
++			++program_slots_used;
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 			progs[i].vertex_layout_version = ++vertex_program_layout_current_ver;
+ #endif
+@@ -3235,6 +3242,7 @@ void glDeleteProgram(GLuint prog) {
+ 			}
+ 		}
+ 	}
++	if (p->status) --program_slots_used;
+ 	p->status = PROG_INVALID;
+ }
+ 
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 462871a..8caff33 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -277,6 +277,7 @@ void glGenRenderbuffers(GLsizei n, GLuint *ids) {
+ 
+ void glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
+ 	THREAD_SAFE()
++	VGL_LC_SYNC(); // (the restore reads the framebuffer in use)
+ 
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (n < 0) {
+diff --git a/source/gxm.c b/source/gxm.c
+index 9e06485..25fa092 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -993,6 +993,7 @@ void start_shader_patcher(void) {
+ }
+ 
+ static inline __attribute__((always_inline)) void scene_end(void) {
++	VGL_LC_SYNC(); // (LAZY_CLEAR: restore clear state inside the scene it belongs to)
+ #ifdef VP29_SLOW24
+ 	const uint32_t s24_t0 = vgl_s24_on ? vgl_s24_now() : 0; // (patch 0031)
+ #endif
+@@ -1481,6 +1482,12 @@ static const SceGxmValidRegion *vgl_valid_region(framebuffer *fb) {
+ #endif
+ 
+ GLboolean scene_reset(void) {
++#ifdef LAZY_CLEAR
++	// LAZY_CLEAR: restore clear state before anything else uses or ends the scene.
++	// A clear that continues in the same scene with no scissor update keeps it.
++	if (vgl_lc_pending && (!vgl_lc_in_clear || in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query || dirty_scissor_state))
++		vgl_lc_flush();
++#endif
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
+ 		// The attempts of this frame are used up: nothing is touched, nothing is submitted
+ 		if (scene_fail_streak && scene_fail_frame == vgl_framecount && scene_fail_tries >= VGL_SCENE_TRIES_PER_FRAME)
+@@ -2138,7 +2145,34 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	frame_elem_purge_idx = 0;
+ 	frame_rt_purge_idx = 0;
+ #else
+-	if (gc_take_credit()) {
++	if (!vgl_gc_failed() && sceKernelPollSema(gc_mutex[1], FRAME_PURGE_MAX_PENDING) >= 0) {
++		int all_empty = (frame_elem_purge_idx == 0 && frame_rt_purge_idx == 0);
++		if (all_empty) {
++			for (int i = 0; i < FRAME_PURGE_SLOTS; i++) {
++				if (frame_purge_list[i][0] || frame_rt_purge_list[i][0]) {
++					all_empty = 0;
++					break;
++				}
++			}
++		}
++		if (all_empty) {
++			frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_SLOTS;
++			frame_purge_clean_idx = (frame_purge_clean_idx + 1) % FRAME_PURGE_SLOTS;
++			int sig_res = sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_MAX_PENDING);
++			if (sig_res < 0)
++				gc_failure("skip empty signal", sig_res);
++		} else {
++			if (FRAME_PURGE_MAX_PENDING > 1) {
++				int sig_res = sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_MAX_PENDING - 1);
++				if (sig_res < 0)
++					gc_failure("return excess credit", sig_res);
++			}
++			frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_SLOTS;
++			frame_elem_purge_idx = 0;
++			frame_rt_purge_idx = 0;
++			gc_post_request();
++		}
++	} else if (gc_take_credit()) {
+ 		frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_SLOTS;
+ 		frame_elem_purge_idx = 0;
+ 		frame_rt_purge_idx = 0;
+diff --git a/source/misc.c b/source/misc.c
+index 0f889b8..052f379 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -151,6 +151,7 @@ viewport gl_viewport; // Current viewport state
+ GLboolean skip_viewport_override = GL_FALSE;
+ 
+ void update_polygon_offset() {
++	VGL_LC_SYNC();
+ 	switch (polygon_mode_front) {
+ 	case SCE_GXM_POLYGON_MODE_TRIANGLE_LINE:
+ 		if (pol_offset_line)
+@@ -203,6 +204,7 @@ static enum {
+ } vglCullMode;
+ 
+ void change_cull_mode() {
++	VGL_LC_SYNC();
+ 	// Setting proper cull mode in sceGxm depending to current openGL machine state
+ 	if (cull_face_state) {
+ #ifdef HAVE_UNFLIPPED_FBOS
+@@ -251,6 +253,7 @@ void change_cull_mode() {
+ 
+ void glPolygonMode(GLenum face, GLenum mode) {
+ 	THREAD_SAFE()
++	VGL_LC_SYNC();
+ 
+ 	SceGxmPolygonMode new_mode;
+ 	switch (mode) {
+@@ -323,6 +326,7 @@ void glFrontFace(GLenum mode) {
+ 
+ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+ 	THREAD_SAFE()
++	VGL_LC_SYNC();
+ 
+ #ifndef SKIP_ERROR_HANDLING
+ 	if ((width < 0) || (height < 0)) {
+@@ -353,6 +357,7 @@ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+ 
+ void glDepthRange(GLdouble nearVal, GLdouble farVal) {
+ 	THREAD_SAFE()
++	VGL_LC_SYNC();
+ 
+ 	z_port = (farVal + nearVal) / 2.0f;
+ 	z_scale = (farVal - nearVal) / 2.0f;
+@@ -361,6 +366,7 @@ void glDepthRange(GLdouble nearVal, GLdouble farVal) {
+ 
+ void glDepthRangef(GLfloat nearVal, GLfloat farVal) {
+ 	THREAD_SAFE()
++	VGL_LC_SYNC();
+ 
+ 	z_port = (farVal + nearVal) / 2.0f;
+ 	z_scale = (farVal - nearVal) / 2.0f;
+@@ -369,6 +375,7 @@ void glDepthRangef(GLfloat nearVal, GLfloat farVal) {
+ 
+ void glDepthRangex(GLfixed _nearVal, GLfixed _farVal) {
+ 	THREAD_SAFE()
++	VGL_LC_SYNC();
+ 
+ 	GLfloat nearVal = (float)_nearVal / 65536.0f;
+ 	GLfloat farVal = (float)_farVal / 65536.0f;
+@@ -643,6 +650,145 @@ void glDisable(GLenum cap) {
+ 	}
+ }
+ 
++#ifdef LAZY_CLEAR
++/*
++ * LAZY_CLEAR (Strikers 0015): glClear without the set/restore traffic.
++ *
++ * The classic glClear sets ~20 sceGxm states for its full-screen quad and restores them right after the draw.
++ * Here the restore is deferred until something depends on that state (vgl_lc_flush). Clears that follow each
++ * other set only what differs (depth write, fragment program enable, stencil).
++ * vglSetLazyClear(GL_FALSE) (the default) uses the classic path.
++ */
++GLboolean vgl_lc_on = GL_FALSE;
++GLboolean vgl_lc_in_clear = GL_FALSE;
++uint32_t vgl_lc_pending = 0;
++uint32_t vgl_lc_stat[4];
++static int lc_wr = -1;
++static int lc_fpoff = 0;
++static int lc_st_kind = 0;
++static uint8_t lc_st_mf, lc_st_mb, lc_st_ref;
++
++void vgl_lc_flush(void) {
++	if (!vgl_lc_pending)
++		return;
++	vgl_lc_pending = 0;
++	vgl_lc_stat[1]++;
++	change_depth_func();
++	refresh_stencil_settings();
++	sceGxmSetFrontPolygonMode(gxm_context, polygon_mode_front);
++	sceGxmSetBackPolygonMode(gxm_context, polygon_mode_back);
++	sceGxmSetFrontFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
++	sceGxmSetBackFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
++	update_polygon_offset();
++	validate_viewport();
++	change_cull_mode();
++	vglRestoreFragmentUniformBuffer();
++	vglRestoreVertexUniformBuffer();
++}
++
++void vglSetLazyClear(GLboolean on) {
++	VGL_LC_SYNC();
++	vgl_lc_on = on ? GL_TRUE : GL_FALSE;
++}
++
++static void lc_set_full_viewport(void) {
++	if (is_rendering_display) {
++		vglSetViewport(gxm_context, fullscreen_x_port, fullscreen_x_scale, fullscreen_y_port, fullscreen_y_scale, fullscreen_z_port, fullscreen_z_scale);
++	} else {
++		float xs = (float)in_use_framebuffer->width * 0.5f;
++		float xp = xs;
++		float ys = -((float)in_use_framebuffer->height * 0.5f);
++		float yp = (float)in_use_framebuffer->height + ys;
++#ifndef HAVE_UNFLIPPED_FBOS
++		yp = (float)in_use_framebuffer->height - yp;
++		ys = -ys;
++#endif
++		vglSetViewport(gxm_context, xp, xs, yp, ys, z_port, z_scale);
++	}
++}
++
++static void lc_clear(GLbitfield mask) {
++	void *fbuffer, *vbuffer;
++	const GLfloat clear_depth_value = depth_value * 2 - 1;
++	const int first = !vgl_lc_pending;
++	if (first) {
++		orig_depth_test = depth_test_state;
++		lc_set_full_viewport();
++		sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_NONE);
++		sceGxmSetFrontDepthFunc(gxm_context, SCE_GXM_DEPTH_FUNC_ALWAYS);
++		sceGxmSetBackDepthFunc(gxm_context, SCE_GXM_DEPTH_FUNC_ALWAYS);
++		sceGxmSetFrontDepthBias(gxm_context, 0, 0);
++		sceGxmSetBackDepthBias(gxm_context, 0, 0);
++		sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
++		sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
++		sceGxmSetVertexProgram(gxm_context, clear_vertex_program_patched);
++#ifdef FBO_MSAA
++		sceGxmSetFragmentProgram(gxm_context, vgl_msaa_fp(0, is_fbo_float));
++#else
++		sceGxmSetFragmentProgram(gxm_context, is_fbo_float ? clear_fragment_program_float_patched : clear_fragment_program_patched);
++#endif
++		lc_wr = -1;
++		lc_fpoff = 0;
++		lc_st_kind = 0;
++	} else {
++		vgl_lc_stat[2]++;
++	}
++
++	const int wr = (depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT)) ? 1 : 0;
++	if (wr != lc_wr) {
++		const SceGxmDepthWriteMode m = wr ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
++		sceGxmSetFrontDepthWriteEnable(gxm_context, m);
++		sceGxmSetBackDepthWriteEnable(gxm_context, m);
++		lc_wr = wr;
++	}
++
++	vbuffer = fbuffer = NULL;
++	const GLboolean reserved = sceGxmReserveVertexDefaultUniformBuffer(gxm_context, &vbuffer) >= 0 && vbuffer &&
++		sceGxmReserveFragmentDefaultUniformBuffer(gxm_context, &fbuffer) >= 0 && fbuffer;
++	if (reserved) {
++		sceGxmSetUniformDataF(vbuffer, clear_position, 0, 4, &clear_vertices->x);
++		sceGxmSetUniformDataF(vbuffer, clear_depth, 0, 1, &clear_depth_value);
++		sceGxmSetUniformDataF(fbuffer, clear_color, 0, 4, &clear_rgba_val.r);
++	} else {
++		static int ulog = 0;
++		if (ulog < 8) {
++			ulog++;
++			vgl_log("%s:%d %s: no scene to reserve uniforms in (sceGxmBeginScene failed?): draw skipped.\n", __FILE__, __LINE__, __func__);
++		}
++	}
++
++	const int fpoff = (mask & GL_COLOR_BUFFER_BIT) ? 0 : 1;
++	if (fpoff != lc_fpoff) {
++		const SceGxmFragmentProgramMode m = fpoff ? SCE_GXM_FRAGMENT_PROGRAM_DISABLED : SCE_GXM_FRAGMENT_PROGRAM_ENABLED;
++		sceGxmSetFrontFragmentProgramEnable(gxm_context, m);
++		sceGxmSetBackFragmentProgramEnable(gxm_context, m);
++		lc_fpoff = fpoff;
++	}
++
++	if (!(mask & GL_STENCIL_BUFFER_BIT)) {
++		if (lc_st_kind != 1) {
++			sceGxmSetFrontStencilFunc(gxm_context, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xFF, 0xFF);
++			sceGxmSetBackStencilFunc(gxm_context, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xFF, 0xFF);
++			lc_st_kind = 1;
++		}
++	} else if (lc_st_kind != 2 || lc_st_mf != (stencil_mask_front_write & 0xFF) || lc_st_mb != (stencil_mask_back_write & 0xFF) || lc_st_ref != (stencil_value & 0xFF)) {
++		sceGxmSetFrontStencilFunc(gxm_context, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, 0xFF, stencil_mask_front_write & 0xFF);
++		sceGxmSetFrontStencilRef(gxm_context, stencil_value & 0xFF);
++		sceGxmSetBackStencilFunc(gxm_context, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, 0xFF, stencil_mask_back_write & 0xFF);
++		sceGxmSetBackStencilRef(gxm_context, stencil_value & 0xFF);
++		lc_st_kind = 2;
++		lc_st_mf = stencil_mask_front_write & 0xFF;
++		lc_st_mb = stencil_mask_back_write & 0xFF;
++		lc_st_ref = stencil_value & 0xFF;
++	}
++
++	if (reserved)
++		sceGxmDrawPrecomputed(gxm_context, &clear_draw_state);
++	vgl_lc_pending = 1;
++	vgl_lc_stat[0]++;
++}
++#endif
++
+ void glClear(GLbitfield mask) {
+ 	THREAD_SAFE()
+ 
+@@ -650,6 +796,17 @@ void glClear(GLbitfield mask) {
+ 	if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE);
+ 	}
++#endif
++#ifdef LAZY_CLEAR
++	if (vgl_lc_on) {
++		vgl_lc_in_clear = GL_TRUE;
++		const GLboolean ok = scene_reset();
++		vgl_lc_in_clear = GL_FALSE;
++		if (!ok)
++			return; // No scene began: nothing may be submitted
++		lc_clear(mask);
++		return;
++	}
+ #endif
+ 	if (!scene_reset())
+ 		return; // No scene began: nothing may be submitted
+@@ -1118,3 +1275,9 @@ void glPopAttrib(void) {
+ 		glViewport(gl_viewport.x, gl_viewport.y, gl_viewport.w, gl_viewport.h);
+ 	}
+ }
++
++#ifndef LAZY_CLEAR
++void vglSetLazyClear(GLboolean on) {
++	(void)on;
++}
++#endif
+diff --git a/source/shared.h b/source/shared.h
+index 8ec5d7a..2992e14 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -313,6 +313,8 @@ extern int NEW_DISPLAY_HEIGHT; // Requested new display height in pixels
+ #include <psp2/sharedfb.h>
+ #include <psp2/sysmodule.h>
+ 
++#include "utils/gxm_cache.h"
++
+ #include "utils/atitc_utils.h"
+ #include "utils/eac_utils.h"
+ #include "utils/etc1_utils.h"
+@@ -342,6 +344,7 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported
+ 	prim_is_non_native = GL_FALSE; \
+ 	switch (x) { \
+ 	case GL_POINTS: \
++		VGL_LC_SYNC(); \
+ 		p = SCE_GXM_PRIMITIVE_POINTS; \
+ 		sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_POINT_01UV); \
+ 		sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_POINT_01UV); \
+@@ -350,6 +353,7 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported
+ 		if (c < 2) \
+ 			return; \
+ 		c -= c % 2; \
++		VGL_LC_SYNC(); \
+ 		p = SCE_GXM_PRIMITIVE_LINES; \
+ 		sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_LINE); \
+ 		sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_LINE); \
+@@ -357,6 +361,7 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported
+ 	case GL_LINE_STRIP: \
+ 		if (c < 2) \
+ 			return; \
++		VGL_LC_SYNC(); \
+ 		p = SCE_GXM_PRIMITIVE_LINES; \
+ 		sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_LINE); \
+ 		sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_LINE); \
+@@ -365,6 +370,7 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported
+ 	case GL_LINE_LOOP: \
+ 		if (c < 2) \
+ 			return; \
++		VGL_LC_SYNC(); \
+ 		p = SCE_GXM_PRIMITIVE_LINES; \
+ 		sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_LINE); \
+ 		sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_LINE); \
+@@ -898,6 +904,22 @@ extern GLboolean vgl_has_cdlg_support;
+ extern uint32_t gxm_param_buf_size; // Param buffer size for sceGxm
+ extern GLboolean skip_viewport_override;
+ extern GLboolean dirty_scissor_state;
++#ifdef LAZY_CLEAR
++/*
++ * LAZY_CLEAR (Strikers 0015, runtime switch vglSetLazyClear): glClear leaves the sceGxm state it set for its quad
++ * (viewport, cull, depth function, depth bias, polygon mode, fragment program enable, default uniform buffers)
++ * in place and records that in vgl_lc_pending; the restore from the GL state happens (vgl_lc_flush) before
++ * anything that could depend on that state: the next draw or scene change (scene_reset), a scene end, every
++ * setter of that state, a scissor/framebuffer change. Clears that follow each other set and restore nothing
++ * between them.
++ */
++extern GLboolean vgl_lc_on, vgl_lc_in_clear;
++extern uint32_t vgl_lc_pending;
++void vgl_lc_flush(void);
++#define VGL_LC_SYNC() do { if (vgl_lc_pending) vgl_lc_flush(); } while (0)
++#else
++#define VGL_LC_SYNC() do { } while (0)
++#endif
+ extern uint8_t texcoord_idxs[TEXTURE_COORDS_NUM];
+ extern uint8_t texcoord_fixed_idxs[TEXTURE_COORDS_NUM];
+ extern uint8_t ffp_vertex_attrib_fixed_mask;
+@@ -1413,6 +1435,7 @@ static inline __attribute__((always_inline)) uint32_t get_color_from_texture(Sce
+ extern uint32_t vgl_tiled_read_refused; // patch 0044 (textures.c)
+ extern GLboolean vgl_fb_detach_keep; // patch 0040 (framebuffers.c): detaching the colour texture (id 0) keeps the object's size, render target and depth surface
+ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(framebuffer *fb, GLenum attachment, texture *tex, GLuint tex_id) {
++	VGL_LC_SYNC(); // (LAZY_CLEAR: the restore reads the size of the framebuffer in use)
+ 	// Extracting texture data
+ 	int old_w = fb->width, old_h = fb->height;
+ 	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
+@@ -1533,6 +1556,7 @@ static inline void gxm_sc_reset(void) {
+ 	gxm_sc_vprog = NULL;
+ 	gxm_sc_ftex_valid = 0;
+ 	gxm_sc_vstream_valid = 0;
++	vgl_gxs_valid = 0;
+ }
+ static inline void gxm_sc_set_fprog(SceGxmContext *ctx, const SceGxmFragmentProgram *p) {
+ 	if (ctx == gxm_context) {
+@@ -1606,9 +1630,9 @@ static inline void gxm_sc_set_precomputed_vertex(SceGxmContext *ctx, const SceGx
+ 	gxm_sc_reset();
+ }
+ static inline int gxm_sc_draw_precomputed(SceGxmContext *ctx, const SceGxmPrecomputedDraw *d) {
+-	gxm_sc_reset();
+ 	int r = sceGxmDrawPrecomputed(ctx, d);
+-	gxm_sc_reset();
++	if (ctx == gxm_context)
++		gxm_sc_vstream_valid &= ~1u;
+ 	return r;
+ }
+ static inline int gxm_sc_force_unregister(SceGxmShaderPatcher *sp, SceGxmShaderPatcherId id) {
+diff --git a/source/tests.c b/source/tests.c
+index c629f81..c959417 100644
+--- a/source/tests.c
++++ b/source/tests.c
+@@ -66,12 +66,14 @@ int alpha_op = ALWAYS; // Current in use alpha test operation
+ GLboolean alpha_test_state = GL_FALSE; // Current state for GL_ALPHA_TEST
+ 
+ inline __attribute__((always_inline)) void change_depth_write(SceGxmDepthWriteMode mode) {
++	VGL_LC_SYNC();
+ 	// Change depth write mode for both front and back primitives
+ 	sceGxmSetFrontDepthWriteEnable(gxm_context, mode);
+ 	sceGxmSetBackDepthWriteEnable(gxm_context, mode);
+ }
+ 
+ inline __attribute__((always_inline)) void change_depth_func() {
++	VGL_LC_SYNC();
+ 	// Setting depth function for both front and back primitives
+ 	sceGxmSetFrontDepthFunc(gxm_context, depth_test_state ? depth_func : SCE_GXM_DEPTH_FUNC_ALWAYS);
+ 	sceGxmSetBackDepthFunc(gxm_context, depth_test_state ? depth_func : SCE_GXM_DEPTH_FUNC_ALWAYS);
+@@ -98,6 +100,7 @@ inline __attribute__((always_inline)) void validate_depth_test() {
+ }
+ 
+ inline __attribute__((always_inline)) void invalidate_viewport() {
++	VGL_LC_SYNC();
+ 	// Invalidating current viewport
+ 	if (is_rendering_display) {
+ 		vglSetViewport(gxm_context, fullscreen_x_port, fullscreen_x_scale, fullscreen_y_port, fullscreen_y_scale, fullscreen_z_port, fullscreen_z_scale);
+@@ -108,6 +111,7 @@ inline __attribute__((always_inline)) void invalidate_viewport() {
+ }
+ 
+ inline __attribute__((always_inline)) void validate_viewport() {
++	VGL_LC_SYNC();
+ 	// Restoring original viewport
+ 	if (is_rendering_display) {
+ 		vglSetViewport(gxm_context, x_port, x_scale, y_port, y_scale, z_port, z_scale);
+@@ -118,6 +122,7 @@ inline __attribute__((always_inline)) void validate_viewport() {
+ }
+ 
+ inline __attribute__((always_inline)) void refresh_stencil_settings() {
++	VGL_LC_SYNC();
+ 	if (stencil_test_state) {
+ 		// Setting stencil function for both front and back primitives
+ 		sceGxmSetFrontStencilFunc(gxm_context,
+diff --git a/source/utils/gxm_cache.h b/source/utils/gxm_cache.h
+new file mode 100644
+index 0000000..0e0b27b
+--- /dev/null
++++ b/source/utils/gxm_cache.h
+@@ -0,0 +1,185 @@
++/*
++ * gxm_cache.h: 24-setter GXM_STATE_CACHE (ported from Strikers 0013, layered on Galaxy gxm_sc_*).
++ *
++ * Each setter below is forwarded only when its arguments differ from the arguments of the last forwarded call of the same setter since the cache was last
++ * forgotten (gxm_sc_reset at sceGxmBeginScene / sceGxmEndScene / precomputed state / patcher unregister, and Reserve*DefaultUniformBuffer).
++ * A call for another context than the main one (gxm_context) is neither cached nor counted as skipped.
++ * Groups (vglSetStateCache mask bits):
++ *   0x01 depth func / write      0x02 stencil func / ref      0x04 cull / polygon mode / two-sided / depth bias
++ *   0x08 viewport / region clip  0x10 vertex textures         0x20 default uniform buffers and uniform buffer objects
++ */
++#ifndef _GXM_CACHE_H_
++#define _GXM_CACHE_H_
++
++#ifdef GXM_STATE_CACHE
++extern SceGxmContext *gxm_context;
++
++enum {
++	GXS_FDEPTHFUNC, GXS_BDEPTHFUNC, GXS_FDEPTHWRITE, GXS_BDEPTHWRITE,
++	GXS_FSTENCILFUNC, GXS_BSTENCILFUNC, GXS_FSTENCILREF, GXS_BSTENCILREF,
++	GXS_FPOLYMODE, GXS_BPOLYMODE, GXS_CULL, GXS_TWOSIDED, GXS_FDEPTHBIAS, GXS_BDEPTHBIAS,
++	GXS_VIEWPORT, GXS_REGIONCLIP,
++	GXS_VTEX0, GXS_VTEX1, GXS_VTEX2, GXS_VTEX3, // vertex texture units 0-3 (higher units are never cached)
++	GXS_VDEFUBUF, GXS_FDEFUBUF, GXS_VUBO, GXS_FUBO,
++	GXS_KINDS // = VGL_GXS_KINDS in vitaGL.h
++};
++#define GXS_GROUP_DEPTH 0x01
++#define GXS_GROUP_STENCIL 0x02
++#define GXS_GROUP_RASTER 0x04
++#define GXS_GROUP_VIEW 0x08
++#define GXS_GROUP_VTEX 0x10
++#define GXS_GROUP_UBUF 0x20
++
++extern uint32_t vgl_gxs_valid;
++extern uint32_t vgl_gxs_val[GXS_KINDS][8]; // the arguments of the last forwarded call (32-bit words; at most 6 are used, a texture uses 4)
++extern uint32_t vgl_gxs_mask;               // enabled groups (0 = the cache is off, every call is forwarded)
++extern uint32_t vgl_gxs_calls[GXS_KINDS], vgl_gxs_skipped[GXS_KINDS];
++extern const uint8_t vgl_gxs_group[GXS_KINDS];
++extern uint32_t vgl_gxs_ubo_valid_v, vgl_gxs_ubo_valid_f; // (slots with a recorded buffer: uniform buffer objects; GXS_VUBO / GXS_FUBO use val[] as an 8-slot table)
++
++// True when the call must be forwarded (and records its arguments as the new current ones), false when it would set what the context already has.
++static inline __attribute__((always_inline)) int vgl_gxs_need(SceGxmContext *ctx, int kind, const uint32_t *a, int n) {
++	vgl_gxs_calls[kind]++;
++	if (!(vgl_gxs_mask & vgl_gxs_group[kind]) || ctx != gxm_context)
++		return 1;
++	uint32_t *c = vgl_gxs_val[kind];
++	const uint32_t bit = 1u << kind;
++	if (vgl_gxs_valid & bit) {
++		int same = 1;
++		for (int i = 0; i < n; i++)
++			same &= (c[i] == a[i]);
++		if (same) {
++			vgl_gxs_skipped[kind]++;
++			return 0;
++		}
++	}
++	for (int i = 0; i < n; i++)
++		c[i] = a[i];
++	vgl_gxs_valid |= bit;
++	return 1;
++}
++
++#define GXS_ARGS1(a) (const uint32_t[1]){ (uint32_t)(a) }
++static inline __attribute__((always_inline)) void vgl_gxs_FrontDepthFunc(SceGxmContext *ctx, SceGxmDepthFunc f) {
++	if (vgl_gxs_need(ctx, GXS_FDEPTHFUNC, GXS_ARGS1(f), 1)) sceGxmSetFrontDepthFunc(ctx, f);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_BackDepthFunc(SceGxmContext *ctx, SceGxmDepthFunc f) {
++	if (vgl_gxs_need(ctx, GXS_BDEPTHFUNC, GXS_ARGS1(f), 1)) sceGxmSetBackDepthFunc(ctx, f);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_FrontDepthWrite(SceGxmContext *ctx, SceGxmDepthWriteMode m) {
++	if (vgl_gxs_need(ctx, GXS_FDEPTHWRITE, GXS_ARGS1(m), 1)) sceGxmSetFrontDepthWriteEnable(ctx, m);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_BackDepthWrite(SceGxmContext *ctx, SceGxmDepthWriteMode m) {
++	if (vgl_gxs_need(ctx, GXS_BDEPTHWRITE, GXS_ARGS1(m), 1)) sceGxmSetBackDepthWriteEnable(ctx, m);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_FrontStencilFunc(SceGxmContext *ctx, SceGxmStencilFunc f, SceGxmStencilOp o1, SceGxmStencilOp o2, SceGxmStencilOp o3, unsigned char cm, unsigned char wm) {
++	const uint32_t a[6] = { f, o1, o2, o3, cm, wm };
++	if (vgl_gxs_need(ctx, GXS_FSTENCILFUNC, a, 6)) sceGxmSetFrontStencilFunc(ctx, f, o1, o2, o3, cm, wm);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_BackStencilFunc(SceGxmContext *ctx, SceGxmStencilFunc f, SceGxmStencilOp o1, SceGxmStencilOp o2, SceGxmStencilOp o3, unsigned char cm, unsigned char wm) {
++	const uint32_t a[6] = { f, o1, o2, o3, cm, wm };
++	if (vgl_gxs_need(ctx, GXS_BSTENCILFUNC, a, 6)) sceGxmSetBackStencilFunc(ctx, f, o1, o2, o3, cm, wm);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_FrontStencilRef(SceGxmContext *ctx, unsigned int r) {
++	if (vgl_gxs_need(ctx, GXS_FSTENCILREF, GXS_ARGS1(r), 1)) sceGxmSetFrontStencilRef(ctx, r);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_BackStencilRef(SceGxmContext *ctx, unsigned int r) {
++	if (vgl_gxs_need(ctx, GXS_BSTENCILREF, GXS_ARGS1(r), 1)) sceGxmSetBackStencilRef(ctx, r);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_FrontPolygonMode(SceGxmContext *ctx, SceGxmPolygonMode m) {
++	if (vgl_gxs_need(ctx, GXS_FPOLYMODE, GXS_ARGS1(m), 1)) sceGxmSetFrontPolygonMode(ctx, m);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_BackPolygonMode(SceGxmContext *ctx, SceGxmPolygonMode m) {
++	if (vgl_gxs_need(ctx, GXS_BPOLYMODE, GXS_ARGS1(m), 1)) sceGxmSetBackPolygonMode(ctx, m);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_CullMode(SceGxmContext *ctx, SceGxmCullMode m) {
++	if (vgl_gxs_need(ctx, GXS_CULL, GXS_ARGS1(m), 1)) sceGxmSetCullMode(ctx, m);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_TwoSided(SceGxmContext *ctx, SceGxmTwoSidedMode m) {
++	if (vgl_gxs_need(ctx, GXS_TWOSIDED, GXS_ARGS1(m), 1)) sceGxmSetTwoSidedEnable(ctx, m);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_FrontDepthBias(SceGxmContext *ctx, int factor, int units) {
++	const uint32_t a[2] = { (uint32_t)factor, (uint32_t)units };
++	if (vgl_gxs_need(ctx, GXS_FDEPTHBIAS, a, 2)) sceGxmSetFrontDepthBias(ctx, factor, units);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_BackDepthBias(SceGxmContext *ctx, int factor, int units) {
++	const uint32_t a[2] = { (uint32_t)factor, (uint32_t)units };
++	if (vgl_gxs_need(ctx, GXS_BDEPTHBIAS, a, 2)) sceGxmSetBackDepthBias(ctx, factor, units);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_Viewport(SceGxmContext *ctx, float xo, float xs, float yo, float ys, float zo, float zs) {
++	const float f[6] = { xo, xs, yo, ys, zo, zs };
++	uint32_t a[6];
++	__builtin_memcpy(a, f, sizeof(a));
++	if (vgl_gxs_need(ctx, GXS_VIEWPORT, a, 6)) sceGxmSetViewport(ctx, xo, xs, yo, ys, zo, zs);
++}
++static inline __attribute__((always_inline)) void vgl_gxs_RegionClip(SceGxmContext *ctx, SceGxmRegionClipMode m, unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1) {
++	const uint32_t a[5] = { m, x0, y0, x1, y1 };
++	if (vgl_gxs_need(ctx, GXS_REGIONCLIP, a, 5)) sceGxmSetRegionClip(ctx, m, x0, y0, x1, y1);
++}
++static inline __attribute__((always_inline)) int vgl_gxs_VertexTexture(SceGxmContext *ctx, unsigned int idx, const SceGxmTexture *tex) {
++	if (idx < 4) { // (units 0-3 cached; higher units pass through)
++		const uint32_t *w = (const uint32_t *)tex;
++		if (!vgl_gxs_need(ctx, GXS_VTEX0 + idx, w, 4))
++			return 0;
++	}
++	return sceGxmSetVertexTexture(ctx, idx, tex);
++}
++static inline __attribute__((always_inline)) int vgl_gxs_VertexDefaultUBuf(SceGxmContext *ctx, const void *b) {
++	if (!vgl_gxs_need(ctx, GXS_VDEFUBUF, GXS_ARGS1((uintptr_t)b), 1))
++		return 0;
++	return sceGxmSetVertexDefaultUniformBuffer(ctx, b);
++}
++static inline __attribute__((always_inline)) int vgl_gxs_FragmentDefaultUBuf(SceGxmContext *ctx, const void *b) {
++	if (!vgl_gxs_need(ctx, GXS_FDEFUBUF, GXS_ARGS1((uintptr_t)b), 1))
++		return 0;
++	return sceGxmSetFragmentDefaultUniformBuffer(ctx, b);
++}
++// Uniform buffer objects: the buffer index is part of the key (eight slots, valid bit per slot); the kinds count the calls.
++static inline __attribute__((always_inline)) int vgl_gxs_UBO(SceGxmContext *ctx, int frag, unsigned int idx, const void *b) {
++	const int kind = frag ? GXS_FUBO : GXS_VUBO;
++	uint32_t *valid = frag ? &vgl_gxs_ubo_valid_f : &vgl_gxs_ubo_valid_v;
++	vgl_gxs_calls[kind]++;
++	if ((vgl_gxs_mask & vgl_gxs_group[kind]) && ctx == gxm_context && idx < 8) {
++		uint32_t *c = vgl_gxs_val[kind];
++		if (!(vgl_gxs_valid & (1u << kind))) // (forgotten as a whole)
++			*valid = 0;
++		vgl_gxs_valid |= 1u << kind;
++		if ((*valid & (1u << idx)) && c[idx] == (uint32_t)(uintptr_t)b) {
++			vgl_gxs_skipped[kind]++;
++			return 0;
++		}
++		c[idx] = (uint32_t)(uintptr_t)b;
++		*valid |= 1u << idx;
++	}
++	return frag ? sceGxmSetFragmentUniformBuffer(ctx, idx, b) : sceGxmSetVertexUniformBuffer(ctx, idx, b);
++}
++static inline __attribute__((always_inline)) int vgl_gxs_VertexUBO(SceGxmContext *ctx, unsigned int idx, const void *b) { return vgl_gxs_UBO(ctx, 0, idx, b); }
++static inline __attribute__((always_inline)) int vgl_gxs_FragmentUBO(SceGxmContext *ctx, unsigned int idx, const void *b) { return vgl_gxs_UBO(ctx, 1, idx, b); }
++
++#define sceGxmSetFrontDepthFunc(ctx, f) vgl_gxs_FrontDepthFunc(ctx, f)
++#define sceGxmSetBackDepthFunc(ctx, f) vgl_gxs_BackDepthFunc(ctx, f)
++#define sceGxmSetFrontDepthWriteEnable(ctx, m) vgl_gxs_FrontDepthWrite(ctx, m)
++#define sceGxmSetBackDepthWriteEnable(ctx, m) vgl_gxs_BackDepthWrite(ctx, m)
++#define sceGxmSetFrontStencilFunc(ctx, ...) vgl_gxs_FrontStencilFunc(ctx, __VA_ARGS__)
++#define sceGxmSetBackStencilFunc(ctx, ...) vgl_gxs_BackStencilFunc(ctx, __VA_ARGS__)
++#define sceGxmSetFrontStencilRef(ctx, r) vgl_gxs_FrontStencilRef(ctx, r)
++#define sceGxmSetBackStencilRef(ctx, r) vgl_gxs_BackStencilRef(ctx, r)
++#define sceGxmSetFrontPolygonMode(ctx, m) vgl_gxs_FrontPolygonMode(ctx, m)
++#define sceGxmSetBackPolygonMode(ctx, m) vgl_gxs_BackPolygonMode(ctx, m)
++#define sceGxmSetCullMode(ctx, m) vgl_gxs_CullMode(ctx, m)
++#define sceGxmSetTwoSidedEnable(ctx, m) vgl_gxs_TwoSided(ctx, m)
++#define sceGxmSetFrontDepthBias(ctx, f, u) vgl_gxs_FrontDepthBias(ctx, f, u)
++#define sceGxmSetBackDepthBias(ctx, f, u) vgl_gxs_BackDepthBias(ctx, f, u)
++#define sceGxmSetViewport(ctx, ...) vgl_gxs_Viewport(ctx, __VA_ARGS__)
++#define sceGxmSetRegionClip(ctx, ...) vgl_gxs_RegionClip(ctx, __VA_ARGS__)
++#define sceGxmSetVertexTexture(ctx, i, t) vgl_gxs_VertexTexture(ctx, i, t)
++#define sceGxmSetVertexDefaultUniformBuffer(ctx, b) vgl_gxs_VertexDefaultUBuf(ctx, b)
++#define sceGxmSetFragmentDefaultUniformBuffer(ctx, b) vgl_gxs_FragmentDefaultUBuf(ctx, b)
++#define sceGxmSetVertexUniformBuffer(ctx, i, b) vgl_gxs_VertexUBO(ctx, i, b)
++#define sceGxmSetFragmentUniformBuffer(ctx, i, b) vgl_gxs_FragmentUBO(ctx, i, b)
++// (a reserve binds a new default buffer itself: the cached pointer is no longer the current one)
++#define sceGxmReserveVertexDefaultUniformBuffer(ctx, ...) ({ vgl_gxs_valid &= ~(1u << GXS_VDEFUBUF); sceGxmReserveVertexDefaultUniformBuffer(ctx, __VA_ARGS__); })
++#define sceGxmReserveFragmentDefaultUniformBuffer(ctx, ...) ({ vgl_gxs_valid &= ~(1u << GXS_FDEFUBUF); sceGxmReserveFragmentDefaultUniformBuffer(ctx, __VA_ARGS__); })
++#endif // GXM_STATE_CACHE
++
++#endif
+diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
+index 939596e..10373c6 100644
+--- a/source/utils/gxm_utils.c
++++ b/source/utils/gxm_utils.c
+@@ -254,14 +254,21 @@ void vglVertexProgramCacheInvalidate(SceGxmShaderPatcherId id) {
+ 	sceGxmShaderPatcherForceUnregisterProgram(gxm_shader_patcher, id);
+ }
+ 
++GLboolean vgl_glb_ring_cdram_req = GL_FALSE, vgl_glb_ring_cdram = GL_FALSE;
++
+ static uint8_t *vglAllocUniformPool(void) {
+ 	// The general GPU allocator can recursively glFinish/GC on OOM mid-upload.
+-	const vglMemType types[] = {VGL_MEM_RAM, VGL_MEM_PHYCONT, VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_EXTERNAL};
++	const vglMemType ram_first[] = {VGL_MEM_RAM, VGL_MEM_PHYCONT, VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_EXTERNAL};
++	const vglMemType vram_first[] = {VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT, VGL_MEM_BUDGET, VGL_MEM_EXTERNAL};
++	const vglMemType *types = vgl_glb_ring_cdram_req ? vram_first : ram_first;
+ 	const uint32_t count = use_extra_mem ? 5 : 4;
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		uint8_t *pool = vgl_memalign(MEM_ALIGNMENT, UNIFORM_CIRCULAR_POOL_SIZE, types[i]);
+-		if (pool)
++		if (pool) {
++			if (types[i] == VGL_MEM_VRAM)
++				vgl_glb_ring_cdram = GL_TRUE;
+ 			return pool;
++		}
+ 	}
+ 	vgl_log("[VGL_UNIFORM_LIFETIME] fatal: fresh %u-byte backing allocation failed\n", UNIFORM_CIRCULAR_POOL_SIZE);
+ 	abort();
+diff --git a/source/vgl.c b/source/vgl.c
+index 4854cf8..a182645 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -1028,3 +1028,35 @@ void vglSetShaderCachePath(const char *path) {
+ void vglSetShaderAssociationPath(const char *path) {
+ 	shark_set_shader_association_path(path);
+ }
++
++extern GLboolean vgl_glb_ring_cdram_req, vgl_glb_ring_cdram;
++void vglSetUniformRingMem(int cdram) {
++	vgl_glb_ring_cdram_req = cdram ? GL_TRUE : GL_FALSE;
++}
++
++#ifdef GXM_STATE_CACHE
++_Static_assert(GXS_KINDS == VGL_GXS_KINDS, "vitaGL.h VGL_GXS_KINDS");
++uint32_t vgl_gxs_valid = 0;
++uint32_t vgl_gxs_val[GXS_KINDS][8];
++uint32_t vgl_gxs_mask = 0;
++uint32_t vgl_gxs_calls[GXS_KINDS], vgl_gxs_skipped[GXS_KINDS];
++uint32_t vgl_gxs_ubo_valid_v = 0, vgl_gxs_ubo_valid_f = 0;
++const uint8_t vgl_gxs_group[GXS_KINDS] = {
++	GXS_GROUP_DEPTH, GXS_GROUP_DEPTH, GXS_GROUP_DEPTH, GXS_GROUP_DEPTH, // front/back depth func, front/back depth write
++	GXS_GROUP_STENCIL, GXS_GROUP_STENCIL, GXS_GROUP_STENCIL, GXS_GROUP_STENCIL, // front/back stencil func, front/back stencil ref
++	GXS_GROUP_RASTER, GXS_GROUP_RASTER, GXS_GROUP_RASTER, GXS_GROUP_RASTER, GXS_GROUP_RASTER, GXS_GROUP_RASTER, // polygon mode f/b, cull, two-sided, depth bias f/b
++	GXS_GROUP_VIEW, GXS_GROUP_VIEW, // viewport, region clip
++	GXS_GROUP_VTEX, GXS_GROUP_VTEX, GXS_GROUP_VTEX, GXS_GROUP_VTEX, // vertex texture units 0-3
++	GXS_GROUP_UBUF, GXS_GROUP_UBUF, GXS_GROUP_UBUF, GXS_GROUP_UBUF, // default vertex / fragment buffer, vertex / fragment uniform buffer objects
++};
++uint32_t vglSetStateCache(uint32_t mask) {
++	vgl_gxs_mask = mask & 0x3F;
++	vgl_gxs_valid = 0; // (the cache starts empty whenever the switch changes)
++	return vgl_gxs_mask;
++}
++#else
++uint32_t vglSetStateCache(uint32_t mask) {
++	(void)mask;
++	return 0;
++}
++#endif
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index 67e232c..0aff50d 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1511,6 +1511,24 @@ void vglFlushStreamArena(void);
+ void vglStreamMarkDirty(const void *ptr, size_t bytes);
+ void vglGetStreamArenaStats(uint32_t *stats6);
+ 
++// The uniform ring (8 MiB x 2 with UNIFORM_PINGPONG) in CDRAM (VGL_MEM_VRAM, write-combined) instead of uncached RAM.
++// Default: off. Must be called before vglInit*; falls back to RAM if CDRAM allocation fails.
++void vglSetUniformRingMem(int cdram);
++
++// Strikers 0013 (GXM_STATE_CACHE builds): 24-setter GXM state cache layered on top of vprog/fprog/ftex/vstream.
++// mask: 0 off (default), else groups: 0x01 depth, 0x02 stencil, 0x04 cull/polygon/two-sided/depth bias,
++// 0x08 viewport/region clip, 0x10 vertex textures, 0x20 uniform buffers (0x3F = all).
++#define VGL_GXS_KINDS 24
++uint32_t vglSetStateCache(uint32_t mask);
++
++// Strikers 0015 (LAZY_CLEAR builds): glClear keeps the sceGxm state it set for its quad until something needs
++// the GL state again (draw, scene change/end, state setter, framebuffer change). Default: GL_FALSE.
++#define VITAGL_LAZY_CLEAR 1
++void vglSetLazyClear(GLboolean on);
++
++// Returns number of unused custom program slots (MAX_CUSTOM_PROGRAMS - live).
++unsigned vglGetFreeProgramSlots(void);
++
+ // Allows vitaGL to use newlib memory once all internal mempools are exhausted. Default value: GL_TRUE.
+ void vglUseExtraMem(GLboolean usage);
+ 

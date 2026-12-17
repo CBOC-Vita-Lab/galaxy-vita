@@ -402,15 +402,56 @@ uint64_t TevColVerifyCounts(uint64_t* bad) { *bad = g_tvBad; return g_tvChecked;
 static void TevColVerify(uint32_t, uint32_t) {}
 #endif
 // ------------------------------------------------------------------ BP
+// The game's GX library writes the same BP registers again for every material, with the values they already hold. Writing
+// such a value changes nothing (WriteBP's tail: "if it differs, store and mark") except for the registers listed here, which
+// act on every write: the mask for the next write, the draw-done / token / copy triggers and the palette load.
+struct BpEffectTable {
+    uint8_t t[256];
+    constexpr BpEffectTable() : t() {
+        for (int i = 0; i < 256; ++i) t[i] = (i == 0xFE || i == 0x45 || i == 0x47 || i == 0x48 || i == 0x52 || i == 0x65 || i == 0xFF) ? 1 : 0; // (0xFF: the port's marker)
+    }
+};
+constexpr BpEffectTable kBpEffect;
+// Registers whose write is WriteBP's plain tail ("if it differs, store and mark"): not the mask, the triggers above, the TEV
+// colour halves or the texture-unit registers.
+// (texture-unit registers, as WriteBP's texture path has them: tex = the texmap bit for mode0, mode1, image0, image3 and the
+// palette register, whose change makes the binding stale; 0 for image1 / image2 and the gaps, which change only bp[])
+struct BpPlainTable {
+    uint8_t t[256], tex[256];
+    constexpr BpPlainTable() : t(), tex() {
+        for (int i = 0; i < 256; ++i) {
+            t[i] = (i == 0xFE || i == 0x45 || i == 0x47 || i == 0x48 || i == 0x52 || i == 0x65 || i == 0xFF || (i >= 0xE0 && i <= 0xE7) || (i >= 0x80 && i <= 0xBB)) ? 0 : 1;
+            if (i >= 0x80 && i <= 0xBB) {
+                const int base = i >= 0xA0 ? 0xA0 : 0x80;
+                const int kind = (i - base) >> 2;
+                if (kind != 3 && kind != 4 && kind != 7) tex[i] = static_cast<uint8_t>(1u << ((i & 3) + (base == 0xA0 ? 4 : 0)));
+            }
+        }
+    }
+};
+constexpr BpPlainTable kBpPlain;
 void WriteBP(uint32_t rv) {
     const uint8_t reg = static_cast<uint8_t>(rv >> 24);
     const uint32_t val = rv & 0x00FFFFFFu;
-    if (reg == 0xFE) { // mask for the next write only
+    if (__builtin_expect(reg == 0xFE, 0)) { // mask for the next write only
         g.bpMask = val;
         return;
     }
-    const uint32_t nv = (g.bp[reg] & ~g.bpMask) | (val & g.bpMask);
-    g.bpMask = 0x00FFFFFFu;
+    uint32_t nv;
+    if (__builtin_expect(g.bpMask == 0x00FFFFFFu, 1)) {
+        nv = val;
+    } else {
+        nv = (g.bp[reg] & ~g.bpMask) | (val & g.bpMask);
+        g.bpMask = 0x00FFFFFFu;
+    }
+    if (__builtin_expect(kBpPlain.t[reg], 1)) {
+        const uint32_t ov = g.bp[reg];
+        if (ov != nv) {
+            g.bp[reg] = nv;
+            MarkBP(reg, ov, nv);
+        }
+        return;
+    }
 
     if (reg >= 0xE0 && reg <= 0xE7) {
         // TEV colour registers and konst colours share addresses; bit 23 selects.
@@ -769,6 +810,134 @@ void WriteXFBE(uint32_t addr, uint32_t count, const uint8_t* be) {
         return;
     }
     for (uint32_t i = 0; i < count; ++i) WriteXFWord(addr + i, be32(be + i * 4));
+}
+
+static inline uint16_t le16(const uint8_t* p) {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap16(v);
+#endif
+    return v;
+}
+static inline uint32_t le32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+// Native-LE words into matrix memory in one pass (compare, store; no byte swap): true if any word changed.
+static inline bool StoreDiffLE(float* dstf, const uint8_t* le, uint32_t n) {
+    uint8_t* d = reinterpret_cast<uint8_t*>(dstf);
+    uint32_t diff = 0;
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint32x4_t acc = vdupq_n_u32(0);
+    for (; n >= 4; n -= 4, d += 16, le += 16) {
+        const uint8x16_t v = vld1q_u8(le);
+        acc = vorrq_u32(acc, vreinterpretq_u32_u8(veorq_u8(v, vld1q_u8(d))));
+        vst1q_u8(d, v);
+    }
+    const uint32x2_t h = vorr_u32(vget_low_u32(acc), vget_high_u32(acc));
+    diff = vget_lane_u32(h, 0) | vget_lane_u32(h, 1);
+#endif
+    for (; n > 0; --n, d += 4, le += 4) {
+        const uint32_t w = le32(le);
+        uint32_t o;
+        std::memcpy(&o, d, 4);
+        diff |= o ^ w;
+        std::memcpy(d, &w, 4);
+    }
+    return diff != 0;
+}
+static inline bool StorePositionRowsLE(float* dst, const uint8_t* le) {
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint8_t* d = reinterpret_cast<uint8_t*>(dst);
+    const uint8x16_t a = vld1q_u8(le), b = vld1q_u8(le + 16), c = vld1q_u8(le + 32);
+    const uint8x16_t xy = vorrq_u8(veorq_u8(a, vld1q_u8(d)), veorq_u8(b, vld1q_u8(d + 16)));
+    const uint32x4_t diff = vreinterpretq_u32_u8(vorrq_u8(xy, veorq_u8(c, vld1q_u8(d + 32))));
+    const uint32x2_t bits = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+    if (!(vget_lane_u32(bits, 0) | vget_lane_u32(bits, 1))) return false;
+    vst1q_u8(d, a);
+    vst1q_u8(d + 16, b);
+    vst1q_u8(d + 32, c);
+    return true;
+#else
+    if (SameWords(dst, le, 12)) return false;
+    CopyWords(dst, le, 12);
+    return true;
+#endif
+}
+static inline __attribute__((always_inline)) void WriteXFRegLE(uint32_t addr, uint32_t count, const uint8_t* le) {
+    if (count == 1) {
+        const uint32_t w = le32(le);
+        if (__builtin_expect(addr == 0x1018, 0)) { if (g.matIdxA != w) { g.matIdxA = w; g.xfMtxDirty = true; } }
+        else if (__builtin_expect(addr == 0x1019, 0)) { if (g.matIdxB != w) { g.matIdxB = w; g.xfMtxDirty = true; } }
+        uint32_t& d = g.xfReg[addr - 0x1000];
+        if (d != w) { const uint32_t o = d; d = w; MarkXFReg(addr - 0x1000, o, w); }
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t a = addr + i;
+        const uint32_t w = le32(le + i * 4u);
+        if (__builtin_expect(a == 0x1018, 0)) { if (g.matIdxA != w) { g.matIdxA = w; g.xfMtxDirty = true; } }
+        else if (__builtin_expect(a == 0x1019, 0)) { if (g.matIdxB != w) { g.matIdxB = w; g.xfMtxDirty = true; } }
+        uint32_t& d = g.xfReg[a - 0x1000];
+        if (d != w) { const uint32_t o = d; d = w; MarkXFReg(a - 0x1000, o, w); }
+    }
+}
+void WriteXFLE(uint32_t addr, uint32_t count, const uint8_t* le) {
+    if (count == 12 && addr <= 244 && (addr & 3u) == 0) {
+        const uint32_t row = addr >> 2;
+        if (StorePositionRowsLE(g.xfPos[row], le)) g.xfPosRowsDirty |= 7ull << row;
+        return;
+    }
+    if (addr >= 0x1000 && addr + count <= 0x1058) {
+        WriteXFRegLE(addr, count, le);
+        return;
+    }
+    if (count > 1 && count <= 16 && RegShadow() == 1) {
+        if (addr < 0x100 && addr + count <= 0x100) {
+            if (StoreDiffLE(&g.xfPos[0][0] + addr, le, count)) {
+                const uint32_t r0 = addr >> 2, r1 = (addr + count - 1) >> 2;
+                g.xfPosRowsDirty |= (r1 - r0 >= 63 ? ~0ull : ((1ull << (r1 - r0 + 1)) - 1ull) << r0);
+            }
+            return;
+        }
+        if (addr >= 0x400 && addr + count <= 0x460) {
+            if (StoreDiffLE(&g.xfNrm[0][0] + (addr - 0x400), le, count)) g.xfMtxDirty = true;
+            return;
+        }
+        if (addr >= 0x500 && addr + count <= 0x600) {
+            if (StoreDiffLE(&g.xfPost[0][0] + (addr - 0x500), le, count)) g.xfMtxDirty = true;
+            return;
+        }
+    }
+    if (addr >= 0x600 && addr + count <= 0x680) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t o = (addr + i) - 0x600;
+            const uint32_t w = le32(le + i * 4u);
+            uint32_t& d = g.xfLight[o >> 4][o & 15];
+            if (d != w) {
+                d = w;
+                g.xfLightDirty = true;
+                if ((o & 15) >= 4 && (o & 15) <= 9 && VsTrimTracked()) LightFactsUpdate(o >> 4);
+            }
+        }
+        return;
+    }
+    if (count > 1 && count <= 16) {
+        uint32_t w[16];
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        std::memcpy(w, le, count * 4u);
+#else
+        for (uint32_t i = 0; i < count; ++i) w[i] = le32(le + i * 4u);
+#endif
+        WriteXF(addr, count, w);
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) WriteXFWord(addr + i, le32(le + i * 4u));
 }
 
 // ------------------------------------------------------------------ CP
@@ -2889,34 +3058,6 @@ __attribute__((noinline)) unsigned JoinOcean(const Plan& plan, const uint8_t* fi
 }
 #endif
 
-// The game's GX library writes the same BP registers again for every material, with the values they already hold. Writing
-// such a value changes nothing (WriteBP's tail: "if it differs, store and mark") except for the registers listed here, which
-// act on every write: the mask for the next write, the draw-done / token / copy triggers and the palette load.
-struct BpEffectTable {
-    uint8_t t[256];
-    constexpr BpEffectTable() : t() {
-        for (int i = 0; i < 256; ++i) t[i] = (i == 0xFE || i == 0x45 || i == 0x47 || i == 0x48 || i == 0x52 || i == 0x65 || i == 0xFF) ? 1 : 0; // (0xFF: the port's marker)
-    }
-};
-constexpr BpEffectTable kBpEffect;
-// Registers whose write is WriteBP's plain tail ("if it differs, store and mark"): not the mask, the triggers above, the TEV
-// colour halves or the texture-unit registers.
-// (texture-unit registers, as WriteBP's texture path has them: tex = the texmap bit for mode0, mode1, image0, image3 and the
-// palette register, whose change makes the binding stale; 0 for image1 / image2 and the gaps, which change only bp[])
-struct BpPlainTable {
-    uint8_t t[256], tex[256];
-    constexpr BpPlainTable() : t(), tex() {
-        for (int i = 0; i < 256; ++i) {
-            t[i] = (i == 0xFE || i == 0x45 || i == 0x47 || i == 0x48 || i == 0x52 || i == 0x65 || i == 0xFF || (i >= 0xE0 && i <= 0xE7) || (i >= 0x80 && i <= 0xBB)) ? 0 : 1;
-            if (i >= 0x80 && i <= 0xBB) {
-                const int base = i >= 0xA0 ? 0xA0 : 0x80;
-                const int kind = (i - base) >> 2;
-                if (kind != 3 && kind != 4 && kind != 7) tex[i] = static_cast<uint8_t>(1u << ((i & 3) + (base == 0xA0 ? 4 : 0)));
-            }
-        }
-    }
-};
-constexpr BpPlainTable kBpPlain;
 // WriteCP with the registers of every shape inline: array bases and strides, the matrix indices.
 inline __attribute__((always_inline)) void WriteCPInline(uint8_t reg, uint32_t v) {
     if (reg >= 0xA0 && reg <= 0xBF) {
@@ -2988,6 +3129,7 @@ inline bool SameBeRaw(const uint8_t* d, const uint8_t* be, uint32_t n) {
 }
 inline bool SameBeWords(const uint32_t* d, const uint8_t* be, uint32_t n) { return SameBeRaw(reinterpret_cast<const uint8_t*>(d), be, n); }
 inline bool SameBeFloats(const float* d, const uint8_t* be, uint32_t n) { return SameBeRaw(reinterpret_cast<const uint8_t*>(d), be, n); }
+inline bool SameLeRaw(const void* d, const uint8_t* le, uint32_t n) { return SameWords(d, le, n); }
 // An XF load (addr, n words, big-endian) whose every word is what WriteXFWord would find there: matrix memories, light memory, registers
 // (the two matrix-index registers also against CP's copy, as WriteXFWord keeps them).
 inline bool XfIsNoop(uint32_t addr, uint32_t n, const uint8_t* be) {
@@ -2998,6 +3140,22 @@ inline bool XfIsNoop(uint32_t addr, uint32_t n, const uint8_t* be) {
     if (addr >= 0x1000 && addr + n <= 0x1058) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t a = addr + i, w = be32(be + i * 4u);
+            if (g.xfReg[a - 0x1000] != w) return false;
+            if (a == 0x1018 && g.matIdxA != w) return false;
+            if (a == 0x1019 && g.matIdxB != w) return false;
+        }
+        return true;
+    }
+    return false;
+}
+inline bool XfIsNoopLE(uint32_t addr, uint32_t n, const uint8_t* le) {
+    if (addr + n <= 0x100) return SameLeRaw(&g.xfPos[0][0] + addr, le, n);
+    if (addr >= 0x400 && addr + n <= 0x460) return SameLeRaw(&g.xfNrm[0][0] + (addr - 0x400), le, n);
+    if (addr >= 0x500 && addr + n <= 0x600) return SameLeRaw(&g.xfPost[0][0] + (addr - 0x500), le, n);
+    if (addr >= 0x600 && addr + n <= 0x680) return SameLeRaw(&g.xfLight[0][0] + (addr - 0x600), le, n);
+    if (addr >= 0x1000 && addr + n <= 0x1058) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t a = addr + i, w = le32(le + i * 4u);
             if (g.xfReg[a - 0x1000] != w) return false;
             if (a == 0x1018 && g.matIdxA != w) return false;
             if (a == 0x1019 && g.matIdxB != w) return false;
@@ -3028,6 +3186,12 @@ inline uint32_t NoopCmdLen(const uint8_t* p, const uint8_t* end) {
         const uint32_t n = static_cast<uint32_t>(be16(p + 1) & 0xF) + 1u, addr = be16(p + 3);
         if (static_cast<uint32_t>(end - p) < 5u + n * 4u) return 0;
         return XF_IS_NOOP(addr, n, p + 5) ? 5u + n * 4u : 0u;
+    }
+    if (c == kNativeXfLeOp) {
+        if (end - p < 5) return 0;
+        const uint32_t addr = le16(p + 1), n = le16(p + 3);
+        if (static_cast<uint32_t>(end - p) < 5u + n * 4u) return 0;
+        return XfIsNoopLE(addr, n, p + 5) ? 5u + n * 4u : 0u;
     }
     return 0;
 }
@@ -3090,6 +3254,16 @@ inline bool StateXfSame(uint32_t addr, uint32_t cnt, const uint8_t* be) {
     }
     return XF_IS_NOOP(addr, cnt, be);
 }
+inline bool StateXfSameLE(uint32_t addr, uint32_t cnt, const uint8_t* le) {
+    if (addr >= 0x1000 && addr + cnt <= 0x1058) {
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t w = le32(le + i * 4u), a = addr + i;
+            if (g.xfReg[a - 0x1000] != w || (a == 0x1018 && g.matIdxA != w) || (a == 0x1019 && g.matIdxB != w)) return false;
+        }
+        return true;
+    }
+    return XfIsNoopLE(addr, cnt, le);
+}
 // GXV_STATE_BURST: 0 off, 1 accelerate StateRun, 2 check the decisions and use the original result.
 // No change to the general parser, the state census or GXV_FE_STATEFAST's own verification.
 inline int StateBurstMode() {
@@ -3105,6 +3279,24 @@ BurstStats g_burst{};
 
 // Only entered AFTER a BP repeat with a full mask. The two independent register
 // lookups can overlap. No committed state changes between them, even on alias.
+inline void SkipBpNoops(const uint8_t*& p, const uint8_t* end, uint32_t& n) {
+    while (end - p >= 10 && p[0] == 0x61 && p[5] == 0x61) {
+        const uint32_t x = be32(p + 1), y = be32(p + 6);
+        const uint32_t a = x >> 24, b = y >> 24;
+        const uint32_t diff = (g.bp[a] ^ (x & 0xFFFFFFu)) | (g.bp[b] ^ (y & 0xFFFFFFu));
+        if (diff | kBpEffect.t[a] | kBpEffect.t[b]) break;
+        p += 10;
+        n += 2;
+    }
+    if (end - p >= 5 && p[0] == 0x61) {
+        const uint32_t x = be32(p + 1);
+        const uint32_t a = x >> 24;
+        if (((g.bp[a] ^ (x & 0xFFFFFFu)) | kBpEffect.t[a]) == 0) {
+            p += 5;
+            ++n;
+        }
+    }
+}
 inline uint32_t BurstBpPairs(const uint8_t* p, const uint8_t* end) {
     const uint8_t* start = p;
     while (end - p >= 10 && p[0] == 0x61 && p[5] == 0x61) {
@@ -3142,18 +3334,35 @@ __attribute__((noinline)) void CheckBurstMatrix(float* dst, uint32_t addr, uint3
     ++g_burst.checked;
     if (newRows != g.xfPosRowsDirty || newDirty != g.xfMtxDirty || std::memcmp(after, dst, n * 4)) ++g_burst.bad;
 }
-template <bool kVerify, bool kBurst = false>
-__attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_t* const end, uint32_t& stateCmds, int burst = 0) {
+__attribute__((noinline)) void CheckBurstMatrixLE(float* dst, uint32_t addr, uint32_t n, const uint8_t* le) {
+    uint32_t before[16], after[16];
+    const uint64_t rows = g.xfPosRowsDirty;
+    const bool dirty = g.xfMtxDirty;
+    std::memcpy(before, dst, n * 4);
+    WriteXFLE(addr, n, le);
+    std::memcpy(after, dst, n * 4);
+    const uint64_t newRows = g.xfPosRowsDirty;
+    const bool newDirty = g.xfMtxDirty;
+    std::memcpy(dst, before, n * 4);
+    g.xfPosRowsDirty = rows;
+    g.xfMtxDirty = dirty;
+    if (!StateXfSameLE(addr, n, le)) WriteXFLE(addr, n, le);
+    ++g_burst.checked;
+    if (newRows != g.xfPosRowsDirty || newDirty != g.xfMtxDirty || std::memcmp(after, dst, n * 4)) ++g_burst.bad;
+}
+template <bool kVerify, int kBurstMode = 0>
+__attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_t* const end, uint32_t& stateCmds) {
     uint32_t n = 0;
     const bool hot = FeHotOn();
+    const uint8_t* pfAt = p;
     while (end - p >= 5) {
-        if (hot) __builtin_prefetch(p + 64);
+        if (hot && p >= pfAt) { __builtin_prefetch(p + 64); pfAt = p + 32; }
         const uint8_t cmd = p[0];
         if (cmd == 0x61) {
             const uint32_t rv = be32(p + 1);
             const uint32_t reg = rv >> 24;
             if (kBpEffect.t[reg]) break; // (the mask, tokens, copies, palette loads, the port's markers: the general loop)
-            if (kVerify) {
+            if constexpr (kVerify) {
                 if (g.bpMask == 0x00FFFFFFu && g.bp[reg] == (rv & 0x00FFFFFFu)) {
                     const uint64_t before = NoopDigest();
                     WriteBP(rv);
@@ -3162,33 +3371,47 @@ __attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_
                     if ((g_sfChecked & 0xFFFFFu) == 0) VGX_LOG_N(200, "statefast: %llu checked, %llu mismatching\n", static_cast<unsigned long long>(g_sfChecked), static_cast<unsigned long long>(g_sfBad));
                     p += 5; ++n; continue;
                 }
-            } else if (g.bp[reg] == (rv & 0x00FFFFFFu) && g.bpMask == 0x00FFFFFFu) {
+                p += 5;
+                if (kBpPlain.t[reg] && g.bpMask == 0x00FFFFFFu) {
+                    const uint32_t ov = g.bp[reg], nv = rv & 0x00FFFFFFu;
+                    g.bp[reg] = nv;
+                    MarkBP(static_cast<uint8_t>(reg), ov, nv);
+                } else {
+                    WriteBP(rv);
+                }
+                ++n;
+            } else if (__builtin_expect(g.bpMask == 0x00FFFFFFu, 1)) {
+                const uint32_t nv = rv & 0x00FFFFFFu;
+                const uint32_t ov = g.bp[reg];
                 p += 5; ++n;
-                if constexpr (kBurst) {
-                    uint32_t extra = BurstBpPairs(p, end);
-                    if (extra) {
-                        if (burst == 2) {
+                if (ov == nv) {
+                    if constexpr (kBurstMode == 1) {
+                        SkipBpNoops(p, end, n);
+                    } else if constexpr (kBurstMode == 2) {
+                        uint32_t extra = BurstBpPairs(p, end);
+                        if (extra) {
                             g_burst.bp += extra;
                             for (uint32_t i = 0; i < extra; ++i) {
                                 ++g_burst.checked;
                                 if (NoopCmdLen(p + i * 5u, end) != 5) { ++g_burst.bad; extra = i; break; }
                             }
+                            p += 5u * extra;
+                            n += extra;
                         }
-                        p += 5u * extra;
-                        n += extra;
                     }
+                    continue;
                 }
-                continue;
-            }
-            p += 5;
-            if (kBpPlain.t[reg] && g.bpMask == 0x00FFFFFFu) { // (WriteBP's plain tail: store, mark; the mask is the default and the register has no side effect)
-                const uint32_t ov = g.bp[reg], nv = rv & 0x00FFFFFFu;
-                g.bp[reg] = nv;
-                MarkBP(static_cast<uint8_t>(reg), ov, nv);
+                if (kBpPlain.t[reg]) { // (WriteBP's plain tail: store, mark; the mask is the default and the register has no side effect)
+                    g.bp[reg] = nv;
+                    MarkBP(static_cast<uint8_t>(reg), ov, nv);
+                } else {
+                    WriteBP(rv);
+                }
             } else {
+                p += 5;
                 WriteBP(rv);
+                ++n;
             }
-            ++n;
         } else if (cmd == 0x08) {
             if (end - p < 6) break;
             const uint8_t reg = p[1];
@@ -3223,22 +3446,28 @@ __attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_
             const uint32_t addr = be16(p + 3);
             const uint32_t len = 5u + cnt * 4u;
             if (static_cast<uint32_t>(end - p) < len) break; // (cut by the end of the buffer: the general loop reports it)
-            if constexpr (kBurst) {
+            if constexpr (kBurstMode == 2) {
                 if (float* dst = BurstMatrix(addr, cnt)) {
+                    ++g_burst.xf;
+                    CheckBurstMatrix(dst, addr, cnt, p + 5);
+                    p += len;
+                    ++n;
+                    continue;
+                }
+            } else if constexpr (kBurstMode == 1) {
+                if (cnt >= 2 && RegShadow() == 1 &&
+                    (addr + cnt <= 0x100 || (addr >= 0x400 && addr + cnt <= 0x460) ||
+                     (addr >= 0x500 && addr + cnt <= 0x600))) {
                     // SwapStoreDiff already compares every word and marks only a change.
                     // Skip StateXfSame's duplicate swap/read for this particular writer.
-                    if (burst == 2) {
-                        ++g_burst.xf;
-                        CheckBurstMatrix(dst, addr, cnt, p + 5);
-                    }
-                    else WriteXFBE(addr, cnt, p + 5);
+                    WriteXFBE(addr, cnt, p + 5);
                     p += len;
                     ++n;
                     continue;
                 }
             }
             if (StateXfSame(addr, cnt, p + 5)) {
-                if (kVerify) {
+                if constexpr (kVerify) {
                     const uint64_t before = NoopDigest();
                     WriteXFBE(addr, cnt, p + 5);
                     ++g_sfChecked;
@@ -3246,6 +3475,41 @@ __attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_
                 }
             } else {
                 WriteXFBE(addr, cnt, p + 5);
+            }
+            p += len;
+            ++n;
+        } else if (cmd == kNativeXfLeOp) {
+            const uint32_t addr = le16(p + 1);
+            const uint32_t cnt = le16(p + 3);
+            if (cnt == 0 || cnt > 16) break;
+            const uint32_t len = 5u + cnt * 4u;
+            if (static_cast<uint32_t>(end - p) < len) break;
+            if constexpr (kVerify) {
+                if (StateXfSameLE(addr, cnt, p + 5)) {
+                    const uint64_t before = NoopDigest();
+                    WriteXFLE(addr, cnt, p + 5);
+                    ++g_sfChecked;
+                    if (NoopDigest() != before) { ++g_sfBad; VGX_LOG_N(16, "statefast: MISMATCH (XF LE address 0x%X)\n", addr); }
+                } else {
+                    WriteXFLE(addr, cnt, p + 5);
+                }
+            } else if constexpr (kBurstMode == 2) {
+                if (float* dst = BurstMatrix(addr, cnt)) {
+                    ++g_burst.xf;
+                    CheckBurstMatrixLE(dst, addr, cnt, p + 5);
+                } else if (!StateXfSameLE(addr, cnt, p + 5)) {
+                    WriteXFLE(addr, cnt, p + 5);
+                }
+            } else {
+                if (addr >= 0x1000 && addr + cnt <= 0x1058) {
+                    WriteXFRegLE(addr, cnt, p + 5);
+                } else if (kBurstMode == 1 && cnt >= 2 && cnt <= 16 && RegShadow() == 1 &&
+                           (addr + cnt <= 0x100 || (addr >= 0x400 && addr + cnt <= 0x460) ||
+                            (addr >= 0x500 && addr + cnt <= 0x600))) {
+                    WriteXFLE(addr, cnt, p + 5);
+                } else if (!StateXfSameLE(addr, cnt, p + 5)) {
+                    WriteXFLE(addr, cnt, p + 5);
+                }
             }
             p += len;
             ++n;
@@ -3277,15 +3541,23 @@ __attribute__((noinline)) const uint8_t* StateRun(const uint8_t* p, const uint8_
         }
     }
     stateCmds += n;
-    if constexpr (kBurst) {
-        if (burst == 2 && (g_sfCmds >> 20) != ((g_sfCmds + n) >> 20) && port_log_summary)
+    if constexpr (kBurstMode == 2) {
+        if ((g_sfCmds >> 20) != ((g_sfCmds + n) >> 20) && port_log_summary)
             port_log_summary("state-burst: GXV_STATE_BURST=%d, BP extra repeats %llu, XF single-pass loads %llu, %llu checked, %llu differ",
-                             burst, static_cast<unsigned long long>(g_burst.bp), static_cast<unsigned long long>(g_burst.xf),
+                             kBurstMode, static_cast<unsigned long long>(g_burst.bp), static_cast<unsigned long long>(g_burst.xf),
                              static_cast<unsigned long long>(g_burst.checked), static_cast<unsigned long long>(g_burst.bad));
     }
     g_sfCmds += n;
     ++g_sfRuns;
     return p;
+}
+template <bool kVerify, bool kBurst>
+inline const uint8_t* StateRun(const uint8_t* p, const uint8_t* const end, uint32_t& stateCmds, int burst) {
+    if constexpr (kBurst) {
+        if (burst == 2) return StateRun<kVerify, 2>(p, end, stateCmds);
+        if (burst == 1) return StateRun<kVerify, 1>(p, end, stateCmds);
+    }
+    return StateRun<kVerify, 0>(p, end, stateCmds);
 }
 // A digest of what a write of the three kinds may touch: the dirty flags, the keys, the registers.
 uint64_t NoopDigest() {
@@ -3316,11 +3588,12 @@ void NoopCheck(const uint8_t* p, const uint8_t* end) {
     const uint64_t before = NoopDigest();
     if (p[0] == 0x61) WriteBP(be32(p + 1));
     else if (p[0] == 0x08) WriteCPInline(p[1], be32(p + 2));
+    else if (p[0] == kNativeXfLeOp) WriteXFLE(le16(p + 1), le16(p + 3), p + 5);
     else WriteXFBE(be16(p + 3), static_cast<uint32_t>(be16(p + 1) & 0xF) + 1u, p + 5);
     ++g_noopChecked;
     if (NoopDigest() != before) {
         ++g_noopBad;
-        VGX_LOG_N(16, "noopfilter: MISMATCH (command 0x%02X, register/address 0x%X)\n", p[0], p[0] == 0x10 ? be16(p + 3) : p[1]);
+        VGX_LOG_N(16, "noopfilter: MISMATCH (command 0x%02X, register/address 0x%X)\n", p[0], p[0] == 0x10 ? be16(p + 3) : p[0] == kNativeXfLeOp ? le16(p + 1) : p[1]);
     }
     if ((g_noopChecked & 0xFFFFFu) == 0)
         VGX_LOG_N(200, "noopfilter: %llu checked, %llu mismatching\n", static_cast<unsigned long long>(g_noopChecked), static_cast<unsigned long long>(g_noopBad));
@@ -3483,6 +3756,9 @@ struct FeAhead {
             else if (c == 0x10) {
                 if (end - s < 5) { blocked = true; break; }
                 len = 5u + ((be16(s + 1) & 0xFu) + 1u) * 4u;
+            } else if (c == kNativeXfLeOp) {
+                if (end - s < 5) { blocked = true; break; }
+                len = 5u + static_cast<size_t>(le16(s + 3)) * 4u;
             } else {
                 blocked = true; // a draw (its size depends on the vertex format at that point) or an opcode ProcessStream resynchronises on
                 break;
@@ -3682,7 +3958,7 @@ void J3n2NoteXf(uint32_t addr, uint32_t n);
 static inline bool J3n2CmdOk(uint8_t cmd) {
     if (cmd & 0x80) return true;
     switch (cmd) {
-    case 0x00: case 0x08: case 0x10: case 0x20: case 0x28: case 0x30: case 0x38: case 0x40: case 0x44: case 0x48: case 0x61: case kRetainedOp: case kJ3nOp:
+    case 0x00: case 0x08: case 0x10: case kNativeXfLeOp: case 0x20: case 0x28: case 0x30: case 0x38: case 0x40: case 0x44: case 0x48: case 0x61: case kRetainedOp: case kJ3nOp:
     case kJ3nEndOp:
         return true;
     default:
@@ -3769,14 +4045,15 @@ static uint32_t ProcessStreamT(const uint8_t* p, uint32_t nbytes, bool inList, b
     while (p < end) {
         if (stateFast != 0) {
             const uint8_t c0 = *p;
-            if (c0 == 0x61 || c0 == 0x08 || c0 == 0x10 || c0 == 0x20 || c0 == 0x28 || c0 == 0x30 || c0 == 0x38) {
+            if (c0 == 0x61 || c0 == 0x08 || c0 == 0x10 || c0 == kNativeXfLeOp || c0 == 0x20 || c0 == 0x28 || c0 == 0x30 || c0 == 0x38) {
                 if (__builtin_expect(splitRuns, 0) && !runOpen) { // (GXV_FE_SPLIT: the run's scope, opened as the general loop opens it)
                     runOpen = true;
                     runTimed = workload::FeTimedScope();
                     runT = runTimed ? port_host_time_ns() : 0;
                 }
-                if (burst) p = StateRun<false, true>(p, end, stateCmds, burst);
-                else p = stateFast == 2 ? StateRun<true>(p, end, stateCmds) : StateRun<false>(p, end, stateCmds);
+                if (burst == 1) p = StateRun<false, 1>(p, end, stateCmds);
+                else if (burst == 2) p = StateRun<false, 2>(p, end, stateCmds);
+                else p = stateFast == 2 ? StateRun<true, 0>(p, end, stateCmds) : StateRun<false, 0>(p, end, stateCmds);
                 if (p >= end) break;
             }
         }
@@ -3813,7 +4090,7 @@ static uint32_t ProcessStreamT(const uint8_t* p, uint32_t nbytes, bool inList, b
         const uint8_t cmd = *p++;
         if (__builtin_expect(g_j3n2On, 0) && !inList && !J3n2CmdOk(cmd)) J3n2End(0); // (GXV_J3DNATIVE=4 / 5: before the command)
         if (__builtin_expect(splitRuns, 0)) {
-            const bool st = cmd == 0x61 || cmd == 0x08 || cmd == 0x10 || cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38;
+            const bool st = cmd == 0x61 || cmd == 0x08 || cmd == 0x10 || cmd == kNativeXfLeOp || cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38;
             if (st && !runOpen) {
                 runOpen = true;
                 runTimed = workload::FeTimedScope();
@@ -3822,7 +4099,7 @@ static uint32_t ProcessStreamT(const uint8_t* p, uint32_t nbytes, bool inList, b
                 runClose();
             }
         }
-        if (__builtin_expect(noopMode == 2, 0) && (cmd == 0x61 || cmd == 0x08 || cmd == 0x10)) NoopCheck(cmdStart, end);
+        if (__builtin_expect(noopMode == 2, 0) && (cmd == 0x61 || cmd == 0x08 || cmd == 0x10 || cmd == kNativeXfLeOp)) NoopCheck(cmdStart, end);
         if (cmd == 0x00) {
             if constexpr (kC) ck = sc::kPad;
             // (display lists are padded with zeros to a multiple of 32 bytes: skip a word at a time)
@@ -3891,6 +4168,33 @@ static uint32_t ProcessStreamT(const uint8_t* p, uint32_t nbytes, bool inList, b
             if (__builtin_expect(g_j3n2On, 0) && !inList) J3n2NoteXf(addr, n); // (GXV_J3DNATIVE=4 / 5)
             if constexpr (kC) { ck = sc::kXf; sc::TopXf(addr, n, p); }
             WriteXFBE(addr, n, p);
+            p += n * 4u;
+            ++stateCmds;
+        } else if (cmd == kNativeXfLeOp) {
+            if (end - p < 4) { cut = cmdStart; break; }
+            const uint32_t addr = le16(p);
+            const uint32_t n = le16(p + 2);
+            if (static_cast<uint32_t>(end - p) < 4u + n * 4u) { cut = cmdStart; break; }
+            p += 4;
+            if (noopMode == 1 && XfIsNoopLE(addr, n, p)) { // (GXV_NOOP_FILTER)
+                p += n * 4u;
+                ++stateCmds;
+                p = NoopRun(p, end, stateCmds);
+                continue;
+            }
+            if (((__builtin_expect(J3nCensus(), 0) && !inList) || kC) && n <= 16) {
+                uint8_t be[64];
+                for (uint32_t i = 0; i < n; ++i) {
+                    const uint32_t w = __builtin_bswap32(le32(p + i * 4u));
+                    std::memcpy(be + i * 4u, &w, 4);
+                }
+                if (__builtin_expect(J3nCensus(), 0) && !inList) J3nNoteXf(addr, n, be);
+                if constexpr (kC) { ck = sc::kXf; sc::TopXf(addr, n, be); }
+            } else if constexpr (kC) {
+                ck = sc::kXf;
+            }
+            if (__builtin_expect(g_j3n2On, 0) && !inList) J3n2NoteXf(addr, n); // (GXV_J3DNATIVE=4 / 5)
+            WriteXFLE(addr, n, p);
             p += n * 4u;
             ++stateCmds;
         } else if (cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38) {

@@ -1,4 +1,4 @@
-# q30cush31: hitch lines (frame interval in ms, 36..100) of two console Quality-30 logs on disk, /home/claude/g23/agents/logs/console-1111/c54-gmA0-quality30-log.txt and
+# q30cush31: hitch lines (frame interval in ms, 36..100) of two console Quality-30 logs (console-1111/c54-gmA0-quality30-log.txt and
 # console-1112/c74-tourQ30-log.txt (builds of 11 Nov: no q30lock pair lines in them). Columns: log, seconds since the first steady-30 window began, interval ms.
 # The model books (interval - 33.3) ms as that picture's extra ready time (the spike).
 c54 14.33 42

@@ -1,0 +1,804 @@
+Patch 0057 (vp45): Direct-draw hot-path optimization: 4-entry vprog MRU, cache layout tuning, inline fast checks, and noinline cold upload paths.
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 660e469..c98cfa6 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -142,15 +142,15 @@ char vgl_file_cache_path[256];
+ #ifndef HAVE_FFP_SHADER_SUPPORT
+ // (vgx draw caches, VGL_DRAWCACHE_UNIREUSE: vgl_upload_vert_unifs / vgl_upload_frag_unifs, after the program struct)
+ #define upload_uniforms() \
+-	if (p->vert_uniforms && dirty_shader_vert_unifs) { \
++	if (dirty_shader_vert_unifs && p->unif_vsize) { \
+ 		vgl_upload_vert_unifs(p); \
+ 		dirty_shader_vert_unifs = GL_FALSE; \
+ 	} \
+-	if (p->frag_uniforms && dirty_shader_frag_unifs) { \
++	if (dirty_shader_frag_unifs && p->unif_fsize) { \
+ 		vgl_upload_frag_unifs(p); \
+ 		dirty_shader_frag_unifs = GL_FALSE; \
+ 	} \
+-	if (p->vert_ubos) { \
++	if (__builtin_expect((uintptr_t)p->vert_ubos | (uintptr_t)p->frag_ubos, 0)) { \
+ 		ubo *u = p->vert_ubos; \
+ 		while (u) { \
+ 			ubo *b = u->alias ? u->alias : u; \
+@@ -158,9 +158,7 @@ char vgl_file_cache_path[256];
+ 			ubo_buf[b->bind]->last_frame = vgl_framecount; \
+ 			u = (ubo *)u->chain; \
+ 		} \
+-	} \
+-	if (p->frag_ubos) { \
+-		ubo *u = p->frag_ubos; \
++		u = p->frag_ubos; \
+ 		while (u) { \
+ 			sceGxmSetFragmentUniformBuffer(gxm_context, u->idx, (uint8_t *)ubo_buf[u->bind]->ptr + ubo_offset[u->bind]); \
+ 			ubo_buf[u->bind]->last_frame = vgl_framecount; \
+@@ -301,6 +299,7 @@ shark_opt compiler_opts = SHARK_OPT_FAST;
+ GLuint cur_program = 0; // Current in use custom program (0 = No custom program)
+ 
+ #define VGL_DIRECT_VPROGS 8
++#define VGL_DIRECT_MRU 4
+ #define VGL_FRAG_MEMO 4
+ static const vglDirectLayout *direct_layout = NULL; // vglDrawElementsDirect: the layout of the draw in progress
+ static vbo *direct_vbo = NULL;
+@@ -366,21 +365,51 @@ typedef enum {
+ } attrib_mode;
+ #endif
+ 
+-// Program struct holding vertex/fragment shader info
++// Program struct holding vertex/fragment shader info (hot per-draw fields packed first for L1 D-cache locality)
+ typedef struct {
+-	shader *vshader;
+-	shader *fshader;
++	// vglDrawElementsDirect: 4-entry MRU of (key, vprog) packed into one 32-byte Cortex-A9 cache line
++	struct {
++		uint32_t key;
++		SceGxmVertexProgram *vprog;
++	} direct_mru[VGL_DIRECT_MRU];
++	SceGxmFragmentProgram *fprog;
++	SceGxmVertexProgram *vprog;
++	blend_config blend_info;
++	GLboolean is_fbo_float;
++#ifdef VP24_NATIVE_COLOR
++	GLboolean native_color; // vglProgramNativeColor: the fragment program blends itself (__nativecolor): patched with no blend info
++#endif
+ 	uint8_t status;
+ 	uint8_t max_frag_texunit_idx;
+ 	uint8_t max_vert_texunit_idx;
++	uint8_t direct_next;
++	uint8_t frag_memo_next;
++	GLboolean has_unaligned_attrs;
++	uint8_t num_glsl_attr;
++#ifdef FBO_MSAA
++	SceGxmMultisampleMode msaa; // the mode fprog was patched for
++#endif
++	uint32_t attr_mask;
++	uint32_t texunit_mask;
++	uint32_t frag_texunit_mask;
++	uint32_t vert_texunit_mask;
++	uint32_t unif_vsize;
++	uint32_t unif_fsize;
++	void *unif_fbuffer;
++	void *unif_vbuffer;
++	// vgx draw caches: uniform-ring copies of default uniform buffers made by last uploads
++	void *ring_v, *ring_f;
++	uint32_t ring_gen_v, ring_gen_f, ring_epoch_v, ring_epoch_f;
++	ubo *vert_ubos;
++	ubo *frag_ubos;
++	uint16_t hist_ver;
++	shader *vshader;
++	shader *fshader;
+ 	uniform *vert_texunits[TEXTURE_IMAGE_UNITS_NUM];
+ 	uniform *frag_texunits[TEXTURE_IMAGE_UNITS_NUM];
+ 	SceGxmVertexAttribute attr[VERTEX_ATTRIBS_NUM];
+ 	SceGxmVertexStream stream[VERTEX_ATTRIBS_NUM];
+ 	uint8_t attr_map[VERTEX_ATTRIBS_NUM];
+-	SceGxmVertexProgram *vprog;
+-	SceGxmFragmentProgram *fprog;
+-	blend_config blend_info;
+ 	GLuint attr_num;
+ 	GLuint attr_idx;
+ #ifdef ENABLE_LEGACY_PIPELINE
+@@ -396,41 +425,14 @@ typedef struct {
+ 	uniform *frag_uniforms;
+ 	uint32_t vert_uniforms_num;
+ 	uint32_t frag_uniforms_num;
+-	ubo *vert_ubos;
+-	ubo *frag_ubos;
+ 	GLuint attr_highest_idx;
+-	GLboolean has_unaligned_attrs;
+-	GLboolean is_fbo_float;
+-#ifdef VP24_NATIVE_COLOR
+-	GLboolean native_color; // vglProgramNativeColor: the fragment program blends itself (__nativecolor): patched with no blend info
+-#endif
+-#ifdef FBO_MSAA
+-	SceGxmMultisampleMode msaa; // the mode fprog was patched for
+-#endif
+-	uint8_t num_glsl_attr;
+ 	attr_mapping *glsl_attr_map;
+-	void *unif_fbuffer;
+-	void *unif_vbuffer;
+-	// vglDrawElementsDirect: vertex programs patched for a caller's layout keys (round robin + 1-entry MRU)
+ 	uint32_t direct_key[VGL_DIRECT_VPROGS];
+ 	SceGxmVertexProgram *direct_vprog[VGL_DIRECT_VPROGS];
+-	uint32_t direct_last_key;
+-	SceGxmVertexProgram *direct_last_vprog;
+-	uint32_t attr_mask;
+-	uint8_t direct_next;
+-	// vgx draw caches (vglSetDrawCaches): fragment programs patched for this program (blend info, target mode) ...
++	// vgx draw caches (vglSetDrawCaches): fragment programs patched for this program (blend info, target mode)
+ 	uint32_t frag_memo_blend[VGL_FRAG_MEMO];
+ 	uint8_t frag_memo_mode[VGL_FRAG_MEMO];
+ 	SceGxmFragmentProgram *frag_memo_prog[VGL_FRAG_MEMO];
+-	uint8_t frag_memo_next;
+-	// ... and the uniform-ring copies of its default uniform buffers made by its last uploads (valid while the pool generation
+-	// and the write epoch they were made in are current and no uniform of this program has been written since)
+-	void *ring_v, *ring_f;
+-	uint32_t ring_gen_v, ring_gen_f, ring_epoch_v, ring_epoch_f;
+-	uint32_t frag_texunit_mask;
+-	uint32_t vert_texunit_mask;
+-	uint32_t texunit_mask;
+-	uint16_t hist_ver;
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	uint32_t vertex_layout_version;
+ #endif
+@@ -869,6 +871,7 @@ static inline __attribute__((always_inline)) void uni_hist_add(program *p, int s
+ }
+ 
+ static inline __attribute__((always_inline)) void vgl_reset_draw_caches(program *p) {
++	vgl_memset(p->direct_mru, 0, sizeof(p->direct_mru));
+ 	vgl_memset(p->frag_memo_prog, 0, sizeof(p->frag_memo_prog));
+ 	p->frag_memo_next = 0;
+ 	p->ring_v = p->ring_f = NULL;
+@@ -897,7 +900,7 @@ void vglProgramNativeColor(GLuint prog, GLboolean on) {
+ #define rebuild_frag_shader(x, y, z, w) patch_fragment_program(x, w, msaa_mode, p->native_color ? NULL : &blend_info.info, z, y)
+ #endif
+ #endif
+-static inline __attribute__((always_inline)) void vgl_patch_frag_program(program *p, SceGxmOutputRegisterFormat fmt) {
++static __attribute__((noinline)) void vgl_patch_frag_program(program *p, SceGxmOutputRegisterFormat fmt) {
+ 	if (!(vgl_drawcache_flags & VGL_DRAWCACHE_FRAGMEMO)) {
+ 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, fmt);
+ 		vgl_dc_stats[0]++;
+@@ -934,8 +937,8 @@ static inline __attribute__((always_inline)) void vgl_note_unif_write(const void
+ 	program *cp = cur_program ? &progs[cur_program - 1] : NULL;
+ 	if (cp) {
+ 		const uint8_t *vb = (const uint8_t *)cp->unif_vbuffer, *fb = (const uint8_t *)cp->unif_fbuffer;
+-		const GLboolean v_ok = !vptr || (vb && (const uint8_t *)vptr >= vb && (const uint8_t *)vptr < vb + cp->vshader->unif_buf_size);
+-		const GLboolean f_ok = !fptr || (fb && (const uint8_t *)fptr >= fb && (const uint8_t *)fptr < fb + cp->fshader->unif_buf_size);
++		const GLboolean v_ok = !vptr || (vb && (const uint8_t *)vptr >= vb && (const uint8_t *)vptr < vb + cp->unif_vsize);
++		const GLboolean f_ok = !fptr || (fb && (const uint8_t *)fptr >= fb && (const uint8_t *)fptr < fb + cp->unif_fsize);
+ 		if (v_ok && f_ok) {
+ 			if (vptr)
+ 				cp->ring_gen_v = 0;
+@@ -947,29 +950,25 @@ static inline __attribute__((always_inline)) void vgl_note_unif_write(const void
+ 	vgl_unif_epoch++; // (a uniform of another program: every program's copies are forgotten)
+ }
+ 
+-static inline __attribute__((always_inline)) void vgl_upload_vert_unifs(program *p) {
+-	const uint32_t size = p->vshader->unif_buf_size;
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_v && p->ring_gen_v == vgl_unif_pool_gen && p->ring_epoch_v == vgl_unif_epoch) {
+-		vgl_def_vert_buf = p->ring_v;
+-		vgl_def_vert_buf_size = size;
+-		sceGxmSetVertexDefaultUniformBuffer(gxm_context, p->ring_v);
+-		vgl_dc_stats[3]++;
+-		return;
+-	}
+-	void *hit = NULL;
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes) && (hit = uni_hist_find(p, 0, p->unif_vbuffer, size))) {
+-		vgl_def_vert_buf = hit;
+-		vgl_def_vert_buf_size = size;
+-		sceGxmSetVertexDefaultUniformBuffer(gxm_context, hit);
+-		p->ring_v = hit;
+-		p->ring_gen_v = vgl_unif_pool_gen;
+-		p->ring_epoch_v = vgl_unif_epoch;
+-		vgl_dc_stats[3]++;
+-		return;
++static __attribute__((noinline)) void vgl_upload_vert_unifs_slow(program *p) {
++	const uint32_t size = p->unif_vsize;
++	const GLboolean try_hist = (vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes);
++	if (try_hist) {
++		void *hit = uni_hist_find(p, 0, p->unif_vbuffer, size);
++		if (hit) {
++			vgl_def_vert_buf = hit;
++			vgl_def_vert_buf_size = size;
++			sceGxmSetVertexDefaultUniformBuffer(gxm_context, hit);
++			p->ring_v = hit;
++			p->ring_gen_v = vgl_unif_pool_gen;
++			p->ring_epoch_v = vgl_unif_epoch;
++			vgl_dc_stats[3]++;
++			return;
++		}
+ 	}
+ 	void *buffer = vglReserveVertexUniformBuffer(size);
+ 	vgl_wr_copy(buffer, p->unif_vbuffer, size);
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes))
++	if (try_hist)
+ 		uni_hist_add(p, 0, buffer, p->unif_vbuffer, size);
+ 	p->ring_v = buffer;
+ 	p->ring_gen_v = vgl_unif_pool_gen; // (read after the reservation: a rollover inside it has already counted)
+@@ -978,29 +977,36 @@ static inline __attribute__((always_inline)) void vgl_upload_vert_unifs(program
+ 	vgl_dc_stats[6] += size;
+ }
+ 
+-static inline __attribute__((always_inline)) void vgl_upload_frag_unifs(program *p) {
+-	const uint32_t size = p->fshader->unif_buf_size;
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_f && p->ring_gen_f == vgl_unif_pool_gen && p->ring_epoch_f == vgl_unif_epoch) {
+-		vgl_def_frag_buf = p->ring_f;
+-		vgl_def_frag_buf_size = size;
+-		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, p->ring_f);
+-		vgl_dc_stats[5]++;
++static inline __attribute__((always_inline)) void vgl_upload_vert_unifs(program *p) {
++	if (__builtin_expect((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_v && p->ring_gen_v == vgl_unif_pool_gen && p->ring_epoch_v == vgl_unif_epoch, 1)) {
++		vgl_def_vert_buf = p->ring_v;
++		vgl_def_vert_buf_size = p->unif_vsize;
++		sceGxmSetVertexDefaultUniformBuffer(gxm_context, p->ring_v);
++		vgl_dc_stats[3]++;
+ 		return;
+ 	}
+-	void *hit = NULL;
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes) && (hit = uni_hist_find(p, 1, p->unif_fbuffer, size))) {
+-		vgl_def_frag_buf = hit;
+-		vgl_def_frag_buf_size = size;
+-		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, hit);
+-		p->ring_f = hit;
+-		p->ring_gen_f = vgl_unif_pool_gen;
+-		p->ring_epoch_f = vgl_unif_epoch;
+-		vgl_dc_stats[5]++;
+-		return;
++	vgl_upload_vert_unifs_slow(p);
++}
++
++static __attribute__((noinline)) void vgl_upload_frag_unifs_slow(program *p) {
++	const uint32_t size = p->unif_fsize;
++	const GLboolean try_hist = (vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes);
++	if (try_hist) {
++		void *hit = uni_hist_find(p, 1, p->unif_fbuffer, size);
++		if (hit) {
++			vgl_def_frag_buf = hit;
++			vgl_def_frag_buf_size = size;
++			sceGxmSetFragmentDefaultUniformBuffer(gxm_context, hit);
++			p->ring_f = hit;
++			p->ring_gen_f = vgl_unif_pool_gen;
++			p->ring_epoch_f = vgl_unif_epoch;
++			vgl_dc_stats[5]++;
++			return;
++		}
+ 	}
+ 	void *buffer = vglReserveFragmentUniformBuffer(size);
+ 	vgl_wr_copy(buffer, p->unif_fbuffer, size);
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes))
++	if (try_hist)
+ 		uni_hist_add(p, 1, buffer, p->unif_fbuffer, size);
+ 	p->ring_f = buffer;
+ 	p->ring_gen_f = vgl_unif_pool_gen;
+@@ -1009,6 +1015,17 @@ static inline __attribute__((always_inline)) void vgl_upload_frag_unifs(program
+ 	vgl_dc_stats[7] += size;
+ }
+ 
++static inline __attribute__((always_inline)) void vgl_upload_frag_unifs(program *p) {
++	if (__builtin_expect((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_f && p->ring_gen_f == vgl_unif_pool_gen && p->ring_epoch_f == vgl_unif_epoch, 1)) {
++		vgl_def_frag_buf = p->ring_f;
++		vgl_def_frag_buf_size = p->unif_fsize;
++		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, p->ring_f);
++		vgl_dc_stats[5]++;
++		return;
++	}
++	vgl_upload_frag_unifs_slow(p);
++}
++
+ #ifdef HAVE_SHARK_LOG
+ static char *shark_log = NULL;
+ static GLboolean vgl_suppress_shark_log = GL_FALSE;
+@@ -2114,7 +2131,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	return GL_TRUE;
+ }
+ 
+-static inline __attribute__((always_inline)) void direct_setup_shader_textures(program *p) {
++static __attribute__((noinline)) void direct_setup_shader_textures(program *p) {
+ 	const GLboolean same_prog = (vgl_direct_tex_prog == (void *)p);
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 	const uint32_t check_mask = ~0u;
+@@ -2273,22 +2290,42 @@ static SceGxmVertexProgram *direct_resolve_vprog(program *p, const vglDirectLayo
+ 	return vp;
+ }
+ 
+-static inline __attribute__((always_inline)) SceGxmVertexProgram *direct_resolve_vprog_fast(program *p, const vglDirectLayout *L) {
+-	if (p->direct_last_vprog && p->direct_last_key == L->key)
+-		return p->direct_last_vprog;
++static __attribute__((noinline)) SceGxmVertexProgram *direct_resolve_vprog_miss(program *p, const vglDirectLayout *L) {
+ 	SceGxmVertexProgram *vp = direct_resolve_vprog(p, L, SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
+ 	if (vp) {
+-		p->direct_last_key = L->key;
+-		p->direct_last_vprog = vp;
++		p->direct_mru[3] = p->direct_mru[2];
++		p->direct_mru[2] = p->direct_mru[1];
++		p->direct_mru[1] = p->direct_mru[0];
++		p->direct_mru[0].key = L->key;
++		p->direct_mru[0].vprog = vp;
+ 	}
+ 	return vp;
+ }
+ 
++static inline __attribute__((always_inline)) SceGxmVertexProgram *direct_resolve_vprog_fast(program *p, const vglDirectLayout *L) {
++	const uint32_t key = L->key;
++	if (__builtin_expect(p->direct_mru[0].vprog != NULL && p->direct_mru[0].key == key, 1))
++		return p->direct_mru[0].vprog;
++	for (int k = 1; k < VGL_DIRECT_MRU; k++) {
++		SceGxmVertexProgram *vp = p->direct_mru[k].vprog;
++		if (vp && p->direct_mru[k].key == key) {
++			if (k >= 3) p->direct_mru[3] = p->direct_mru[2];
++			if (k >= 2) p->direct_mru[2] = p->direct_mru[1];
++			p->direct_mru[1] = p->direct_mru[0];
++			p->direct_mru[0].key = key;
++			p->direct_mru[0].vprog = vp;
++			return vp;
++		}
++	}
++	return direct_resolve_vprog_miss(p, L);
++}
++
+ static inline __attribute__((always_inline)) void direct_sync_textures(program *p) {
+-	if (p->texunit_mask && (vgl_direct_tex_prog != (void *)p || (vgl_tex_unit_dirty & p->texunit_mask) != 0)) {
++	const uint32_t mask = p->texunit_mask;
++	if (mask && __builtin_expect(vgl_direct_tex_prog != (void *)p || (vgl_tex_unit_dirty & mask) != 0, 0)) {
+ 		direct_setup_shader_textures(p);
+ 		vgl_direct_tex_prog = (void *)p;
+-		vgl_tex_unit_dirty &= ~p->texunit_mask;
++		vgl_tex_unit_dirty &= ~mask;
+ 	}
+ }
+ 
+@@ -2301,7 +2338,8 @@ static inline __attribute__((always_inline)) void direct_sync_state(program *p,
+ 	}
+ 	sceGxmSetFragmentProgram(gxm_context, p->fprog);
+ 	direct_sync_textures(p);
+-	p->vprog = vp;
++	if (__builtin_expect(p->vprog != vp, 0))
++		p->vprog = vp;
+ 	sceGxmSetVertexProgram(gxm_context, vp);
+ 	upload_uniforms();
+ }
+@@ -2340,11 +2378,13 @@ typedef struct {
+ 	const void *stream;
+ 	const void *idx;
+ 	uint32_t count;
+-	uint32_t prim;
+-	uint32_t valid;
+ 	uint32_t last_use;
+ 	SceGxmPrecomputedDraw draw;
+ } vgl_pc_rec;
++#ifndef __cplusplus
++_Static_assert(sizeof(vgl_pc_rec) == 64, "vgl_pc_rec must be 64 bytes");
++_Static_assert(SCE_GXM_POLYGON_MODE_TRIANGLE_FILL == 0, "TRIANGLE_FILL assumed 0");
++#endif
+ 
+ static int vgl_precomp_direct = 0;
+ static int vgl_direct_stream_fast = 1;
+@@ -2366,8 +2406,10 @@ uint32_t vglGetDirectStreamHits(void) {
+ void vgl_precomp_direct_flush(void) {
+ 	if (!vgl_pc_tab)
+ 		return;
+-	for (uint32_t i = 0; i < vgl_pc_sets * 2; i++)
+-		vgl_pc_tab[i].valid = 0;
++	for (uint32_t i = 0; i < vgl_pc_sets * 2; i++) {
++		vgl_pc_tab[i].vprog = NULL;
++		vgl_pc_tab[i].stream = NULL;
++	}
+ 	vgl_pc_stats[3]++;
+ }
+ 
+@@ -2401,97 +2443,50 @@ void vglGetPrecompDirectStats(uint32_t *out8) {
+ 		vgl_fast_memcpy(out8, vgl_pc_stats, sizeof(vgl_pc_stats));
+ }
+ 
+-static GLboolean vgl_precomp_direct_try(GLsizei count, uint32_t idx_offset, vbo *v, const vglDirectLayout *L) {
+-	if (!vgl_precomp_direct || !vgl_pc_tab || !cur_vao->index_array_unit || phase == MODEL_CREATION || no_polygons_mode)
+-		return GL_FALSE;
+-	if (polygon_mode_front != SCE_GXM_POLYGON_MODE_TRIANGLE_FILL || polygon_mode_back != SCE_GXM_POLYGON_MODE_TRIANGLE_FILL)
+-		return GL_FALSE;
+-#if !defined(DISABLE_CIRCULAR_POOL)
+-	if (v->scratch)
+-		return GL_FALSE;
+-#endif
+-	if (!v->ptr)
+-		return GL_FALSE;
+-	vbo *ib = (vbo *)cur_vao->index_array_unit;
+-#if !defined(DISABLE_CIRCULAR_POOL)
+-	if (ib->scratch)
+-		return GL_FALSE;
+-#endif
+-	if (!ib->ptr)
+-		return GL_FALSE;
+-#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+-	if (vgl_stream_is_cached_addr(v->ptr) || vgl_stream_is_cached_addr(ib->ptr))
+-		return GL_FALSE;
+-#endif
+-	program *p = &progs[cur_program - 1];
+-	if ((p->attr_mask & ~L->enabled) != 0)
+-		return GL_FALSE;
+-	if (count < 3)
+-		return GL_TRUE;
+-	count -= count % 3;
+-	SceGxmVertexProgram *vp = direct_resolve_vprog_fast(p, L);
+-	if (!vp)
+-		return GL_FALSE;
+-	VGL_STREAM_FLUSH_IF_NEEDED()
+-	if (!scene_reset())
+-		return GL_TRUE;
+-
+-	direct_sync_state(p, vp);
+-
+-	v->last_frame = vgl_framecount;
+-	ib->last_frame = vgl_framecount;
+-	const void *stream = (const uint8_t *)v->ptr + direct_base;
+-	const void *idx = (const uint8_t *)ib->ptr + idx_offset;
++static __attribute__((noinline)) GLboolean vgl_draw_elements_direct_fallback(GLenum mode, GLsizei count, uint32_t idx_offset, vbo *v, uint32_t base, const vglDirectLayout *layout) {
++	direct_base = base;
++	direct_layout = layout;
++	direct_vbo = v;
++	glDrawElements(mode, count, GL_UNSIGNED_SHORT, (const GLvoid *)idx_offset);
++	direct_layout = NULL;
++	direct_vbo = NULL;
++	return GL_TRUE;
++}
+ 
+-	uintptr_t hk = ((uintptr_t)stream >> 4) * 0x9E3779B1u ^ ((uintptr_t)idx >> 1) * 0x85EBCA6Bu ^ ((uintptr_t)vp >> 5) ^ ((uint32_t)count << 7) ^ SCE_GXM_PRIMITIVE_TRIANGLES;
+-	hk ^= hk >> 15;
+-	const uint32_t set = (uint32_t)hk & (vgl_pc_sets - 1);
+-	vgl_pc_rec *rec = &vgl_pc_tab[set * 2];
+-	if (!(rec->valid && rec->vprog == vp && rec->stream == stream && rec->idx == idx && rec->count == (uint32_t)count && rec->prim == (uint32_t)SCE_GXM_PRIMITIVE_TRIANGLES)) {
+-		rec++;
+-		if (!(rec->valid && rec->vprog == vp && rec->stream == stream && rec->idx == idx && rec->count == (uint32_t)count && rec->prim == (uint32_t)SCE_GXM_PRIMITIVE_TRIANGLES)) {
+-			uint32_t way = vgl_pc_way[set];
+-			rec = &vgl_pc_tab[set * 2 + way];
+-			if (rec->last_use && vgl_framecount + 1 - rec->last_use < VGL_PC_INFLIGHT) {
+-				way ^= 1u;
+-				rec = &vgl_pc_tab[set * 2 + way];
+-				if (rec->last_use && vgl_framecount + 1 - rec->last_use < VGL_PC_INFLIGHT)
+-					goto fallback;
+-			}
+-			vgl_pc_way[set] = (uint8_t)(way ^ 1u);
+-			if (rec->valid)
+-				vgl_pc_stats[4]++;
+-			rec->valid = 0;
+-			if (sceGxmGetPrecomputedDrawSize(vp) > VGL_PC_SLOT) {
+-				vgl_pc_stats[5]++;
+-				goto fallback;
+-			}
+-			if (sceGxmPrecomputedDrawInit(&rec->draw, vp, vgl_pc_slab + (size_t)(set * 2 + way) * VGL_PC_SLOT) < 0) {
+-				vgl_pc_stats[6]++;
+-				goto fallback;
+-			}
+-			sceGxmPrecomputedDrawSetVertexStream(&rec->draw, 0, stream);
+-			sceGxmPrecomputedDrawSetParams(&rec->draw, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx, count);
+-			rec->vprog = vp;
+-			rec->stream = stream;
+-			rec->idx = idx;
+-			rec->count = (uint32_t)count;
+-			rec->prim = SCE_GXM_PRIMITIVE_TRIANGLES;
+-			rec->valid = 1;
+-			rec->last_use = vgl_framecount + 1;
+-			vgl_pc_stats[1]++;
+-		}
+-	}
+-	v->used_in_precomp = GL_TRUE;
+-	ib->used_in_precomp = GL_TRUE;
+-	rec->last_use = vgl_framecount + 1;
++static __attribute__((noinline)) void vgl_precomp_direct_miss(vgl_pc_rec *set_base, uint32_t set, const SceGxmVertexProgram *vp, const void *stream, const void *idx, uint32_t count, uint32_t frame_tag) {
++	uint32_t way = vgl_pc_way[set];
++	vgl_pc_rec *rec = &set_base[way];
++	if (rec->last_use && frame_tag - rec->last_use < VGL_PC_INFLIGHT) {
++		way ^= 1u;
++		rec = &set_base[way];
++		if (rec->last_use && frame_tag - rec->last_use < VGL_PC_INFLIGHT)
++			goto fallback;
++	}
++	vgl_pc_way[set] = (uint8_t)(way ^ 1u);
++	if (rec->vprog)
++		vgl_pc_stats[4]++;
++	rec->vprog = NULL;
++	rec->stream = NULL;
++	if (sceGxmGetPrecomputedDrawSize(vp) > VGL_PC_SLOT) {
++		vgl_pc_stats[5]++;
++		goto fallback;
++	}
++	if (sceGxmPrecomputedDrawInit(&rec->draw, vp, vgl_pc_slab + (size_t)(set * 2 + way) * VGL_PC_SLOT) < 0) {
++		vgl_pc_stats[6]++;
++		goto fallback;
++	}
++	sceGxmPrecomputedDrawSetVertexStream(&rec->draw, 0, stream);
++	sceGxmPrecomputedDrawSetParams(&rec->draw, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx, count);
++	rec->vprog = vp;
++	rec->stream = stream;
++	rec->idx = idx;
++	rec->count = count;
++	rec->last_use = frame_tag;
++	vgl_pc_stats[1]++;
+ 	vgl_pc_stats[0]++;
+ 	if (sceGxmDrawPrecomputed(gxm_context, &rec->draw) < 0)
+ 		vgl_pc_stats[7]++;
+-#ifdef GXM_STATE_CACHE
+-	gxm_sc_vstream_valid &= ~1u;
+-#endif
+-	return GL_TRUE;
++	return;
+ 
+ fallback:
+ 	vgl_pc_stats[2]++;
+@@ -2500,35 +2495,30 @@ fallback:
+ #ifdef GXM_STATE_CACHE
+ 	gxm_sc_vstream_valid &= ~1u;
+ #endif
+-	return GL_TRUE;
+ }
+ 
+-static inline __attribute__((always_inline)) GLboolean vgl_direct_stream_try(GLsizei count, uint32_t idx_offset, vbo *v, const vglDirectLayout *L) {
+-	if (!vgl_direct_stream_fast || !cur_vao->index_array_unit || phase == MODEL_CREATION)
+-		return GL_FALSE;
+-	if (count < 3 || no_polygons_mode)
+-		return GL_TRUE;
+-	count -= count % 3;
+-	vbo *ib = (vbo *)cur_vao->index_array_unit;
+-	if (!ib->ptr)
+-		return GL_FALSE;
+-	if (v->size > 0 && direct_base >= (uint32_t)v->size)
+-		return GL_FALSE;
+-	if (ib->size > 0 && (idx_offset >= (uint32_t)ib->size || (uint32_t)count * 2u > (uint32_t)ib->size - idx_offset))
+-		return GL_FALSE;
+-	program *p = &progs[cur_program - 1];
++static __attribute__((noinline)) GLboolean vgl_direct_stream_slow(GLsizei orig_count, uint32_t tri_count, uint32_t idx_offset, vbo *v, vbo *ib, uint32_t base, program *p, const vglDirectLayout *L) {
++	if (!vgl_direct_stream_fast)
++		return vgl_draw_elements_direct_fallback(GL_TRIANGLES, orig_count, idx_offset, v, base, L);
++	if (v->size > 0 && base >= (uint32_t)v->size)
++		return vgl_draw_elements_direct_fallback(GL_TRIANGLES, orig_count, idx_offset, v, base, L);
++	if (ib->size > 0 && (idx_offset >= (uint32_t)ib->size || tri_count * 2u > (uint32_t)ib->size - idx_offset))
++		return vgl_draw_elements_direct_fallback(GL_TRIANGLES, orig_count, idx_offset, v, base, L);
+ 	SceGxmVertexProgram *vp = direct_resolve_vprog_fast(p, L);
+ 	if (!vp)
+-		return GL_FALSE;
++		return vgl_draw_elements_direct_fallback(GL_TRIANGLES, orig_count, idx_offset, v, base, L);
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
+-	if (!scene_reset())
++	if (!vgl_scene_ready())
+ 		return GL_TRUE;
+ 
+ 	direct_sync_state(p, vp);
+ 
+-	v->last_frame = vgl_framecount;
+-	ib->last_frame = vgl_framecount;
+-	const void *stream_ptr = (const uint8_t *)v->ptr + direct_base;
++	const uint32_t fc = vgl_framecount;
++	if (v->last_frame != fc)
++		v->last_frame = fc;
++	if (ib->last_frame != fc)
++		ib->last_frame = fc;
++	const void *stream_ptr = (const uint8_t *)v->ptr + base;
+ 	const void *idx_ptr = (const uint8_t *)ib->ptr + idx_offset;
+ 	sceGxmSetVertexStream(gxm_context, 0, stream_ptr);
+ 	if (__builtin_expect((p->attr_mask & ~L->enabled) != 0, 0)) {
+@@ -2540,27 +2530,79 @@ static inline __attribute__((always_inline)) GLboolean vgl_direct_stream_try(GLs
+ 		}
+ 	}
+ 	vgl_direct_stream_hits++;
+-	sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx_ptr, count);
++	sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx_ptr, tri_count);
+ 	return GL_TRUE;
+ }
+ 
+ GLboolean vglDrawElementsDirect(GLenum mode, GLsizei count, uint32_t idx_offset, GLuint vbo_name, uint32_t base, const vglDirectLayout *layout) {
+ 	THREAD_SAFE()
+-	if (!cur_program || !vbo_name || !layout || mode != GL_TRIANGLES || count <= 0)
++	if (__builtin_expect(!cur_program || !vbo_name || !layout || mode != GL_TRIANGLES || count <= 0, 0))
+ 		return GL_FALSE;
+ 	vbo *v = (vbo *)vbo_name;
+-	if (!v->ptr)
++	if (__builtin_expect(!v->ptr, 0))
+ 		return GL_FALSE;
+-	direct_base = base;
+-	if (vgl_precomp_direct_try(count, idx_offset, v, layout))
++	vbo *ib = (vbo *)cur_vao->index_array_unit;
++	if (__builtin_expect(!ib || !ib->ptr || phase == MODEL_CREATION, 0))
++		return vgl_draw_elements_direct_fallback(mode, count, idx_offset, v, base, layout);
++	if (__builtin_expect(no_polygons_mode || count < 3, 0))
++		return GL_TRUE;
++
++	const uint32_t tri_count = (uint32_t)count - ((uint32_t)count % 3u);
++	program *p = &progs[cur_program - 1];
++	const GLboolean use_precomp = vgl_precomp_direct &&
++		((polygon_mode_front | polygon_mode_back) == SCE_GXM_POLYGON_MODE_TRIANGLE_FILL) &&
++#if !defined(DISABLE_CIRCULAR_POOL)
++		!v->scratch && !ib->scratch &&
++#endif
++#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
++		!vgl_stream_is_cached_addr_fast(v->ptr) && !vgl_stream_is_cached_addr_fast(ib->ptr) &&
++#endif
++		((p->attr_mask & ~layout->enabled) == 0);
++
++	if (__builtin_expect(!use_precomp, 0))
++		return vgl_direct_stream_slow(count, tri_count, idx_offset, v, ib, base, p, layout);
++
++	SceGxmVertexProgram *vp = direct_resolve_vprog_fast(p, layout);
++	if (__builtin_expect(!vp, 0))
++		return vgl_draw_elements_direct_fallback(mode, count, idx_offset, v, base, layout);
++	VGL_STREAM_FLUSH_IF_NEEDED()
++	if (__builtin_expect(!vgl_scene_ready(), 0))
+ 		return GL_TRUE;
+-	if (vgl_direct_stream_try(count, idx_offset, v, layout))
++
++	direct_sync_state(p, vp);
++
++	const uint32_t fc = vgl_framecount;
++	if (__builtin_expect(v->last_frame != fc, 0))
++		v->last_frame = fc;
++	if (__builtin_expect(ib->last_frame != fc, 0))
++		ib->last_frame = fc;
++	if (__builtin_expect(!v->used_in_precomp, 0))
++		v->used_in_precomp = GL_TRUE;
++	if (__builtin_expect(!ib->used_in_precomp, 0))
++		ib->used_in_precomp = GL_TRUE;
++
++	const void *stream = (const uint8_t *)v->ptr + base;
++	const void *idx = (const uint8_t *)ib->ptr + idx_offset;
++	uintptr_t hk = ((uintptr_t)stream >> 4) * 0x9E3779B1u ^ ((uintptr_t)idx >> 1) * 0x85EBCA6Bu ^ ((uintptr_t)vp >> 5) ^ (tri_count << 7);
++	hk ^= hk >> 15;
++	const uint32_t set = (uint32_t)hk & (vgl_pc_sets - 1);
++	vgl_pc_rec *set_base = &vgl_pc_tab[set * 2];
++	vgl_pc_rec *rec = set_base;
++	const uint32_t frame_tag = fc + 1;
++	if (__builtin_expect(rec->stream == stream && rec->idx == idx && rec->vprog == vp && rec->count == tri_count, 1)) {
++hit:
++		if (__builtin_expect(rec->last_use != frame_tag, 0))
++			rec->last_use = frame_tag;
++		vgl_pc_stats[0]++;
++		if (__builtin_expect(sceGxmDrawPrecomputed(gxm_context, &rec->draw) < 0, 0))
++			vgl_pc_stats[7]++;
+ 		return GL_TRUE;
+-	direct_layout = layout;
+-	direct_vbo = v;
+-	glDrawElements(mode, count, GL_UNSIGNED_SHORT, (const GLvoid *)idx_offset);
+-	direct_layout = NULL;
+-	direct_vbo = NULL;
++	}
++	rec++;
++	if (__builtin_expect(rec->stream == stream && rec->idx == idx && rec->vprog == vp && rec->count == tri_count, 1))
++		goto hit;
++
++	vgl_precomp_direct_miss(set_base, set, vp, stream, idx, tri_count, frame_tag);
+ 	return GL_TRUE;
+ }
+ 
+@@ -3400,10 +3442,10 @@ GLuint glCreateProgram(void) {
+ #endif
+ 			vgl_memset(progs[i].direct_key, 0, sizeof(progs[i].direct_key));
+ 			vgl_memset(progs[i].direct_vprog, 0, sizeof(progs[i].direct_vprog));
+-			progs[i].direct_last_key = 0;
+-			progs[i].direct_last_vprog = NULL;
+ 			progs[i].attr_mask = 0;
+ 			progs[i].direct_next = 0;
++			progs[i].unif_vsize = 0;
++			progs[i].unif_fsize = 0;
+ 			vgl_reset_draw_caches(&progs[i]);
+ #ifdef ENABLE_LEGACY_PIPELINE
+ 			progs[i].attr_mode = VGL_ATTRIB_REGULAR;
+@@ -3527,6 +3569,8 @@ void glDeleteProgram(GLuint prog) {
+ 			vgl_tex_unit_dirty = ~0u;
+ 		}
+ 		vgl_reset_draw_caches(p);
++		p->unif_vsize = 0;
++		p->unif_fsize = 0;
+ 		if (p->vert_uniforms) {
+ 			vgl_free(p->vert_uniforms);
+ 		}
+@@ -3672,10 +3716,10 @@ void glLinkProgram(GLuint progr) {
+ 	}
+ 	vgl_memset(p->direct_key, 0, sizeof(p->direct_key));
+ 	vgl_memset(p->direct_vprog, 0, sizeof(p->direct_vprog));
+-	p->direct_last_key = 0;
+-	p->direct_last_vprog = NULL;
+ 	p->attr_mask = 0;
+ 	p->direct_next = 0;
++	p->unif_vsize = 0;
++	p->unif_fsize = 0;
+ 	vgl_reset_draw_caches(p);
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	p->vertex_layout_version = ++vertex_program_layout_current_ver;
+@@ -4031,6 +4075,8 @@ void glLinkProgram(GLuint progr) {
+ 		if (p->vert_texunits[i])
+ 			p->vert_texunit_mask |= (1u << (p->vert_texunits[i]->sampler_index & 15u));
+ 	p->texunit_mask = p->frag_texunit_mask | p->vert_texunit_mask;
++	p->unif_vsize = (p->vert_uniforms && p->unif_vbuffer) ? p->vshader->unif_buf_size : 0;
++	p->unif_fsize = (p->frag_uniforms && p->unif_fbuffer) ? p->fshader->unif_buf_size : 0;
+ 	p->status = PROG_LINKED;
+ 	return;
+ link_failed:
+diff --git a/source/gxm.c b/source/gxm.c
+index 1514644..665d0f1 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -143,7 +143,7 @@ framebuffer *old_framebuffer = NULL; // Framebuffer used in last scene
+ GLboolean dirty_framebuffer = GL_FALSE; // Flag whether current in use framebuffer is invalidated
+ GLboolean dirty_query = GL_FALSE; // Flag whether occlusion queries needs results
+ static GLboolean needs_end_scene = GL_FALSE; // Flag for gxm end scene requirement at scene reset
+-static GLboolean needs_scene_reset = GL_TRUE; // Flag for when a scene reset is required
++GLboolean needs_scene_reset = GL_TRUE; // Flag for when a scene reset is required
+ static GLboolean scene_not_flushed = GL_FALSE; // Flag for when a scene had been forcibly flushed as last operation
+ GLboolean is_gxm_state_safe = GL_TRUE;
+ #ifdef MASK_SKIP
+diff --git a/source/shared.h b/source/shared.h
+index f55a133..1ae4e3f 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -120,7 +120,11 @@ void vgl_stream_next_slice(void);
+ void vgl_stream_init(int count);
+ void vgl_stream_touch(const void *addr);
+ GLboolean vgl_stream_is_cached_addr(const void *addr);
+-#define VGL_STREAM_FLUSH_IF_NEEDED() if (vgl_stream_unflushed && !vgl_stream_scene_mode) vgl_stream_flush();
++extern uintptr_t vgl_stream_cached_lo, vgl_stream_cached_span;
++static inline __attribute__((always_inline)) GLboolean vgl_stream_is_cached_addr_fast(const void *addr) {
++	return (((uintptr_t)addr - vgl_stream_cached_lo) < vgl_stream_cached_span) ? GL_TRUE : GL_FALSE;
++}
++#define VGL_STREAM_FLUSH_IF_NEEDED() if (__builtin_expect(vgl_stream_unflushed && !vgl_stream_scene_mode, 0)) vgl_stream_flush();
+ #define VGL_STREAM_SCENE_SUBMIT() if (vgl_stream_unflushed) { vgl_stream_scene_flushes++; vgl_stream_flush(); }
+ #else
+ #define VGL_STREAM_FLUSH_IF_NEEDED()
+@@ -1309,6 +1313,23 @@ void vgl_precomp_direct_flush(void);
+ void init_display_depth_stencil_surfaces(void); // Creates depth and stencil surfaces for the display
+ void start_shader_patcher(void); // Creates a shader patcher instance
+ GLboolean scene_reset(void); // Resets drawing scene if required: GL_FALSE means no scene began, so the caller must submit nothing
++extern GLboolean needs_scene_reset;
++#ifdef MASK_SKIP
++extern GLboolean vgl_mask_skip_next;
++#endif
++static inline __attribute__((always_inline)) GLboolean vgl_scene_ready(void) {
++#ifdef LAZY_CLEAR
++	uint32_t dirty = (uint32_t)(in_use_framebuffer != active_write_fb) | needs_scene_reset | dirty_framebuffer | dirty_query | dirty_scissor_state | (vgl_lc_pending != 0);
++#else
++	uint32_t dirty = (uint32_t)(in_use_framebuffer != active_write_fb) | needs_scene_reset | dirty_framebuffer | dirty_query | dirty_scissor_state;
++#endif
++#ifdef MASK_SKIP
++	dirty |= vgl_mask_skip_next;
++#endif
++	if (__builtin_expect(dirty != 0, 0))
++		return scene_reset();
++	return GL_TRUE;
++}
+ GLboolean start_shader_compiler(void); // Starts a shader compiler instance
+ extern GLboolean vgl_lazy_shader_compiler; // Defer loading libshacccg until first uncached compile
+ GLboolean vgl_ensure_shader_compiler(void); // Thread-safe lazy shader compiler startup
+diff --git a/source/vgl.c b/source/vgl.c
+index db94967..95bd09c 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -798,6 +798,7 @@ GLboolean vgl_stream_scene_mode = GL_FALSE;
+ uint32_t vgl_stream_scene_flushes = 0;
+ static uint32_t stream_slice_req = 0, stream_slice = 0, stream_total = 0;
+ static int stream_mem = 0, stream_count = 0, stream_slice_shift = -1;
++uintptr_t vgl_stream_cached_lo = 0, vgl_stream_cached_span = 0;
+ static vglCacheFlushFn stream_flush_fn = NULL;
+ static SceUID stream_uid = -1;
+ static uint8_t *stream_base[DISPLAY_MAX_BUFFER_COUNT], *stream_ptr[DISPLAY_MAX_BUFFER_COUNT];
+@@ -841,6 +842,10 @@ void vgl_stream_init(int count) {
+ 		stream_ptr[i] = stream_dirty_lo[i] = stream_dirty_hi[i] = stream_base[i];
+ 	}
+ 	vgl_stream_cached = GL_TRUE;
++	if (stream_mem == VGL_STREAM_CACHED) {
++		vgl_stream_cached_lo = (uintptr_t)base;
++		vgl_stream_cached_span = (uintptr_t)total;
++	}
+ 	vgl_log("Stream arena: %u bytes per slice, %d slices at 0x%08X, memory kind %d.\n", stream_slice, count, (unsigned)base, stream_mem);
+ }
+ 
+@@ -895,11 +900,7 @@ void vgl_stream_touch(const void *addr) {
+ }
+ 
+ GLboolean vgl_stream_is_cached_addr(const void *addr) {
+-	if (!vgl_stream_cached || stream_mem != VGL_STREAM_CACHED || !stream_base[0] || !stream_total)
+-		return GL_FALSE;
+-	const uintptr_t a = (uintptr_t)addr;
+-	const uintptr_t lo = (uintptr_t)stream_base[0];
+-	return (a >= lo && a < lo + stream_total) ? GL_TRUE : GL_FALSE;
++	return (((uintptr_t)addr - vgl_stream_cached_lo) < vgl_stream_cached_span) ? GL_TRUE : GL_FALSE;
+ }
+ 
+ void vgl_stream_frame_end(void) {

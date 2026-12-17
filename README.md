@@ -1,18 +1,36 @@
-# Super Mario Galaxy for PS Vita — Version 3.1.4
+# Super Mario Galaxy for PS Vita — Version 3.2
 
-**The full Nintendo Wii classic running natively on PlayStation Vita — now with Wave 7 FP16 shaders, zero-mismatch ARMv7 PGO, full-resolution 60 FPS in most galaxies (the very heaviest moments, like Beach Bowl's busiest stretch, step down to a locked, even 30), live auto-mipmapping, smooth analog right-stick Free Camera, and Super Mario Galaxy multiplayer for local and online play.**
+**The full Nintendo Wii classic running natively on PlayStation Vita: 60 FPS at native 960×544 in most galaxies (the heaviest moments step down to a steady 30), a 30 FPS Quality mode with 2× anti-aliasing, 5,651 shaders compiled ahead of time so the game doesn't pause to build them, right-stick Free Camera, and 2–4 player local and online multiplayer.**
 
 No emulator, no PC streaming, no compromises on portability: Super Mario Galaxy's own code runs directly on the PS Vita's ARM CPU and GPU, rebuilt from the ground up for handheld controls — smooth right-stick Free Camera, touch screen Wii pointer, optional rear-touch Star Bit aiming, motion-sensor (or stick) tilt steering, and instant button spin.
 
 ![Good Egg Galaxy on a PS Vita running 3.1.2](store/screenshots/3.1.2/01-good-egg.png)
 
-[3.0 Showcase & Release Notes](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
+[3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · [3.0 Showcase](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
 
-> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install the new VPK over your existing install — your saves and settings stay intact, the 5,651-shader Wave 7 FP16 cache is pre-packaged inside the VPK (`0` cold compiles), and 3.1.4 stays fully cross-compatible with 3.0–3.1.3 multiplayer. The first boot after updating rebuilds some caches, so it can take a little longer.
+> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install `Galaxy-Vita.vpk` over your existing install — your saves, settings, and `hdtex.pack` stay untouched, the 5,651 precompiled shaders come inside the VPK, and 3.2 uses the same multiplayer build id as 3.0–3.1.4 (`3.0.0`, protocol 5).
 
 ---
 
-## New in Version 3.1.4
+## New in Version 3.2
+
+A faster engine and a long list of reliability fixes, with the same picture as 3.1.4 (no shader changed). Measured on a PS Vita, alternating 3.2 and 3.1.4 on the same route:
+
+* **Stock PS Vita (442 MHz, 3 cores):** Comet Observatory 45.2 → **52.0 FPS**, and it no longer drops to the steady 30. Good Egg 56.5 → **58.1 FPS**.
+* **Overclocked (500 MHz, 4 cores):**
+  * Fewer missed frames in every test stage: Comet Observatory 58.0 FPS (16% fewer), Good Egg 59.5 (31% fewer), Freezeflame 58.7 (10% fewer), Honeyhive 54.7 (5% fewer).
+  * Beach Bowl averages 48.5 FPS, up from 44.1; this stage varies a lot from run to run.
+* **Quality mode:** 29.5–30.1 FPS in all five test stages.
+* **Fixes:**
+  * Restarting from Settings no longer forces Safe Mode on the next boot.
+  * A possible display-list cache crash is fixed.
+  * A timer jump after long sleeps is fixed.
+  * A 10-second online keep-alive stall is fixed.
+* **Open source:** the upgraded graphics library is published in full in `tools/vitagl/`.
+
+Full player-friendly notes: [3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · Engineering details: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-32-changes).
+
+## Version 3.1.4 in brief
 
 **Rolling Green Galaxy & launch-physics bugfix update:** fixes jumping into Star Ball holes (`JumpHole` / `BallOpener`) teleporting Mario to `(0, 0, 0)` in empty blue sky (GitHub #54), fixes a non-tutorial Star Ball null-pointer crash and force-cancel softlock, fixes a Big Bubble `NaN` bug, and guards launcher parabolas and fixed-point cameras against divide-by-zero / `NaN` — with zero change to performance, visuals, the 5,651-shader package seed, or the 21-route PGO profile.
 
@@ -37,7 +55,7 @@ Full details are in the [Full Changelog](CHANGELOG.md).
 
 ### Screenshots
 
-Captured on a PS Vita running 3.1.2 in Performance mode, at the full 960×544.
+Captured on a PS Vita running 3.1.2 in Performance mode, at the full 960×544 (3.2 preserves the same visuals).
 
 | | |
 |---|---|
@@ -69,7 +87,7 @@ Version 3.0 is a generational leap over 2.0 — faster, sharper, rock-solid, and
 * **Built Smooth & Safe:** Encrypted sessions, smooth remote character motion, automatic drop-in reconnection (up to 75 seconds), and dedicated **Team Files** so your single-player save is never touched unless you explicitly choose to share it.
 
 ### 2. Full-Resolution 60 FPS Across Most Gameplay — Plus Hardware 2× MSAA Quality Mode
-* **Full Native Resolution (`960×544`) at 60 FPS:** Major GPU, shader, and CPU breakthroughs since 2.0 push most of the game to crisp **native resolution at 58–60 FPS** — including demanding favorites like **Honeyhive (59.9 FPS native)**, **Good Egg**, **Gusty Garden**, **Melty Molten (55–59.6 FPS)**, and **2-player Flipswitch (60.0 FPS)**. (Back in v1.2, Honeyhive ran at 12 FPS.)
+* **Full Native Resolution (`960×544`) at 60 FPS:** Major GPU, shader, and CPU breakthroughs since 2.0 push most of the game to crisp **native resolution at 55–60 FPS** — including demanding favorites like **Honeyhive**, **Good Egg**, **Gusty Garden**, **Melty Molten**, and **2-player Flipswitch (60.0 FPS)**. (Back in v1.2, Honeyhive ran at 12 FPS.)
 * **Zero Uneven 48–50 FPS Stutter:** Performance mode now locks cleanly to **even 60 FPS** — and if an ultra-heavy overlook or busy 2-player planet can't hold 60, it transitions smoothly to a **locked, even 30 FPS** instead of choppy 45–50 FPS judder, then automatically returns to 60 as soon as headroom opens up.
 * **New Quality Mode (`30 FPS` + Hardware `2× MSAA`):** Want the sharpest possible image on the Vita's OLED/LCD screen? Switch to **Full Detail (Quality)** for a rock-solid **30 FPS** at native **`960×544`** with **hardware `2× MSAA` anti-aliasing** and crisp anisotropic filtering.
 
@@ -92,7 +110,7 @@ Every single pain point from earlier releases has been hunted down and squashed 
 * **Missing Fog & Swapped Object Textures:** Fixed shader fog-slot alignment so fog and materials render reliably on every console.
 * **Blinking Ground Shadows:** Stabilized Mario's shadow on small planets and Dreadnought's starting disc.
 * **No Vanishing Objectives:** Distant Bunnies, Toads, Rosalina, Lumas, switches, and bosses are guaranteed to stay visible in Performance mode.
-* **Bad Precompiled Shader Glitches (2.1):** Removed misplaced-object shader bugs — all 5,506 Wave 7 FP16 shaders in 3.1 are precompiled directly on real PS Vita hardware.
+* **Bad Precompiled Shader Glitches (2.1):** Removed misplaced-object shader bugs — all 5,651 Wave 7 FP16 shaders in 3.1.2+ are precompiled directly on real PS Vita hardware.
 * **Upgraded Home Screen Bubble, LiveArea & Launch Splash (`content-rev 6`):** Community-contributed 8-bit palette artwork built specifically for the PS Vita's LiveArea and Home Screen bubble.
 
 #### Stutter, Audio & Engine Fixes
@@ -125,18 +143,18 @@ Measured on a real PS Vita overclocked to **500 MHz CPU / 222 MHz GPU / 222 MHz 
 
 | Mode / Galaxy | Frame Rate & Resolution |
 |---|---|
-| **Comet Observatory** | **About 58 FPS** average (57.7; 3.1.1: 56.6) |
-| **Good Egg Galaxy** | **59–60 FPS** average at native `960×544` (59.0) |
-| **Honeyhive Galaxy** | **About 53 FPS** average at native `960×544`; the opening fly-in and its first seconds of play dip to the mid-40s |
-| **Beach Bowl Galaxy** | **About 44 FPS** average (41–48 across runs; 3.1.1: 41). Its busiest swimming stretch can still step down to a **locked, even 30 FPS**, and now returns to 60 sooner |
-| **Freezeflame Galaxy** | **58–59 FPS** average at native `960×544` |
+| **Comet Observatory** | **58.0 FPS** average at 500 MHz / 4 cores; **52.0 FPS** on a stock 442 MHz / 3-core Vita |
+| **Good Egg Galaxy** | **59.5 FPS** average at native `960×544`; **58.1 FPS** stock |
+| **Honeyhive Galaxy** | **54.7 FPS** average at native `960×544`; **53.3 FPS** stock |
+| **Beach Bowl Galaxy** | **45–52 FPS** average over the stage (varies by run); its busiest swimming stretch steps to a steady 30 FPS |
+| **Freezeflame Galaxy** | **58.7 FPS** average at native `960×544`; **57.6 FPS** stock |
 | **Dreadnought & Final Bowser Fight** | **55–60 FPS** in normal play; clean **locked 30 FPS** on the heaviest overlooks |
 | **Multiplayer (2P Wi-Fi)** | **60.0 FPS** on compact galaxies (Flipswitch); clean **locked 30 FPS** on heavy open planets (Good Egg) |
-| **Quality Mode (Full Detail)** | **Locked 30.0 FPS** at native **`960×544` with hardware `2× MSAA`** (Dreadnought, Melty Molten, etc.) |
-| **First-Boot Shader Load** | **5,651 Wave 7 FP16 shaders preloaded in ~0.4 s** (`0` cold compiles, `0` missing) |
-| **Download / Install Size** | **~13.5 MB** VPK (~2.5 GB on memory card with your prepared game files) |
+| **Quality Mode (Full Detail)** | **29.5–30.1 FPS** at native **`960×544` with hardware `2× MSAA`** |
+| **Shader Load** | **5,651 precompiled shaders loaded into memory in about 0.5 s at start-up**; 0 compiled during Performance play in our tests |
+| **Download / Install Size** | **13.9 MB** VPK (~2.5 GB on memory card with your prepared game files) |
 
-> **Stock consoles:** Galaxy 3.1.2 boots and plays on a stock PS Vita / PS TV (444 MHz, 3 cores) with no PSVshellPlus or kubridge. That check is boots-and-plays only: expect fewer frames per second than the table above (our check at 444 MHz with the 4th core off: Observatory about 45 FPS, Beach Bowl about 37). For the smoothest play we recommend **CapUnlocker plus a 500 MHz overclock**, two standard Vita plug-ins:
+> **Stock consoles:** Galaxy 3.2 plays on a stock PS Vita / PS TV (444 MHz, 3 cores) with no PSVshellPlus or kubridge. Measured with the overclock profile set to stock and the 4th core unused: **Comet Observatory 52.0 fps**, **Good Egg 58.1**, **Honeyhive 53.3**, **Freezeflame 57.6**, **Beach Bowl 37–38**. For the most headroom in heavy stages we still recommend **CapUnlocker plus a 500 MHz overclock**:
 > * **CapUnlocker (`capunlocker.skprx`)** — unlocks the PS Vita's 4th CPU core so sound, animation, and graphics work run across all four cores.
 > * **PSVshell / PSVshellPlus** (or your preferred Vita overclock plug-in) — set **500 MHz CPU / 222 MHz GPU / 222 MHz BUS** (Galaxy automatically detects and keeps your 500 MHz overclock profile).
 
@@ -150,7 +168,7 @@ Full benchmark tables and camera-zoom comparisons are in [Performance](docs/PERF
 
 Multiplayer is brand-new in 3.0 and has been **live-tested on a real PS Vita** over Wi-Fi (5–16 ms ping: menus, gathering screen, fly-in, co-op play, smooth remote movement, full Luigi fly-in, bubble-follow rescue camera, checkpoints, even 60/30 pacing, and clean leaving all passed on hardware).
 
-* **Local Wi-Fi, Nearby (no router), Far-Away Codes, and Online Play (`https://galaxy.psvita.dev`)** are all live in 3.0–3.1.2. Version 3.1.2 uses multiplayer build id `3.0.0` (MP protocol `5`), so it plays seamlessly with 3.0–3.1 consoles.
+* **Local Wi-Fi, Nearby (no router), Far-Away Codes, and Online Play (`https://galaxy.psvita.dev`)** are all live in 3.0–3.2. Version 3.2 uses multiplayer build id `3.0.0` (MP protocol `5`), so it plays seamlessly with 3.0–3.1.4 consoles.
 * **Good to know:** Two physical Vitas together, Nearby (ad-hoc), far-away codes across real routers, live online sessions from a console, and 4-player console stress tests have only been tested on computers so far — see [Known Issues](KNOWN-ISSUES.md) and [Multiplayer](docs/MULTIPLAYER.md) for full details.
 * Your single-player save stays completely separate in Team Files unless you choose **Play This File** (which backs up first); we still recommend backing up `ux0:data/smg/saves` before your first multiplayer session.
 
@@ -197,7 +215,7 @@ Open **[CBOC Vita Installer](https://github.com/CBOC-Vita-Lab/vita-installer/rel
 3. Copy the prepared files to `ux0:data/smg/game/` and copy `Galaxy-Vita.vpk` to your Vita.
 4. Install the VPK in **VitaShell** and launch from the LiveArea.
 
-**Updating from 2.x or any 3.x?** Install the 3.1.2 VPK right over your old one — your saves, settings, and game files stay untouched. If the Vita Home Screen still shows the old bubble or Settings tile, run **Refresh LiveArea** in VitaShell.
+**Updating from 2.x or any 3.x?** Install the 3.2 VPK right over your old one — your saves, settings, `hdtex.pack`, and game files stay untouched. If the Vita Home Screen still shows the old bubble or Settings tile, run **Refresh LiveArea** in VitaShell.
 
 ---
 
@@ -205,7 +223,7 @@ Open **[CBOC Vita Installer](https://github.com/CBOC-Vita-Lab/vita-installer/rel
 
 | File / Doc | Description |
 |---|---|
-| `Galaxy-Vita.vpk` | Complete PS Vita application (~13.5 MB) including the 5,651-shader Wave 7 FP16 native seed pack (`8ab5b3ee`, ABI `36a1ddf20df1d2e6`). |
+| `Galaxy-Vita.vpk` | Complete PS Vita application (13.9 MB) including the 5,651-shader Wave 7 FP16 native seed pack (`8ab5b3ee`, ABI `36a1ddf20df1d2e6`). |
 | [3.0 Release Showcase](docs/RELEASE-3.0.md) | Visual tour of everything new in Version 3.0. |
 | [Multiplayer Guide](docs/MULTIPLAYER.md) | Quick-start guide for Play Together, Star Race, Wi-Fi, Nearby, Codes & Online. |
 | [Known Issues](KNOWN-ISSUES.md) | Honest list of open items and untested console paths. |

@@ -36,6 +36,8 @@ static volatile int sEmuOn = 0;
 static const char* sReason = "";
 static intptr_t sSeenDelta = 0;
 
+static int sInitDone = 0;
+
 /* Learning state for libgcc's emutls OS key (main thread only during port_fast_tls_init). */
 static volatile uintptr_t sLearnTp = 0;
 static volatile unsigned sLearnN = 0;
@@ -62,7 +64,8 @@ struct _reent* __wrap___getreent(void) {
 }
 
 void* __wrap_pte_osTlsGetValue(unsigned int key) {
-    if (__builtin_expect(sLearnTp != 0, 0) && sLearnTp == read_tpidruro()) {
+    const uintptr_t learner = __atomic_load_n(&sLearnTp, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(learner != 0, 0) && learner == read_tpidruro()) {
         ++sLearnN;
         sLearnKey = key;
     }
@@ -165,6 +168,8 @@ static void* fast_tls_probe_thread(void* arg) {
 }
 
 void port_fast_tls_init(void) {
+    if (__atomic_exchange_n(&sInitDone, 1, __ATOMIC_ACQ_REL)) return;
+
     intptr_t delta = 0;
     const char* why = "";
     if (!check_thread_layout(&delta, &why)) {
@@ -215,9 +220,9 @@ void port_fast_tls_init(void) {
     *real_b = 22;
     sLearnN = 0;
     sLearnKey = 0;
-    sLearnTp = read_tpidruro();
+    __atomic_store_n(&sLearnTp, read_tpidruro(), __ATOMIC_RELEASE);
     int* const again_b = probe_b();
-    sLearnTp = 0;
+    __atomic_store_n(&sLearnTp, 0, __ATOMIC_RELEASE);
     const unsigned seen = sLearnN;
     const uint32_t emu_key = sLearnKey;
 

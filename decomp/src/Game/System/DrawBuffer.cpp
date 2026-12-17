@@ -917,6 +917,10 @@ inline void Draw(Ctx& c, PacketInfo* info, J3DShapePacket* sp) {
     if (hit != nullptr && c.mode == 1) {
         if (static_cast< intptr_t >(reinterpret_cast< uintptr_t >(__PortGXFifoLimit) - reinterpret_cast< uintptr_t >(__PortGXFifoPtr)) <
             static_cast< intptr_t >(hit->bytes + kRoom)) {
+            if (__PortGXFifoReserve != nullptr) __PortGXFifoReserve(static_cast< size_t >(hit->bytes + kRoom));
+        }
+        if (static_cast< intptr_t >(reinterpret_cast< uintptr_t >(__PortGXFifoLimit) - reinterpret_cast< uintptr_t >(__PortGXFifoPtr)) <
+            static_cast< intptr_t >(hit->bytes + kRoom)) {
             ++f->why[W_Room];
             Real(c, sp);
             return;

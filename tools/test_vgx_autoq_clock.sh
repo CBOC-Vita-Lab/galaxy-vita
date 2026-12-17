@@ -5,10 +5,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-$(mktemp -d)}
 mkdir -p "$out"
 cxx=${CXX:-clang++}
+extra=()
+if [ "$(uname -s)" = "Darwin" ]; then extra+=(-Wl,-undefined,dynamic_lookup); fi
 for diagnostics in 0 1; do
   "$cxx" -std=c++17 -O1 -g -Wall -Wextra -D__VGX_VITA__ -DVGX_NO_NEON \
     -DPORT_RUNTIME_DIAGNOSTICS="$diagnostics" -I"$root/tests/autoq_clock_stubs" \
-    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -fsanitize=address,undefined -fno-omit-frame-pointer "${extra[@]}" \
     "$root/tests/vgx_autoq_clock.cpp" -o "$out/autoq-clock-$diagnostics"
   for target in unset 0 15 30 60; do
     expected=0

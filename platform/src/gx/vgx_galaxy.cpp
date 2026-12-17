@@ -8,6 +8,7 @@
 #endif
 
 #include "port/vita_fastclock.h" // (port::SteadyNow, port::NapUs: the console's timed sleeps and clock calls are slow)
+#include "port/vita_fpu.h"
 #include "port/core3_budget.h" // (core3-38: the core-3 yield cap and meter)
 #include <algorithm>
 #include <atomic>
@@ -603,6 +604,70 @@ port::LwCond& sCv = *new port::LwCond(sMtx, "smg_gx_c");
 PortHostVector<vgx::CmdBuf*> sFree, sJobs;
 PORT_HEAP_GUARD(sFree);
 PORT_HEAP_GUARD(sJobs);
+// GXV_GLUE_SPSC (default 1): lock-free Core 2 <-> Core 1 SPSC rings + wakeups when HRW=0, hiccup credit is off, and FIF is off.
+// When HRW != 0 (multi-producer sJobs), hiccup credit is on (sBorrowedJob), or FIF is on, sMtx/sCv stays in use.
+struct SpscWake {
+    alignas(64) std::atomic<uint32_t> sleeping{0};
+    port::LwMutex mtx;
+    port::LwCond cv;
+#ifdef __vita__
+    SceUID sem = -1;
+#endif
+    explicit SpscWake(const char* name) : mtx(name), cv(mtx, name) {}
+    void Init(const char* name) {
+#ifdef __vita__
+        if (sem < 0) sem = sceKernelCreateSema(name, 0, 0, 1, nullptr);
+#else
+        (void)name;
+#endif
+    }
+    void WakeIfSleeping() {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_relaxed)) {
+            ForceWake();
+        }
+    }
+    void ForceWake() {
+#ifdef __vita__
+        if (sem >= 0) { sceKernelSignalSema(sem, 1); return; }
+#endif
+        std::lock_guard<port::LwMutex> lk(mtx);
+        cv.notify_all();
+    }
+    template <class Pred>
+    void WaitMs(uint32_t ms, Pred ready) {
+        if (ready()) return;
+        sleeping.store(1, std::memory_order_seq_cst);
+        if (!ready()) {
+#ifdef __vita__
+            if (sem >= 0) {
+                SceUInt to = ms * 1000u;
+                sceKernelWaitSema(sem, 1, &to);
+            } else
+#endif
+            {
+                std::unique_lock<port::LwMutex> lk(mtx);
+                if (!ready()) cv.wait_for(lk, std::chrono::milliseconds(ms));
+            }
+        }
+        sleeping.store(0, std::memory_order_relaxed);
+    }
+};
+SpscWake* sWakeBe = new SpscWake("smg_be_w");
+SpscWake* sWakeFree = new SpscWake("smg_fr_w");
+constexpr uint32_t kJobRing = 32;  // sMaxInFlight <= 16 -> at most 17 buffers < 32
+vgx::CmdBuf* sFreeRing[kJobRing];
+vgx::CmdBuf* sJobRing[kJobRing];
+vgx::CmdBuf* sPoolBufs[kJobRing];
+unsigned sPoolCount = 0;
+alignas(64) std::atomic<uint32_t> sFreeHead{0};
+alignas(64) std::atomic<uint32_t> sFreeTail{0};
+alignas(64) std::atomic<uint32_t> sJobHead{0};
+alignas(64) std::atomic<uint32_t> sJobTail{0};
+bool sSpscOn = false;
+std::atomic<unsigned> sQueueLimitAtomic{1};
+std::atomic<bool> sStartedAtomic{false};
+std::atomic<bool> sCapWantedAtomic{false};
 struct Jc36 {
     unsigned oldCap = 0;    // the capacity a std::vector would have now (it doubles: 1, 2, 4, 8 ...)
     unsigned game = 0;      // of its growths, those a game thread's push would have made: storage from the game's current heap
@@ -1224,6 +1289,7 @@ unsigned long long CompleteJob() {
 }
 
 void RenderMain() {
+    gxv_vita_fpu_thread_init();
     PORT_QEMU_THREAD("vgx-render");
     port_thread_class(3);
 #ifdef __vita__
@@ -1247,6 +1313,7 @@ void RenderMain() {
         std::lock_guard<port::LwMutex> lk(sMtx);
         sStarted = true;
         sStartOk = ok;
+        sStartedAtomic.store(true, std::memory_order_release);
         sCv.notify_all();
     }
     if (!ok) {
@@ -1260,7 +1327,72 @@ void RenderMain() {
     port_vgx_vita_ready();
 #endif
     for (;;) {
-        std::unique_lock<port::LwMutex> lk(sMtx);
+        std::unique_lock<port::LwMutex> lk(sMtx, std::defer_lock);
+        vgx::CmdBuf* job = nullptr;
+        uint32_t jt = 0;
+        bool mtHold = false;  // (mariolag31, GXV_HRW_MARIOTIME: the partial draw missed its deadline: no second picture rather than his old pixels)
+        bool pngCap = false;
+        std::string capPath;
+        bool fcHash = false;
+        bool skip = false;
+        const vgx::CmdBuf* peekNext = nullptr;
+        bool peekAllowed = false;
+        if (sSpscOn) {
+            jt = sJobTail.load(std::memory_order_relaxed);
+#if defined(__vita__)
+            static const bool warmIdleOn = getenv("GXV_WARM_IDLE") && getenv("GXV_WARM_IDLE")[0] == '1';
+            while (sJobHead.load(std::memory_order_acquire) == jt) {
+                if (sSettingsRenderHold.Requested()) {
+                    lk.lock();
+                    if (sJobHead.load(std::memory_order_acquire) == jt) ServiceSettingsHold(lk);
+                    lk.unlock();
+                    continue;
+                }
+                const bool warm = warmIdleOn && vgx::backend::WarmPending() > 0 && !vgx::backend::WarmCapacityYielded();
+                const bool stage = port_scene_loading_active && port_scene_loading_active() && vgx::backend::StageWarmIdleWanted();
+                auto jobOrHold = [jt] { return sJobHead.load(std::memory_order_acquire) != jt || sSettingsRenderHold.Requested() != 0; };
+                if (!port_vgx_vita_splash_active()) {
+                    sWakeBe->WaitMs(warm || stage ? 1u : 20u, jobOrHold);
+                    if (sJobHead.load(std::memory_order_acquire) != jt) break;
+                    if (sSettingsRenderHold.Requested()) continue;
+                    if (stage) vgx::backend::StageWarmIdle();
+                    if (warm) vgx::backend::WarmIdle();
+                    continue;
+                }
+                sWakeBe->WaitMs(warm || stage ? 1u : 20u, jobOrHold);
+                if (sJobHead.load(std::memory_order_acquire) != jt) break;
+                if (sSettingsRenderHold.Requested()) continue;
+                if (warm || stage) {
+                    port_vgx_vita_idle_gap(80000u);
+                    if (stage) vgx::backend::StageWarmIdle();
+                    if (warm) vgx::backend::WarmIdle();
+                } else {
+                    port_vgx_vita_idle();
+                }
+            }
+#else
+            while (sJobHead.load(std::memory_order_acquire) == jt) {
+                sWakeBe->WaitMs(20u, [jt] { return sJobHead.load(std::memory_order_acquire) != jt; });
+            }
+#endif
+            const uint32_t jh = sJobHead.load(std::memory_order_acquire);
+            const uint32_t pendingJobs = jh - jt;
+            job = sJobRing[jt & (kJobRing - 1)];
+            pngCap = sCapWantedAtomic.load(std::memory_order_acquire);
+            if (pngCap) {
+                std::lock_guard<port::LwMutex> capLk(sMtx);
+                pngCap = sCapWanted;
+                if (pngCap) capPath = sCapPath;
+            }
+#if PORT_RUNTIME_DIAGNOSTICS
+            fcHash = fcap::TakeHash();
+#endif
+            const bool cap = pngCap || fcHash;
+            skip = (sSkipAlways || (sSkipWhenBehind && pendingJobs > 1)) && !cap;
+            peekNext = (vgx::indcappeek::Mode() != 0 && pendingJobs > 1) ? sJobRing[(jt + 1u) & (kJobRing - 1)] : nullptr;
+            peekAllowed = vgx::indcappeek::Mode() != 0 && !sSkipAlways && !sSkipWhenBehind && !cap;
+        } else {
+        lk.lock();
 #if defined(__vita__)
         // While the loading screen is up the wait has a timeout: the picture moves although no frame comes.
         // GXV_WARM_IDLE=1: the deferred shader warm-up is worked off here too, whenever no frame is waiting. While the game loads a frame
@@ -1301,8 +1433,7 @@ void RenderMain() {
 #else
         sCv.wait(lk, [] { return !sJobs.empty(); });
 #endif
-        vgx::CmdBuf* job = sJobs.front();
-        bool mtHold = false;  // (mariolag31, GXV_HRW_MARIOTIME: the partial draw missed its deadline: no second picture rather than his old pixels)
+        job = sJobs.front();
         if (job->hrwReplayId != 0 && !job->hrwFresh) {  // (warp32 PATCH23: a plain ask of a pair whose partial draw may still come; sMtx held)
             const uint32_t pid = job->hrwReplayId;
             HrwProv* e = HrwProvFindLocked(pid);
@@ -1343,22 +1474,23 @@ void RenderMain() {
                 }
             }
         }
-        const bool pngCap = sCapWanted;
+        pngCap = sCapWanted;
+        if (pngCap) capPath = sCapPath;
 #if PORT_RUNTIME_DIAGNOSTICS
-        const bool fcHash = fcap::TakeHash();  // (GXV_FRAMEREPLAY: this picture's pixels are hashed)
-#else
-        const bool fcHash = false;
+        fcHash = fcap::TakeHash();  // (GXV_FRAMEREPLAY: this picture's pixels are hashed)
 #endif
         const bool cap = pngCap || fcHash;
         // Desktop harness (software GL): when frames pile up, the older ones only have their
         // uploads, shaders, copies and clears executed, so that the game keeps its pace and
         // scripted input (which is timed by the clock) arrives at the same moments as in a
         // reference run. A frame that is captured is always drawn in full.
-        const bool skip = (sSkipAlways || (sSkipWhenBehind && sJobs.size() > 1)) && !cap;   // (GXV_SKIP_ALL: every frame but a captured one)
+        skip = (sSkipAlways || (sSkipWhenBehind && sJobs.size() > 1)) && !cap;   // (GXV_SKIP_ALL: every frame but a captured one)
         // GXV_INDCAP_PEEK (peek25): the buffer queued behind this one, if any (a pointer only; sMtx held, the buffer is complete and only this thread touches it from here on)
-        const vgx::CmdBuf* const peekNext = vgx::indcappeek::Mode() != 0 && sJobs.size() > 1 ? sJobs[1] : nullptr;
-        const bool peekAllowed = vgx::indcappeek::Mode() != 0 && !sSkipAlways && !sSkipWhenBehind && !cap;
+        peekNext = vgx::indcappeek::Mode() != 0 && sJobs.size() > 1 ? sJobs[1] : nullptr;
+        peekAllowed = vgx::indcappeek::Mode() != 0 && !sSkipAlways && !sSkipWhenBehind && !cap;
         lk.unlock();
+        }
+        const bool cap = pngCap || fcHash;
         // GXV_HRW: a tiny job asks for the kept buffer again; an ordinary one first makes the frees the kept buffer owed
         const bool hrwAsk = job->hrwReplayId != 0;
         const vgx::CmdBuf* exec = job;
@@ -1496,7 +1628,7 @@ void RenderMain() {
                     memcpy(flipped.data() + static_cast<size_t>(y) * row, px.data() + static_cast<size_t>(h - 1 - y) * row, row);
                     for (int x = 0; x < w; ++x) flipped[static_cast<size_t>(y) * row + x * 4 + 3] = 255; // EFB alpha is not part of the picture
                 }
-                port_headless_write_png(sCapPath.c_str(), flipped.data(), w, h);
+                if (!capPath.empty()) port_headless_write_png(capPath.c_str(), flipped.data(), w, h);
             }
         }
         // (PATCH16: clear() forgets what kind of job it was: the partial-draw jobs then went back to the plain asks' pool, their own pool ran dry after two pairs and
@@ -1508,6 +1640,25 @@ void RenderMain() {
             sBackStage.store(0, std::memory_order_relaxed);
             sBackSince.store(port_host_time_ns(), std::memory_order_relaxed);
         }
+        if (sSpscOn) {
+            if (newLimit) {
+                sQueueLimit = newLimit;
+                sQueueLimitAtomic.store(newLimit, std::memory_order_release);
+            }
+            sJobTail.store(jt + 1u, std::memory_order_release);
+            const uint32_t fh = sFreeHead.load(std::memory_order_relaxed);
+            sFreeRing[fh & (kJobRing - 1)] = job;
+            sFreeHead.store(fh + 1u, std::memory_order_release);
+            if (pngCap) {
+                std::lock_guard<port::LwMutex> capLk(sMtx);
+                sCapWanted = false;
+                sCapDone = true;
+                sCapFrame = shown;
+                sCapWantedAtomic.store(false, std::memory_order_release);
+                sCv.notify_all();
+            }
+            sWakeFree->WakeIfSleeping();
+        } else {
         lk.lock();
         if (newLimit) sQueueLimit = newLimit;
         sJobs.erase(sJobs.begin());
@@ -1526,6 +1677,7 @@ void RenderMain() {
         if (pngCap && !hrwAsk) { sCapWanted = false; sCapDone = true; sCapFrame = shown; }
         sCv.notify_all();
         lk.unlock();
+        }
     }
 }
 
@@ -1573,8 +1725,16 @@ bool EnsureThread(bool wait = true) {
         // front-end split's arenas are reserved when it starts.
         const vgx::arena::Floors& floors = vgx::arena::Get();
         for (unsigned i = 0; i < sMaxInFlight + 1; ++i) {
-            sFree.push_back(new vgx::CmdBuf());
-            vgx::arena::Reserve(*sFree.back(), floors);
+            vgx::CmdBuf* cb = new vgx::CmdBuf();
+            vgx::arena::Reserve(*cb, floors);
+            sPoolBufs[sPoolCount++] = cb;
+            if (sSpscOn) {
+                const uint32_t fh = sFreeHead.load(std::memory_order_relaxed);
+                sFreeRing[fh & (kJobRing - 1)] = cb;
+                sFreeHead.store(fh + 1u, std::memory_order_release);
+            } else {
+                sFree.push_back(cb);
+            }
         }
         vgx::arena::Reserve(vgx::Pending(), floors);
         // A fourth arena took 7.1 MiB away from stage loading. Borrow a
@@ -1642,6 +1802,60 @@ bool EnsureThread(bool wait = true) {
 
 // The front end finished a frame: swap its buffer for an empty one and queue it.
 void FrameSink(vgx::CmdBuf& buf) {
+    if (sSpscOn) {
+        const uint32_t ft = sFreeTail.load(std::memory_order_relaxed);
+        {
+            vgx::workload::Scope observation(vgx::workload::FrontQueue);
+            const double limitSec = GraphicsWaitLimitSeconds();
+            const int64_t waitStart = port_host_time_ns();
+            struct GateCensus {
+                int64_t start;
+                int64_t always;
+                ~GateCensus() {
+                    const int64_t end = port_host_time_ns();
+                    if (EwOn()) sEwGateNs += end - always;
+                    if (LaneOn()) sLaneGateNs += end - always;
+                    if (end > always) {
+                        const uint64_t peekUs = static_cast<uint64_t>(end - always) / 1000;
+                        if (peekUs > sGatePeekMaxUs.load(std::memory_order_relaxed)) sGatePeekMaxUs.store(peekUs, std::memory_order_relaxed);
+                    }
+                    if (!start) return;
+                    const uint64_t us = static_cast<uint64_t>(end - start) / 1000;
+                    sGateWaitN.fetch_add(1, std::memory_order_relaxed);
+                    sGateWaitUs.fetch_add(us, std::memory_order_relaxed);
+                    uint64_t seen = sGateWaitMaxUs.load(std::memory_order_relaxed);
+                    while (us > seen && !sGateWaitMaxUs.compare_exchange_weak(seen, us, std::memory_order_relaxed)) {}
+                }
+            } census{sWaitLog ? waitStart : 0, waitStart};
+            auto ready = [&] {
+                const unsigned qLim = sQueueLimitAtomic.load(std::memory_order_relaxed);
+                const unsigned lim = sDepthCap && sDepthCap < qLim ? sDepthCap : qLim;
+                const uint32_t jh = sJobHead.load(std::memory_order_relaxed);
+                const uint32_t jt = sJobTail.load(std::memory_order_acquire);
+                return sFreeHead.load(std::memory_order_acquire) != ft && (jh - jt) < lim;
+            };
+            while (!ready()) {
+                sWakeFree->WaitMs(20u, ready);
+                if (sStartedAtomic.load(std::memory_order_acquire) && !sStartOk) GraphicsFailed(kNoContext);
+                if (!sStartedAtomic.load(std::memory_order_acquire) && limitSec > 0.0 &&
+                    static_cast<double>(port_host_time_ns() - waitStart) / 1e9 >= limitSec) {
+                    GraphicsWaitTimedOut("FrameSink", limitSec);
+                    GraphicsFailed("the graphics did not start in time");
+                }
+            }
+        }
+        vgx::CmdBuf* b = sFreeRing[ft & (kJobRing - 1)];
+        sFreeTail.store(ft + 1u, std::memory_order_release);
+        std::swap(*b, buf);
+        const uint32_t jh = sJobHead.load(std::memory_order_relaxed);
+        sJobRing[jh & (kJobRing - 1)] = b;
+        sJobHead.store(jh + 1u, std::memory_order_release);
+        const unsigned pendingNow = jh + 1u - sJobTail.load(std::memory_order_acquire);
+        if (pendingNow > sQueueMax.load(std::memory_order_relaxed)) sQueueMax.store(pendingNow, std::memory_order_relaxed);
+        sFramesQueued.fetch_add(1);
+        sWakeBe->WakeIfSleeping();
+        return;
+    }
     std::unique_lock<port::LwMutex> lk(sMtx);
     if (buf.hrwFresh) {
         // GXV_HRW (hrw27): a pair's partial draw. It is not a picture: it is copied into one of the partial-draw jobs (so the front end keeps its own arenas), carries the pair's second-picture
@@ -1983,6 +2197,7 @@ extern "C" void port_core3_finisher(int what) {
 }
 namespace {
 void SplitThreadInit(int core) {
+    gxv_vita_fpu_thread_init();
     PORT_QEMU_THREAD("vgx-finish");
 #if defined(__vita__)
     // GXV_CORE0_ALONE=1: a finishing thread asked onto core 0 (GXV_SPLIT_CORE=0) goes to core 1 instead; core 0 is the game's.
@@ -3876,7 +4091,7 @@ extern "C" unsigned long long port_vgx_frames(void) { return sFramesShown.load()
 // when the player has caught up. A hard overflow can also copy the unprocessed
 // suffix to the other bank and leave the player to translate its own cursor.
 namespace {
-constexpr size_t kWakeBytes = 16u << 10;
+constexpr size_t kWakeBytes = 4u << 10;
 std::atomic<bool> sPlayerOn{false};
 uint8_t* sSegBase[2] = {nullptr, nullptr};
 size_t sSegSize = 0;
@@ -4130,6 +4345,7 @@ extern "C" void port_vgx_settings_release(unsigned generation) {
     sSettingsRenderHold.Cancel(generation);
     std::lock_guard<port::LwMutex> lk(sMtx);
     sCv.notify_all();
+    if (sSpscOn) sWakeBe->ForceWake();
 }
 
 extern "C" int port_vgx_settings_hold(unsigned generation, unsigned timeoutMs) {
@@ -4146,6 +4362,7 @@ extern "C" int port_vgx_settings_hold(unsigned generation, unsigned timeoutMs) {
     {
         std::lock_guard<port::LwMutex> lk(sMtx);
         sCv.notify_all();
+        if (sSpscOn) sWakeBe->ForceWake();
     }
     while (!sSettingsRenderHold.Acknowledged(generation)) {
         if (sSettingsRenderHold.Requested() != generation || port_host_time_ns() >= deadline) {
@@ -4307,7 +4524,14 @@ extern "C" size_t port_vgx_endwait_line(int64_t t0, int64_t t1, int where, char*
         in.stream.full = sSeg.full - sEwSeg0.full;
         in.stream.fullMs = (sSeg.fullNs - sEwSeg0.fullNs) / 1e6;
     }
-    {
+    if (sSpscOn) {
+        const uint32_t jh = sJobHead.load(std::memory_order_acquire), jt = sJobTail.load(std::memory_order_acquire);
+        const uint32_t fh = sFreeHead.load(std::memory_order_acquire), ft = sFreeTail.load(std::memory_order_acquire);
+        const unsigned qLim = sQueueLimitAtomic.load(std::memory_order_relaxed);
+        in.be.jobs = jh - jt;
+        in.be.limit = sDepthCap && sDepthCap < qLim ? sDepthCap : qLim;
+        in.be.freeBufs = fh - ft;
+    } else {
         std::lock_guard<port::LwMutex> lk(sMtx);
         in.be.jobs = static_cast<unsigned>(sJobs.size());
         in.be.limit = sDepthCap && sDepthCap < sQueueLimit ? sDepthCap : sQueueLimit;
@@ -4455,7 +4679,14 @@ extern "C" void port_vgx_census_log(const char* when) {
     if (!sActive.load(std::memory_order_relaxed)) return;
     size_t ring = 0, vtx = 0, other = 0;
     unsigned bufs = 0;
-    {
+    if (sSpscOn) {
+        for (unsigned i = 0; i < sPoolCount; ++i) {
+            const vgx::CmdBuf* b = sPoolBufs[i];
+            ring += b->HostBytes();
+            vtx += b->vtx.capacity();
+            ++bufs;
+        }
+    } else {
         std::lock_guard<port::LwMutex> lk(sMtx);
         for (const vgx::CmdBuf* b : sFree) { ring += b->HostBytes(); vtx += b->vtx.capacity(); ++bufs; }
         for (const vgx::CmdBuf* b : sJobs) { ring += b->HostBytes(); vtx += b->vtx.capacity(); ++bufs; }
@@ -4474,10 +4705,16 @@ extern "C" void port_vgx_debug_dump(void) {
     if (!PORT_RUNTIME_DIAGNOSTICS) return;
     const uint64_t pub = sPubState.load(std::memory_order_relaxed), done = sPlDone.load(std::memory_order_relaxed);
     size_t jobs = 0, freeBufs = 0;
-    {
+    unsigned qLim = sQueueLimit;
+    if (sSpscOn) {
+        jobs = sJobHead.load(std::memory_order_acquire) - sJobTail.load(std::memory_order_acquire);
+        freeBufs = sFreeHead.load(std::memory_order_acquire) - sFreeTail.load(std::memory_order_acquire);
+        qLim = sQueueLimitAtomic.load(std::memory_order_relaxed);
+    } else {
         std::lock_guard<port::LwMutex> lk(sMtx);
         jobs = sJobs.size();
         freeBufs = sFree.size();
+        qLim = sQueueLimit;
     }
     static const char* const kStage[] = {"waiting for a frame", "executing a frame", "finishing a frame", "?"};
     const int stage = sBackStage.load();
@@ -4485,7 +4722,7 @@ extern "C" void port_vgx_debug_dump(void) {
     port_log("vgx: published epoch %u offset %u; player done epoch %u offset %u, read %u, %s; frames queued %llu, shown %llu; back end: %u job(s) waiting, %u free buffer(s), queue limit %u, %s for %.0f ms",
              static_cast<unsigned>(pub >> 32), static_cast<unsigned>(pub), static_cast<unsigned>(done >> 32), static_cast<unsigned>(done), sPlRd.load(std::memory_order_relaxed),
              sPlSleeping.load(std::memory_order_relaxed) ? "asleep" : "awake", sFramesQueued.load(), sFramesShown.load(), static_cast<unsigned>(jobs), static_cast<unsigned>(freeBufs),
-             sQueueLimit, kStage[stage >= 0 && stage < 3 ? stage : 3], stageMs);
+             qLim, kStage[stage >= 0 && stage < 3 ? stage : 3], stageMs);
 }
 
 extern "C" size_t port_vgx_consume(const uint8_t* data, size_t len) {
@@ -4537,8 +4774,10 @@ extern "C" unsigned long long port_vgx_capture(const char* path, int) {
     sCapPath = path;
     sCapDone = false;
     sCapWanted = true;
+    sCapWantedAtomic.store(true, std::memory_order_release);
     if (!sCv.wait_for(lk, std::chrono::seconds(5), [] { return sCapDone; })) {
         sCapWanted = false;
+        sCapWantedAtomic.store(false, std::memory_order_release);
         return 0;
     }
     return sCapFrame;
@@ -4583,6 +4822,14 @@ extern "C" void port_gx_select_backend(void) {
         const long cap = vgx::EnvInt("GXV_LATENCY24_DEPTH", 0);
         sDepthCap = cap > 0 && cap < 16 ? static_cast<unsigned>(cap) : 0;
         if (sDepthCap) port_log("latency: GXV_LATENCY24_DEPTH=%u: at most %u frame(s) in the back end's queue", sDepthCap, sDepthCap);
+    }
+    sQueueLimitAtomic.store(sQueueLimit, std::memory_order_relaxed);
+    sSpscOn = (vgx::EnvInt("GXV_GLUE_SPSC", 1) != 0) &&
+              vgx::HrwMode() == 0 && !sHiccupCreditEnabled && !sFif.Enabled();
+    if (sSpscOn) {
+        sWakeBe->Init("smg_be_w");
+        sWakeFree->Init("smg_fr_w");
+        port_log("gx: Core 2->1 SPSC rings enabled (GXV_GLUE_SPSC=1, HRW=0)");
     }
     sSkipWhenBehind = vgx::EnvInt("GXV_SKIP_BEHIND", skipDefault) != 0;
 #if !defined(__vita__)

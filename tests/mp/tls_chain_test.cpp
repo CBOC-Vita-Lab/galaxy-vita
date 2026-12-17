@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
                 size_t got = 0;
                 const tls::Result rr = tls::Read(c, buf, sizeof buf, &got, &code);
                 if (rr == tls::T_OK) { reply.append((const char*)buf, got); continue; }
-                if (rr == tls::T_WANT_READ) continue;
+                if (rr == tls::T_WANT_READ || rr == tls::T_NEW_TICKET) continue;
                 break;   // closed / EOF
             }
             if (w != tls::T_OK || reply.compare(0, 12, "HTTP/1.0 200") != 0) {

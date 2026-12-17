@@ -3,8 +3,9 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mktemp -d)
-trap 'rm -f "$out/mesh"; rmdir "$out"' EXIT
+trap 'rm -rf "$out"' EXIT
 flags=(-std=c++17 -O2 -fno-strict-aliasing -DTARGET_PC=1 -include "$root/tests/glibc_fabs_shim.h")
+if [ "$(uname -s)" = "Darwin" ]; then flags+=(-Wl,-undefined,dynamic_lookup); fi
 if [[ ${SAN:-1} == 1 ]]; then flags+=(-fsanitize=address,undefined -fno-sanitize-recover=all); fi
 "${CXX:-clang++}" "${flags[@]}" -I"$root/platform/include" -I"$root/decomp/libs/RVL_SDK/include" "$root/tests/ocean_mesh.cpp" -o "$out/mesh"
 env -u GXV_OCEAN_MESH -u GXV_OCEAN_VIS "$out/mesh"

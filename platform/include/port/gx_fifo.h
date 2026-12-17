@@ -6,6 +6,7 @@
 // command processor consumes at synchronisation points.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -19,6 +20,18 @@ void __PortGXFifoOverflow(void);
 #if defined(TARGET_PC)
 // Returns nonzero only when the complete XF payload was written.
 int __PortGXFifoXfBurst12(const float* source);
+#if defined(PORT_GX_FIFO_BATCH_OWNER)
+extern uint8_t __PortGXNativeXfLive;  // GXV_NATIVE_XF: emit native-LE 0x5D XF writes on the top-level linked stream
+#else
+#define PORT_GX_NATIVE_XF_WEAK 1
+__attribute__((weak)) uint8_t __PortGXNativeXfLive = 0;
+#endif
+void __PortGXFifoWriteBytes(const void* src, uint32_t n) __attribute__((weak));
+#if defined(PORT_GX_FIFO_BATCH_OWNER)
+void __PortGXFifoReserve(size_t n);
+#else
+void __PortGXFifoReserve(size_t n) __attribute__((weak));
+#endif
 #endif
 
 static inline void __PortGXFifoCheck(void) {
@@ -145,6 +158,123 @@ static inline void __PortGXFifo_op_u16_u16(uint8_t op, uint16_t a, uint16_t b) {
     __PortGXFifo_u8(op);
     __PortGXFifo_u16(a);
     __PortGXFifo_u16(b);
+}
+/* XF load (0x10 BE, or 0x5D native LE when __PortGXNativeXfLive) of floats m[0..n-1]; with `skip3` every fourth float of a 3x4 matrix is left out. */
+static inline void __PortGXFifo_xf_f32(uint32_t reg, const float* m, uint32_t n, int skip3) {
+    uint8_t* p;
+    uint32_t i;
+#if defined(TARGET_PC) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (__PortGXNativeXfLive && n > 0 && n <= 16) {
+        const uint16_t addr = (uint16_t)(reg & 0xFFFFu);
+        const uint16_t cnt = (uint16_t)n;
+        if (__PortGXFifoRoom(&p, 5u + 4u * cnt)) {
+            p[0] = 0x5D;
+            memcpy(p + 1, &addr, 2);
+            memcpy(p + 3, &cnt, 2);
+            if (skip3) {
+                uint8_t* dst = p + 5;
+                for (i = 0; i < n + n / 3; i++) {
+                    if ((i & 3) != 3) {
+                        memcpy(dst, &m[i], 4);
+                        dst += 4;
+                    }
+                }
+            } else {
+                memcpy(p + 5, m, 4u * cnt);
+            }
+            __PortGXFifoCommit(p + 5u + 4u * cnt);
+            return;
+        }
+        {
+            uint8_t buf[5 + 64];
+            buf[0] = 0x5D;
+            memcpy(buf + 1, &addr, 2);
+            memcpy(buf + 3, &cnt, 2);
+            if (skip3) {
+                uint8_t* dst = buf + 5;
+                for (i = 0; i < n + n / 3; i++) {
+                    if ((i & 3) != 3) {
+                        memcpy(dst, &m[i], 4);
+                        dst += 4;
+                    }
+                }
+            } else {
+                memcpy(buf + 5, m, 4u * cnt);
+            }
+            __PortGXFifoWriteBytes(buf, 5u + 4u * cnt);
+            return;
+        }
+    }
+#endif
+    if (__PortGXFifoRoom(&p, 5 + 4 * n)) {
+        p = __PortGXPut_u8(p, 0x10);
+        p = __PortGXPut_u32(p, reg);
+        if (skip3) {
+            for (i = 0; i < n + n / 3; i++) {
+                if ((i & 3) != 3) p = __PortGXPut_f32(p, m[i]);
+            }
+        } else {
+            for (i = 0; i < n; i++) p = __PortGXPut_f32(p, m[i]);
+        }
+        __PortGXFifoCommit(p);
+        return;
+    }
+    __PortGXFifo_u8(0x10);
+    __PortGXFifo_u32(reg);
+    if (skip3) {
+        for (i = 0; i < n + n / 3; i++) {
+            if ((i & 3) != 3) __PortGXFifo_f32(m[i]);
+        }
+    } else {
+        for (i = 0; i < n; i++) __PortGXFifo_f32(m[i]);
+    }
+}
+/* Raw XF word block (count in 1..16): native-LE 0x5D when __PortGXNativeXfLive, else standard BE 0x10. */
+static inline void __PortGXFifo_xf_words(uint16_t addr, const void* words, uint16_t count) {
+    uint8_t* p;
+    uint16_t i;
+#if defined(TARGET_PC) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (__PortGXNativeXfLive && count > 0 && count <= 16) {
+        if (__PortGXFifoRoom(&p, 5u + 4u * count)) {
+            p[0] = 0x5D;
+            memcpy(p + 1, &addr, 2);
+            memcpy(p + 3, &count, 2);
+            memcpy(p + 5, words, 4u * count);
+            __PortGXFifoCommit(p + 5u + 4u * count);
+            return;
+        }
+        {
+            uint8_t buf[5 + 64];
+            buf[0] = 0x5D;
+            memcpy(buf + 1, &addr, 2);
+            memcpy(buf + 3, &count, 2);
+            memcpy(buf + 5, words, 4u * count);
+            __PortGXFifoWriteBytes(buf, 5u + 4u * count);
+            return;
+        }
+    }
+#endif
+    {
+        const uint32_t reg = (uint32_t)addr | ((uint32_t)(count - 1u) << 16);
+        if (__PortGXFifoRoom(&p, 5u + 4u * count)) {
+            p = __PortGXPut_u8(p, 0x10);
+            p = __PortGXPut_u32(p, reg);
+            for (i = 0; i < count; i++) {
+                uint32_t v;
+                memcpy(&v, (const uint8_t*)words + 4u * i, 4);
+                p = __PortGXPut_u32(p, v);
+            }
+            __PortGXFifoCommit(p);
+            return;
+        }
+        __PortGXFifo_u8(0x10);
+        __PortGXFifo_u32(reg);
+        for (i = 0; i < count; i++) {
+            uint32_t v;
+            memcpy(&v, (const uint8_t*)words + 4u * i, 4);
+            __PortGXFifo_u32(v);
+        }
+    }
 }
 static inline void __PortGXFifo_u64(uint64_t v) {
     __PortGXFifo_u32((uint32_t)(v >> 32));

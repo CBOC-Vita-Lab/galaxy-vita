@@ -45,6 +45,7 @@
 
 #include "../runtime/input.h"
 #include "port/resume.h"
+#include "port/vita_fastclock.h"
 #include "settings_runtime.h"
 #include "title_art_runtime.h"
 #include "port/game_progress.h"
@@ -567,7 +568,7 @@ static void StartFreezeButton() {
 static void StartClockWatch() {
     const char* e = std::getenv("GXV_CLOCK_WATCH");
     if (e && *e == '0') return;
-    const SceUID t = sceKernelCreateThread("smg_clockwatch", ClockWatchThread, 191, 0x4000, 0, 0, nullptr);
+    const SceUID t = sceKernelCreateThread("smg_clockwatch", ClockWatchThread, 191, 0x4000, 0, 0x60000, nullptr);
     if (t >= 0) sceKernelStartThread(t, 0, nullptr);
 }
 
@@ -579,7 +580,12 @@ static void StartClockWatch() {
 // asked for and got is kept, so a plugin's profile (the CPU not asked for) and a refused request are left alone. Default 0: the
 // fork could not check a real sleep either; the clock watch's "clocks: the ARM core measures" lines show whether the clock drops.
 static std::atomic<int> sKeptArm{0}, sKeptBus{0}, sKeptGpu{0}, sKeptXbar{0};
+static std::mutex& KeepClocksMutex() {
+    static std::mutex* m = new std::mutex();
+    return *m;
+}
 static void KeepClocks() {
+    std::lock_guard<std::mutex> lk(KeepClocksMutex());
     const int wantArm = sKeptArm.load(std::memory_order_relaxed), wantBus = sKeptBus.load(std::memory_order_relaxed);
     const int wantGpu = sKeptGpu.load(std::memory_order_relaxed), wantXbar = sKeptXbar.load(std::memory_order_relaxed);
     const int arm = scePowerGetArmClockFrequency(), bus = scePowerGetBusClockFrequency(), gpu = scePowerGetGpuClockFrequency(),
@@ -600,6 +606,33 @@ static void KeepClocks() {
 static bool ClockKeepOn() {
     static const bool on = [] { const char* e = std::getenv("GXV_CLOCK_KEEP"); return e && *e && std::atoi(e) != 0; }();
     return on;
+}
+extern "C" void port_vita_power_resume_tick(void) {
+    static unsigned sFastClockGen = 0;
+    const unsigned curGen = port::ClockResumeGeneration();
+    if (curGen != sFastClockGen) {
+        sFastClockGen = curGen;
+        port::ReseedSteadyClock();
+    }
+    if (!ClockKeepOn()) return;
+    static constexpr uint64_t kRetryDelaysUs[3] = {500000ull, 1500000ull, 3000000ull};
+    static unsigned sLastGen = 0;
+    static uint64_t sResumeAtUs = 0;
+    static unsigned sNextRetry = 3;
+    if (curGen != sLastGen) {
+        sLastGen = curGen;
+        sResumeAtUs = sceKernelGetProcessTimeWide();
+        sNextRetry = 0;
+        KeepClocks();
+        return;
+    }
+    if (sNextRetry < 3) {
+        const uint64_t nowUs = sceKernelGetProcessTimeWide();
+        if (nowUs - sResumeAtUs >= kRetryDelaysUs[sNextRetry]) {
+            while (sNextRetry < 3 && nowUs - sResumeAtUs >= kRetryDelaysUs[sNextRetry]) ++sNextRetry;
+            KeepClocks();
+        }
+    }
 }
 static void NoteArmClockGot(int requested) {
     const int reported = scePowerGetArmClockFrequency();
@@ -741,6 +774,10 @@ static void LaunchGuardClear(const char* why) {
     if (why) port_log_summary("launchguard: cleared (%s)", why);
 }
 
+extern "C" void port_launch_guard_clear(const char* why) {
+    LaunchGuardClear(why ? why : "explicit");
+}
+
 extern "C" int port_vgx_vita_splash_active(void) __attribute__((weak));  // (vgx_host_galaxy_vita.cpp: the loading screen is up)
 extern "C" void port_launch_guard_frame(void) {
     if (g_lgCleared.load(std::memory_order_relaxed)) return;
@@ -840,7 +877,7 @@ static void RequestBootClocksEarly() {
         const bool defer = !(de && *de == '0');
         SceUID deferred = -1;
         if (defer) {
-            deferred = sceKernelCreateThread("smg_clockreq", DeferredArmClockRequest, 0x10000100, 0x4000, 0, 0, nullptr);
+            deferred = sceKernelCreateThread("smg_clockreq", DeferredArmClockRequest, 0x10000100, 0x4000, 0, 0x60000, nullptr);
             if (deferred >= 0 && sceKernelStartThread(deferred, 0, nullptr) < 0) {
                 sceKernelDeleteThread(deferred);
                 deferred = -1;
@@ -903,6 +940,10 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // requires it (vita/vgx-game/CMakeLists.txt). One line so that a log shows it.
     port_log_summary("threads: libstdc++ locking %s", __gthread_active_p() ? "active" : "INACTIVE (std::mutex does nothing)");
     LoadEnvFile(SMG_DATA "/env.txt");
+    if (const char* se = std::getenv("GXV_STOCK_SIM"); se && *se && std::atoi(se) != 0) {
+        setenv("GXV_CORE3", "0", 1);
+        port_log_summary("clocks/cores: fourth core forced off (GXV_STOCK_SIM=1)");
+    }
     // Arm Launch Guard BEFORE any 3.1 early-boot hook so a crash during hardening, arena,
     // smallcopy, or clocks automatically triggers Safe Boot on the next launch (0 overhead on normal boots).
     LaunchGuardBegin();
@@ -1126,6 +1167,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // loop): most lists are outside the destroyed scene's two heaps. With 2 (every entry freed at a scene's destruction) the same soak is
     // flat: Tamakoro C heap in use 60170 / 60273 / 60212 / 60217 KiB over 4 loops, largest free piece 25.7-26.5 MiB. So 2.
     setenv("GXV_SL_SCENEDROP", "2", 0);
+    setenv("GXV_SLPOOL", "1", 0);  // mem312: fixed pool for SlEntry instead of over-aligned new
     // texage24 (10 Nov): GXV_TEX_SCENEDROP, the guest-texture cache at a scene's destruction (platform/vgx/src/vgx_texcache.cpp). 0: kept (the
     // c35 session slowdown: live textures 370 -> 1,590 over 15 visits of a two-stage loop); 1: only those in the destroyed heaps (freed
     // nothing there); 2: also every texture no frame of the scene bound (cured the slowdown, but 647 -> 1,986 in-play uploads in 18 minutes);

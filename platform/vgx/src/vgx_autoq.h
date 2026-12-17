@@ -1276,12 +1276,12 @@ public:
 private:
     // Performance mode, Config::fast60: the last pictures (ring), the step and its state
     bool Fast60() const { return cfg_.fast60 && cfg_.targetFps == 60; }
-    struct FastPic { uint32_t intervalUs = 0, gpuUs = 0, otherUs = 0; bool lateGpu = false; };
+    struct FastPic { uint32_t intervalUs = 0, gpuUs = 0, otherUs = 0, backendUs = 0; bool lateGpu = false, backendKnown = false; };
     static constexpr unsigned kFastRing = 32;
     FastPic fastRing_[kFastRing];
     unsigned fastN_ = 0, fastHead_ = 0;            // pictures in the ring (since the last change, quiet moment, stall ...), next slot
     unsigned fastSteps_ = 0;
-    void FastNote(const FrameTimes& f, uint64_t interval, bool lateGpu, uint64_t gpuUs, uint64_t otherUs);
+    void FastNote(const FrameTimes& f, uint64_t interval, bool lateGpu, uint64_t gpuUs, uint64_t otherUs, bool backendKnown, uint64_t backendUs);
     int FastStep(uint64_t now);                     // 0: nothing, 1: the rung changed, 2: a step or anisotropic filtering changed
 public:
     unsigned FastSteps() const { return fastSteps_; }
@@ -1319,7 +1319,7 @@ private:
     // play-time quality
     double freeOverT_ = 0;                  // seconds the GPU has set the pace (Config::freeFrac)
     // severe overload (Config::overload): the unbroken run of pictures whose GPU busy time reaches the budget
-    double ovT_ = 0, ovGpuSum_ = 0;
+    double ovT_ = 0, ovGpuSum_ = 0, ovBackendSum_ = 0, ovSpanSum_ = 0;
     unsigned ovN_ = 0;
     uint64_t ovLastAt_ = 0;                 // when the last such step was taken
     bool SevereStep(uint64_t now, double meanGpuMs);

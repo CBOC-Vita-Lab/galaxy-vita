@@ -1,0 +1,865 @@
+Patch 0054 (vp42): Direct-draw fast stream path (vglSetDirectStreamFast / vglGetDirectStreamHits), texture/uniform gating, and scoped precomp flush (used_in_precomp).
+
+diff --git a/source/buffers.c b/source/buffers.c
+index 711121b..18e9333 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -310,6 +310,7 @@ inline __attribute__((always_inline)) void glGenBuffers(GLsizei n, GLuint *res)
+ 		gpu_buf->size = 0;
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
+ 		gpu_buf->mapped = GL_FALSE;
++		gpu_buf->used_in_precomp = GL_FALSE;
+ #if !defined(DISABLE_CIRCULAR_POOL)
+ 		gpu_buf->scratch = GL_FALSE;
+ #endif
+@@ -355,7 +356,10 @@ void glDeleteBuffers(GLsizei n, const GLuint *gl_buffers) {
+ #else
+ 			if (gpu_buf->ptr) {
+ #endif
+-				vgl_precomp_direct_flush();
++				if (gpu_buf->used_in_precomp) {
++					vgl_precomp_direct_flush();
++					gpu_buf->used_in_precomp = GL_FALSE;
++				}
+ 				if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+ 					mark_as_dirty(gpu_buf->ptr);
+ 				} else {
+@@ -436,7 +440,10 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ #else
+ 	if (gpu_buf->ptr) {
+ #endif
+-		vgl_precomp_direct_flush();
++		if (gpu_buf->used_in_precomp) {
++			vgl_precomp_direct_flush();
++			gpu_buf->used_in_precomp = GL_FALSE;
++		}
+ 		if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+ 			mark_as_dirty(gpu_buf->ptr);
+ 		} else {
+@@ -553,7 +560,10 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 		if (!gpu_buf->scratch)
+ #endif
+ 		{
+-			vgl_precomp_direct_flush();
++			if (gpu_buf->used_in_precomp) {
++				vgl_precomp_direct_flush();
++				gpu_buf->used_in_precomp = GL_FALSE;
++			}
+ 			mark_as_dirty(gpu_buf->ptr);
+ 		}
+ 
+@@ -562,10 +572,10 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 	} else
+ #endif
+ 	{
+-#if !defined(DISABLE_CIRCULAR_POOL)
+-		if (!gpu_buf->scratch)
+-#endif
++		if (gpu_buf->used_in_precomp) {
+ 			vgl_precomp_direct_flush();
++			gpu_buf->used_in_precomp = GL_FALSE;
++		}
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+ 		if (vgl_stream_is_cached_addr((uint8_t *)gpu_buf->ptr + offset)) {
+ 			vgl_fast_memcpy((uint8_t *)gpu_buf->ptr + offset, data, size);
+@@ -683,10 +693,10 @@ inline GLboolean glUnmapNamedBuffer(GLuint buffer) {
+ 	}
+ #endif
+ 
+-#if !defined(DISABLE_CIRCULAR_POOL)
+-	if (!gpu_buf->scratch)
+-#endif
++	if (gpu_buf->used_in_precomp) {
+ 		vgl_precomp_direct_flush();
++		gpu_buf->used_in_precomp = GL_FALSE;
++	}
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+ 	if (vgl_stream_is_cached_addr(gpu_buf->ptr))
+ 		vglStreamMarkDirty(gpu_buf->ptr, (size_t)gpu_buf->size);
+@@ -1041,6 +1051,10 @@ void vglBufferData(GLenum target, const GLvoid *data) {
+ 	}
+ #endif
+ 
++	if (gpu_buf->used_in_precomp) {
++		vgl_precomp_direct_flush();
++		gpu_buf->used_in_precomp = GL_FALSE;
++	}
+ 	gpu_buf->ptr = (GLvoid *)data;
+ }
+ 
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 9c43e16..3ccdd3a 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -411,9 +411,12 @@ typedef struct {
+ 	attr_mapping *glsl_attr_map;
+ 	void *unif_fbuffer;
+ 	void *unif_vbuffer;
+-	// vglDrawElementsDirect: vertex programs patched for a caller's layout keys (round robin)
++	// vglDrawElementsDirect: vertex programs patched for a caller's layout keys (round robin + 1-entry MRU)
+ 	uint32_t direct_key[VGL_DIRECT_VPROGS];
+ 	SceGxmVertexProgram *direct_vprog[VGL_DIRECT_VPROGS];
++	uint32_t direct_last_key;
++	SceGxmVertexProgram *direct_last_vprog;
++	uint32_t attr_mask;
+ 	uint8_t direct_next;
+ 	// vgx draw caches (vglSetDrawCaches): fragment programs patched for this program (blend info, target mode) ...
+ 	uint32_t frag_memo_blend[VGL_FRAG_MEMO];
+@@ -636,12 +639,32 @@ static inline __attribute__((always_inline)) int uni_hist_eq(const void *a, cons
+ 	return 1;
+ }
+ 
++static inline __attribute__((always_inline)) GLboolean vgl_words_eq(const void *a, const void *b, uint32_t bytes) {
++	if (bytes <= 16u) {
++		const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
++		switch (bytes >> 2) {
++		case 1: return x[0] == y[0];
++		case 2: return (x[0] == y[0]) & (x[1] == y[1]);
++		case 3: return (x[0] == y[0]) & (x[1] == y[1]) & (x[2] == y[2]);
++		case 4: return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) == 0;
++		default: break;
++		}
++	}
++	return uni_hist_eq(a, b, bytes) ? GL_TRUE : GL_FALSE;
++}
++
+ static inline __attribute__((always_inline)) uint32_t uni_hist_tag(const void *buf, uint32_t n) {
+ 	const uint32_t *w = (const uint32_t *)buf;
+ 	const uint32_t nwords = n >> 2;
+ 	if (!nwords)
+ 		return 0;
+-	return w[0] ^ (w[nwords >> 1] * 2654435761u) ^ (w[nwords - 1] * 2246822519u);
++	uint32_t h = w[0] * 2654435761u;
++	h ^= w[nwords > 16 ? 16 : 0] * 2246822519u;
++	h ^= w[nwords > 28 ? 28 : 0] * 3266489917u;
++	h ^= w[nwords >> 3] * 668265263u;
++	h ^= w[nwords >> 1] * 374761393u;
++	h ^= w[nwords - 1] * 2654435761u;
++	return h ^ (h >> 16);
+ }
+ 
+ static inline __attribute__((always_inline)) void *uni_hist_find(program *p, int st, const void *buf, uint32_t n) {
+@@ -1390,13 +1413,19 @@ void reset_custom_shaders(void) {
+ 		progs[i].status = PROG_INVALID;
+ 	}
+ 	program_slots_used = 0;
++	vgl_tex_state_gen++;
+ }
+ 
++uint32_t vgl_tex_state_gen = 1;
++static program *vgl_direct_tex_prog = NULL;
++static uint32_t vgl_direct_tex_gen = 0;
++
+ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *idx_ptr, const GLint *first, const GLsizei *count, GLint lowest, GLsizei highest, GLsizei drawcount) {
+ #ifdef HAVE_PROFILING
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
++	vgl_direct_tex_prog = NULL;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+@@ -1649,6 +1678,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
++	vgl_direct_tex_prog = NULL;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+@@ -2046,6 +2076,40 @@ static SceGxmVertexProgram *direct_resolve_vprog(program *p, const vglDirectLayo
+ 	return vp;
+ }
+ 
++static inline __attribute__((always_inline)) SceGxmVertexProgram *direct_resolve_vprog_fast(program *p, const vglDirectLayout *L) {
++	if (p->direct_last_vprog && p->direct_last_key == L->key)
++		return p->direct_last_vprog;
++	SceGxmVertexProgram *vp = direct_resolve_vprog(p, L, SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
++	if (vp) {
++		p->direct_last_key = L->key;
++		p->direct_last_vprog = vp;
++	}
++	return vp;
++}
++
++static inline __attribute__((always_inline)) void direct_sync_textures(program *p) {
++	if ((p->max_frag_texunit_idx | p->max_vert_texunit_idx) &&
++		(vgl_direct_tex_prog != p || vgl_direct_tex_gen != vgl_tex_state_gen)) {
++		direct_setup_shader_textures(p);
++		vgl_direct_tex_prog = p;
++		vgl_direct_tex_gen = vgl_tex_state_gen;
++	}
++}
++
++static inline __attribute__((always_inline)) void direct_sync_state(program *p, SceGxmVertexProgram *vp) {
++	if (__builtin_expect((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float) || FRAG_MSAA_DIRTY, 0)) {
++		p->is_fbo_float = is_fbo_float;
++		FRAG_MSAA_SET
++		p->blend_info.raw = blend_info.raw;
++		vgl_patch_frag_program(p, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4);
++	}
++	sceGxmSetFragmentProgram(gxm_context, p->fprog);
++	direct_sync_textures(p);
++	p->vprog = vp;
++	sceGxmSetVertexProgram(gxm_context, vp);
++	upload_uniforms();
++}
++
+ // vglDrawElementsDirect (Galaxy): every enabled attribute of the draw comes from one interleaved buffer, so one vertex stream
+ // carries them all; each disabled attribute reads its constant (glVertexAttrib*, as on the ordinary path) from a stream of stride 0.
+ // The patched vertex program is kept per (program, caller's key) instead of being hashed from the whole attribute set per draw.
+@@ -2087,12 +2151,17 @@ typedef struct {
+ } vgl_pc_rec;
+ 
+ static int vgl_precomp_direct = 0;
++static int vgl_direct_stream_fast = 1;
+ static uint32_t vgl_pc_stats[8]; // draws, records made, fallbacks, flushes, evictions, too big, init errors, draw errors
+ static vgl_pc_rec *vgl_pc_tab = NULL;
+ static uint8_t *vgl_pc_way = NULL;
+ static uint8_t *vgl_pc_slab = NULL;
+ static uint32_t vgl_pc_sets = 0;
+ 
++void vglSetDirectStreamFast(int enable) {
++	vgl_direct_stream_fast = enable ? 1 : 0;
++}
++
+ void vgl_precomp_direct_flush(void) {
+ 	if (!vgl_pc_tab)
+ 		return;
+@@ -2154,25 +2223,19 @@ static GLboolean vgl_precomp_direct_try(GLsizei count, uint32_t idx_offset, vbo
+ 		return GL_FALSE;
+ #endif
+ 	program *p = &progs[cur_program - 1];
+-	for (int i = 0; i < p->attr_num; i++) {
+-		if (!(L->enabled & (1u << p->attr_map[i])))
+-			return GL_FALSE;
+-	}
++	if ((p->attr_mask & ~L->enabled) != 0)
++		return GL_FALSE;
+ 	if (count < 3)
+ 		return GL_TRUE;
+ 	count -= count % 3;
+-	SceGxmVertexProgram *vp = direct_resolve_vprog(p, L, SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
++	SceGxmVertexProgram *vp = direct_resolve_vprog_fast(p, L);
+ 	if (!vp)
+ 		return GL_FALSE;
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
+ 	if (!scene_reset())
+ 		return GL_TRUE;
+ 
+-	setup_frag_program();
+-	direct_setup_shader_textures(p);
+-	p->vprog = vp;
+-	sceGxmSetVertexProgram(gxm_context, vp);
+-	upload_uniforms();
++	direct_sync_state(p, vp);
+ 
+ 	v->last_frame = vgl_framecount;
+ 	ib->last_frame = vgl_framecount;
+@@ -2218,6 +2281,8 @@ static GLboolean vgl_precomp_direct_try(GLsizei count, uint32_t idx_offset, vbo
+ 			vgl_pc_stats[1]++;
+ 		}
+ 	}
++	v->used_in_precomp = GL_TRUE;
++	ib->used_in_precomp = GL_TRUE;
+ 	rec->last_use = vgl_framecount + 1;
+ 	vgl_pc_stats[0]++;
+ 	if (sceGxmDrawPrecomputed(gxm_context, &rec->draw) < 0)
+@@ -2231,10 +2296,57 @@ fallback:
+ 	vgl_pc_stats[2]++;
+ 	sceGxmSetVertexStream(gxm_context, 0, stream);
+ 	sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx, count);
++#ifdef GXM_STATE_CACHE
++	gxm_sc_vstream_valid &= ~1u;
++#endif
++	return GL_TRUE;
++}
++
++static inline __attribute__((always_inline)) GLboolean vgl_direct_stream_try(GLsizei count, uint32_t idx_offset, vbo *v, const vglDirectLayout *L) {
++	if (!vgl_direct_stream_fast || !cur_vao->index_array_unit || phase == MODEL_CREATION)
++		return GL_FALSE;
++	if (count < 3 || no_polygons_mode)
++		return GL_TRUE;
++	count -= count % 3;
++	vbo *ib = (vbo *)cur_vao->index_array_unit;
++	if (!ib->ptr)
++		return GL_FALSE;
++	if (v->size > 0 && direct_base >= (uint32_t)v->size)
++		return GL_FALSE;
++	if (ib->size > 0 && (idx_offset >= (uint32_t)ib->size || (uint32_t)count * 2u > (uint32_t)ib->size - idx_offset))
++		return GL_FALSE;
++	program *p = &progs[cur_program - 1];
++	SceGxmVertexProgram *vp = direct_resolve_vprog_fast(p, L);
++	if (!vp)
++		return GL_FALSE;
++	VGL_STREAM_FLUSH_IF_NEEDED()
++	if (!scene_reset())
++		return GL_TRUE;
++
++	direct_sync_state(p, vp);
++
++	v->last_frame = vgl_framecount;
++	ib->last_frame = vgl_framecount;
++	const void *stream_ptr = (const uint8_t *)v->ptr + direct_base;
++	const void *idx_ptr = (const uint8_t *)ib->ptr + idx_offset;
++	sceGxmSetVertexStream(gxm_context, 0, stream_ptr);
++	if (__builtin_expect((p->attr_mask & ~L->enabled) != 0, 0)) {
++		uint32_t s = 1;
++		for (int i = 0; i < p->attr_num; i++) {
++			uint8_t attr_idx = p->attr_map[i];
++			if (!(L->enabled & (1u << attr_idx)))
++				sceGxmSetVertexStream(gxm_context, s++, cur_vao->vertex_attrib_value[attr_idx]);
++		}
++	}
++	sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx_ptr, count);
++#ifdef GXM_STATE_CACHE
++	gxm_sc_vstream_valid &= ~1u;
++#endif
+ 	return GL_TRUE;
+ }
+ 
+ GLboolean vglDrawElementsDirect(GLenum mode, GLsizei count, uint32_t idx_offset, GLuint vbo_name, uint32_t base, const vglDirectLayout *layout) {
++	THREAD_SAFE()
+ 	if (!cur_program || !vbo_name || !layout || mode != GL_TRIANGLES || count <= 0)
+ 		return GL_FALSE;
+ 	vbo *v = (vbo *)vbo_name;
+@@ -2243,6 +2355,8 @@ GLboolean vglDrawElementsDirect(GLenum mode, GLsizei count, uint32_t idx_offset,
+ 	direct_base = base;
+ 	if (vgl_precomp_direct_try(count, idx_offset, v, layout))
+ 		return GL_TRUE;
++	if (vgl_direct_stream_try(count, idx_offset, v, layout))
++		return GL_TRUE;
+ 	direct_layout = layout;
+ 	direct_vbo = v;
+ 	glDrawElements(mode, count, GL_UNSIGNED_SHORT, (const GLvoid *)idx_offset);
+@@ -2255,6 +2369,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #ifdef HAVE_PROFILING
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
++	vgl_direct_tex_prog = NULL;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+@@ -2602,6 +2717,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
++	vgl_direct_tex_prog = NULL;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required
+@@ -3085,6 +3201,9 @@ GLuint glCreateProgram(void) {
+ #endif
+ 			vgl_memset(progs[i].direct_key, 0, sizeof(progs[i].direct_key));
+ 			vgl_memset(progs[i].direct_vprog, 0, sizeof(progs[i].direct_vprog));
++			progs[i].direct_last_key = 0;
++			progs[i].direct_last_vprog = NULL;
++			progs[i].attr_mask = 0;
+ 			progs[i].direct_next = 0;
+ 			vgl_reset_draw_caches(&progs[i]);
+ #ifdef ENABLE_LEGACY_PIPELINE
+@@ -3201,6 +3320,8 @@ void glDeleteProgram(GLuint prog) {
+ 	if (p->status) {
+ 		sceGxmFinish(gxm_context);
+ 		vgl_precomp_direct_flush();
++		if (vgl_direct_tex_prog == p)
++			vgl_direct_tex_prog = NULL;
+ 		vgl_reset_draw_caches(p);
+ 		if (p->vert_uniforms) {
+ 			vgl_free(p->vert_uniforms);
+@@ -3338,8 +3459,13 @@ void glLinkProgram(GLuint progr) {
+ 	if (p->status != PROG_UNLINKED || !p->vshader || !p->fshader)
+ 		return;
+ 	vgl_precomp_direct_flush();
++	if (vgl_direct_tex_prog == p)
++		vgl_direct_tex_prog = NULL;
+ 	vgl_memset(p->direct_key, 0, sizeof(p->direct_key));
+ 	vgl_memset(p->direct_vprog, 0, sizeof(p->direct_vprog));
++	p->direct_last_key = 0;
++	p->direct_last_vprog = NULL;
++	p->attr_mask = 0;
+ 	p->direct_next = 0;
+ 	vgl_reset_draw_caches(p);
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+@@ -3673,6 +3799,10 @@ void glLinkProgram(GLuint progr) {
+ 				}
+ 			}
+ 		}
++		p->attr_mask = 0;
++		for (i = 0; i < p->attr_num; i++) {
++			p->attr_mask |= (1u << p->attr_map[i]);
++		}
+ 	}
+ #ifdef SAMPLERS_SPEEDHACK
+ 	// 0051 (Strikers 0014): a unit whose sampler the compiler optimised out holds the dummy record, never a null pointer (see vgl_dummy_texunit)
+@@ -3826,51 +3956,82 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
+ }
+ 
+ #define vgl_fill_uniform_data(p, type, size, count) { \
+-	vgl_note_unif_write(u->vptr, u->fptr); \
+ 	const SceGxmParameterType dst_type = u->param_type; \
+ 	const SceGxmParameterType frag_type = u->frag_param_type; \
++	void *v_note = NULL, *f_note = NULL; \
+ 	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
++		const uint32_t bytes = (uint32_t)size * (uint32_t)sizeof(uint32_t); \
+ 		if (u->vptr) { \
+-			if (dst_type == type) \
+-				__builtin_memcpy(u->vptr, p, size * sizeof(uint32_t)); \
+-			else \
++			if (dst_type == type) { \
++				if (!vgl_words_eq(u->vptr, p, bytes)) { \
++					__builtin_memcpy(u->vptr, p, bytes); \
++					dirty_shader_vert_unifs = GL_TRUE; \
++					v_note = u->vptr; \
++				} \
++			} else { \
+ 				vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
+-			dirty_shader_vert_unifs = GL_TRUE; \
++				dirty_shader_vert_unifs = GL_TRUE; \
++				v_note = u->vptr; \
++			} \
+ 		} \
+ 		if (u->fptr) { \
+-			if (frag_type == type) \
+-				__builtin_memcpy(u->fptr, p, size * sizeof(uint32_t)); \
+-			else \
++			if (frag_type == type) { \
++				if (!vgl_words_eq(u->fptr, p, bytes)) { \
++					__builtin_memcpy(u->fptr, p, bytes); \
++					dirty_shader_frag_unifs = GL_TRUE; \
++					f_note = u->fptr; \
++				} \
++			} else { \
+ 				vglSetUniformData(u->fptr, frag_type, offs, count, size, p, type); \
+-			dirty_shader_frag_unifs = GL_TRUE; \
++				dirty_shader_frag_unifs = GL_TRUE; \
++				f_note = u->fptr; \
++			} \
+ 		} \
+ 	} else if (type == SCE_GXM_PARAMETER_TYPE_F32 && size == 4 && count > 0 && (dst_type == SCE_GXM_PARAMETER_TYPE_F32 || frag_type == SCE_GXM_PARAMETER_TYPE_F32)) { \
+ 		const uint32_t bytes = (uint32_t)count * 16u; \
+ 		const uint32_t byte_offs = (uint32_t)offs * 16u; \
+ 		if (u->vptr) { \
+-			if (dst_type == SCE_GXM_PARAMETER_TYPE_F32) \
+-				vgl_fast_memcpy((uint8_t *)u->vptr + byte_offs, p, bytes); \
+-			else \
++			if (dst_type == SCE_GXM_PARAMETER_TYPE_F32) { \
++				uint8_t *dst = (uint8_t *)u->vptr + byte_offs; \
++				if (!vgl_words_eq(dst, p, bytes)) { \
++					vgl_fast_memcpy(dst, p, bytes); \
++					dirty_shader_vert_unifs = GL_TRUE; \
++					v_note = u->vptr; \
++				} \
++			} else { \
+ 				vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
+-			dirty_shader_vert_unifs = GL_TRUE; \
++				dirty_shader_vert_unifs = GL_TRUE; \
++				v_note = u->vptr; \
++			} \
+ 		} \
+ 		if (u->fptr) { \
+-			if (frag_type == SCE_GXM_PARAMETER_TYPE_F32) \
+-				vgl_fast_memcpy((uint8_t *)u->fptr + byte_offs, p, bytes); \
+-			else \
++			if (frag_type == SCE_GXM_PARAMETER_TYPE_F32) { \
++				uint8_t *dst = (uint8_t *)u->fptr + byte_offs; \
++				if (!vgl_words_eq(dst, p, bytes)) { \
++					vgl_fast_memcpy(dst, p, bytes); \
++					dirty_shader_frag_unifs = GL_TRUE; \
++					f_note = u->fptr; \
++				} \
++			} else { \
+ 				vglSetUniformData(u->fptr, frag_type, offs, count, size, p, type); \
+-			dirty_shader_frag_unifs = GL_TRUE; \
++				dirty_shader_frag_unifs = GL_TRUE; \
++				f_note = u->fptr; \
++			} \
+ 		} \
+ 	} else { \
+ 		if (u->vptr) { \
+ 			vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
+ 			dirty_shader_vert_unifs = GL_TRUE; \
++			v_note = u->vptr; \
+ 		} \
+ 		if (u->fptr) { \
+ 			vglSetUniformData(u->fptr, frag_type, offs, count, size, p, type); \
+ 			dirty_shader_frag_unifs = GL_TRUE; \
++			f_note = u->fptr; \
+ 		} \
+ 	} \
++	if (v_note || f_note) \
++		vgl_note_unif_write(v_note, f_note); \
+ }
+ 
+ inline void glUniform1i(GLint location, GLint v0) {
+@@ -3886,7 +4047,10 @@ inline void glUniform1i(GLint location, GLint v0) {
+ 
+ 	// Setting passed value to desired uniform
+ 	if (u->type != UNIFORM_DATA) { // Sampler
+-		u->sampler_index = v0;
++		if (u->sampler_index != (uint8_t)v0) {
++			u->sampler_index = v0;
++			vgl_tex_state_gen++;
++		}
+ 	} else { // Regular Uniform
+ 		vgl_fill_uniform_data(&v0, SCE_GXM_PARAMETER_TYPE_S32, 1, 1)
+ 	}
+@@ -3909,7 +4073,10 @@ inline void glUniform1iv(GLint location, GLsizei count, const GLint *value) {
+ 	
+ 	// Setting passed value to desired uniform
+ 	if (u->type != UNIFORM_DATA) { // Sampler
+-		u->sampler_index = value[0];
++		if (u->sampler_index != (uint8_t)value[0]) {
++			u->sampler_index = value[0];
++			vgl_tex_state_gen++;
++		}
+ 	} else { // Regular Uniform
+ 		vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_S32, 1, count)
+ 	}
+@@ -5209,6 +5376,7 @@ void vglOverrideTexFormat(GLenum target) {
+ 	THREAD_SAFE()
+ 
+ #ifdef HAVE_UNPURE_TEXFORMATS
++	uint8_t prev = tex2d_override;
+ 	switch (target) {
+ 	case GL_TEXTURE_1D:
+ 		tex2d_override = 1;
+@@ -5217,6 +5385,8 @@ void vglOverrideTexFormat(GLenum target) {
+ 		tex2d_override = 0;
+ 		break;
+ 	}
++	if (tex2d_override != prev)
++		vgl_tex_state_gen++;
+ #endif
+ }
+ 
+diff --git a/source/draw.c b/source/draw.c
+index 586bfd6..9432086 100644
+--- a/source/draw.c
++++ b/source/draw.c
+@@ -633,6 +633,7 @@ void vglDrawObjects(GLenum mode, GLsizei count) {
+ 			texture_slots[tex_unit->tex_id[0]].last_frame = vgl_framecount;
+ #endif
+ 			sceGxmSetFragmentTexture(gxm_context, 0, &texture_slots[tex_unit->tex_id[0]].gxm_tex);
++			vgl_tex_state_gen++;
+ 			sceGxmSetVertexStream(gxm_context, 1, texture_object);
+ 			if (ffp_vertex_num_params > 2)
+ 				sceGxmSetVertexStream(gxm_context, 2, color_object);
+diff --git a/source/ffp.c b/source/ffp.c
+index f4014da..7dd7902 100644
+--- a/source/ffp.c
++++ b/source/ffp.c
+@@ -1391,6 +1391,7 @@ void _glDrawArrays_FixedFunctionIMPL(GLint first, GLsizei count) {
+ 			tex->overridden = GL_FALSE;
+ 		}
+ 		sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
++		vgl_tex_state_gen++;
+ 	}
+ 	
+ 	// Preparing materials temp buffer if lights are enabled
+@@ -1522,6 +1523,7 @@ void _glMultiDrawArrays_FixedFunctionIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 			tex->overridden = GL_FALSE;
+ 		}
+ 		sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
++		vgl_tex_state_gen++;
+ 	}
+ 	
+ 	// Preparing materials temp buffer if lights are enabled
+@@ -1728,6 +1730,7 @@ void _glDrawElements_FixedFunctionIMPL(uint16_t *idx_buf, GLsizei count, uint32_
+ 			tex->overridden = GL_FALSE;
+ 		}
+ 		sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
++		vgl_tex_state_gen++;
+ 	}
+ 
+ 	// Preparing materials temp buffer if lights are enabled
+@@ -2795,6 +2798,7 @@ void glEnd(void) {
+ 				tex->overridden = GL_FALSE;
+ 			}
+ 			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
++			vgl_tex_state_gen++;
+ 		}
+ 	} else if (texture_units[0].state) { // Texturing usage
+ 		ffp_vertex_attrib_state = (1 << FFP_ATTRIB_POSITION) | (1 << FFP_ATTRIB_TEX0) | (1 << FFP_ATTRIB_COLOR);
+@@ -2827,6 +2831,7 @@ void glEnd(void) {
+ 			tex->overridden = GL_FALSE;
+ 		}
+ 		sceGxmSetFragmentTexture(gxm_context, 0, &tex->gxm_tex);
++		vgl_tex_state_gen++;
+ 	} else { // No texturing usage
+ 		ffp_vertex_attrib_state = (1 << FFP_ATTRIB_POSITION) | (1 << FFP_ATTRIB_COLOR);
+ 		if (zero_lights) {
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 8caff33..b62cc7d 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -933,6 +933,7 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 		vglSetTexMipmapCount(tex, 0);
+ 	}
+ 	sceGxmSetFragmentTexture(gxm_context, 0, tex);
++	vgl_tex_state_gen++;
+ 	
+ 	// Set stencil func to keep original data
+ 	sceGxmSetFrontStencilFunc(gxm_context,
+diff --git a/source/gxm.c b/source/gxm.c
+index 25fa092..81e53ca 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -1692,6 +1692,8 @@ GLboolean scene_reset(void) {
+ 		}
+ 
+ 		scene_fail_streak = 0; // The scene began
++		dirty_shader_frag_unifs = GL_TRUE;
++		dirty_shader_vert_unifs = GL_TRUE;
+ #ifdef VP29_SLOW24
+ 		if (vgl_s24_on) {
+ 			const uint32_t s24_t1 = vgl_s24_now();
+@@ -2354,6 +2356,7 @@ GLboolean vglSetTexAlphaOne(GLuint name, GLboolean on) {
+ 		return GL_FALSE;
+ 	}
+ 	vgl_a1_sets++;
++	vgl_tex_state_gen++;
+ 	return GL_TRUE;
+ }
+ 
+diff --git a/source/rt_gpu.c b/source/rt_gpu.c
+index 8d96922..8e3cdef 100644
+--- a/source/rt_gpu.c
++++ b/source/rt_gpu.c
+@@ -6,7 +6,13 @@
+ 
+ #ifdef ANISO_SWITCH
+ uint32_t vgl_aniso_min = 0; // utils/gxm_utils.h vglSetTexMinFilter
+-void vglSetAnisotropicFilter(uint32_t sceFilter) { vgl_aniso_min = (sceFilter == 2 || sceFilter == 3) ? sceFilter : 0; }
++void vglSetAnisotropicFilter(uint32_t sceFilter) {
++	uint32_t v = (sceFilter == 2 || sceFilter == 3) ? sceFilter : 0;
++	if (vgl_aniso_min != v) {
++		vgl_aniso_min = v;
++		vgl_tex_state_gen++;
++	}
++}
+ #endif
+ 
+ #ifdef GPU_TIMERS
+diff --git a/source/shared.h b/source/shared.h
+index 2992e14..d5665e2 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -722,6 +722,7 @@ typedef struct {
+ 	GLboolean scratch;
+ #endif
+ 	GLboolean mapped;
++	GLboolean used_in_precomp;
+ } vbo;
+ 
+ // VAO struct
+@@ -1533,6 +1534,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
+ 	}
+ }
++extern uint32_t vgl_tex_state_gen;
+ /* GXM_STATE_CACHE begin */
+ #ifdef GXM_STATE_CACHE
+ // GXM_STATE_CACHE: the context keeps the fragment program, the vertex program and the fragment textures it was given until it is
+@@ -1557,6 +1559,7 @@ static inline void gxm_sc_reset(void) {
+ 	gxm_sc_ftex_valid = 0;
+ 	gxm_sc_vstream_valid = 0;
+ 	vgl_gxs_valid = 0;
++	vgl_tex_state_gen++;
+ }
+ static inline void gxm_sc_set_fprog(SceGxmContext *ctx, const SceGxmFragmentProgram *p) {
+ 	if (ctx == gxm_context) {
+diff --git a/source/textures.c b/source/textures.c
+index e3bc632..a34ec94 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -274,6 +274,7 @@ static inline __attribute__((always_inline)) void _glTexParameterx(texture *tex,
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
++	vgl_tex_state_gen++;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexParameteri(texture *tex, GLenum target, GLenum pname, GLint param) {
+@@ -468,6 +469,7 @@ static inline __attribute__((always_inline)) void _glTexParameteri(texture *tex,
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
++	vgl_tex_state_gen++;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexImage2D_CubeIMPL(texture *tex, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *data, int index) {
+@@ -586,6 +588,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_CubeIMPL(texture
+ 	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
+ 	if (gamma_correction)
+ 		vglSetTexGammaMode(&tex->gxm_tex, SCE_GXM_TEXTURE_GAMMA_BGR);
++	vgl_tex_state_gen++;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture *tex, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *data) {
+@@ -943,6 +946,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture
+ 		vglSetTexPalette(&tex->gxm_tex, tex->palette_data);
+ 		tex->palette_data = NULL;
+ 	}
++	vgl_tex_state_gen++;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {
+@@ -1323,6 +1327,7 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
++	vgl_tex_state_gen++;
+ }
+ 
+ void _glCompressedTexImage2D(texture *tex, GLenum target, GLint level, GLenum internalFormat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) {
+@@ -1732,6 +1737,7 @@ void _glCompressedTexImage2D(texture *tex, GLenum target, GLint level, GLenum in
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
++	vgl_tex_state_gen++;
+ }
+ 
+ /*
+@@ -1750,6 +1756,7 @@ void glPixelStorei(GLenum pname, GLint param) {
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, pname)
+ 	}
++	vgl_tex_state_gen++;
+ }
+ 
+ inline __attribute__((always_inline)) void glGenTextures(GLsizei n, GLuint *res) {
+@@ -1836,15 +1843,24 @@ void glBindTexture(GLenum target, GLuint texture) {
+ 	// Setting current in use texture id for the in use server texture unit
+ 	switch (target) {
+ 	case GL_TEXTURE_2D:
+-		texture_units[server_texture_unit].tex_id[0] = texture;
++		if (texture_units[server_texture_unit].tex_id[0] != texture) {
++			texture_units[server_texture_unit].tex_id[0] = texture;
++			vgl_tex_state_gen++;
++		}
+ 		break;
+ #ifdef HAVE_UNPURE_TEXFORMATS
+ 	case GL_TEXTURE_1D:
+-		texture_units[server_texture_unit].tex_id[1] = texture;
++		if (texture_units[server_texture_unit].tex_id[1] != texture) {
++			texture_units[server_texture_unit].tex_id[1] = texture;
++			vgl_tex_state_gen++;
++		}
+ 		break;
+ #endif
+ 	case GL_TEXTURE_CUBE_MAP:
+-		texture_units[server_texture_unit].tex_id[2] = texture;
++		if (texture_units[server_texture_unit].tex_id[2] != texture) {
++			texture_units[server_texture_unit].tex_id[2] = texture;
++			vgl_tex_state_gen++;
++		}
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+@@ -1923,6 +1939,8 @@ void glDeleteTextures(GLsizei n, const GLuint *gl_textures) {
+ 			}
+ 		}
+ 	}
++	if (n > 0)
++		vgl_tex_state_gen++;
+ }
+ 
+ void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *data) {
+@@ -2267,6 +2285,7 @@ static void _glGenerateMipmapTex(texture *tex, GLboolean generate, int max_level
+ 	vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+ 	vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+ 	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++	vgl_tex_state_gen++;
+ }
+ 
+ static void _glGenerateMipmap(GLenum target, GLboolean generate, int max_levels) {
+@@ -2603,6 +2622,8 @@ void glDeleteSamplers(GLsizei n, const GLuint *smp) {
+ 		}
+ 		vgl_free((void *)smp[i]);
+ 	}
++	if (n > 0)
++		vgl_tex_state_gen++;
+ }
+ 
+ void glBindSampler(GLuint unit, GLuint smp) {
+@@ -2613,7 +2634,10 @@ void glBindSampler(GLuint unit, GLuint smp) {
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, unit)
+ 	}
+ #endif
+-	samplers[unit] = (sampler *)smp;
++	if (samplers[unit] != (sampler *)smp) {
++		samplers[unit] = (sampler *)smp;
++		vgl_tex_state_gen++;
++	}
+ }
+ 
+ void glSamplerParameteri(GLuint target, GLenum pname, GLint param) {
+@@ -2722,6 +2746,7 @@ void glSamplerParameteri(GLuint target, GLenum pname, GLint param) {
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, pname)
+ 	}
++	vgl_tex_state_gen++;
+ }
+ 
+ void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) {
+@@ -2781,10 +2806,13 @@ void vglTexAnisoOff(GLboolean off) {
+ 		return;
+ 	const uint32_t minf = (ti->control_words[0] >> 10) & 3;
+ 	if (off) {
+-		if (minf == vgl_aniso_min)
++		if (minf == vgl_aniso_min) {
+ 			ti->control_words[0] = ((SCE_GXM_TEXTURE_FILTER_LINEAR << 10) & 0xC00) | (ti->control_words[0] & 0xFFFFF3FF);
++			vgl_tex_state_gen++;
++		}
+ 	} else if (minf == SCE_GXM_TEXTURE_FILTER_LINEAR) {
+ 		ti->control_words[0] = ((vgl_aniso_min << 10) & 0xC00) | (ti->control_words[0] & 0xFFFFF3FF);
++		vgl_tex_state_gen++;
+ 	}
+ #else
+ 	(void)off;
+@@ -2848,6 +2876,7 @@ GLboolean vglTexMakeTiledTarget(void) {
+ 	tex->last_frame = OBJ_NOT_USED;
+ #endif
+ 	vgl_tiled_made++;
++	vgl_tex_state_gen++;
+ 	return GL_TRUE;
+ }
+ GLboolean vglTexIsTiled(void) {
+@@ -2917,6 +2946,7 @@ void vglSetupTexture(GLenum target, void *data, SceGxmTextureFormat format, SceG
+ #ifdef HAVE_TEX_CACHE
+ 	mark_as_cacheable(tex)
+ #endif
++	vgl_tex_state_gen++;
+ }
+ 
+ void vglOverloadTexDataPointer(GLenum target, void *data) {
+@@ -2935,6 +2965,7 @@ void vglOverloadTexDataPointer(GLenum target, void *data) {
+ 	case GL_TEXTURE_1D:
+ #endif
+ 		tex->data = data;
++		vgl_tex_state_gen++;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+@@ -2957,6 +2988,7 @@ void vglOverloadTexPaletteDataPointer(GLenum target, void *data) {
+ 	case GL_TEXTURE_1D:
+ #endif
+ 		tex->palette_data = data;
++		vgl_tex_state_gen++;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index 0aff50d..c415dbb 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1145,6 +1145,8 @@ void vglGetDrawCacheStats(uint32_t *stats);
+ // Precomputed static direct draws (Wave 7, opt-in)
+ void vglPrecompDirectDraws(int enable, uint32_t max_records);
+ void vglGetPrecompDirectStats(uint32_t *out8);
++// Stream direct-draw fast path inside vglDrawElementsDirect (default ON = 1; 0 = fallback to glDrawElements)
++void vglSetDirectStreamFast(int enable);
+ // VP24_NATIVE_COLOR (patch 0025): the program's fragment shader is a __nativecolor Cg program (programmable blending: it reads the
+ // colour surface with a FRAGCOLOR input); its fragment program is patched with no blend info. Call before its first draw.
+ void vglProgramNativeColor(GLuint prog, GLboolean on);

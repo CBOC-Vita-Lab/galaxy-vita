@@ -1,7 +1,7 @@
 // Galaxy 3.0 multiplayer (tests, owner: snapval): the game's REAL save parsers on hostile blocks, with guard pages.
 // Compiled with the game's desktop flags and linked with the real BinaryDataChunkHolder, GameDataAllGalaxyStorage,
 // SpinDriverPathStorage and StarPieceAlmsStorage objects: either the hardened ones of this worktree, or the original ones of the
-// baseline desktop build (/home/claude/g3/desk/build). Build and run: tests/mp/savecheck_realparse.sh.
+// baseline desktop build (SMG_DESK_BUILD). Build and run: tests/mp/savecheck_realparse.sh.
 //
 // ScenarioData is stood in for by the cooked game data's table (savecheck_scenarios.inc: names, scenario counts, power stars),
 // so the storages are built exactly as the game builds them. PLAY / FLG1 / VLE1 are stand-in chunks that only take their data

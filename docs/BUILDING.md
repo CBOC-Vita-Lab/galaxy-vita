@@ -4,23 +4,26 @@ How to build the game executable and the VPK from this source. Players don't nee
 
 ## 1. vitaGL
 
-The port links a patched vitaGL. [tools/vitagl](../tools/vitagl/README.md) builds it from upstream
-and gives a complete `VGL_DEPS` folder:
+The 3.2 port links a patched vitaGL (`vdeps-32`). [tools/vitagl](../tools/vitagl/README.md) builds it cleanly from an upstream [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) clone (`9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` + patches `0001`–`0060` + `LAZY_CLEAR` and Wave 7 defines) and produces a complete `VGL_DEPS` folder:
 
 ```sh
+git clone https://github.com/Rinnegatamante/vitaGL vitagl-upstream
 VITASDK=/opt/vitasdk VGL_UPSTREAM=vitagl-upstream VGL_LIBS=/path/to/vita-libs \
-  tools/vitagl/build-release.sh          # -> build/vitagl/nhustd
+  tools/vitagl/build-release.sh vdeps-32  # -> build/vitagl/vdeps-32 (default variant)
 ```
+
+`build/vitagl/vdeps-32/lib/libvitaGL.a` compiles in `GXV_SHADER_CACHE_READER` (`port_vgx_shader_cache_reader_driver_v1`) directly.
 
 ## 2. eboot.bin
 
 [tools/vgx_build](../tools/vgx_build/README.md) builds the game (ThinLTO), the runtime and renderer,
-and links `eboot.bin`:
+and links `eboot.bin`. Pass `--shader-reader "$VGL_DEPS/lib/libvitaGL.a"` (or set `VGL_SHADER_READER_ARCHIVE="$VGL_DEPS/lib/libvitaGL.a"`):
 
 ```sh
-export VITASDK=/opt/vitasdk VGL_DEPS=$PWD/build/vitagl/nhustd
+export VITASDK=/opt/vitasdk VGL_DEPS=$PWD/build/vitagl/vdeps-32
 python3 -I tools/vgx_build/build.py check
-python3 -I tools/vgx_build/build.py all --build-dir /build --jobs 4
+python3 -I tools/vgx_build/build.py all --build-dir /build --jobs 4 \
+  --shader-reader "$VGL_DEPS/lib/libvitaGL.a"
 ```
 
 The result is `/build/vita-vgx-game/eboot.bin`, the player build (no diagnostics or log file).

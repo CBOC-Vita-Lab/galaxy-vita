@@ -1,5 +1,5 @@
 // keepsafe audit: FAILING tests that show what the multiplayer settings and save layer do with files of another version or damaged ones.
-// They document findings for the owner of mp_config.cpp / mp_savefile.cpp (see /home/claude/g3/share/keepsafe-requests.md). Expected today: the
+// They document findings for the owner of mp_config.cpp / mp_savefile.cpp (keepsafe-requests.md). Expected today: the
 // "FINDING" lines fail; when savefix has fixed a case its check passes. Exit status 1 while any finding is open (not part of allsuites).
 //   tests/mp/keepsafe_findings.sh
 #include "../../platform/src/mp/mp_config.h"

@@ -62,8 +62,12 @@ struct Strips {
         original = nullptr;
         ++submitted;
         uint8_t* dst;
-        if (!mode || __PortGXFx || count < 3 || count > kCount || first > kCount - count || (first & 1u) ||
-            !__PortGXFifoRoom(&dst, count * (kBytes / kCount))) return false;
+        const unsigned bytes = count * (kBytes / kCount);
+        if (!mode || __PortGXFx || count < 3 || count > kCount || first > kCount - count || (first & 1u)) return false;
+        if (!__PortGXFifoRoom(&dst, bytes)) {
+            if (mode == 1 && __PortGXFifoBatch && __PortGXFifoReserve) __PortGXFifoReserve(bytes);
+            if (!__PortGXFifoRoom(&dst, bytes)) return false;
+        }
         if (mode == 2) {
             original = dst;
             return false;

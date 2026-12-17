@@ -35,6 +35,8 @@ __wrap___aeabi_memcpy4:
 __wrap___aeabi_memcpy8:
     cmp     r2, #0
     beq     .Ldone
+    cmp     r2, #15
+    bls     .Ltiny_scalar
 
     // Gate fast ldmia/stmia & unaligned paths on g_smallcopy_aeabi_enabled (0 during early CRT
     // init and Safe Mode GXV_SMALLCOPY=0 -> strictly 4-byte-aligned single-word / byte integer copy).
@@ -83,6 +85,8 @@ __wrap___aeabi_memcpy8:
     // Both dst and src are 4-byte aligned and n >= 32: 32-byte integer ldmia/stmia loop.
     push    {r4-r10, lr}
 .Lloop32:
+    pld     [r1, #64]
+    pld     [r1, #128]
     ldmia   r1!, {r3-r10}
     stmia   r0!, {r3-r10}
     subs    r2, r2, #32
@@ -132,6 +136,11 @@ __wrap___aeabi_memcpy8:
 
 .Lcdram_copy_pop4:
     pop     {r4}
+.Ltiny_scalar:
+    // Strictly scalar 4-byte-aligned / byte fast path (safe on both cached and uncached memory).
+    orr     r3, r0, r1
+    tst     r3, #3
+    beq     .Lsmall_check
 .Lcdram_copy:
     // Pure Thumb-2 integer copy for uncached CDRAM (ZERO VFP/NEON regs touched).
     // Only use 32-bit ldr/str when dst and src share alignment mod 4; otherwise copy bytes.
@@ -176,6 +185,8 @@ __wrap___aeabi_memmove8:
 
 .Lmm_backward:
     // Backward copy (dst > src && dst - src < n).
+    cmp     r2, #15
+    bls     .Lmm_back_cdram
     movw    r12, #:lower16:g_smallcopy_aeabi_enabled
     movt    r12, #:upper16:g_smallcopy_aeabi_enabled
     ldr     r3, [r12]

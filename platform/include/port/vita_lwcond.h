@@ -4,6 +4,7 @@
 // userland uncontended locking on Vita, replacing pthread-embedded's millisecond-quantized
 // std::condition_variable::wait_for on hot wait paths. Falls back to std::mutex /
 // std::condition_variable on non-Vita hosts.
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -21,7 +22,11 @@ namespace port {
 class LwMutex {
 public:
     explicit LwMutex(const char* name = "smg_lwm") {
-        ok_ = sceKernelCreateLwMutex(&work_, name ? name : "smg_lwm", 0, 0, nullptr) >= 0;
+        const char* label = name ? name : "smg_lwm";
+        // SCE_KERNEL_ATTR_THREAD_PRIO (0x2000): wake highest-priority waiter first to avoid FIFO priority inversion.
+        int rc = sceKernelCreateLwMutex(&work_, label, SCE_KERNEL_ATTR_THREAD_PRIO, 0, nullptr);
+        if (rc < 0) rc = sceKernelCreateLwMutex(&work_, label, 0, 0, nullptr);
+        ok_ = rc >= 0;
     }
     ~LwMutex() {
         if (ok_) sceKernelDeleteLwMutex(&work_);
@@ -59,15 +64,18 @@ public:
     // Note: on VitaOS, callers MUST hold the associated LwMutex when calling notify_one() / notify_all(),
     // because sceKernelSignalLwCond / sceKernelSignalLwCondAll return SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED
     // (0x80028182) and drop the wakeup if the mutex is not owned by the calling thread.
+    // Zero-waiter coalescing: every waiter increments waiters_ under the locked LwMutex before sleeping
+    // and decrements on wake, so skipping the signal when waiters_ == 0 is race-free.
     void notify_one() {
-        if (ok_) sceKernelSignalLwCond(&work_);
+        if (ok_ && waiters_.load(std::memory_order_relaxed) > 0) sceKernelSignalLwCond(&work_);
     }
     void notify_all() {
-        if (ok_) sceKernelSignalLwCondAll(&work_);
+        if (ok_ && waiters_.load(std::memory_order_relaxed) > 0) sceKernelSignalLwCondAll(&work_);
     }
 
     void wait(std::unique_lock<LwMutex>& lk) {
         if (ok_) {
+            WaitGuard wg(waiters_);
             sceKernelWaitLwCond(&work_, nullptr);
         } else {
             lk.unlock();
@@ -96,6 +104,7 @@ public:
                 lk.lock();
                 return std::cv_status::timeout;
             }
+            WaitGuard wg(waiters_);
             const int rc = sceKernelWaitLwCond(&work_, &rem);
             return (rc >= 0) ? std::cv_status::no_timeout : std::cv_status::timeout;
         }
@@ -113,6 +122,7 @@ public:
                 lk.lock();
             }
         }
+        WaitGuard wg(waiters_);
         for (;;) {
             const uint64_t now = sceKernelGetProcessTimeWide();
             if (now >= deadline) return std::cv_status::timeout;
@@ -147,6 +157,7 @@ public:
             }
             return true;
         }
+        WaitGuard wg(waiters_);
         uint64_t deadline = 0;
         uint64_t rem = us;
         while (!pred()) {
@@ -184,7 +195,13 @@ public:
     }
 
 private:
+    struct WaitGuard {
+        std::atomic<uint32_t>& w;
+        explicit WaitGuard(std::atomic<uint32_t>& w_) : w(w_) { w.fetch_add(1, std::memory_order_relaxed); }
+        ~WaitGuard() { w.fetch_sub(1, std::memory_order_relaxed); }
+    };
     alignas(8) SceKernelLwCondWork work_{};
+    std::atomic<uint32_t> waiters_{0};
     bool ok_ = false;
 };
 

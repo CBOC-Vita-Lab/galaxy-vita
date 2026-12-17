@@ -2,9 +2,10 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mktemp -d)
-trap 'rm -f "$out/ocean"; rmdir "$out"' EXIT
-"${CXX:-clang++}" -std=c++17 -O2 -fno-strict-aliasing -DTARGET_PC=1 \
-    -fsanitize=address,undefined -fno-sanitize-recover=all \
+trap 'rm -rf "$out"' EXIT
+flags=(-std=c++17 -O2 -fno-strict-aliasing -DTARGET_PC=1 -fsanitize=address,undefined -fno-sanitize-recover=all)
+if [ "$(uname -s)" = "Darwin" ]; then flags+=(-Wl,-undefined,dynamic_lookup); fi
+"${CXX:-clang++}" "${flags[@]}" \
     -I"$root/platform/include" -I"$root/decomp/libs/RVL_SDK/include" \
     "$root/tests/ocean_pack.cpp" -o "$out/ocean"
 env -u GXV_OCEAN_PACK "$out/ocean" 0

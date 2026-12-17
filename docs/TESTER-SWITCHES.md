@@ -58,3 +58,47 @@ absorbed, missed, how often the credit was on, the extra latency in pictures. Tu
   returns through the controller's own trial of 60 (first judgement `GXV_FLIGHT30_CREDIT`, 3, seconds into control; with the deadline model, 3 seconds whose costs fit).
   Log: `flight30: ... flight N s at the even 30 (costs: game A ms, FE B ms, GPU C ms), back to 60 after S s of control` (plus a line at the switch and one when control begins).
   Test: `tests/flight30_test.cpp`.
+
+## Launch Guard Safe Mode (3.1.3 / 3.2)
+
+Launch Guard (`platform/include/port/launch_guard.h`, `vita/vgx-game/entry.cpp`) protects against boot-time crash loops by tracking consecutive launches that end before **300 non-splash game frames** are presented (`ux0:data/smg/launch_guard.txt`):
+
+- **1–2 early exits:** the next launch boots in Safe Mode (`launchguard: safe boot` in `log.txt`), setting all **49** switches in `kSafeDisableKeys` (26 from 3.0.4–3.1.3 plus 23 added in 3.2) to `0` unless explicitly set in `ux0:data/smg/env.txt`.
+- **3+ early exits:** Launch Guard gives up for that cycle and leaves normal defaults active so a non-switch crash never permanently locks Safe Mode on.
+- **Clearing / testing / disabling:**
+  - Reaching 300 presented game frames (roughly 10 s after the loading screen clears) or exiting cleanly clears `launch_guard.txt` back to `0`.
+  - To clear Safe Mode manually, delete `ux0:data/smg/launch_guard.txt`.
+  - To force a Safe Mode boot for testing, write `1` into `ux0:data/smg/launch_guard.txt` (remember: any key explicitly set in `env.txt` overrides Safe Mode).
+  - To disable Launch Guard completely, put `GXV_LAUNCH_GUARD=0` in `ux0:data/smg/env.txt`.
+
+## Version 3.2 switches
+
+All 23 switches added to Launch Guard Safe Mode in 3.2 (plus companion 3.2 tuning switches). Unless noted, `0` restores the pre-3.2 (`3.1.4`) behaviour.
+
+| Switch | Default | Safe Mode | What it controls |
+|---|---|---|---|
+| `GXV_VGL_STATE_CACHE` | `0x3F` (63) | `0` | **6-bit bitmask** (`0x00`–`0x3F`) passed to `vglSetStateCache` for GXM state-setter caching. Do **not** set `=1` expecting all groups on (`=1` enables only bit 0; use `0x3F` for all 6 groups, `0` to disable). Auto-forced to `0` when Vita3K `GXV_VITA_MASK_GUARD` is active. |
+| `GXV_VGL_LAZY_CLEAR` | `1` | `0` | `vglSetLazyClear`: skip redundant clear work in vitaGL. |
+| `GXV_VGL_DIRECT_FAST` | `1` | `0` | `vglSetDirectStreamFast`: fast direct-draw vertex stream path in vitaGL. |
+| `GXV_VGL_PRECOMP` | `1` | `0` | `vglPrecompDirectDraws`: precompiled direct draws (flipped from opt-in `0` in 3.1.4 to default `1` in 3.2). Companion cap: `GXV_VGL_PRECOMP_CAP` (default `2048`, clamped `64..16384`). |
+| `GXV_VGL_RING_MEM_CDRAM` | `0` | `0` | Opt-in: place vitaGL's `8 MiB × 2` uniform ring in CDRAM instead of uncached RAM (off by default to avoid starving Quality `2× MSAA` VRAM). |
+| `GXV_VITA_USSE_CDRAM` | `0` | `0` | Opt-in: place shader USSE code pools / fragment USSE ring in VRAM (`vglUseVramForUSSE`). |
+| `GXV_VGL_FRAGMEMO` | `1` | `0` | Memoize patched vitaGL fragment programs per blend/color-mask/target combination. |
+| `GXV_VGL_UNIREUSE` | `1` | `0` | Reuse unchanged uniform ring copies across consecutive draws of a program. |
+| `GXV_VGL_UNIHIST` | `1` | `0` | Global uniform history deduplication in vitaGL. Companion byte cap: `GXV_VGL_UNIHIST_MAX` (default `256`). |
+| `GXV_TEV_CACHE` | `1` | `0` | Skip redundant `u_tev` `glUniform4fv` uploads when TEV stage values match. |
+| `GXV_BE_OPA_SORT` | `1` | `0` | Re-sort consecutive opaque, depth-writing `CMP_LESS` non-discard triangle draws by shader/state/texture/VBO. Companion opt-in: `GXV_BE_OPA_SORT_LEQUAL` (default `0`). |
+| `GXV_DEFER_DISP_CLEAR` | `1` | `0` | Defer display framebuffer clear until needed (with depth-first quad clear). |
+| `GXV_STATIC_ARENA` | `0` | `0` | Opt-in back-end static buffer arena in `vgx_backend_gl.cpp`. |
+| `GXV_MASKFULL_RGB8_FAST` | `0` | `0` | Opt-in fast RGB8 full-mask copy path (`GXV_MASKFULL_CENSUS=1`, default `0`, logs maskfull counts). |
+| `GXV_PASSDIRECT2_R4R8` | `0` | `0` | Opt-in direct-pass R4/R8 fast path in `vgx_backend_gl.cpp`. |
+| `GXV_NATIVE_XF` | `1` | `0` | Emit native little-endian `0x5D` XF writes directly into the GX FIFO (`__PortGXNativeXfLive`). |
+| `GXV_MTXDELTA` | `1` | `0` | Delta-encode `OP_MTX` rows between front-end and finishing thread (`vgx_fesplit.cpp`). |
+| `GXV_TEXBAKE_POST` | `1` | `0` | Post-stage `TexBakeMask` optimization (`vgx_draw.cpp`). |
+| `GXV_GLUE_SPSC` | `1` | `0` | Lock-free Core 2 ↔ Core 1 SPSC rings in `vgx_galaxy.cpp` (active when `GXV_HRW=0`, e.g., Quality mode or 60 Assist Off). |
+| `GXV_SLPOOL` | `1` | `0` | Fixed pool allocator for `SlEntry` (`vgx_state.cpp`, enabled by `entry.cpp` default `1`). |
+| `GXV_STATICBUF_SMALL` | `3` | `0` | Small display-list static-buffer promotion mode (`vgx_dlcache.cpp`; `0` restores 3.1.4 non-promotion). |
+| `GXV_VITA_FPU_FZ` | `1` | `0` | Set ARM `FPSCR` flush-to-zero (`FZ`) + default-NaN (`DN`) on Vita render, finisher, and audio/DSP threads (never on Core 0 / game thread). |
+| `GXV_FS_HALF_MINOR` | `0` | `0` | Opt-in minor-change half-precision fragment shader promotion (kept `0` so the 5,651-shader `8ab5b3ee` seed stays matched). |
+| `GXV_GPU_TIMER_PRIO` | `0x8F` | *(n/a)* | Priority for the GPU/scene timer watcher threads (was hard-coded `0x60` in 3.1.4; not in `kSafeDisableKeys`). |
+| `GXV_TAILDEPTH_RUN` | `120` | *(n/a)* | Consecutive dead-tail pictures before dropping tail depth store when `GXV_TAILDEPTH=1` (not in `kSafeDisableKeys`). |

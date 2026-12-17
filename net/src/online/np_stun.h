@@ -60,12 +60,14 @@ private:
         Addr mapped;
     };
     void Send(Server& s);
+    bool HasTwoDistinctAnswers() const;
     Env* env_;
     State state_;
     StunConfig cfg_;
     Server servers_[kMaxStunServers];
     int count_;
     bool distinct_;
+    uint64_t readyAt_;
 };
 
 }  // namespace NpNet

@@ -20,6 +20,8 @@ jobs:
           else tag="v$(python3 -c "import json;print(json.load(open('cboc-release.json'))['version'])")"; fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
           if gh release view "$tag" >/dev/null 2>&1; then echo "SKIP=1" >> "$GITHUB_ENV"; echo "$tag is already published"; fi
+          # (the VPK is uploaded as a release asset by hand and is not in the tree: nothing to publish from here)
+          if [ ! -f Galaxy-Vita.vpk ]; then echo "SKIP=1" >> "$GITHUB_ENV"; echo "Galaxy-Vita.vpk is not committed: the release is published by hand"; fi
       - name: Check the package against its release record
         if: env.SKIP != '1'
         run: |
@@ -34,7 +36,10 @@ jobs:
           else awk '/^# Version /{n++} n==1' CHANGELOG.md | tail -n +2 > notes.md; fi
       - name: Install ZIP
         if: env.SKIP != '1'
-        run: git archive --format=zip --prefix=Galaxy-Vita/ -o Galaxy-Vita-install.zip HEAD
+        run: |
+          git archive --format=zip --prefix=Galaxy-Vita/ -o Galaxy-Vita-install.zip HEAD
+          mkdir -p zipadd/Galaxy-Vita && cp Galaxy-Vita.vpk zipadd/Galaxy-Vita/
+          (cd zipadd && zip -q ../Galaxy-Vita-install.zip Galaxy-Vita/Galaxy-Vita.vpk)
       - name: Publish
         if: env.SKIP != '1'
         env:

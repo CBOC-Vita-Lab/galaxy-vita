@@ -8,13 +8,20 @@
 #include <errno.h>
 #include <reent.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+#endif
 
 extern "C" {
 void* __vita_fd_grab(int fd);
 void __vita_fd_drop(void* descriptor);
+#ifdef __vita__
+int __vita_sce_errno_to_errno(int code, int is_net);
+#endif
 void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));  // (the basic log in ux0:data/smg/log.txt)
 void port_stdio_lock_acquire(void);
 void port_stdio_lock_release(void);
@@ -23,15 +30,34 @@ void port_vita_arena_bypass_pop(void) __attribute__((weak));
 off_t __real__lseek_r(struct _reent* reent, int fd, off_t offset, int whence);
 
 off_t __wrap__lseek_r(struct _reent* reent, int fd, off_t offset, int whence) {
-    void* descriptor = __vita_fd_grab(fd);
+    void* descriptor = (fd >= 0) ? __vita_fd_grab(fd) : nullptr;
     if (!descriptor) {
         static int reported = 0;
         if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 3 && port_log_summary) port_log_summary("io: a seek on file handle %d, which is not open, was refused (EBADF)", fd);
         if (reent) reent->_errno = EBADF;
+        else errno = EBADF;
         return static_cast<off_t>(-1);
     }
+#ifdef __vita__
+    // VitaSDK's linked newlib _lseek_r reads SceUID at offset 0 and descriptor type at offset 4.
+    // Keep this single grabbed reference across sceIoLseek32 so dropping then re-grabbing fd
+    // cannot race with close/reopen on another thread.
+    static_assert(sizeof(SceUID) == 4 && sizeof(off_t) == sizeof(long));
+    const auto* raw = static_cast<const unsigned char*>(descriptor);
+    SceUID uid;
+    memcpy(&uid, raw, sizeof(uid));
+    const bool file = raw[4] == 0;
+    const long result = file ? sceIoLseek32(uid, offset, whence) : -1;
+    __vita_fd_drop(descriptor);
+    if (result >= 0) return static_cast<off_t>(result);
+    const int code = file ? __vita_sce_errno_to_errno(static_cast<int>(result), 0) : EBADF;
+    if (reent) reent->_errno = code ? code : EBADF;
+    else errno = code ? code : EBADF;
+    return static_cast<off_t>(-1);
+#else
     __vita_fd_drop(descriptor);
     return __real__lseek_r(reent, fd, offset, whence);
+#endif
 }
 
 // fopen, one at a time. This C library's __sfp (the search for a free FILE slot, inside fopen) takes no lock in the Vita build (its code has no call

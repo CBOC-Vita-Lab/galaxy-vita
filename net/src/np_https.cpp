@@ -100,12 +100,24 @@ Slot* SlotOf(NpHttpsHandle h) {   // caller holds g_lock
     return (s->state != SS_FREE && s->gen == (h >> 8)) ? s : nullptr;
 }
 
-void FreeSlotMemory(Slot* s) {
-    free(s->body);
-    free(s->resp);
+inline bool TryLock(SpinLock& l) { return __atomic_exchange_n(&l.v, 1, __ATOMIC_ACQUIRE) == 0; }
+
+struct SlotBuffers {
+    uint8_t* body;
+    uint8_t* resp;
+};
+
+SlotBuffers DetachSlotMemory(Slot* s) {
+    SlotBuffers b = {s->body, s->resp};
     s->body = nullptr;
     s->resp = nullptr;
     s->body_len = s->resp_len = s->resp_cap = 0;
+    return b;
+}
+
+void FreeSlotBuffers(SlotBuffers b) {
+    free(b.body);
+    free(b.resp);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -373,6 +385,7 @@ int Connect(Ctx& c) {
     tls::Result tr;
     for (;;) {
         tr = tls::Handshake(g_conn.tls, &code);
+        if (tr == tls::T_NEW_TICKET) continue;
         if (tr == tls::T_WANT_READ || tr == tls::T_WANT_WRITE) {
             if (WaitIo(c, tr == tls::T_WANT_WRITE) != 0) { if (dns_cached) DnsCacheDrop(s->host); ConnClose(false); return -1; }
             continue;
@@ -421,6 +434,7 @@ int SendAll(Ctx& c, const uint8_t* p, size_t n) {
         int code = 0;
         const tls::Result r = tls::Write(g_conn.tls, p, n, &done, &code);
         if (r == tls::T_OK) { p += done; n -= done; Progress(c); continue; }
+        if (r == tls::T_NEW_TICKET) continue;
         if (r == tls::T_WANT_WRITE || r == tls::T_WANT_READ) {
             if (WaitIo(c, r == tls::T_WANT_WRITE) != 0) return -1;
             continue;
@@ -691,6 +705,7 @@ int Exchange(Ctx& c, bool* any_bytes, bool* keep) {
             int code = 0;
             const tls::Result r = tls::Read(g_conn.tls, buf + have, 2048, &got, &code);
             if (r == tls::T_OK) { have += got; *any_bytes = true; Progress(c); continue; }
+            if (r == tls::T_NEW_TICKET) continue;
             if (r == tls::T_WANT_READ || r == tls::T_WANT_WRITE) {
                 if (WaitIo(c, r == tls::T_WANT_WRITE) != 0) return -1;
                 continue;
@@ -749,6 +764,7 @@ int Exchange(Ctx& c, bool* any_bytes, bool* keep) {
             if (b.complete && used < got) extra = true;
             continue;
         }
+        if (r == tls::T_NEW_TICKET) continue;
         if (r == tls::T_WANT_READ || r == tls::T_WANT_WRITE) {
             if (WaitIo(c, r == tls::T_WANT_WRITE) != 0) return -1;
             continue;
@@ -805,11 +821,15 @@ void RunRequest(Slot* s) {
             const bool fresh = s->keep_alive && (MonoMs() - g_conn.last_used) < 30000 && idleWall >= 0 && idleWall < 30 && g_conn.port == s->port && strcmp(g_conn.host, s->host) == 0;
             if (fresh && attempt == 0 && tls::Pending(g_conn.tls) == 0) {
                 int w = SockWait(&g_conn.sock, false, 0);
-                for (int tries = 0; w > 0 && tries < 4; tries++) {
+                // Drain TLS 1.3 post-handshake NewSessionTicket records, including multiple tickets packed into one TCP segment (T_NEW_TICKET).
+                for (int tries = 0; w > 0 && tries < 16; tries++) {
                     uint8_t probe = 0;
                     size_t got = 0;
                     int code = 0;
                     const tls::Result pr = tls::Read(g_conn.tls, &probe, 1, &got, &code);
+                    if (pr == tls::T_NEW_TICKET && got == 0) {
+                        continue;   // immediately drain any further records already buffered inside mbedtls
+                    }
                     if (pr == tls::T_WANT_READ && got == 0) {
                         w = SockWait(&g_conn.sock, false, 0);
                         continue;
@@ -921,15 +941,17 @@ void WorkerMain(void*) {
             continue;
         }
         RunRequest(next);
+        SlotBuffers to_free = {nullptr, nullptr};
         g_lock.lock();
         if (next->released) {
-            FreeSlotMemory(next);
+            to_free = DetachSlotMemory(next);
             next->state = SS_FREE;
             next->released = false;
         } else {
             next->state = SS_DONE;
         }
         g_lock.unlock();
+        FreeSlotBuffers(to_free);
     }
 #if defined(NP_HTTPS_HAVE_TLS)
     ConnClose(true);
@@ -1126,7 +1148,16 @@ NpHttpsHandle np_https_start(const NpHttpsRequest* rq, NpHttpsError* err) {
 }
 
 int np_https_poll(NpHttpsHandle h, NpHttpsResult* out) {
-    g_lock.lock();
+    const uint32_t idx = (h & 0xFFu);
+    if (idx < 1 || idx > NP_HTTPS_SLOTS) return -1;
+    if (!TryLock(g_lock)) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->stage = NP_HTTPS_S_QUEUED;
+            out->body = kEmpty;
+        }
+        return 0;
+    }
     Slot* s = SlotOf(h);
     if (!s || s->released) { g_lock.unlock(); return -1; }
     if (s->state != SS_DONE) {
@@ -1171,6 +1202,7 @@ void np_https_cancel(NpHttpsHandle h) {
 
 void np_https_release(NpHttpsHandle h) {
     bool abort_dns = false;
+    SlotBuffers to_free = {nullptr, nullptr};
     g_lock.lock();
     Slot* s = SlotOf(h);
     if (s && !s->released) {
@@ -1179,11 +1211,12 @@ void np_https_release(NpHttpsHandle h) {
             s->released = true;   // the worker frees it
             abort_dns = true;
         } else {
-            FreeSlotMemory(s);
+            to_free = DetachSlotMemory(s);
             s->state = SS_FREE;
         }
     }
     g_lock.unlock();
+    FreeSlotBuffers(to_free);
     if (abort_dns) ResolveAbort();
 }
 
@@ -1202,13 +1235,15 @@ void np_https_shutdown(uint32_t timeout_ms) {
             __atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
             EventDestroy(g_event);
             g_event = nullptr;
+            SlotBuffers to_free[NP_HTTPS_SLOTS];
             g_lock.lock();
             for (int i = 0; i < NP_HTTPS_SLOTS; i++) {
-                FreeSlotMemory(&g_slots[i]);
+                to_free[i] = DetachSlotMemory(&g_slots[i]);
                 g_slots[i].state = SS_FREE;
                 g_slots[i].released = false;
             }
             g_lock.unlock();
+            for (int i = 0; i < NP_HTTPS_SLOTS; i++) FreeSlotBuffers(to_free[i]);
         }
     }
     g_workerLock.unlock();
@@ -1260,7 +1295,7 @@ const char* np_https_error_name(NpHttpsError e) { return (unsigned)e < sizeof kE
 const char* np_https_error_text(NpHttpsError e) { return (unsigned)e < sizeof kErrorTexts / sizeof *kErrorTexts ? kErrorTexts[e] : "?"; }
 int np_https_waiting(NpHttpsHandle except) {
     int n = 0;
-    g_lock.lock();
+    if (!TryLock(g_lock)) return 0;
     const Slot* own = except ? SlotOf(except) : nullptr;
     for (int i = 0; i < NP_HTTPS_SLOTS; i++)
         if (g_slots[i].state == SS_QUEUED && &g_slots[i] != own && !g_slots[i].released) n++;

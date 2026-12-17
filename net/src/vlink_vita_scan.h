@@ -1,6 +1,6 @@
 // Galaxy (mp74): finding a console that could only bind "port 0".
 //
-// Console log (c48, home Wi-Fi 192.168.2.71): every bind of a CHOSEN UDP port (41100..41107, any address, any option, any order) is refused with
+// Console log (c48, home Wi-Fi 192.0.2.10): every bind of a CHOSEN UDP port (41100..41107, any address, any option, any order) is refused with
 // 0x8041010D (EACCES); a bind of port 0 works and the stack answers with a port in the 629xx range (62950, 62953, 62954 in three runs). A console
 // that cannot bind a known port cannot be found by a broadcast to a known port. What it CAN do: send. So a console that ended up on a system-chosen
 // port also sends its broadcasts (hello probe, room beacon) to a rotating slice of ports of the system's ephemeral range, nearest to its own port

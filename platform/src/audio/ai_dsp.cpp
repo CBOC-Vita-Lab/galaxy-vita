@@ -29,6 +29,7 @@
 #include "port/port.h"
 #include "port/diagnostics.h"
 #include "port/qemu_hooks.h"
+#include "port/vita_fpu.h"
 #include "port/vita_lwcond.h"
 #include "../../vgx/src/vgx_workload.h"
 #include "revolution/ai.h"
@@ -166,6 +167,7 @@ static std::atomic<u32> sMixThreadJobs{0}, sMixDrainWaits{0};
 static std::atomic<int64_t> sMixDrainNs{0};
 
 static void* mixThreadMain(void*) {
+    gxv_vita_fpu_thread_init();
     PORT_QEMU_THREAD("dsp-mixer");
     if (port_vita_audio_mixer_boost) {
         port_vita_audio_mixer_boost();

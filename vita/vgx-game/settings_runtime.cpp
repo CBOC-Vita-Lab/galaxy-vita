@@ -36,6 +36,7 @@ extern "C" int OSDisableInterrupts(void);
 extern "C" int OSRestoreInterrupts(int);
 extern "C" int port_boot_title_is_visible(void);
 extern "C" void port_par_plant_close_early(void) __attribute__((weak));  // (GXV_PAR_PLANT_EARLY, parplant23: ModelManager.cpp)
+extern "C" void port_launch_guard_clear(const char* why) __attribute__((weak));  // (entry.cpp: disarm Launch Guard before LoadExec)
 extern "C" int port_vgx_vita_splash_active(void);
 extern "C" int port_vgx_settings_hold(unsigned generation, unsigned timeoutMs);
 extern "C" void port_vgx_settings_release(unsigned generation);
@@ -532,6 +533,8 @@ AppEvents ReadAppEvents(int logMode) {
     return out;
 }
 bool Relaunch() {
+    if (port_launch_guard_clear) port_launch_guard_clear("settings restart");
+    port_log_flush();
     char play[] = "-play";
     char* args[] = {play, nullptr};
     const int rc = sceAppMgrLoadExec("app0:eboot.bin", args, nullptr);
@@ -636,9 +639,11 @@ extern "C" int port_settings_startup(int argc, char** argv) {
         // The Picture mode and what it set (the basic log: a console run shows which mode it is and what env.txt changed of it).
         auto env = [](const char* k) { const char* v = std::getenv(k); return v ? v : "-"; };
         // (modes26: two picture modes, Performance = 60 and Quality = 30; the switches each one set)
+        const char* pmEnv = std::getenv("GXV_PICTURE_MODE");
+        const bool effMode30 = pmEnv && *pmEnv ? (std::atoi(pmEnv) == 30) : port::settings::Mode30(sActiveConfig);
         port_log_summary("settings: picture mode %s (GXV_PICTURE_MODE=%s): GXV_FPS_LIMIT=%s GXV_AUTOQ_TARGET=%s GXV_AUTOQ_MIN=%s GXV_AUTOQ_MAX=%s GXV_AUTOQ_MSAA=%s GXV_AUTOQ_EDGESTEP=%s "
                          "GXV_EDGE_AA_NATIVE=%s GXV_PACE23_LOCKED_EDGE=%s GXV_AUTOQ_FXSTEP=%s GXV_AUTOQ_LOCKED30_FLOOR=%s GXV_AUTOQ_LOCKED30_START=%s GXV_STEADY30=%s GXV_PERF_BUDGET=%s GXV_SMOOTH60=%s; %u env.txt override(s)",
-                         port::settings::Mode30(sActiveConfig) ? "Quality (30)" : "Performance (60)", env("GXV_PICTURE_MODE"), env("GXV_FPS_LIMIT"), env("GXV_AUTOQ_TARGET"), env("GXV_AUTOQ_MIN"),
+                         effMode30 ? "Quality (30)" : "Performance (60)", env("GXV_PICTURE_MODE"), env("GXV_FPS_LIMIT"), env("GXV_AUTOQ_TARGET"), env("GXV_AUTOQ_MIN"),
                          env("GXV_AUTOQ_MAX"), env("GXV_AUTOQ_MSAA"), env("GXV_AUTOQ_EDGESTEP"), env("GXV_EDGE_AA_NATIVE"), env("GXV_PACE23_LOCKED_EDGE"), env("GXV_AUTOQ_FXSTEP"),
                          env("GXV_AUTOQ_LOCKED30_FLOOR"), env("GXV_AUTOQ_LOCKED30_START"), env("GXV_STEADY30"), env("GXV_PERF_BUDGET"), env("GXV_SMOOTH60"), static_cast<unsigned>(sOverrides.size()));
         // (gfx26: GXV_QUALITY_SET, port/quality_set.h: what the picture-quality umbrella wrote; no line unless it was asked for)

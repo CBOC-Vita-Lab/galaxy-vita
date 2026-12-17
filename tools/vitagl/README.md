@@ -1,10 +1,64 @@
 # vitaGL for the Galaxy port
 
-The port draws through [vitaGL](https://github.com/Rinnegatamante/vitaGL). Version 1.0 links a vitaGL
-built from upstream plus a few patches and options. This folder holds everything needed to make
-that exact library.
+The port draws through [vitaGL](https://github.com/Rinnegatamante/vitaGL). Version 3.2 links `vdeps-32`, a patched vitaGL built cleanly from upstream commit `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` plus the full patch series in this folder (`patches/0001`–`0042`, `gpu_timers.py`, `fbo_msaa.py`, inline option transforms, `GXV_SHADER_CACHE_READER`, and `patches-post/0038`–`0060`). Everything needed to reproduce that exact library is in this folder.
 
-## Recipe (variant `nhustd`)
+## Version 3.2 recipe (variant `vdeps-32`, default)
+
+[build-release.sh](build-release.sh) runs [prepare-source.py](prepare-source.py) and [build-vitagl.sh](build-vitagl.sh) end-to-end:
+
+```sh
+git clone https://github.com/Rinnegatamante/vitaGL vitagl-upstream
+VITASDK=/opt/vitasdk VGL_UPSTREAM=vitagl-upstream VGL_LIBS=/path/to/vita-libs \
+  tools/vitagl/build-release.sh vdeps-32    # -> build/vitagl/vdeps-32 (default)
+```
+
+To prepare the patched source tree without compiling (for inspection or patch-apply verification):
+
+```sh
+VGL_UPSTREAM=vitagl-upstream VGL_PREPARE_ONLY=1 VGL_OUT=/tmp/vitagl-vdeps32 \
+  tools/vitagl/build-release.sh vdeps-32
+```
+
+### Exact `vdeps-32` build inputs, flags, and hashes
+
+- **Upstream base commit:** `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` (`https://github.com/Rinnegatamante/vitaGL`)
+- **Patch order (enforced by [prepare-source.py](prepare-source.py)):**
+  1. `patches/0001`–`0024`
+  2. `gpu_timers.py` and `fbo_msaa.py`
+  3. `patches/0025`–`0027`
+  4. `build-vitagl.sh` inline transforms (`vgl_log -> msc_vgl_printf`, `ALIGNED_POOL`, `DEPTH_HINT`, `UNIFORM_PINGPONG`, `DEPTH_SAMPLE`, `MASK_SKIP`)
+  5. `patches/0028`–`0042`
+  6. `patches-post/0038`–`0060` (inserting the `GXV_SHADER_CACHE_READER` hook in `source/custom_shaders.c` before `0047`)
+- **Toolchain:** VitaSDK GCC 15.2.0 (`arm-vita-eabi-gcc`, `arm-vita-eabi-g++`, `arm-vita-eabi-ar`)
+- **Compiler flags:**
+  - Common: `-O3 -ffast-math -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -mfp16-format=ieee -ffunction-sections -fdata-sections`
+  - C: `-std=gnu17 -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-incompatible-pointer-types`
+  - C++: `-std=gnu++17 -fno-sized-deallocation`
+- **Preprocessor defines (35 total; `NO_DEBUG` / `SKIP_ERROR_HANDLING` strictly OFF):**
+  `HAVE_SHADER_CACHE` `HAVE_SHARK_LOG` `LOG_ERRORS` `STORE_DEPTH_STENCIL` `SKIP_SPLASHSCREEN` `STRICT_DRAW_COMPLIANCE`
+  `DEPTH_HINT` `UNIFORM_PINGPONG` `ALIGNED_POOL` `GPU_TIMERS` `ANISO_SWITCH` `FBO_MSAA` `DEPTH_SAMPLE` `MASK_SKIP` `MASK_KEEP` `COLOR_LOAD_FROM`
+  `DRAW_SPEEDHACK` `INDICES_SPEEDHACK` `SAMPLERS_SPEEDHACK` `GXM_STATE_CACHE` `LAZY_CLEAR` `HAVE_SCRATCH_MEMORY`
+  `GXV_SHADER_CACHE_READER` `VP23_F16_FAST` `VP23_DS_LEAKFIX` `VP24_NATIVE_COLOR` `VP24_RT_LASTFRAME`
+  `VP26_VALID_REGION` `VP26_SKIP_COLOR` `VP26_LOADFROM_INIT` `VP26_SURFACE_RETRY` `VP27_DISPLAY_MODE` `VP28_DIRECT_DISPLAY` `VP29_SLOW24` `VP31_FINISH_NOSCENE`
+- **Shipped `vdeps-32` SHA-256 checksums:**
+  - `lib/libvitaGL.a`: `fd76ef31336fada5b7eb3b5a207ff1b379a4f393bec42b9c69c4df17afe1e031` (1,351,114 bytes, 32 object files)
+  - `include/vitaGL.h`: `fd5fd45c5d348145e065c21a0c93d4faaf33774e4cf9c8162c8757181dee1dc2` (93,325 bytes)
+- **Linking with `tools/vgx_build/build.py`:** `vdeps-32/lib/libvitaGL.a` includes `GXV_SHADER_CACHE_READER` (`port_vgx_shader_cache_reader_driver_v1`), so pass `--shader-reader "$VGL_DEPS/lib/libvitaGL.a"` (or set `VGL_SHADER_READER_ARCHIVE="$VGL_DEPS/lib/libvitaGL.a"`).
+
+### Patches 0053–0060 (`patches-post/`, new in 3.2 `vdeps-32`)
+
+| Patch | Define | What it does |
+|---|---|---|
+| `0053-vp41-state-cache-lazy-clear-cdram-ring` | `GXM_STATE_CACHE` `LAZY_CLEAR` | 24-setter GXM state cache with runtime mask (`vglSetStateCache`), lazy scene clears (`vglSetLazyClear`), opt-in CDRAM uniform ring (`vglSetUniformRingMem`), empty GC skip, and precomp slab fix |
+| `0054-vp42-direct-stream-fast-path-and-scoped-precomp-flush` | none | Direct-draw fast stream path (`vglSetDirectStreamFast`, `vglGetDirectStreamHits`), texture/uniform gating, and scoped precomp flush (`used_in_precomp`) |
+| `0055-vp43-unihist-256b-cap-and-gxm-uniform-ptr-cache` | `GXM_STATE_CACHE` | Global uniform-history byte cap API (`vglSetUniHistMaxBytes`), free program slot query (`vglGetFreeProgramSlots`), GXM default uniform pointer cache (`gxm_sc_vunif_ptr` / `gxm_sc_funif_ptr`), and direct stream fast path polish |
+| `0056-vp44-per-unit-ftex-cache-and-global-512k-unihist` | `GXM_STATE_CACHE` | Per-unit GXM fragment texture cache (`gxm_sc_ftex_ptr/_valid/_ver`), dirty texture unit mask (`vgl_tex_unit_dirty`, `vgl_tex_state_gen`), and hash-indexed global 512 KiB uniform history slab |
+| `0057-vp45-direct-draw-hot-path-4way-vprog-mru` | none | 4-entry `vprog` MRU (`direct_resolve_vprog_miss`), cache layout alignment, inline fast checks, and `noinline` cold uniform upload paths (`vgl_upload_frag_unifs_slow`, `vgl_upload_vert_unifs_slow`) |
+| `0058-vp46-dcache-flush-oom-and-state-invariants` | none | `vgl_dcache_flush` for cached / `VGL_MEM_EXTERNAL` pools, OOM NULL guards, uniform-pool rollover state restore (`vgl_unif_saved_*`), and 16-byte uniform ring alignment |
+| `0059-vp47-direct-tex-identity-useprogram-clean-constattr-mru` | none | `vglUseProgramClean`, `direct_tex_identity` sampler-switch skip (`vgl_direct_tex_prog`, `vgl_direct_tex_prev_ident`), 4-entry constant-attribute `vprog` MRU, and scene-mode stream flush |
+| `0060-vp48-precomp-inflight6-oob-dcache-mempool-bounds-tex-inval` | none | Full 16-stream invalidation after `sceGxmDrawPrecomputed` (`gxm_sc_vstream_valid = 0`), `VGL_PC_INFLIGHT = 6`, precomp slot D-cache flush, VBO/IBO OOB bounds check in `vglDrawElementsDirect`, `vgl_direct_tex_prog` invalidation on blit/depth-texture bind, and `mempool_mspace[type]` unsigned bounds guards |
+
+## Historical recipe (1.0 variant `nhustd`)
 
 1. **Upstream** vitaGL at commit `9a14d17808bdeb5c74648e8e1221093df3bfc83f` (30 Oct 2026: faster matrix and uniform paths, small-transpose and index-conversion speed-ups; versions 1.0 and 1.1 used `76f43e6`).
 2. **[patches/](patches/)**, applied in order: fixes first made for the Mario Strikers Charged port
@@ -188,5 +242,7 @@ the pointers it handed to the collector. Host check: `tools/test_vitagl_hardenin
 
 ## Licence
 
-vitaGL is GPL-3.0 ([licenses/GPL-3.0.txt](../../licenses/GPL-3.0.txt)); the patches and scripts here
-are offered under the same licence.
+vitaGL is licensed under the GNU Lesser General Public License v3.0 or later (`LGPL-3.0-or-later`;
+see [licenses/LGPL-3.0.txt](../../licenses/LGPL-3.0.txt) and the incorporated
+[licenses/GPL-3.0.txt](../../licenses/GPL-3.0.txt)); the patches and scripts here are offered under
+the same `LGPL-3.0-or-later` licence.

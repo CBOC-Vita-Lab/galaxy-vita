@@ -1,6 +1,6 @@
 // GXV_DRAWPIPE=3 / 4 (dpengine, 11 Nov 2026): the draw thread of the pipelined game thread, and the turn's hand-over and join.
-// Header only (the game's glue is decomp/src/Game/Scene/SceneFunction.cpp, the host test tests/draw_pipe.cpp); DESIGN.md of
-// /home/claude/g23/agents/dpengine has the plan, port/draw_pipe.h the modes.
+// Header only (the game's glue is decomp/src/Game/Scene/SceneFunction.cpp, the host test tests/draw_pipe.cpp); the dpengine
+// design notes have the plan, port/draw_pipe.h the modes.
 //
 // Two threads: G, the game thread (core 0), and D, the draw thread (GXV_DRAWPIPE_CORE, default 1). One job at a time:
 //   mode 3  the whole serial draw. G hands it over and WAITS; D draws as the game thread would have (the game's glue lends it the

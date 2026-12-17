@@ -339,16 +339,47 @@ Bytes Frame() {
 
 uint64_t g_h = 0;
 unsigned g_frame = 0;
+std::vector<uint32_t> g_canonBuf;
+uint32_t g_nextCanonBuf = 1;
+uint32_t CanonOf(uint32_t id) { return id < g_canonBuf.size() ? g_canonBuf[id] : 0u; }
 void Mix(const void* p, size_t n) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
     for (size_t i = 0; i < n; ++i) g_h = (g_h ^ b[i]) * 1099511628211ull;
 }
 void Observe(vgx::CmdBuf& b) {
     g_h = 14695981039346656037ull;
-    for (const vgx::Cmd& c : b.cmds) { const uint32_t v[2] = {c.type, c.arg}; Mix(v, sizeof v); }
+    // Sweep frees expired static buffers in pointer-hash-table order (which varies across ASLR runs),
+    // changing raw recycled bufIds. Map each uploaded buffer to a deterministic canonical ID and sort
+    // consecutive CMD_BUF_FREE batches by canonical ID so identical work hashes identically across runs.
+    std::vector<uint32_t> frees;
+    auto flushFrees = [&]() {
+        if (frees.empty()) return;
+        std::sort(frees.begin(), frees.end());
+        for (uint32_t cid : frees) { const uint32_t v[2] = {vgx::CMD_BUF_FREE, cid}; Mix(v, sizeof v); }
+        frees.clear();
+    };
+    for (const vgx::Cmd& c : b.cmds) {
+        if (c.type == vgx::CMD_BUF_FREE) {
+            frees.push_back(CanonOf(c.arg));
+            if (c.arg < g_canonBuf.size()) g_canonBuf[c.arg] = 0u;
+            continue;
+        }
+        flushFrees();
+        if (c.type == vgx::CMD_BUF_UPLOAD && c.arg < b.bufUploads.size()) {
+            const uint32_t rawId = b.bufUploads[c.arg].bufId;
+            if (rawId >= g_canonBuf.size()) g_canonBuf.resize(static_cast<size_t>(rawId) + 64, 0u);
+            g_canonBuf[rawId] = g_nextCanonBuf++;
+            const uint32_t v[3] = {c.type, c.arg, g_canonBuf[rawId]};
+            Mix(v, sizeof v);
+        } else {
+            const uint32_t v[2] = {c.type, c.arg};
+            Mix(v, sizeof v);
+        }
+    }
+    flushFrees();
     for (const vgx::DrawRec& d : b.draws) {
         const uint32_t v[16] = {d.vsId, d.fsId, d.prim, d.texMask, d.cover, static_cast<uint32_t>(d.exX), static_cast<uint32_t>(d.exY),
-                                static_cast<uint32_t>(d.exW), static_cast<uint32_t>(d.exH), d.layoutMask, d.vbuf, d.vtxOffset, d.vtxCount, d.idxOffset,
+                                static_cast<uint32_t>(d.exW), static_cast<uint32_t>(d.exH), d.layoutMask, CanonOf(d.vbuf), d.vtxOffset, d.vtxCount, d.idxOffset,
                                 d.idxCount, d.vtxFirst};
         Mix(v, sizeof v);
         Mix(d.ublock, sizeof d.ublock);

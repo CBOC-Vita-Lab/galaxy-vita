@@ -194,8 +194,17 @@ bool Calibrate() {
     }
     g_calSpin.store(false, std::memory_order_relaxed);
     SceUInt timeout = 1000000;
-    sceKernelWaitThreadEnd(spinner >= 0 ? spinner : tid, nullptr, &timeout);
-    sceKernelDeleteThread(tid);
+    if (sceKernelWaitThreadEnd(spinner >= 0 ? spinner : tid, nullptr, &timeout) < 0) {
+        SceKernelThreadInfo info{};
+        info.size = sizeof info;
+        if (sceKernelGetThreadInfo(tid, &info) >= 0 &&
+            (info.status & (SCE_THREAD_DORMANT | SCE_THREAD_DEAD)) &&
+            !(info.status & SCE_THREAD_DELETED)) {
+            sceKernelDeleteThread(tid);
+        }
+    } else {
+        sceKernelDeleteThread(tid);
+    }
     return ok;
 }
 

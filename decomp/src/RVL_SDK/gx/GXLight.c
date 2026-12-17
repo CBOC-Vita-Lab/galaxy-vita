@@ -323,6 +323,20 @@ void GXLoadLightObjImm(const GXLightObj* lt_obj, GXLightID light) {
         gx->bpSentNot = GX_TRUE;  // (GXV_LIGHT_DEDUP: these words are in light memory already; GX state as after the load)
         return;
     }
+    if (__PortGXNativeXfLive) {
+        u32 lw[16];
+        lw[0] = 0;
+        lw[1] = 0;
+        lw[2] = 0;
+        lw[3] = obj->Color;
+        memcpy(&lw[4], obj->a, 3 * sizeof(u32));
+        memcpy(&lw[7], obj->k, 3 * sizeof(u32));
+        memcpy(&lw[10], obj->lpos, 3 * sizeof(u32));
+        memcpy(&lw[13], obj->ldir, 3 * sizeof(u32));
+        __PortGXFifo_xf_words((u16)addr, lw, 16u);
+        gx->bpSentNot = GX_TRUE;
+        return;
+    }
     {
         // GXV_FIFO_BATCH (port/gx_fifo.h): the header and the light's sixteen words as one batched command (the same 69 bytes
         // as WriteLightObjPS's element-wise writes, which run when the batch is off or would reach the FIFO's limit).

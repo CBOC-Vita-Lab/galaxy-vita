@@ -12,16 +12,17 @@
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/../tests/mp/tmproot.sh"
 root=$(cd "$(dirname "$0")/.." && pwd)
-frames=${1:-400}
+frames=${1:-1500}
 seeds=${2:-"1 2 3"}
 out=${OUT:-$MP_TMP/vgx_drawreplay}
 mkdir -p "$out"
 cxx=${CXX:-g++}
 srcs=(tests/vgx_drawreplay.cpp platform/vgx/src/vgx_state.cpp platform/vgx/src/vgx_draw.cpp platform/vgx/src/vgx_fesplit.cpp
       platform/vgx/src/vgx_dlcache.cpp platform/vgx/src/vgx_guestmem.cpp platform/vgx/src/vgx_bpsync.cpp platform/vgx/src/vgx_shadergen.cpp
-      platform/vgx/src/vgx_texcache.cpp platform/vgx/src/vgx_texdecode.cpp platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp)
+      platform/vgx/src/vgx_texcache.cpp platform/vgx/src/vgx_texcomp.cpp platform/vgx/src/vgx_texdecode.cpp platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp)
 cd "$root"
-common=(-std=c++17 -g -Iplatform/vgx/src -Iplatform/vgx/third_party -pthread)
+common=(-std=c++17 -g -Iplatform/include -Iplatform/vgx/src -Iplatform/vgx/third_party -pthread)
+if [ "$(uname -s)" = "Darwin" ]; then common+=(-Wl,-undefined,dynamic_lookup); fi
 $cxx "${common[@]}" -O2 "${srcs[@]}" -o "$out/drp"
 $cxx "${common[@]}" -O1 -fsanitize=address,undefined -fno-omit-frame-pointer "${srcs[@]}" -o "$out/drp-asan"
 ${TSAN_CXX:-g++} "${common[@]}" -O1 -fsanitize=thread "${srcs[@]}" -o "$out/drp-tsan"
@@ -54,10 +55,10 @@ for seed in $seeds; do
   if [ "${1:-0}" -lt "${3:-1}" ]; then echo "FAIL seed $seed: too few replays ($hits: hits misses recorded)"; fail=1; fi
   for cfg in "1 0" "2 1"; do
     set -- $cfg
-    if ! GXV_DRAWREPLAY=$1 GXV_SPLIT=$2 "$out/drp-asan" "$((frames / 2))" "$seed" > "$out/asan.$seed.txt" 2> "$out/asan.$seed.err"; then
+    if ! GXV_DRAWREPLAY=$1 GXV_SPLIT=$2 "$out/drp-asan" "$frames" "$seed" > "$out/asan.$seed.txt" 2> "$out/asan.$seed.err"; then
       echo "FAIL seed $seed: sanitizers, GXV_DRAWREPLAY=$1 GXV_SPLIT=$2"; head -30 "$out/asan.$seed.err"; fail=1
     fi
-    if ! GXV_DRAWREPLAY=0 GXV_SPLIT=$2 "$out/drp-asan" "$((frames / 2))" "$seed" > "$out/asan0.$seed.txt" 2> /dev/null || ! cmp -s "$out/asan.$seed.txt" "$out/asan0.$seed.txt"; then
+    if ! GXV_DRAWREPLAY=0 GXV_SPLIT=$2 "$out/drp-asan" "$frames" "$seed" > "$out/asan0.$seed.txt" 2> /dev/null || ! cmp -s "$out/asan.$seed.txt" "$out/asan0.$seed.txt"; then
       echo "FAIL seed $seed: sanitizer build, GXV_DRAWREPLAY=$1 against 0 differs (GXV_SPLIT=$2)"; fail=1
     fi
   done

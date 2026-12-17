@@ -2,6 +2,8 @@
 #include "port/core_layout.h"
 #include "port/core3_budget.h"
 #include "port/settings_lifecycle.h"
+#include "port/vita_fastclock.h"
+#include "port/vita_fpu.h"
 
 #include <atomic>
 #include <stdlib.h>
@@ -23,6 +25,7 @@ extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, form
 extern "C" int port_vita_thread_core3(int part, int planned) __attribute__((weak));
 extern "C" int port_vita_core3_available(void) __attribute__((weak));  // (the fourth core, proven once; vita/runtime/memory.cpp)
 extern "C" void port_thread_register(const char* name) __attribute__((weak));  // (the "cores-5s:" lines' thread names, vita/runtime/memory.cpp)
+extern "C" void port_vita_power_resume_tick(void) __attribute__((weak));
 
 namespace {
 const int kFrames = 512;
@@ -57,6 +60,7 @@ alignas(64) const int16_t sSilence[kFrames * 2] = {};
 // once; on by default since 3.0, issue 7): the recovery from errors alone did not bring the music back (platform/src/dvd/dvd.cpp, platform/src/audio/aaudio_out.cpp).
 std::atomic<unsigned> sResumeGeneration{0};
 std::atomic<unsigned> sAppResumeGeneration{0};   // fix33 (A2): the application came back (PS button) without a system resume report
+std::atomic<unsigned> sClockResumeGeneration{0}; // immediate clock restore generation (includes SYSTEM_RESUMING)
 std::atomic<unsigned> sPendingPowerFlags{0};     // keepawake33: callback records flags atomically; powerThread logs outside callback
 #if defined(__vita__)
 int powerCallback(int, int, int arg, void*) {
@@ -66,9 +70,14 @@ int powerCallback(int, int, int arg, void*) {
     const unsigned flags = static_cast<unsigned>(arg);
     const unsigned suspended = SCE_POWER_CB_APP_SUSPEND | SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_THERMAL_SUSPEND | SCE_POWER_CB_LOW_BATTERY_SUSPEND;
     const unsigned slept = SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME;
-    const unsigned interesting = suspended | slept | SCE_POWER_CB_SYSTEM_RESUMING | SCE_POWER_CB_APP_RESUME;
+    const unsigned clockResume = slept | SCE_POWER_CB_SYSTEM_RESUMING | SCE_POWER_CB_APP_RESUME;
+    const unsigned interesting = suspended | clockResume;
     if (flags & slept) sResumeGeneration.fetch_add(1, std::memory_order_acq_rel);
     else if (flags & SCE_POWER_CB_APP_RESUME) sAppResumeGeneration.fetch_add(1, std::memory_order_acq_rel);
+    if (flags & clockResume) {
+        sClockResumeGeneration.fetch_add(1, std::memory_order_acq_rel);
+        port::NoteSteadyClockResume();
+    }
     if (flags & interesting) sPendingPowerFlags.fetch_or(flags, std::memory_order_release);
     return 0;
 }
@@ -81,7 +90,8 @@ int powerThread(SceSize, void*) {
     const unsigned suspended = SCE_POWER_CB_APP_SUSPEND | SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_THERMAL_SUSPEND | SCE_POWER_CB_LOW_BATTERY_SUSPEND;
     const unsigned slept = SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME | SCE_POWER_CB_SYSTEM_RESUMING;
     for (;;) {
-        sceKernelDelayThreadCB(500000);  // (callbacks run inside this wait)
+        sceKernelDelayThreadCB(100000);  // (callbacks run inside this wait; 100 ms poll for prompt clock restore)
+        if (port_vita_power_resume_tick) port_vita_power_resume_tick();
         const unsigned pf = sPendingPowerFlags.exchange(0, std::memory_order_acq_rel);
         if (!pf) continue;
         auto logPow = [](const char* kind, unsigned bits) {
@@ -99,7 +109,8 @@ void startResumeWatcher() {
     const char* e = getenv("GXV_RESUME_RESET");
     if (started || (e && e[0] == '0')) return;  // (default on since 3.0)
     started = true;
-    const SceUID watcher = sceKernelCreateThread("galaxy_power", powerThread, 0xA0, 64 * 1024, 0, 0, nullptr); // (64 KiB: plenty of room for port_log_summary + vfprintf frames)
+    const int mask = HelperMask();
+    const SceUID watcher = sceKernelCreateThread("galaxy_power", powerThread, 0xA0, 64 * 1024, 0, mask ? mask : 0x60000, nullptr); // (64 KiB: plenty of room for port_log_summary + vfprintf frames; off core 0)
     if (watcher >= 0) sceKernelStartThread(watcher, 0, nullptr);
 }
 #else
@@ -146,6 +157,7 @@ bool reopenPort(unsigned myGeneration) {
 }
 
 int audioThread(SceSize, void*) {
+    gxv_vita_fpu_thread_init();
     // GXV_CORE3_AUDIO=1 or 2 (2 is the default when GXV_CORE3 is not set) with a proven fourth core: this thread runs there; refused or
     // not honoured, it goes back to the helper cores it was made on. It shares no lock with the game's threads (the ring it drains is
     // lock-free), so a late slice on the system core can only cost a device underrun (counted in the audio line), not a game stall.
@@ -244,6 +256,7 @@ int audioThread(SceSize, void*) {
 
 extern "C" unsigned port_resume_generation(void) { return sResumeGeneration.load(std::memory_order_acquire); }
 extern "C" unsigned port_resume_app_generation(void) { return sAppResumeGeneration.load(std::memory_order_acquire); }
+extern "C" unsigned port_clock_resume_generation(void) { return sClockResumeGeneration.load(std::memory_order_acquire); }
 // (what the power callback does; also how a host test reports a resume)
 extern "C" void port_resume_note(void) { sResumeGeneration.fetch_add(1, std::memory_order_acq_rel); }
 

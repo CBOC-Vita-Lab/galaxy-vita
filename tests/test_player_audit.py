@@ -71,8 +71,8 @@ class PlayerAuditTests(unittest.TestCase):
                    ("vgx_dlcache.cpp", "const int64_t ewT0 = ewOn ? port_host_time_ns() : 0;"),
                    ("vgx_dlcache.cpp", "const int64_t startEmit = ewOn ? port_host_time_ns() : 0;"),   # (GXV_ENDWAIT_LOG, default 0)
                    ("vgx_dlcache.cpp", "if (ewOn) g_cold.emitNs += static_cast<uint64_t>(port_host_time_ns() - startEmit);"),
-                   ("vgx_dlcache.cpp", "const auto t0 = std::chrono::steady_clock::now();"),   # (GXV_DLVCACHE_EXACT proof timer, off by default; inside VcacheExact())
-                   ("vgx_dlcache.cpp", "g_ctr.tfUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());"),
+                   ("vgx_dlcache.cpp", "const auto t0 = port::SteadyNow();"),   # (GXV_DLVCACHE_EXACT proof timer, off by default; inside VcacheExact())
+                   ("vgx_dlcache.cpp", "g_ctr.tfUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(port::SteadyNow() - t0).count());"),
                    ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_popinLastTime;"),
                    ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_amLogT = port::SteadyNow();"),
                    ("vgx_texcache.cpp", "std::chrono::steady_clock::time_point g_t0 = port::SteadyNow();"),

@@ -1,6 +1,6 @@
 // Galaxy (mp73): the Same Wi-Fi socket's bind, as a pure ladder over a small operations table so a host test can script the Vita's behaviour.
 //
-// Console log (c46/sc70, 192.168.2.71 and an iPhone hotspot): sceNetBind of UDP 41100..41107 on the Same Wi-Fi socket returns 0x8041010D
+// Console log (c46/sc70, 192.0.2.10 and an iPhone hotspot): sceNetBind of UDP 41100..41107 on the Same Wi-Fi socket returns 0x8041010D
 // (SCE_NET_ERROR_EACCES) for every port. (mp74: the claim that "the online socket binds 41100 on the same console" was never in a log: the only online
 // binds the console logs show are Open(0), the connection check's. c48 console log: every bind of a chosen port refused on every rung, port 0 fine.)
 // The cause is not known from the code; the

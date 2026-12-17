@@ -289,9 +289,9 @@ def main() -> None:
             f.write(f"  *({sec})\n")
         f.write("  /* Hot vitaGL draw, smallcopy, wait_wrap, rend_arena & fast_tls pinned near front */\n")
         for sym in pinned_runtime:
-            f.write(f"  *(.text.hot.{sym} .text.{sym})\n")
+            f.write(f"  *(.text.hot.{sym} .text.hot.{sym}.llvm.* .text.{sym} .text.{sym}.llvm.*)\n")
         for sym in selected:
-            f.write(f"  *(.text.hot.{sym} .text.{sym})\n")
+            f.write(f"  *(.text.hot.{sym} .text.hot.{sym}.llvm.* .text.{sym} .text.{sym}.llvm.*)\n")
         f.write("}\n")
 
     print(f"gen_section_order: wrote {args.out} ({len(pinned_runtime)} pinned + {len(selected)} hot functions, {pct:.1f}% of profile weight)")

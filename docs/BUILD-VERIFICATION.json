@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.1.4",
-  "sourceRevision": "3.1.4",
+  "releaseId": "galaxy-v3.2",
+  "sourceRevision": "3.2",
   "driver": "python3 -I tools/vgx_build/build.py all --pgo-profile tools/pgo/smg.profdata.gz",
-  "note": "3.1.4 build, ThinLTO and the 21-route compiler profile (PGO + 5,651-shader seed).",
+  "note": "3.2 build, game+vgx+gx ThinLTO (TC_VGX_THINLTO=1), 21-route ARMv7 Clang IR PGO (19,028 functions, 20.5B max count), vdeps-32 libvitaGL, and 5,651-shader 8ab5b3ee Wave 7 FP16 seed.",
   "sha256": {
-    "gameArchiveLto": "c0a68f888d338bc5394023fc0ea8584a20d1306362898c79814233451c8c2dde",
-    "runtimeArchive": "92f88ffde2d3560cbbd0b29765eaaa767974ecf27716cccb56b2b5970a4240cd",
-    "elf": "fbd9ec338303aa22dde9df8cfcb2a8f80b5a239ba03668719cb7c947c217b30f",
-    "velf": "525f2292d25e67b679caf40caea874054093c9cc0e7e83022d011a1daf47531a",
-    "runtime": "f5aff5e741ec0720457623278ab18cc9958285dbb4a466cca2cad6a7213361d9"
+    "gameArchiveLto": "5cc450518d9e1fc3445b47f8b81fc2fe08faffb5334a5dcf2b7fd48e83338d35",
+    "runtimeArchive": "4d3dca513bd3d8d2d1abf3840a99d201332a203d50f95bfc11791679aedbc465",
+    "elf": "b3d53b1b51cef35d385b4e382f5a69f723f0ab5baf3c24d76f56df9f8f9bb1ba",
+    "velf": "823aa4b5556380d03c0e557ba2d6990acc4d73f200adabaf31a727d7c7330999",
+    "runtime": "f7e06d247c3c2589440e1ba1e78725f9c0d888d24f94bb472d540b71a38ddf7f"
   }
 }

@@ -17,4 +17,11 @@ jobs:
       - name: Release files, build driver, cooker layout and download checker
         run: python3 -m unittest discover -s tests -v
       - name: Download checker on the repository itself
-        run: python3 tools/check-files.py --directory .
+        run: |
+          # The release VPK is a GitHub release asset, never a committed file: check every other listed file.
+          if [ -f Galaxy-Vita.vpk ]; then python3 tools/check-files.py --directory .
+          else grep -v '  Galaxy-Vita.vpk$' SHA256SUMS | sha256sum -c --quiet; fi
+      - name: Format-string checkers
+        run: |
+          python3 tools/check_printf_args.py
+          python3 tools/check_vita_format.py

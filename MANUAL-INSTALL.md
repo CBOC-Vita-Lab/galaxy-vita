@@ -14,13 +14,13 @@ Use `Galaxy-Vita.vpk`, title ID `SMGV00001`.
 
 - A homebrew-enabled PS Vita with VitaShell.
 - Your own Super Mario Galaxy disc image: **Wii, USA (`RMGE01`)**, the original release (revision 0).
-- `libshacccg.suprx` in `ur0:data/` (the shader compiler most vitaGL games need).
+- `libshacccg.suprx` in `ur0:data/` — the standard Vita homebrew shader compiler prerequisite needed by most vitaGL ports (a one-time setup per Vita, extracted on-console from Sony's PSM runtime with **ShaRKBR33D**).
 - About 2.5 GB free on the Vita (about 3.5 GB if you keep the movies full size; see
   [Prepare Your Game](MANUAL-PREPARE-GAME.md)).
 - Python 3 on your computer, for the game preparation, and, only if you shrink
   the movies, a C++ compiler with libjpeg (the guide shows how to get them on
   Mac, Windows and Linux).
-- **Recommended for best 60 FPS performance (optional):** **CapUnlocker** (unlocks the Vita's 4th CPU core) and **PSVshell / PSVshellPlus** (overclock to **500 MHz CPU / 222 MHz GPU / 222 MHz BUS**; the game automatically keeps your 500 MHz overclock profile).
+- **Recommended for best 60 FPS performance (optional):** **CapUnlocker** (unlocks the Vita's 4th CPU core) and **PSVshell / PSVshellPlus** (overclock to **500 MHz CPU / 222 MHz GPU / 222 MHz BUS**; the game automatically keeps your 500 MHz overclock profile). **`kubridge >= 0.3.1`** is also optional (not required to boot or play); when installed, it enables cached vertex streaming and smaller vitaGL memory pools for slightly lower CPU overhead.
 
 ## Installation
 
@@ -35,8 +35,10 @@ Use `Galaxy-Vita.vpk`, title ID `SMGV00001`.
 3. Use one of the transfer methods below. Copy `sys/` and `files/` into
    `ux0:data/smg/game/`, and copy `Galaxy-Vita.vpk` into `ux0:VPK/`. Create
    missing folders.
-4. Check for `ur0:data/libshacccg.suprx` in VitaShell. If it's missing, copy
-   your own file there. **USB and card readers only show `ux0:`**, so put the
+4. Check for `ur0:data/libshacccg.suprx` in VitaShell. If it's missing, set it up
+   once on your Vita with **ShaRKBR33D** (the standard homebrew tool that extracts
+   `libshacccg.suprx` from Sony's PSM runtime), or copy your own file there.
+   **USB and card readers only show `ux0:`**, so if copying manually, put the
    file in `ux0:VPK/` first, then in VitaShell use **Triangle > Copy**, open
    `ur0:data/` and use **Triangle > Paste**.
 5. In VitaShell, open `ux0:VPK/Galaxy-Vita.vpk`, press Cross and confirm.
@@ -115,8 +117,7 @@ settings and compiled graphics stay where they are.
   [installer's issue page](https://github.com/CBOC-Vita-Lab/vita-installer/issues).
 - **Surfing or the Star Ball won't steer:** your Vita's motion sensor may not work. See
   [Tilt](CONTROLS.md#tilt): the game switches those levels to the left stick by itself, or you can choose it in Settings.
-- **Stuck on the first loading screen:** give the first launch a minute. If it
-  never finishes, see [Known Issues](KNOWN-ISSUES.md).
+- **Stuck on the first loading screen:** with the bundled 5,651-shader seed pack, a fresh install normally reaches the title screen in about 20 seconds (0 cold compiles). If it sits for more than 2 minutes, check `ux0:data/smg/game/sys/fst.bin` and see [Known Issues — If Something Goes Wrong](KNOWN-ISSUES.md#if-something-goes-wrong).
 
 When you report a problem, say which build you used and what you saw. Never
 upload your disc image, game files or saves.

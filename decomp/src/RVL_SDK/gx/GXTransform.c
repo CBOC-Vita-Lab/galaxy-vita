@@ -84,6 +84,15 @@ static void Copy6Floats(const f32 src[6], f32 dst[6]) {
 
 void __GXSetProjection(void) {
     volatile void* wgpipe = (volatile void*)0xCC008000;
+#if defined(TARGET_PC)
+    if (__PortGXNativeXfLive) {
+        u32 w[7];
+        memcpy(w, gx->projMtx, 6 * sizeof(u32));
+        w[6] = (u32)gx->projType;
+        __PortGXFifo_xf_words(0x1020u, w, 7u);
+        return;
+    }
+#endif
     GX_WRITE_U8(0x10);
     GX_WRITE_U32(0x61020);
     WriteProjPS(gx->projMtx, wgpipe);
@@ -233,6 +242,10 @@ void GXLoadPosMtxImm(const f32 mtx[3][4], u32 id) {
         __PortGXFxXF(reg, &mtx[0][0], 12);
         return;
     }
+    if (__PortGXNativeXfLive) {
+        __PortGXFifo_xf_f32(reg, &mtx[0][0], 12, 0);
+        return;
+    }
 #endif
     GX_WRITE_U8(CP_OPCODE(0, CP_CMD_XF_LOADREGS));
     GX_WRITE_U32(reg);
@@ -247,6 +260,10 @@ void GXLoadNrmMtxImm(const f32 mtx[3][4], u32 id) {
     reg = CP_XF_LOADREGS(addr, 3 * 3 - 1);
 
 #if defined(TARGET_PC)
+    if (__PortGXNativeXfLive) {
+        __PortGXFifo_xf_f32(reg, &mtx[0][0], 9, 1);
+        return;
+    }
     {
         // GXV_FIFO_BATCH (port/gx_fifo.h): the header and the nine words as one batched command, the same bytes.
         u8* p;
@@ -293,6 +310,10 @@ void GXLoadTexMtxImm(const f32 mtx[3][4], u32 id, GXTexMtxType type) {
 #if defined(TARGET_PC)
     if (__PortGXFx) {  // (GXV_FXMERGE: gathered, as GXLoadPosMtxImm)
         __PortGXFxXF(reg, &mtx[0][0], count);
+        return;
+    }
+    if (__PortGXNativeXfLive) {
+        __PortGXFifo_xf_f32(reg, &mtx[0][0], count, 0);
         return;
     }
 #endif
@@ -342,6 +363,19 @@ void __GXSetViewport(void) {
     sz = (zmax - zmin);
     oz = zmax + gx->zOffset;
 
+#if defined(TARGET_PC)
+    if (__PortGXNativeXfLive) {
+        f32 vp[6];
+        vp[0] = sx;
+        vp[1] = sy;
+        vp[2] = sz;
+        vp[3] = ox;
+        vp[4] = oy;
+        vp[5] = oz;
+        __PortGXFifo_xf_words(0x101Au, vp, 6u);
+        return;
+    }
+#endif
     reg = CP_XF_LOADREGS(0x101A, 5);
     GX_WRITE_U8(CP_OPCODE(0, 2));
     GX_WRITE_U32(reg);

@@ -282,6 +282,8 @@ extern "C" void vglReserveCompressedMips(GLboolean enable) __attribute__((weak))
 extern "C" void vglAllocTextureMips(GLenum target) __attribute__((weak));
 extern "C" void vglAllocTextureMipsLevels(GLenum target, int levels) __attribute__((weak));
 extern "C" void vglSetUniHistCap(uint32_t bytes) __attribute__((weak));
+extern "C" void vglSetUniHistMaxBytes(uint32_t max_bytes) __attribute__((weak));
+extern "C" void vglUseProgramClean(GLuint prog, uint8_t dirty_stages) __attribute__((weak));
 extern "C" void vgx_vglSetupRuntimeShaderCompilerFrag(int opt_level, int32_t use_fastmath, int32_t frag_fastprecision, int32_t frag_fastint)
     __asm__("vglSetupRuntimeShaderCompilerFrag") __attribute__((weak));
 // The first few times something of the gpupass section happens: one line in the console's log (the back end's stderr does not reach it).
@@ -601,6 +603,7 @@ struct Program {
     struct Shadow { float* v = nullptr; float* f = nullptr; bool ok = false; } sh[7];
     bool shadow = false; // (GXV_UNI_SHADOW) at least one of sh[] is ok
     bool fsAlphaZero = false; // (hsr24, GXV_MASKFULL=3) the fragment shader of this very program writes the constant 0 to the alpha (its text: GXV_FS_ADEAD's `fin.a = 0.0;`)
+    std::vector<float> lastTev; // last u_tev values uploaded via glUniform4fv (GXV_TEV_CACHE)
 #if defined(PORT_RUNTIME_DIAGNOSTICS) && PORT_RUNTIME_DIAGNOSTICS
     uint8_t scalarSampling = 0;
     uint32_t scalarDraws = 0;
@@ -643,8 +646,24 @@ int g_efbW = 640, g_efbH = 528;
 // (ApplyRung), never inside a command buffer. g_rungSX/SY are the quality rung's factors against the EFB (vgx_autoq.h:
 // rung w / 640, rung h / 456; 1 x 1 = the EFB's own size, every build before automatic quality).
 float g_rungSX = 1.0f, g_rungSY = 1.0f;
-inline float ScaleX() { return static_cast<float>(g_rtW) / static_cast<float>(g_efbW); }
-inline float ScaleY() { return static_cast<float>(g_rtH) / static_cast<float>(g_efbH); }
+int g_scaleCacheRtW = -1, g_scaleCacheEfbW = -1, g_scaleCacheRtH = -1, g_scaleCacheEfbH = -1;
+float g_scaleCacheX = 1.0f, g_scaleCacheY = 1.0f;
+inline float ScaleX() {
+    if (__builtin_expect(g_scaleCacheRtW != g_rtW || g_scaleCacheEfbW != g_efbW, 0)) {
+        g_scaleCacheRtW = g_rtW;
+        g_scaleCacheEfbW = g_efbW;
+        g_scaleCacheX = static_cast<float>(g_rtW) / static_cast<float>(g_efbW);
+    }
+    return g_scaleCacheX;
+}
+inline float ScaleY() {
+    if (__builtin_expect(g_scaleCacheRtH != g_rtH || g_scaleCacheEfbH != g_efbH, 0)) {
+        g_scaleCacheRtH = g_rtH;
+        g_scaleCacheEfbH = g_efbH;
+        g_scaleCacheY = static_cast<float>(g_rtH) / static_cast<float>(g_efbH);
+    }
+    return g_scaleCacheY;
+}
 // ---- GXV_OVERSCAN (ovs31, default 0): the EFB target is drawn LARGER than the picture: a margin of g_ovX columns on each side and g_ovY rows above and below, so a
 // later pass (the half-rate world's warp, GXV_HRW=5) can take its edge from it. g_rtW / g_rtH keep their meaning: the PICTURE (the centre) size, ScaleX / ScaleY and
 // every Rnd(x * scale) site are as before; the whole allocation is TgtW() x TgtH(). The margin is added in three places only: the GL viewport / scissor of a draw into the
@@ -803,7 +822,7 @@ struct EfbMs {
 void ResolveEfbMs();
 #endif
 void EfbForRead(); // before the EFB is read back (glReadPixels, the host's present): resolved, and bound as g_efbFbo
-namespace warp31 { bool PairActive(); void FreshBegin(); void PlanScene(const CmdBuf& buf); void SceneSnap(); bool Busy(); bool AfterPending(); void AfterHook(); void ShownSettle(); void SnapSwapCommit(); void OnDisp(const CopyDispCmd& c); bool WantsDepth(); bool WantsMask(); bool DetailMask(); bool PassFixEnv(); bool EarlyMaskSize(uint32_t target, int& w, int& h); bool OwnMaskSize(int w, int h); void PairSizes(int nw, int nh, std::vector<std::pair<int, int>>& out); void MaskMid(); void StageApplied(bool midStage); } // (hrw31, GXV_HRW=5: A's snapshot and B's warp, at the display copy; defined with the other GXV_HRW code)
+namespace warp31 { bool PairActive(); void FreshBegin(); void PlanScene(const CmdBuf& buf); void SceneSnap(); bool Busy(); bool SnapSwapPending(); bool AfterPending(); void AfterHook(); void ShownSettle(); void SnapSwapCommit(); void OnDisp(const CopyDispCmd& c); bool WantsDepth(); bool WantsMask(); bool DetailMask(); bool PassFixEnv(); bool EarlyMaskSize(uint32_t target, int& w, int& h); bool OwnMaskSize(int w, int h); void PairSizes(int nw, int nh, std::vector<std::pair<int, int>>& out); void MaskMid(); void StageApplied(bool midStage); } // (hrw31, GXV_HRW=5: A's snapshot and B's warp, at the display copy; defined with the other GXV_HRW code)
 GLuint g_ibo = 0, g_whiteTex = 0, g_quadVbo = 0;
 std::vector<GLuint> g_streamVbo; // one per chunk of the frame's vertex arena
 bool g_hasDepth24 = false, g_hasDepthTex = false, g_hasS3tc = false, g_hasMaxLevel = false;
@@ -814,16 +833,46 @@ GLint g_copyRect = -1, g_copyMat = -1, g_copyAdd = -1;
 
 std::vector<GLuint> g_vs, g_fs;
 std::vector<const ShaderSource*> g_vsSrc, g_fsSrc;
+std::vector<uint8_t> g_vsUsesCol; // 0 unknown, 1 no a_col0/a_col1, 2 uses a_col0 or a_col1
 std::unordered_map<uint32_t, Program> g_programs;
 std::vector<Tex> g_tex;
 std::vector<uint32_t> g_rtSlots; // (grow24) the render-target slots of g_tex, ascending: see MarkRt
-struct StaticBuf { GLuint vbo = 0, ibo = 0; };
+struct StaticBuf {
+    GLuint vbo = 0, ibo = 0;
+    uint32_t vtxBase = 0;
+    uint32_t idxBase = 0;
+    int32_t arenaPage = -1;
+};
+struct StaticArenaPage {
+    GLuint vbo = 0, ibo = 0;
+    uint32_t vtxCap = 0, idxCap = 0;
+    uint32_t vtxCursor = 0, idxCursor = 0;
+    uint32_t liveAllocs = 0;
+    uint64_t lastDrawSerial = 0;
+    bool retired = false;
+};
+constexpr uint32_t kStaticArenaVtxBytes = 512u << 10;
+constexpr uint32_t kStaticArenaIdxBytes = 128u << 10;
+constexpr uint32_t kStaticArenaMaxVtxSlice = 256u * 1024u;
+constexpr uint32_t kStaticArenaMaxIdxSlice = 128u * 1024u;
 std::vector<StaticBuf> g_sbuf; // by BufUpload::bufId
+std::vector<StaticArenaPage> g_staticArenaPages;
+int32_t g_activeStaticArenaPage = -1;
+uint32_t g_staticActiveCount = 0;
+inline bool StaticArenaOn() {
+#if defined(VGX_GL_STUB) || defined(VGX_STUB_FN)
+    return false;
+#else
+    static const bool on = EnvInt("GXV_STATIC_ARENA", 0) != 0;
+    return on;
+#endif
+}
 // (hsrorder25: GXV_SCENE0_DUMP only) a copy of the static buffers' vertices and indices, so the dump can project a static draw's triangles
 struct StaticCpu { std::vector<uint8_t> vtx; std::vector<uint16_t> idx; uint32_t epoch = 0; }; // (epoch: ties25, changes with every upload of the id)
 std::vector<StaticCpu> g_sbufCpu;
 size_t g_sbufCpuBytes = 0;
 uint64_t g_serial = 0;
+uint64_t g_picSerial = 0; // dedicated per-picture serial (incremented once per ExecuteFrame, not in hudn::Begin)
 Stats g_stats;
 // (heap23b) a texture's texel bytes are now `bytes` (an upload: its total; a delete: 0): Stats::textureBytesLive follows. Before heap23b the
 // heap line's "textures (N KiB)" was Stats::textureBytes, every byte ever uploaded (re-uploads and deleted textures included).
@@ -857,7 +906,12 @@ struct BeFast2Cache {
     bool k27 = false, cheapBlend = false, useProg = false;
     long menuSplit = 0;
     int dm65t = 0, dm58t = 0;
+    int maskFullMode = 0;
+    bool maskFullCensus = false, maskFullRgb8Fast = true;
+    bool tevCache = true;
 } g_f2;
+int g_efbFmt = -1; // snapshot of vgx::EfbPixelFormatNow() per picture for RGB8 MaskFullWant fast path
+bool g_drawAfterDiag = false; // cached once per frame in ExecuteFrame for DrawBody's diagnostic/midflush tail
 uint32_t g_f2UseProgSkipped = 0;  // (cpu24: glUseProgram calls GXV_BE_USEPROG left out; in the be-split line)
 inline bool CheapBlendRead() { static const bool v = EnvInt("GXV_CHEAPBG_BLEND", 0) != 0; return v; }
 inline int Dm65tDrawRead() { static const int v = EnvInt("GXV_DM65_T", 0); return v; }
@@ -1016,6 +1070,9 @@ bool g_inPass = false;          // draws currently go to g_pool[g_pass]
 bool g_passSkipped = false;     // active pass target allocation failed or incomplete; skip pass draws until EndPass()
 bool g_staticCrowdPassComplete = false;
 uint32_t g_passDirectTex = 0;   // not 0: the open pass is drawn straight into this copy texture (PassCmd::directTex)
+bool g_passMaskAlpha = false;   // RGB565 LateDirect: force alpha colour-mask false during the pass draws after initial clear
+bool g_passMaskAlphaNext = false;
+bool g_fxOpen = false, g_fxAlpha = false;
 int g_passX = 0, g_passY = 0;   // what to subtract from EFB pixel coordinates inside the pass (the pass rectangle's origin, less its place in an atlas)
 int g_passW = 0, g_passH = 0;   // size of the pass's render target
 float g_passScale = 1.0f;       // GXV_PASSHALF: the open pass is drawn at this fraction of the render scale
@@ -1494,6 +1551,10 @@ void HonestPicture() {
                 ++g_hTrimPics;
                 g_hMaxTrimUs = std::max(g_hMaxTrimUs, disp - cap);
             }
+        } else if (disp > g_dispCapUs) {
+            honest = raw - (disp - g_dispCapUs);
+            ++g_hTrimPics;
+            g_hMaxTrimUs = std::max(g_hMaxTrimUs, disp - g_dispCapUs);
         }
         g_hDispUs += std::min(disp, raw);
     }
@@ -1869,7 +1930,8 @@ void Report(double nowMs) {
 void FrameBegin() {
     if (!g_on || g_started) return;
     static unsigned tries = 0;
-    if (vglRtSetupScenes && vglRtTagScene && vgx_vglRtReadScenes) g_timers = vglRtSetupScenes(0x60, 0x20000) != 0;
+    const int timerPrio = static_cast<int>(std::clamp<long>(EnvInt("GXV_GPU_TIMER_PRIO", 0x8F), 0x40, 0xBF));
+    if (vglRtSetupScenes && vglRtTagScene && vgx_vglRtReadScenes) g_timers = vglRtSetupScenes(timerPrio, 0x20000) != 0;
     if (!g_timers && ++tries < 600 && vglRtSetupScenes) return;
     g_started = true;
     if (g_mode == 0) {
@@ -2001,11 +2063,7 @@ uint64_t g_uniSmallChecks = 0, g_uniSmallMismatches = 0;
 // anything outside this file may have touched the context (the present hook).
 struct GlState {
     struct LastTexBind {
-        uint32_t texId = 0, texGen = 0, anisoGen = ~0u;
-        float rungSX = -1.0f;
-        uint8_t wrapS = 0xFF, wrapT = 0xFF, minFilter = 0xFF, magFilter = 0xFF;
-        int8_t lodSteps = 0;
-        bool cheap = false, anisoScopeOff = false;
+        uint64_t key = 0; // non-zero when valid: (uint64_t(t.gen) << 32) | packed sampler/scope bits
     };
     struct AttrPtr {
         GLuint vbo = ~0u;
@@ -2021,6 +2079,8 @@ struct GlState {
     uint64_t texNotedPresent[8];
     LastTexBind lastBind[8];
     int8_t scissorOn = -1, blendOn = -1, depthTest = -1, depthMask = -1, cullOn = -1, colorMask = -1;
+    int8_t stencilOn = -1, atocOn = 0;
+    uint8_t stencilOp = 0xFF;
     int sc[4] = {-1, -1, -1, -1}, vp[4] = {-1, -1, -1, -1}; // (the logical values: in the picture's own pixels, the EFB's margin is negative / beyond the picture)
     int scOv[2] = {0, 0}, vpOv[2] = {0, 0}; // (GXV_OVERSCAN: the shift the GL calls last made carried: sc / vp + ov is what GL holds)
     float zn = -1, zf = -1, lineWidth = -1;
@@ -2062,13 +2122,27 @@ inline void MarkScissorDirty() {
 }
 bool g_uniDirtyV = true, g_uniDirtyF = true; // vitaGL: dirty_shader_vert_unifs / dirty_shader_frag_unifs
 
+inline void InvalidateTexBind() {
+    for (auto& lb : S.lastBind) lb.key = 0;
+}
+inline void SetStencilOff() {
+    if (__builtin_expect(S.stencilOn != 0, 0)) {
+        G(glDisable(GL_STENCIL_TEST));
+        S.stencilOn = 0;
+    }
+}
+inline void SetAtocOff();
+bool AtocProbeOk();
+inline void InvalidateRs();
 void Invalidate() {
     const uint32_t en = S.attrEnabled;
     S = GlState();
     // Which arrays are enabled is this file's own business (nobody else touches them).
     S.attrEnabled = en;
+    S.atocOn = AtocProbeOk() ? -1 : 0;
     MarkScissorDirty();
     g_uniDirtyV = g_uniDirtyF = true;
+    InvalidateRs();
 }
 // Called before every draw and clear.
 bool g_sceneLog = false; // GXV_SCENELOG=<frame>: one line per scene of that frame
@@ -2151,6 +2225,17 @@ bool Enabled() {
     static const bool on = EnvInt("GXV_DEPTHPLAN", 1) != 0;
     return on;
 }
+inline bool DeferDispClearOn() {
+    static const bool on = EnvInt("GXV_DEFER_DISP_CLEAR", 1) != 0;
+    return on;
+}
+struct DeferredEfbClear {
+    bool pending = false;
+    ClearSpec spec{};
+    EfbRect rect{};
+};
+DeferredEfbClear g_deferredEfbClear;
+void FlushDeferredEfbClear(bool skipIfMatchingFullClear);
 } // namespace dplan
 // ---- scenes26: the run-time part of vgx_scenes26.h (GXV_TAILDEPTH, GXV_SCENES26's census, GXV_SCENES26_VERIFY's A/B blocks)
 // GXV_TAILDEPTH=0 off (default); 1 the last EFB scene of a picture does not store its depth when the pictures before began with a whole-depth overwrite
@@ -2847,6 +2932,7 @@ inline void AttachColor(GLuint tex) { // to the bound framebuffer object
         if (g_efbMs.dirty) ResolveEfbMs();
         G(glBindFramebuffer(GL_FRAMEBUFFER, g_efbFbo));
         G(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0));
+        InvalidateTexBind();
         G(glBindFramebuffer(GL_FRAMEBUFFER, g_efbMs.fbo));
         g_efbMs.dirty = true;
         ++C.fboAttach;
@@ -2855,6 +2941,7 @@ inline void AttachColor(GLuint tex) { // to the bound framebuffer object
     }
 #endif
     G(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0));
+    InvalidateTexBind();
     ++C.fboAttach;
     if (g_inUseFbo == S.fbo) g_fbDirty = true;
 }
@@ -3041,14 +3128,18 @@ long SeamPendFrames() { return g_seamPendLadder && SeamLadderFrames() > 0 ? Seam
 inline void BindTex(int unit, GLuint name) {
     if (S.tex[unit] == name) {
         if (S.texNotedPresent[unit] != g_presents) {
-            if (g_rtTrackN && !g_rtTrackPause) RtNoteRead(name);
-            if (g_seamFreshN && !g_rtTrackPause) SeamNoteRead(name);
+            if (__builtin_expect((g_rtTrackN | g_seamFreshN) != 0, 0) && !g_rtTrackPause) {
+                if (g_rtTrackN) RtNoteRead(name);
+                if (g_seamFreshN) SeamNoteRead(name);
+            }
             S.texNotedPresent[unit] = g_presents;
         }
         return;
     }
-    if (g_rtTrackN && !g_rtTrackPause) RtNoteRead(name);
-    if (g_seamFreshN && !g_rtTrackPause) SeamNoteRead(name);
+    if (__builtin_expect((g_rtTrackN | g_seamFreshN) != 0, 0) && !g_rtTrackPause) {
+        if (g_rtTrackN) RtNoteRead(name);
+        if (g_seamFreshN) SeamNoteRead(name);
+    }
     S.texNotedPresent[unit] = g_presents;
     if (S.unit != unit) { G(glActiveTexture(GL_TEXTURE0 + unit)); S.unit = unit; }
     G(glBindTexture(GL_TEXTURE_2D, name));
@@ -3095,6 +3186,7 @@ uint64_t g_partialTotal = 0, g_wholeTotal = 0; // (tests)
 inline void ForgetTex(GLuint name) { // a deleted name may be handed out again
     for (GLuint& t : S.tex)
         if (t == name) t = ~0u;
+    InvalidateTexBind();
     srect::ForgetName(name); // (GXV_SHADOW_RECT: the storage the record speaks of is gone)
 }
 inline void BindArrayBuf(GLuint b) {
@@ -3108,6 +3200,191 @@ inline void BindElemBuf(GLuint b) {
     G(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b));
     ++C.vboBinds;
     S.elemBuf = b;
+}
+#if defined(__VGX_VITA__) && !defined(VGX_GL_STUB) && !defined(VGX_STUB_FN)
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_UNSYNCHRONIZED_BIT
+#define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
+#endif
+#ifndef _VITAGL_H_
+extern "C" void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);
+extern "C" GLboolean glUnmapBuffer(GLenum target);
+#endif
+#endif
+inline void ReleaseStaticBufSlot(uint32_t id) {
+    if (id >= g_sbuf.size() || !g_sbuf[id].vbo) return;
+    StaticBuf& sb = g_sbuf[id];
+    if (g_staticActiveCount > 0) --g_staticActiveCount;
+    if (sb.arenaPage >= 0 && static_cast<size_t>(sb.arenaPage) < g_staticArenaPages.size()) {
+        StaticArenaPage& pg = g_staticArenaPages[sb.arenaPage];
+        if (pg.liveAllocs > 0) --pg.liveAllocs;
+        if (pg.liveAllocs == 0) {
+            pg.retired = true;
+            if (g_activeStaticArenaPage == sb.arenaPage) g_activeStaticArenaPage = -1;
+        }
+    } else {
+        G(glDeleteBuffers(1, &sb.vbo));
+        G(glDeleteBuffers(1, &sb.ibo));
+        // The names may be handed out again; a deleted buffer is also unbound by the GL.
+        if (S.arrayBuf == sb.vbo) S.arrayBuf = ~0u;
+        if (S.elemBuf == sb.ibo) S.elemBuf = ~0u;
+        InvalidateLayoutForVbo(sb.vbo);
+    }
+    sb = StaticBuf{};
+}
+inline void DrainRetiredStaticArenaPages() {
+    for (size_t i = 0; i < g_staticArenaPages.size(); ++i) {
+        StaticArenaPage& pg = g_staticArenaPages[i];
+        if (!pg.vbo || !pg.retired || pg.liveAllocs != 0) continue;
+        // Keep a >8-picture safety window after last draw (using dedicated g_picSerial, not g_serial).
+        if (pg.lastDrawSerial != 0 && g_picSerial <= pg.lastDrawSerial + 8u) continue;
+        G(glDeleteBuffers(1, &pg.vbo));
+        G(glDeleteBuffers(1, &pg.ibo));
+        if (S.arrayBuf == pg.vbo) S.arrayBuf = ~0u;
+        if (S.elemBuf == pg.ibo) S.elemBuf = ~0u;
+        InvalidateLayoutForVbo(pg.vbo);
+        if (g_activeStaticArenaPage == static_cast<int32_t>(i)) g_activeStaticArenaPage = -1;
+        pg = StaticArenaPage{};
+    }
+}
+inline void UploadStaticBuf(const BufUpload& u) {
+    if (g_sbuf.size() <= u.bufId) g_sbuf.resize(u.bufId + 64);
+    if (g_sbuf[u.bufId].vbo) ReleaseStaticBufSlot(u.bufId);
+    StaticBuf& sb = g_sbuf[u.bufId];
+    const size_t vtxBytes = u.vtx.size();
+    const size_t idxBytes = u.idx.size() * 2u;
+    bool placedInArena = false;
+    if (StaticArenaOn() && vtxBytes > 0 && idxBytes > 0 &&
+        vtxBytes <= kStaticArenaMaxVtxSlice && idxBytes <= kStaticArenaMaxIdxSlice) {
+        const uint32_t vSize = static_cast<uint32_t>(vtxBytes);
+        const uint32_t iSize = static_cast<uint32_t>(idxBytes);
+        auto fits = [&](const StaticArenaPage& pg, uint32_t& outVtxOff, uint32_t& outIdxOff) -> bool {
+            // Seal already-drawn pages before allocating a new slice so we never map/unmap a drawn page.
+            if (!pg.vbo || pg.retired || pg.lastDrawSerial != 0) return false;
+            const uint32_t vOff = (pg.vtxCursor + 15u) & ~15u;
+            const uint32_t iOff = (pg.idxCursor + 3u) & ~3u;
+            if (vOff > pg.vtxCap || vSize > pg.vtxCap - vOff) return false;
+            if (iOff > pg.idxCap || iSize > pg.idxCap - iOff) return false;
+            outVtxOff = vOff;
+            outIdxOff = iOff;
+            return true;
+        };
+        uint32_t vOff = 0, iOff = 0;
+        int32_t pageIdx = g_activeStaticArenaPage;
+        if (pageIdx < 0 || static_cast<size_t>(pageIdx) >= g_staticArenaPages.size() ||
+            !fits(g_staticArenaPages[pageIdx], vOff, iOff)) {
+            if (pageIdx >= 0 && static_cast<size_t>(pageIdx) < g_staticArenaPages.size()) {
+                g_staticArenaPages[pageIdx].retired = true;
+                g_activeStaticArenaPage = -1;
+            }
+            pageIdx = -1;
+            for (size_t i = 0; i < g_staticArenaPages.size(); ++i) {
+                if (!g_staticArenaPages[i].vbo) { pageIdx = static_cast<int32_t>(i); break; }
+            }
+            if (pageIdx < 0) {
+                pageIdx = static_cast<int32_t>(g_staticArenaPages.size());
+                g_staticArenaPages.push_back(StaticArenaPage{});
+            }
+            StaticArenaPage& np = g_staticArenaPages[pageIdx];
+            np = StaticArenaPage{};
+            G(glGenBuffers(1, &np.vbo));
+            G(glGenBuffers(1, &np.ibo));
+            BindArrayBuf(np.vbo);
+            G(glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(kStaticArenaVtxBytes), nullptr, g_staticUsage));
+            BindElemBuf(np.ibo);
+            G(glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(kStaticArenaIdxBytes), nullptr, g_staticUsage));
+            InvalidateLayoutForVbo(np.vbo);
+            np.vtxCap = kStaticArenaVtxBytes;
+            np.idxCap = kStaticArenaIdxBytes;
+            vOff = 0;
+            iOff = 0;
+            g_activeStaticArenaPage = pageIdx;
+        }
+        StaticArenaPage& pg = g_staticArenaPages[pageIdx];
+#if defined(__VGX_VITA__) && !defined(VGX_GL_STUB) && !defined(VGX_STUB_FN)
+        if (pg.lastDrawSerial == 0 && pg.liveAllocs > 0) {
+            // Never drawn yet (last_frame == OBJ_NOT_USED): glBufferSubData writes in-place via vgl_wr_copy with zero reallocation.
+            BindArrayBuf(pg.vbo);
+            G(glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(vOff), static_cast<GLsizeiptr>(vSize), u.vtx.data()));
+            BindElemBuf(pg.ibo);
+            G(glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(iOff), static_cast<GLsizeiptr>(iSize), u.idx.data()));
+            pg.vtxCursor = vOff + vSize;
+            pg.idxCursor = iOff + iSize;
+            ++pg.liveAllocs;
+            sb.vbo = pg.vbo;
+            sb.ibo = pg.ibo;
+            sb.vtxBase = vOff;
+            sb.idxBase = iOff;
+            sb.arenaPage = pageIdx;
+            placedInArena = true;
+        } else {
+            // Map-and-memcpy avoids VitaGL's non-BUFFERS_SPEEDHACK glBufferSubData full-buffer realloc+copy when the page was drawn,
+            // and returns nullptr on a newly-created OOM page (vOff == 0, gpu_buf->size == 0).
+            BindArrayBuf(pg.vbo);
+            void* vp = G(glMapBufferRange(GL_ARRAY_BUFFER, static_cast<GLintptr>(vOff), static_cast<GLsizeiptr>(vSize),
+                                          GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT));
+            BindElemBuf(pg.ibo);
+            void* ip = vp ? G(glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(iOff), static_cast<GLsizeiptr>(iSize),
+                                               GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT)) : nullptr;
+            if (vp && ip) {
+                std::memcpy(vp, u.vtx.data(), vSize);
+                std::memcpy(ip, u.idx.data(), iSize);
+                G(glUnmapBuffer(GL_ARRAY_BUFFER));
+                G(glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER));
+                pg.vtxCursor = vOff + vSize;
+                pg.idxCursor = iOff + iSize;
+                ++pg.liveAllocs;
+                sb.vbo = pg.vbo;
+                sb.ibo = pg.ibo;
+                sb.vtxBase = vOff;
+                sb.idxBase = iOff;
+                sb.arenaPage = pageIdx;
+                placedInArena = true;
+            } else {
+                if (vp) G(glUnmapBuffer(GL_ARRAY_BUFFER));
+                if (ip) G(glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER));
+                if (pg.liveAllocs == 0) {
+                    G(glDeleteBuffers(1, &pg.vbo));
+                    G(glDeleteBuffers(1, &pg.ibo));
+                    if (S.arrayBuf == pg.vbo) S.arrayBuf = ~0u;
+                    if (S.elemBuf == pg.ibo) S.elemBuf = ~0u;
+                    InvalidateLayoutForVbo(pg.vbo);
+                    pg = StaticArenaPage{};
+                    if (g_activeStaticArenaPage == pageIdx) g_activeStaticArenaPage = -1;
+                }
+            }
+        }
+#elif !defined(VGX_GL_STUB) && !defined(VGX_STUB_FN)
+        BindArrayBuf(pg.vbo);
+        G(glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(vOff), static_cast<GLsizeiptr>(vSize), u.vtx.data()));
+        BindElemBuf(pg.ibo);
+        G(glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(iOff), static_cast<GLsizeiptr>(iSize), u.idx.data()));
+        pg.vtxCursor = vOff + vSize;
+        pg.idxCursor = iOff + iSize;
+        ++pg.liveAllocs;
+        sb.vbo = pg.vbo;
+        sb.ibo = pg.ibo;
+        sb.vtxBase = vOff;
+        sb.idxBase = iOff;
+        sb.arenaPage = pageIdx;
+        placedInArena = true;
+#endif
+    }
+    if (!placedInArena) {
+        G(glGenBuffers(1, &sb.vbo));
+        G(glGenBuffers(1, &sb.ibo));
+        sb.vtxBase = 0;
+        sb.idxBase = 0;
+        sb.arenaPage = -1;
+        BindArrayBuf(sb.vbo);
+        G(glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vtxBytes), u.vtx.data(), g_staticUsage));
+        BindElemBuf(sb.ibo);
+        G(glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(idxBytes), u.idx.data(), g_staticUsage));
+        InvalidateLayoutForVbo(sb.vbo); // new contents: pointers are set again
+    }
+    ++g_staticActiveCount;
 }
 inline void SetScissor(bool on, int x = 0, int y = 0, int w = 0, int h = 0) {
     // (GXV_OVERSCAN: a rectangle given in the picture's pixels goes to GL moved by the margin when the EFB is bound; the cache keeps the picture's own values)
@@ -3549,6 +3826,8 @@ inline int Flight() { // pictures a flipped buffer is kept out of use (GXV_DIREC
     return f;
 }
 bool g_off = false;        // the machine is off for good (a buffer could not be made displayable, or a scene failed to begin): nothing of it costs anything any more
+bool g_offered = false;    // Offer was asked this picture (the host's present hook ran as far as it)
+inline bool IsActive() { return Mode() == 1 && Api() && !g_off && !g_makeFailed; }
 inline size_t SparesExtra() { return Mode() == 1 && Api() && !g_off && !g_makeFailed ? static_cast<size_t>(Flight()) : 0u; }
 void Commit(); // (after the present hook, CopyDisp)
 void Settle(); // (ExecuteFrame, after PlanFrame)
@@ -3770,6 +4049,7 @@ bool CreateTarget() {
         SetupNewTexture(GL_NEAREST);
         G(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_efbDepthTex, 0));
         if (wantStencil) G(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, g_efbDepthTex, 0));
+        InvalidateTexBind();
         if (oldDepth) DeleteGpuTex(oldDepth, "EFB depth of the old size");
     } else {
         if (!g_efbDepthRb) G(glGenRenderbuffers(1, &g_efbDepthRb));
@@ -4025,6 +4305,7 @@ unsigned g_optionalReserve = 0;
 // unordered_map do not move; EvictPrograms empties this when it deletes any).
 struct ProgramFront { uint32_t key; Program* p; };
 ProgramFront g_programFront[1024] = {}; // (1024 like the shader and texture fronts: 64 collided for most of a stage's ~200 programs)
+ProgramFront g_programLast = {};          // 1-entry MRU front cache ahead of g_programFront
 
 // vitaGL has room for 1,024 linked programs and its glCreateProgram does not fail gracefully
 // when they are used up (custom_shaders.c: the slot index stays 0xFFFFFFFF). A tour of the
@@ -4078,7 +4359,10 @@ unsigned DeleteProgramVictims(const std::vector<std::pair<uint64_t, uint32_t>>& 
         g_programs.erase(it);
         ++deleted;
     }
-    if (deleted) for (ProgramFront& f : g_programFront) f = ProgramFront{};
+    if (deleted) {
+        for (ProgramFront& f : g_programFront) f = ProgramFront{};
+        g_programLast = ProgramFront{};
+    }
     return deleted;
 }
 std::atomic<unsigned> g_demandReclaims{0}, g_demandReclaimed{0}; // (basic log: emergencies and programs they deleted)
@@ -4146,6 +4430,7 @@ void EvictProgramMap(bool live) {
         g_programs.erase(it);
     }
     for (ProgramFront& f : g_programFront) f = ProgramFront{};
+    g_programLast = ProgramFront{};
     VGX_LOG("%u programs deleted (unused for 600 frames or more); %u linked now\n", static_cast<unsigned>(n), static_cast<unsigned>(g_programs.size()));
 }
 
@@ -4234,7 +4519,10 @@ void EvictPrograms() {
         if (g_stats.programs) --g_stats.programs;
         g_programs.erase(it); ++deleted; ++free;
     }
-    if (deleted) for (ProgramFront& f : g_programFront) f = ProgramFront{};
+    if (deleted) {
+        for (ProgramFront& f : g_programFront) f = ProgramFront{};
+        g_programLast = ProgramFront{};
+    }
     if (free > WarmProgramReserve()) g_nativeCapacityPressure = false;
 #endif
 }
@@ -4281,6 +4569,10 @@ void RegisterShader(const ShaderSource* s) {
     }
     ids[s->id] = 0;
     srcs[s->id] = s;
+    if (!s->fragment) {
+        if (g_vsUsesCol.size() <= s->id) g_vsUsesCol.resize(s->id + 1, 0);
+        g_vsUsesCol[s->id] = (s->text.find("a_col0") != std::string::npos || s->text.find("a_col1") != std::string::npos) ? 2u : 1u;
+    }
     g_firstVisit.Register(s->fragment, s->keyHash, s->id);
     pend[s->id] = 1;
     attempts[s->id] = ShaderAttempt{};
@@ -4460,6 +4752,7 @@ unsigned ShaderReclaimPrograms(unsigned target, unsigned most, uint64_t minDrawA
     }
     if (deleted) {
         for (ProgramFront& fr : g_programFront) fr = ProgramFront{};
+        g_programLast = ProgramFront{};
         g_stats.shaderReclaimProgramDeletes += deleted;
     }
     return deleted;
@@ -5075,8 +5368,13 @@ Program& GetProgramSlow(uint16_t vsId, uint16_t fsId, bool optional, const DrawR
 // The draw's program: the front cache's hit (one load, a compare) with a small frame; everything else is GetProgramSlow (a ~2.5 KiB frame of its own).
 Program& GetProgram(uint16_t vsId, uint16_t fsId, bool optional = false, const DrawRec* draw = nullptr) {
     const uint32_t key = (static_cast<uint32_t>(vsId) << 16) | fsId;
+    if (__builtin_expect(g_programLast.p && g_programLast.key == key && g_programLast.p->ok, 1)) {
+        if (!optional) WarmDemandProgramReady(key);
+        return *g_programLast.p;
+    }
     auto& fr = g_programFront[((vsId * 7u + fsId) * 2654435761u) >> 22];
     if (__builtin_expect(fr.p && fr.key == key && (fr.p->ok || !GlRetry()), 1)) {
+        if (fr.p->ok) g_programLast = fr;
         if (!optional && fr.p->ok) WarmDemandProgramReady(key);
         return *fr.p;
     }
@@ -5086,6 +5384,7 @@ __attribute__((noinline)) Program& GetProgramSlow(uint16_t vsId, uint16_t fsId, 
     const uint32_t key = (static_cast<uint32_t>(vsId) << 16) | fsId;
     auto& fr = g_programFront[((vsId * 7u + fsId) * 2654435761u) >> 22];
     if (fr.p && fr.key == key && (fr.p->ok || !GlRetry())) { // (as GetProgram: a caller that came here only for the slow tail finds the same answer)
+        if (fr.p->ok) g_programLast = fr;
         if (!optional && fr.p->ok) WarmDemandProgramReady(key);
         return *fr.p;
     }
@@ -5098,6 +5397,7 @@ __attribute__((noinline)) Program& GetProgramSlow(uint16_t vsId, uint16_t fsId, 
             GlAllocBackoff()) {
             fr.key = key;
             fr.p = &it->second;
+            if (it->second.ok) g_programLast = fr;
             if (!optional && it->second.ok) WarmDemandProgramReady(key);
             return it->second;
         }
@@ -5372,11 +5672,21 @@ __attribute__((noinline)) Program& GetProgramSlow(uint16_t vsId, uint16_t fsId, 
     }
     if (it != g_programs.end()) {
         // (a retried link: the entry keeps its address, which g_programFront may hold)
-        it->second = p;
-        if (!optional && p.ok) WarmDemandProgramReady(key);
+        it->second = std::move(p);
+        if (it->second.ok) {
+            fr.key = key;
+            fr.p = &it->second;
+            g_programLast = fr;
+        }
+        if (!optional && it->second.ok) WarmDemandProgramReady(key);
         return it->second;
     }
-    auto& inserted = g_programs.emplace(key, p).first->second;
+    auto& inserted = g_programs.emplace(key, std::move(p)).first->second;
+    if (inserted.ok) {
+        fr.key = key;
+        fr.p = &inserted;
+        g_programLast = fr;
+    }
     if (!optional && inserted.ok) WarmDemandProgramReady(key);
     return inserted;
 }
@@ -5524,6 +5834,21 @@ bool PxDrawCovers(const CmdBuf& buf, const DrawRec& d, int x0, int y0, int x1, i
 // The draw state that was applied last (with the target it was applied for).
 RenderState g_rs;
 bool g_rsValid = false;
+GLuint g_rsFbo = ~0u;
+bool g_rsInPass = false;
+bool g_rsHud = false;
+bool g_rsPassMaskAlpha = false;
+int g_rsRtW = 0, g_rsRtH = 0, g_rsPassX = 0, g_rsPassY = 0, g_rsPassW = 0, g_rsPassH = 0;
+float g_rsPassScale = 1.0f;
+inline void InvalidateRs() {
+    g_rsValid = false;
+    g_rsFbo = ~0u;
+    g_rsInPass = false;
+    g_rsHud = false;
+    g_rsPassMaskAlpha = false;
+    g_rsRtW = g_rsRtH = g_rsPassX = g_rsPassY = g_rsPassW = g_rsPassH = 0;
+    g_rsPassScale = 1.0f;
+}
 
 // ---- aa312: GXV_ATOC (FsKey::atoc; vgx_draw.cpp AtocFs). A draw whose fragment shader ends its alpha test with the coverage ramp is drawn with
 // GL_SAMPLE_ALPHA_TO_COVERAGE on, only into the multisampled EFB (not a pass, not a copy), and the state is off again right after it. The probe: the first time it is
@@ -5579,6 +5904,13 @@ void Census() {
                      static_cast<unsigned long long>(made), static_cast<unsigned long long>(notMsFe), static_cast<unsigned long long>(alphaW), static_cast<unsigned long long>(other));
 }
 } // namespace atocbe
+inline bool AtocProbeOk() { return atocbe::g.probe > 0; }
+inline void SetAtocOff() {
+    if (__builtin_expect(S.atocOn != 0, 0)) {
+        G(glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE));
+        S.atocOn = 0;
+    }
+}
 
 
 // ================================================================ GXV_HUD_NATIVE (hud24): the 2D layer at the screen's own resolution
@@ -5713,6 +6045,9 @@ bool HudApplyRenderState(const RenderState& rs) {
     SetCull(H.flipY ? hudn::SwapCull(rs.cull) : rs.cull);
     SetColorMask(rs.colorWrite != 0, false); // (the display's alpha stays what the present wrote: the picture is opaque there, as after today's present)
     g_rs = rs;
+    g_rsFbo = S.fbo;
+    g_rsInPass = g_inPass;
+    g_rsHud = true;
     g_rsValid = true;
     return true;
 }
@@ -5722,10 +6057,19 @@ bool HudApplyRenderState(const RenderState& rs) {
 // channels when the picture's plan (dplan::g_liveA) says the EFB's alpha is dead after it: then it is not a partial-mask draw to the hardware and hides what is
 // behind it. 0 off (default); 1 on; 2 count only (the decision runs and is counted, the mask is left as it was).
 //   maskfull: every 10 s, one basic-log line (mode 1 / 2): masked unblended draws a picture by what the plan says; the screens are the draws' extents (an upper bound)
-inline int MaskFullMode() {
+inline int MaskFullModeRead() {
     static const int m = [] { const long v = EnvInt("GXV_MASKFULL", 0); return v >= 1 && v <= 5 ? static_cast<int>(v) : 0; }();
     return m;
 }
+inline int MaskFullMode() { return g_beFast2 ? g_f2.maskFullMode : MaskFullModeRead(); }
+inline bool MaskFullCensusRead() { static const bool on = EnvInt("GXV_MASKFULL_CENSUS", 0) != 0; return on; }
+inline bool MaskFullCensusOn() {
+    if (g_beFast2) return g_f2.maskFullCensus;
+    const int m = MaskFullMode();
+    return m == 2 || m == 4 || MaskFullCensusRead();
+}
+inline bool MaskFullRgb8FastRead() { static const bool on = EnvInt("GXV_MASKFULL_RGB8_FAST", 0) != 0; return on; }
+inline bool MaskFullRgb8Fast() { return g_beFast2 ? g_f2.maskFullRgb8Fast : MaskFullRgb8FastRead(); }
 // (hsr24) modes 3, 4, 5 work on the picture's clean prefix (vgx_maskfull.h AnalysePrefix, mfz below). 4: census only. 3: a draw whose program writes alpha 0 gets the full mask while
 // the EFB's alpha is 0 everywhere (needs GXV_FS_ADEAD=1 for such programs; exact: 0 over 0). 5: every unblended RGB-only draw of the prefix gets the full mask and one alpha-only quad
 // puts 0 back before the first reader / writer of the alpha (no new shader). GXV_MASKFULL_TAIL=1: a picture whose alpha is never read before its display copy leaves the quad out
@@ -5791,9 +6135,9 @@ struct FixCensus {
 
 struct MaskFullCensus {
     uint64_t pictures = 0, byWhy[maskfull::kWhyCount] = {}, taken = 0;
-    double screens[maskfull::kWhyCount] = {};
+    uint64_t px[maskfull::kWhyCount] = {};
     uint64_t tailWouldUnmask = 0, tailAppliedUnmask = 0;
-    double tailWouldScreens = 0.0, tailAppliedScreens = 0.0;
+    uint64_t tailWouldPx = 0, tailAppliedPx = 0;
 } g_mf;
 double g_mfLast = 0.0;
 bool g_mfApplied = false; // the colour mask last set by ApplyRenderState was the full one (so that an identical state with another decision is applied again)
@@ -5820,37 +6164,59 @@ bool MaskFullWantZone(const RenderState& rs, const DrawRec* d) {
     return true;
 }
 bool MaskFullWant(const RenderState& rs, const DrawRec* d) {
-    if (MaskFullMode() >= 3) return MaskFullWantZone(rs, d);
-    maskfull::In in;
-    in.onEfb = S.fbo == g_efbFbo && !g_inPass;
-    in.planValid = dplan::g_valid;
-    in.haveRecord = d != nullptr;
-    in.blend = rs.blend != 0; in.colorWrite = rs.colorWrite != 0; in.alphaWrite = rs.alphaWrite != 0; in.dstAlphaZero = rs.dstAlphaZero != 0;
-    in.stencilOp = (d && d->stOp != 0) || g_stWinOpen;
-    const size_t p1 = dplan::Pos() + 1;
-    const bool useTail = dplan::g_tailAlphaDropped && p1 < dplan::g_liveATail.size();
-    in.inRange = p1 < dplan::g_liveA.size();
-    in.liveAfter = in.inRange ? (useTail ? dplan::g_liveATail[p1] : dplan::g_liveA[p1]) : 1;
-    const maskfull::Why why = maskfull::Decide(in);
-    if (why == maskfull::kNotCandidate) return false;
-    ++g_mf.byWhy[why];
-    double drawSc = 0.0;
-    if (d && g_efbW > 0 && g_efbH > 0) {
-        const long x0 = std::max<long>(d->exX, 0), y0 = std::max<long>(d->exY, 0), x1 = std::min<long>(d->exX + d->exW, g_efbW), y1 = std::min<long>(d->exY + d->exH, g_efbH);
-        if (x1 > x0 && y1 > y0) drawSc = static_cast<double>((x1 - x0) * (y1 - y0)) / (static_cast<double>(g_efbW) * g_efbH);
-        g_mf.screens[why] += drawSc;
+    const int mode = MaskFullMode();
+    if (mode >= 3) return MaskFullWantZone(rs, d);
+    if (rs.blend || !rs.colorWrite || rs.alphaWrite || rs.dstAlphaZero) return false;
+    if (d && (d->stOp != 0 || g_stWinOpen)) return false;
+    const bool onEfb = S.fbo == g_efbFbo && !g_inPass;
+    size_t p1 = 0;
+    bool useTail = false;
+    maskfull::Why why;
+    if (!onEfb) {
+        why = maskfull::kNotEfb;
+    } else if (!dplan::g_valid || !d) {
+        why = maskfull::kNoPlan;
+    } else {
+        p1 = dplan::Pos() + 1;
+        if (p1 >= dplan::g_liveA.size()) {
+            why = maskfull::kNoPlan;
+        } else {
+            useTail = dplan::g_tailAlphaDropped && p1 < dplan::g_liveATail.size();
+            const uint8_t liveAfter = useTail ? dplan::g_liveATail[p1] : dplan::g_liveA[p1];
+            why = liveAfter ? maskfull::kAlphaLive : maskfull::kTake;
+        }
     }
-    if (why == maskfull::kAlphaLive && dplan::g_tailAlphaWouldDrop && p1 < dplan::g_liveATail.size() && dplan::g_liveATail[p1] == 0) {
-        ++g_mf.tailWouldUnmask;
-        g_mf.tailWouldScreens += drawSc;
+    if (why != maskfull::kTake) {
+        if (__builtin_expect(MaskFullCensusOn(), 0)) {
+            ++g_mf.byWhy[why];
+            uint64_t drawPx = 0;
+            if (d && g_efbW > 0 && g_efbH > 0) {
+                const long x0 = std::max<long>(d->exX, 0), y0 = std::max<long>(d->exY, 0), x1 = std::min<long>(d->exX + d->exW, g_efbW), y1 = std::min<long>(d->exY + d->exH, g_efbH);
+                if (x1 > x0 && y1 > y0) drawPx = static_cast<uint64_t>(x1 - x0) * static_cast<uint64_t>(y1 - y0);
+                g_mf.px[why] += drawPx;
+            }
+            if (why == maskfull::kAlphaLive && dplan::g_tailAlphaWouldDrop && p1 < dplan::g_liveATail.size() && dplan::g_liveATail[p1] == 0) {
+                ++g_mf.tailWouldUnmask;
+                g_mf.tailWouldPx += drawPx;
+            }
+        }
+        return false;
     }
-    if (why != maskfull::kTake) return false;
-    if (useTail && dplan::g_liveA[p1] == 1) {
-        ++g_mf.tailAppliedUnmask;
-        g_mf.tailAppliedScreens += drawSc;
+    if (__builtin_expect(MaskFullCensusOn(), 0)) {
+        ++g_mf.byWhy[why];
+        uint64_t drawPx = 0;
+        if (d && g_efbW > 0 && g_efbH > 0) {
+            const long x0 = std::max<long>(d->exX, 0), y0 = std::max<long>(d->exY, 0), x1 = std::min<long>(d->exX + d->exW, g_efbW), y1 = std::min<long>(d->exY + d->exH, g_efbH);
+            if (x1 > x0 && y1 > y0) drawPx = static_cast<uint64_t>(x1 - x0) * static_cast<uint64_t>(y1 - y0);
+            g_mf.px[why] += drawPx;
+        }
+        if (useTail && dplan::g_liveA[p1] == 1) {
+            ++g_mf.tailAppliedUnmask;
+            g_mf.tailAppliedPx += drawPx;
+        }
+        ++g_mf.taken;
     }
-    ++g_mf.taken;
-    return MaskFullMode() == 1;
+    return mode == 1;
 }
 void MaskFullZoneLine(double now);
 void MaskFullPicture() {
@@ -5861,6 +6227,7 @@ void MaskFullPicture() {
     if (now - g_mfLast < 10.0) return;
     const MaskFullCensus& c = g_mf;
     const double n = c.pictures ? static_cast<double>(c.pictures) : 1.0;
+    const double invArea = (g_efbW > 0 && g_efbH > 0) ? 1.0 / (static_cast<double>(g_efbW) * static_cast<double>(g_efbH)) : 0.0;
     using namespace maskfull;
     const double all = c.byWhy[kTake] + c.byWhy[kNotEfb] + c.byWhy[kNoPlan] + c.byWhy[kAlphaLive];
     const int fmt = vgx::EfbPixelFormatNow ? vgx::EfbPixelFormatNow() : -1;
@@ -5871,22 +6238,22 @@ void MaskFullPicture() {
                    "kept because the alpha is live %.1f (%.2f), no plan %.1f (%.2f), not the EFB %.1f (%.2f); "
                    "tail-alpha (GXV_MASKFULL_TAIL=%d): %s %.1f (%.2f screens), drops %llu (run %u/%u, staleTrips %llu, unverified %llu, hrwSkips %llu%s); EFB format %d",
                    MaskFullMode(), now - g_mfLast, static_cast<unsigned long long>(c.pictures), all / n,
-                   (c.screens[kTake] + c.screens[kNotEfb] + c.screens[kNoPlan] + c.screens[kAlphaLive]) / n,
-                   c.byWhy[kTake] / n, c.screens[kTake] / n, MaskFullMode() == 1 ? "full mask applied" : "count only: nothing changed",
-                   c.byWhy[kAlphaLive] / n, c.screens[kAlphaLive] / n, c.byWhy[kNoPlan] / n, c.screens[kNoPlan] / n,
-                   c.byWhy[kNotEfb] / n, c.screens[kNotEfb] / n,
+                   (c.px[kTake] + c.px[kNotEfb] + c.px[kNoPlan] + c.px[kAlphaLive]) * invArea / n,
+                   c.byWhy[kTake] / n, c.px[kTake] * invArea / n, MaskFullMode() == 1 ? "full mask applied" : "count only: nothing changed",
+                   c.byWhy[kAlphaLive] / n, c.px[kAlphaLive] * invArea / n, c.byWhy[kNoPlan] / n, c.px[kNoPlan] * invArea / n,
+                   c.byWhy[kNotEfb] / n, c.px[kNotEfb] * invArea / n,
                    MaskFullTailMode(), applying ? "unmasked" : "wouldUnmask",
                    (applying ? c.tailAppliedUnmask : c.tailWouldUnmask) / n,
-                   (applying ? c.tailAppliedScreens : c.tailWouldScreens) / n,
+                   (applying ? c.tailAppliedPx : c.tailWouldPx) * invArea / n,
                    static_cast<unsigned long long>(ta.Drops()), static_cast<unsigned>(ta.Run()), static_cast<unsigned>(ta.Need()),
                    static_cast<unsigned long long>(ta.StaleTrips()), static_cast<unsigned long long>(ta.Unverified()),
                    static_cast<unsigned long long>(ta.HrwSkips()), ta.Off() ? ", OFF after trip" : "", fmt);
     } else {
         autoq::Log("maskfull: mode %d, %.0f s, %llu pictures; a picture: unblended draws with the alpha masked %.1f (%.2f screens by extent): into the EFB with the alpha dead after them %.1f (%.2f screens; %s), "
                    "kept because the alpha is live %.1f (%.2f), no plan %.1f (%.2f), not the EFB %.1f (%.2f); front end's EFB format at the last picture %d (%s: with it every draw is masked, %s)",
-                   MaskFullMode(), now - g_mfLast, static_cast<unsigned long long>(c.pictures), all / n, (c.screens[kTake] + c.screens[kNotEfb] + c.screens[kNoPlan] + c.screens[kAlphaLive]) / n,
-                   c.byWhy[kTake] / n, c.screens[kTake] / n, MaskFullMode() == 1 ? "full mask applied" : "count only: nothing changed", c.byWhy[kAlphaLive] / n, c.screens[kAlphaLive] / n,
-                   c.byWhy[kNoPlan] / n, c.screens[kNoPlan] / n, c.byWhy[kNotEfb] / n, c.screens[kNotEfb] / n, fmt, fmt == 1 ? "RGBA6: alpha kept" : fmt == 0 ? "RGB8: no alpha" : fmt < 0 ? "not known" : "other",
+                   MaskFullMode(), now - g_mfLast, static_cast<unsigned long long>(c.pictures), all / n, (c.px[kTake] + c.px[kNotEfb] + c.px[kNoPlan] + c.px[kAlphaLive]) * invArea / n,
+                   c.byWhy[kTake] / n, c.px[kTake] * invArea / n, MaskFullMode() == 1 ? "full mask applied" : "count only: nothing changed", c.byWhy[kAlphaLive] / n, c.px[kAlphaLive] * invArea / n,
+                   c.byWhy[kNoPlan] / n, c.px[kNoPlan] * invArea / n, c.byWhy[kNotEfb] / n, c.px[kNotEfb] * invArea / n, fmt, fmt == 1 ? "RGBA6: alpha kept" : fmt == 0 ? "RGB8: no alpha" : fmt < 0 ? "not known" : "other",
                    fmt == 0 ? "the masks are all of the EFB having no alpha" : "the masks are the game's own alpha-update-off draws");
     }
     g_mf = MaskFullCensus();
@@ -5930,176 +6297,220 @@ bool ApplyRenderState(const RenderState& rs, const DrawRec* d = nullptr) {
     // of GL state behind this function's back clears g_rsValid; a state whose scissor
     // came out empty is never remembered): nothing to do.
     // (GXV_OVS_STRETCH_FILL: whether a draw is stretched depends on the record too, not only on the state: no short cut after a stretched draw or for a fill quad)
-    const bool ovsFillRec = (g_ovX || g_ovY) && d && (d->cover || d->coverCull) && d->texMask == 0;
-    // (GXV_MASKFULL: the decision is per draw, not per state: the same state with another plan answer is applied again)
-    const bool mfFull = __builtin_expect(MaskFullMode() != 0, 0) && !hudn::g_hud.active ? MaskFullWant(rs, d) : false;
+    const bool ovsFillRec = __builtin_expect((g_ovX | g_ovY) != 0, 0) && d && (d->cover || d->coverCull) && d->texMask == 0;
+    const bool targetSame = g_rsValid && !g_rsHud && S.fbo == g_rsFbo && g_inPass == g_rsInPass && g_rsRtW == g_rtW && g_rsRtH == g_rtH &&
+                            (!g_inPass || (g_rsPassW == g_passW && g_rsPassH == g_passH && g_rsPassX == g_passX && g_rsPassY == g_passY && g_rsPassScale == g_passScale));
+    const bool rsSame = targetSame && g_passMaskAlpha == g_rsPassMaskAlpha && !g_hrwFreshB && !g_fxlRun &&
+                        SameStruct(rs, g_rs) && !g_ovsStretchX && !g_ovsStretchY && !ovsFillRec;
+    // (GXV_MASKFULL: non-candidate draws never enter MaskFullWant; RGB8 EFB skips dplan/extent work when census is off)
+    bool mfFull = false;
+    const int mfMode = MaskFullMode();
+    if (mfMode != 0 && !hudn::g_hud.active && !rs.blend && rs.colorWrite && !rs.alphaWrite && !rs.dstAlphaZero) {
+        if (mfMode == 1 && !MaskFullCensusOn() && g_efbFmt == 0 && MaskFullRgb8Fast()) {
+            mfFull = (S.fbo == g_efbFbo && !g_inPass && !(d && (d->stOp != 0 || g_stWinOpen)));
+        } else {
+            mfFull = MaskFullWant(rs, d);
+        }
+    }
     g_mfDrawFull = mfFull;
-    if (g_rsValid && SameStruct(rs, g_rs) && !g_ovsStretchX && !g_ovsStretchY && !ovsFillRec && mfFull == g_mfApplied) return true;
+    if (rsSame && mfFull == g_mfApplied) return true;
     if (__builtin_expect(hudn::g_hud.active, 0)) { g_ovsAx = g_ovsAy = 1.0f; return HudApplyRenderState(rs); } // (GXV_HUD_NATIVE: a 2D tail drawn into the display)
-    float zNear = rs.zNear, zFar = rs.zFar;
-    if (const unsigned sm = SanMode()) { // (GXV_SANITIZE: a viewport of no area or of non-finite numbers is not drawn into; a NaN depth range becomes 0..1)
-        if (!sanitize::ViewportUsable(rs.vpX, rs.vpY, rs.vpW, rs.vpH)) {
-            ++g_san.badViewport;
-            VGX_LOG_N(8, "GXV_SANITIZE: viewport %g,%g %gx%g%s\n", rs.vpX, rs.vpY, rs.vpW, rs.vpH, sanitize::Acts(sm) ? ": draw skipped" : "");
-            if (sanitize::Acts(sm)) { ++g_san.skippedDraws; return false; }
-        }
-        if (!sanitize::Finite(zNear) || !sanitize::Finite(zFar)) {
-            ++g_san.badDepthRange;
-            VGX_LOG_N(8, "GXV_SANITIZE: depth range %g..%g%s\n", zNear, zFar, sanitize::Acts(sm) ? ": 0..1 used" : "");
-            if (sanitize::Acts(sm)) { zNear = sanitize::DepthValue(zNear, 0.0f); zFar = sanitize::DepthValue(zFar, 1.0f); }
-        }
-    }
-    const float ps = g_inPass ? g_passScale : 1.0f; // (GXV_PASSHALF)
-    const float sx = ScaleX() * ps, sy = ScaleY() * ps;
-    // Inside an offscreen pass the target is the pass rectangle: same pixels, moved to the origin.
-    const int ox = g_inPass ? g_passX : 0, oy = g_inPass ? g_passY : 0;
-    const int tw = g_inPass ? g_passW : g_rtW, th = g_inPass ? g_passH : g_rtH;
-    static struct {
-        bool valid = false;
-        float scX = 0, scY = 0, scW = 0, scH = 0, sx = -1, sy = -1;
-        int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
-    } g_scMath;
-    if (!g_scMath.valid || g_scMath.scX != rs.scX || g_scMath.scY != rs.scY || g_scMath.scW != rs.scW || g_scMath.scH != rs.scH || g_scMath.sx != sx || g_scMath.sy != sy) {
-        g_scMath.scX = rs.scX; g_scMath.scY = rs.scY; g_scMath.scW = rs.scW; g_scMath.scH = rs.scH; g_scMath.sx = sx; g_scMath.sy = sy;
-        g_scMath.rx0 = Rnd(rs.scX * sx); g_scMath.ry0 = Rnd(rs.scY * sy);
-        g_scMath.rx1 = Rnd((rs.scX + rs.scW) * sx); g_scMath.ry1 = Rnd((rs.scY + rs.scH) * sy);
-        g_scMath.valid = true;
-    }
-    int x0 = g_scMath.rx0 - ox, y0 = g_scMath.ry0 - oy, x1 = g_scMath.rx1 - ox, y1 = g_scMath.ry1 - oy;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > tw) x1 = tw;
-    if (y1 > th) y1 = th;
-    if (g_inPass && g_hoistClip.on) { // (GXV_HOIST_GRID: only the pixels the hoisted copy can read; the rest of the target is never read)
-        x0 = std::max(x0, g_hoistClip.x0);
-        y0 = std::max(y0, g_hoistClip.y0);
-        x1 = std::min(x1, g_hoistClip.x1);
-        y1 = std::min(y1, g_hoistClip.y1);
-    }
-    if (x1 <= x0 || y1 <= y0) return false;
-    static struct {
-        bool valid = false;
-        float vpX = 0, vpY = 0, vpW = 0, vpH = 0, sx = -1, sy = -1;
-        int vx = 0, vy = 0, vw = 0, vh = 0;
-    } g_vpMath;
-    auto getVp = [&]() {
-        if (!g_vpMath.valid || g_vpMath.vpX != rs.vpX || g_vpMath.vpY != rs.vpY || g_vpMath.vpW != rs.vpW || g_vpMath.vpH != rs.vpH || g_vpMath.sx != sx || g_vpMath.sy != sy) {
-            g_vpMath.vpX = rs.vpX; g_vpMath.vpY = rs.vpY; g_vpMath.vpW = rs.vpW; g_vpMath.vpH = rs.vpH; g_vpMath.sx = sx; g_vpMath.sy = sy;
-            g_vpMath.vx = Rnd(rs.vpX * sx); g_vpMath.vy = Rnd(rs.vpY * sy);
-            g_vpMath.vw = Rnd(rs.vpW * sx); g_vpMath.vh = Rnd(rs.vpH * sy);
-            g_vpMath.valid = true;
-        }
-    };
-    // (GXV_OVERSCAN) A draw into the EFB with a full viewport is widened: its viewport is the whole allocation and its projection's x / y rows are scaled (Draw), so
-    // the margin gets the picture's own continuation; every other draw is shifted only (SetViewport / SetScissor) and kept inside the picture by a scissor. The scissor
-    // of a widened axis that was the whole picture becomes the whole allocation.
-    const bool ovsAct = !g_inPass && (g_ovX || g_ovY) && S.fbo == g_efbFbo;
-    int sx0 = x0, sx1 = x1, sy0 = y0, sy1 = y1; // (the scissor, in the picture's pixels)
-    bool ovsFull = false;                       // (the scissor covers the whole allocation)
-    if (ovsAct) {
-        getVp();
-        const int vx = g_vpMath.vx, vy = g_vpMath.vy, vw = g_vpMath.vw, vh = g_vpMath.vh;
-        if (g_ovsFxCopy && !g_ovsFxPhase && d && (d->cover || d->coverCull) && !rs.blend && rs.colorWrite && OvsFxCut() && d->exX <= 0 && d->exY <= 0 && d->exX + d->exW >= g_efbW &&
-            d->exY + d->exH >= g_efbH && vx == 0 && vy == 0 && vw == g_rtW && vh == g_rtH) {
-            g_ovsFxPhase = true; // (GXV_OVS_FXCUT: the screen was filled after a copy of it: what follows is the effect's, not the scene's)
-            ++g_ovsN.fxPics;
-        }
-        const bool wide = OvsWiden() && !g_ovsForceShift && !g_ovsFxPhase;
-        if (g_ovsFxPhase && OvsWiden() && !g_ovsForceShift && vx == 0 && vw == g_rtW) ++g_ovsN.fxDraws;
-        const bool exX = wide && g_ovX && vx == 0 && vw == g_rtW, exY = wide && g_ovY && vy == 0 && vh == g_rtH;
-        const bool fill = OvsStretchFill() && d && (d->cover || d->coverCull) && d->texMask == 0 && d->exX <= 0 && d->exY <= 0 && d->exX + d->exW >= g_efbW && d->exY + d->exH >= g_efbH;
-        g_ovsStretchX = fill && exX;
-        g_ovsStretchY = fill && exY;
-        if (g_ovsStretchX || g_ovsStretchY) ++g_ovsStretched;
-        g_ovsAx = exX && !fill ? static_cast<float>(g_rtW) / static_cast<float>(TgtW()) : 1.0f;
-        g_ovsAy = exY && !fill ? static_cast<float>(g_rtH) / static_cast<float>(TgtH()) : 1.0f;
-        if (exX && x0 == 0 && x1 == tw) { sx0 = -g_ovX; sx1 = tw + g_ovX; }
-        if (exY && y0 == 0 && y1 == th) { sy0 = -g_ovY; sy1 = th + g_ovY; }
-        if ((exX && !(x0 == 0 && x1 == tw)) || (exY && !(y0 == 0 && y1 == th))) { // (a widened draw whose own scissor is not the whole picture: it cannot reach the margin)
-            ++g_ovsN.scisIn;
-            const int tol = 6;
-            const bool nearX = exX && (x0 <= tol || x1 >= tw - tol), nearY = exY && (y0 <= tol || y1 >= th - tol);
-            if (nearX || nearY) ++g_ovsN.scisNear;
-            if (OvsScissorMode() >= 1) { // (GXV_OVS_SCISSOR: side by side)
-                if (exX && x0 <= tol) sx0 = -g_ovX;
-                if (exX && x1 >= tw - tol) sx1 = tw + g_ovX;
-                if (exY && y0 <= tol) sy0 = -g_ovY;
-                if (exY && y1 >= th - tol) sy1 = th + g_ovY;
+    const bool geomSame = targetSame && !SanMode() && !g_px.scissor &&
+                          !(g_ovX | g_ovY) && !g_hoistClip.on && !g_ovsStretchX && !g_ovsStretchY && !ovsFillRec && !g_hrwFreshB &&
+                          rs.scX == g_rs.scX && rs.scY == g_rs.scY && rs.scW == g_rs.scW && rs.scH == g_rs.scH &&
+                          rs.vpX == g_rs.vpX && rs.vpY == g_rs.vpY && rs.vpW == g_rs.vpW && rs.vpH == g_rs.vpH &&
+                          rs.zNear == g_rs.zNear && rs.zFar == g_rs.zFar;
+    bool kept = false;
+    if (!geomSame) {
+        float zNear = rs.zNear, zFar = rs.zFar;
+        if (const unsigned sm = SanMode()) { // (GXV_SANITIZE: a viewport of no area or of non-finite numbers is not drawn into; a NaN depth range becomes 0..1)
+            if (!sanitize::ViewportUsable(rs.vpX, rs.vpY, rs.vpW, rs.vpH)) {
+                ++g_san.badViewport;
+                VGX_LOG_N(8, "GXV_SANITIZE: viewport %g,%g %gx%g%s\n", rs.vpX, rs.vpY, rs.vpW, rs.vpH, sanitize::Acts(sm) ? ": draw skipped" : "");
+                if (sanitize::Acts(sm)) { ++g_san.skippedDraws; return false; }
+            }
+            if (!sanitize::Finite(zNear) || !sanitize::Finite(zFar)) {
+                ++g_san.badDepthRange;
+                VGX_LOG_N(8, "GXV_SANITIZE: depth range %g..%g%s\n", zNear, zFar, sanitize::Acts(sm) ? ": 0..1 used" : "");
+                if (sanitize::Acts(sm)) { zNear = sanitize::DepthValue(zNear, 0.0f); zFar = sanitize::DepthValue(zFar, 1.0f); }
             }
         }
-        if (!(exX || exY)) { g_ovsN.nwVp[0] = vx; g_ovsN.nwVp[1] = vy; g_ovsN.nwVp[2] = vw; g_ovsN.nwVp[3] = vh; } // (the census: the last draw that was not widened)
-        ovsFull = sx0 == -g_ovX && sx1 == tw + g_ovX && sy0 == -g_ovY && sy1 == th + g_ovY;
-        if (OvsTraceOn() && g_ovsTraceN < 400) {
-            ++g_ovsTraceN;
-            port_log_summary("ovs: trace picture %u state %d: viewport %d,%d %dx%d scissor %d,%d..%d,%d -> %s%s%s, scissor used %d,%d..%d,%d | %s%s extent %d,%d %dx%d, %u vertices, textures 0x%02x | "
-                             "blend %d (src %d dst %d eq %d) depth test %d func %d write %d | colour %d alpha %d | cull %d",
-                             static_cast<unsigned>(g_ovsN.pics), g_ovsTraceN, vx, vy, vw, vh, x0, y0, x1, y1, exX ? (fill ? "STRETCHED x" : "widened x") : "shifted x", exY ? (fill ? ", STRETCHED y" : ", widened y") : ", shifted y",
-                             g_ovsFxPhase ? " (after a screen effect's fill)" : "", sx0, sy0, sx1, sy1, d && d->cover ? "cover " : "", d && d->coverCull ? "coverCull " : "", d ? d->exX : 0, d ? d->exY : 0, d ? d->exW : 0,
-                             d ? d->exH : 0, d ? static_cast<unsigned>(d->vtxCount) : 0u, d ? static_cast<unsigned>(d->texMask) : 0u, rs.blend ? 1 : 0, static_cast<int>(rs.blendSrc), static_cast<int>(rs.blendDst),
-                             static_cast<int>(rs.blendEq), rs.depthTest ? 1 : 0, static_cast<int>(rs.depthFunc & 7), rs.depthWrite ? 1 : 0, rs.colorWrite ? 1 : 0, rs.alphaWrite ? 1 : 0, static_cast<int>(rs.cull));
+        const float ps = g_inPass ? g_passScale : 1.0f; // (GXV_PASSHALF)
+        const float sx = ScaleX() * ps, sy = ScaleY() * ps;
+        // Inside an offscreen pass the target is the pass rectangle: same pixels, moved to the origin.
+        const int ox = g_inPass ? g_passX : 0, oy = g_inPass ? g_passY : 0;
+        const int tw = g_inPass ? g_passW : g_rtW, th = g_inPass ? g_passH : g_rtH;
+        static struct {
+            bool valid = false;
+            float scX = 0, scY = 0, scW = 0, scH = 0, sx = -1, sy = -1;
+            int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+        } g_scMath;
+        if (!g_scMath.valid || g_scMath.scX != rs.scX || g_scMath.scY != rs.scY || g_scMath.scW != rs.scW || g_scMath.scH != rs.scH || g_scMath.sx != sx || g_scMath.sy != sy) {
+            g_scMath.scX = rs.scX; g_scMath.scY = rs.scY; g_scMath.scW = rs.scW; g_scMath.scH = rs.scH; g_scMath.sx = sx; g_scMath.sy = sy;
+            g_scMath.rx0 = Rnd(rs.scX * sx); g_scMath.ry0 = Rnd(rs.scY * sy);
+            g_scMath.rx1 = Rnd((rs.scX + rs.scW) * sx); g_scMath.ry1 = Rnd((rs.scY + rs.scH) * sy);
+            g_scMath.valid = true;
         }
-        ++g_ovsN.draws;
-        if (exX || exY) ++g_ovsN.widened;
-        else if (!g_ovsForceShift && vw == g_rtW && vh == g_rtH) ++g_ovsN.odd;
-    } else {
-        g_ovsAx = g_ovsAy = 1.0f;
-        g_ovsStretchX = g_ovsStretchY = false;
-    }
-    // A scissor that covers the whole target is no scissor (and on vitaGL an enabled
-    // scissor costs one more full-target draw per update than a disabled one).
-    const bool off = ovsAct ? ovsFull : (x0 == 0 && y0 == 0 && x1 == tw && y1 == th);
-    bool kept = false;
-    if (g_px.scissor && d && S.scissorOn >= 0 && !ovsAct) {
-        // (GXV_PX_SCISSOR: the scissor in place is kept when it and the draw's own both hold every pixel the draw can reach)
-        const bool same = off ? S.scissorOn == 0 : (S.scissorOn == 1 && S.sc[0] == x0 && S.sc[1] == y0 && S.sc[2] == x1 - x0 && S.sc[3] == y1 - y0);
-        if (!same) {
-            const bool on = S.scissorOn == 1;
-            const int c0 = on ? S.sc[0] : 0, c1 = on ? S.sc[1] : 0, c2 = on ? S.sc[0] + S.sc[2] : tw, c3 = on ? S.sc[1] + S.sc[3] : th;
-            kept = PxDrawInside(*d, c0, c1, c2, c3, sx, sy, ox, oy) && PxDrawInside(*d, x0, y0, x1, y1, sx, sy, ox, oy);
-            if (kept) ++g_pxN.scissorKept;
+        int x0 = g_scMath.rx0 - ox, y0 = g_scMath.ry0 - oy, x1 = g_scMath.rx1 - ox, y1 = g_scMath.ry1 - oy;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > tw) x1 = tw;
+        if (y1 > th) y1 = th;
+        if (g_inPass && g_hoistClip.on) { // (GXV_HOIST_GRID: only the pixels the hoisted copy can read; the rest of the target is never read)
+            x0 = std::max(x0, g_hoistClip.x0);
+            y0 = std::max(y0, g_hoistClip.y0);
+            x1 = std::min(x1, g_hoistClip.x1);
+            y1 = std::min(y1, g_hoistClip.y1);
         }
-    }
-    if (kept) {}
-    else if (off && ovsAct && ovsFull && OvsScissorMode() >= 2) SetScissor(true, -g_ovX, -g_ovY, TgtW(), TgtH()); // (GXV_OVS_SCISSOR=2: the whole allocation, said outright)
-    else if (off) SetScissor(false);
-    else SetScissor(true, sx0, sy0, sx1 - sx0, sy1 - sy0);
-    const bool wholeX = ovsAct && (g_ovsAx != 1.0f || g_ovsStretchX), wholeY = ovsAct && (g_ovsAy != 1.0f || g_ovsStretchY);
-    getVp();
-    if (wholeX || wholeY) {
-        // (the widened or stretched axes: the viewport is the whole allocation along them; the other axis as it was)
-        SetViewport(wholeX ? -g_ovX : g_vpMath.vx, wholeY ? -g_ovY : g_vpMath.vy, wholeX ? TgtW() : g_vpMath.vw, wholeY ? TgtH() : g_vpMath.vh);
-    } else {
-        SetViewport(g_vpMath.vx - ox, g_vpMath.vy - oy, g_vpMath.vw, g_vpMath.vh);
-    }
-    if (__builtin_expect(g_hrwFreshB, 0)) SetDepthRange(zNear * g_hrwDepthScale, zFar * g_hrwDepthScale); // (PATCH15: see g_hrwDepthScale)
-    else SetDepthRange(zNear, zFar);
-    if (rs.blend) SetBlend(rs.blendEq == BE_REVSUB ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, MapBlend(rs.blendSrc), MapBlend(rs.blendDst), rs.dstAlphaZero == 2 ? 2 : (rs.dstAlphaZero ? 1 : 0));
-    else SetBlendOff();
-    if (rs.depthTest && __builtin_expect(g_hrwFreshB && (g_hrwFreshDebug & 1), 0)) {  // (GXV_HRW_FRESH_DEBUG bit 1)
-        SetDepthTest(false);
-        SetDepthMask(false);
-    } else if (rs.depthTest) {
-        SetDepthTest(true, kCmp[rs.depthFunc & 7]);
-        SetDepthMask(rs.depthWrite != 0);
-    } else {
-        SetDepthTest(false);
-        SetDepthMask(false);
-    }
-    SetCull(rs.cull);
-    SetColorMask(rs.colorWrite != 0, rs.alphaWrite != 0);
-    g_mfApplied = mfFull;
-    if (__builtin_expect(mfFull, 0)) { g_zaInternal = true; SetColorMask(true, true); g_zaInternal = false; } // (GXV_MASKFULL=1/3/5: the alpha is dead after this draw: all four channels, so that it hides what is behind it)
-    if (__builtin_expect(g_fxlRun, 0) && rs.blend) {
-        // (GXV_FXLOWRES=1, a draw of the reduced-size run: an "over" draw also multiplies the target's alpha by 1 - its own; an additive one
-        // leaves it. The moved draws write no alpha of their own: fxl::Classify.)
-        if (rs.blendDst == BF_INV_SRC_ALPHA) {
-            SetBlend(GL_FUNC_ADD, MapBlend(rs.blendSrc), GL_ONE_MINUS_SRC_ALPHA, 3);
-            SetColorMask(true, true);
+        if (x1 <= x0 || y1 <= y0) return false;
+        static struct {
+            bool valid = false;
+            float vpX = 0, vpY = 0, vpW = 0, vpH = 0, sx = -1, sy = -1;
+            int vx = 0, vy = 0, vw = 0, vh = 0;
+        } g_vpMath;
+        auto getVp = [&]() {
+            if (!g_vpMath.valid || g_vpMath.vpX != rs.vpX || g_vpMath.vpY != rs.vpY || g_vpMath.vpW != rs.vpW || g_vpMath.vpH != rs.vpH || g_vpMath.sx != sx || g_vpMath.sy != sy) {
+                g_vpMath.vpX = rs.vpX; g_vpMath.vpY = rs.vpY; g_vpMath.vpW = rs.vpW; g_vpMath.vpH = rs.vpH; g_vpMath.sx = sx; g_vpMath.sy = sy;
+                g_vpMath.vx = Rnd(rs.vpX * sx); g_vpMath.vy = Rnd(rs.vpY * sy);
+                g_vpMath.vw = Rnd(rs.vpW * sx); g_vpMath.vh = Rnd(rs.vpH * sy);
+                g_vpMath.valid = true;
+            }
+        };
+        // (GXV_OVERSCAN) A draw into the EFB with a full viewport is widened: its viewport is the whole allocation and its projection's x / y rows are scaled (Draw), so
+        // the margin gets the picture's own continuation; every other draw is shifted only (SetViewport / SetScissor) and kept inside the picture by a scissor. The scissor
+        // of a widened axis that was the whole picture becomes the whole allocation.
+        const bool ovsAct = !g_inPass && (g_ovX || g_ovY) && S.fbo == g_efbFbo;
+        int sx0 = x0, sx1 = x1, sy0 = y0, sy1 = y1; // (the scissor, in the picture's pixels)
+        bool ovsFull = false;                       // (the scissor covers the whole allocation)
+        if (ovsAct) {
+            getVp();
+            const int vx = g_vpMath.vx, vy = g_vpMath.vy, vw = g_vpMath.vw, vh = g_vpMath.vh;
+            if (g_ovsFxCopy && !g_ovsFxPhase && d && (d->cover || d->coverCull) && !rs.blend && rs.colorWrite && OvsFxCut() && d->exX <= 0 && d->exY <= 0 && d->exX + d->exW >= g_efbW &&
+                d->exY + d->exH >= g_efbH && vx == 0 && vy == 0 && vw == g_rtW && vh == g_rtH) {
+                g_ovsFxPhase = true; // (GXV_OVS_FXCUT: the screen was filled after a copy of it: what follows is the effect's, not the scene's)
+                ++g_ovsN.fxPics;
+            }
+            const bool wide = OvsWiden() && !g_ovsForceShift && !g_ovsFxPhase;
+            if (g_ovsFxPhase && OvsWiden() && !g_ovsForceShift && vx == 0 && vw == g_rtW) ++g_ovsN.fxDraws;
+            const bool exX = wide && g_ovX && vx == 0 && vw == g_rtW, exY = wide && g_ovY && vy == 0 && vh == g_rtH;
+            const bool fill = OvsStretchFill() && d && (d->cover || d->coverCull) && d->texMask == 0 && d->exX <= 0 && d->exY <= 0 && d->exX + d->exW >= g_efbW && d->exY + d->exH >= g_efbH;
+            g_ovsStretchX = fill && exX;
+            g_ovsStretchY = fill && exY;
+            if (g_ovsStretchX || g_ovsStretchY) ++g_ovsStretched;
+            g_ovsAx = exX && !fill ? static_cast<float>(g_rtW) / static_cast<float>(TgtW()) : 1.0f;
+            g_ovsAy = exY && !fill ? static_cast<float>(g_rtH) / static_cast<float>(TgtH()) : 1.0f;
+            if (exX && x0 == 0 && x1 == tw) { sx0 = -g_ovX; sx1 = tw + g_ovX; }
+            if (exY && y0 == 0 && y1 == th) { sy0 = -g_ovY; sy1 = th + g_ovY; }
+            if ((exX && !(x0 == 0 && x1 == tw)) || (exY && !(y0 == 0 && y1 == th))) { // (a widened draw whose own scissor is not the whole picture: it cannot reach the margin)
+                ++g_ovsN.scisIn;
+                const int tol = 6;
+                const bool nearX = exX && (x0 <= tol || x1 >= tw - tol), nearY = exY && (y0 <= tol || y1 >= th - tol);
+                if (nearX || nearY) ++g_ovsN.scisNear;
+                if (OvsScissorMode() >= 1) { // (GXV_OVS_SCISSOR: side by side)
+                    if (exX && x0 <= tol) sx0 = -g_ovX;
+                    if (exX && x1 >= tw - tol) sx1 = tw + g_ovX;
+                    if (exY && y0 <= tol) sy0 = -g_ovY;
+                    if (exY && y1 >= th - tol) sy1 = th + g_ovY;
+                }
+            }
+            if (!(exX || exY)) { g_ovsN.nwVp[0] = vx; g_ovsN.nwVp[1] = vy; g_ovsN.nwVp[2] = vw; g_ovsN.nwVp[3] = vh; } // (the census: the last draw that was not widened)
+            ovsFull = sx0 == -g_ovX && sx1 == tw + g_ovX && sy0 == -g_ovY && sy1 == th + g_ovY;
+            if (OvsTraceOn() && g_ovsTraceN < 400) {
+                ++g_ovsTraceN;
+                port_log_summary("ovs: trace picture %u state %d: viewport %d,%d %dx%d scissor %d,%d..%d,%d -> %s%s%s, scissor used %d,%d..%d,%d | %s%s extent %d,%d %dx%d, %u vertices, textures 0x%02x | "
+                                 "blend %d (src %d dst %d eq %d) depth test %d func %d write %d | colour %d alpha %d | cull %d",
+                                 static_cast<unsigned>(g_ovsN.pics), g_ovsTraceN, vx, vy, vw, vh, x0, y0, x1, y1, exX ? (fill ? "STRETCHED x" : "widened x") : "shifted x", exY ? (fill ? ", STRETCHED y" : ", widened y") : ", shifted y",
+                                 g_ovsFxPhase ? " (after a screen effect's fill)" : "", sx0, sy0, sx1, sy1, d && d->cover ? "cover " : "", d && d->coverCull ? "coverCull " : "", d ? d->exX : 0, d ? d->exY : 0, d ? d->exW : 0,
+                                 d ? d->exH : 0, d ? static_cast<unsigned>(d->vtxCount) : 0u, d ? static_cast<unsigned>(d->texMask) : 0u, rs.blend ? 1 : 0, static_cast<int>(rs.blendSrc), static_cast<int>(rs.blendDst),
+                                 static_cast<int>(rs.blendEq), rs.depthTest ? 1 : 0, static_cast<int>(rs.depthFunc & 7), rs.depthWrite ? 1 : 0, rs.colorWrite ? 1 : 0, rs.alphaWrite ? 1 : 0, static_cast<int>(rs.cull));
+            }
+            ++g_ovsN.draws;
+            if (exX || exY) ++g_ovsN.widened;
+            else if (!g_ovsForceShift && vw == g_rtW && vh == g_rtH) ++g_ovsN.odd;
         } else {
-            SetColorMask(true, false);
+            g_ovsAx = g_ovsAy = 1.0f;
+            g_ovsStretchX = g_ovsStretchY = false;
+        }
+        // A scissor that covers the whole target is no scissor (and on vitaGL an enabled
+        // scissor costs one more full-target draw per update than a disabled one).
+        const bool off = ovsAct ? ovsFull : (x0 == 0 && y0 == 0 && x1 == tw && y1 == th);
+        if (g_px.scissor && d && S.scissorOn >= 0 && !ovsAct) {
+            // (GXV_PX_SCISSOR: the scissor in place is kept when it and the draw's own both hold every pixel the draw can reach)
+            const bool same = off ? S.scissorOn == 0 : (S.scissorOn == 1 && S.sc[0] == x0 && S.sc[1] == y0 && S.sc[2] == x1 - x0 && S.sc[3] == y1 - y0);
+            if (!same) {
+                const bool on = S.scissorOn == 1;
+                const int c0 = on ? S.sc[0] : 0, c1 = on ? S.sc[1] : 0, c2 = on ? S.sc[0] + S.sc[2] : tw, c3 = on ? S.sc[1] + S.sc[3] : th;
+                kept = PxDrawInside(*d, c0, c1, c2, c3, sx, sy, ox, oy) && PxDrawInside(*d, x0, y0, x1, y1, sx, sy, ox, oy);
+                if (kept) ++g_pxN.scissorKept;
+            }
+        }
+        if (kept) {}
+        else if (off && ovsAct && ovsFull && OvsScissorMode() >= 2) SetScissor(true, -g_ovX, -g_ovY, TgtW(), TgtH()); // (GXV_OVS_SCISSOR=2: the whole allocation, said outright)
+        else if (off) SetScissor(false);
+        else SetScissor(true, sx0, sy0, sx1 - sx0, sy1 - sy0);
+        const bool wholeX = ovsAct && (g_ovsAx != 1.0f || g_ovsStretchX), wholeY = ovsAct && (g_ovsAy != 1.0f || g_ovsStretchY);
+        getVp();
+        if (wholeX || wholeY) {
+            // (the widened or stretched axes: the viewport is the whole allocation along them; the other axis as it was)
+            SetViewport(wholeX ? -g_ovX : g_vpMath.vx, wholeY ? -g_ovY : g_vpMath.vy, wholeX ? TgtW() : g_vpMath.vw, wholeY ? TgtH() : g_vpMath.vh);
+        } else {
+            SetViewport(g_vpMath.vx - ox, g_vpMath.vy - oy, g_vpMath.vw, g_vpMath.vh);
+        }
+        if (__builtin_expect(g_hrwFreshB, 0)) SetDepthRange(zNear * g_hrwDepthScale, zFar * g_hrwDepthScale); // (PATCH15: see g_hrwDepthScale)
+        else SetDepthRange(zNear, zFar);
+    }
+    const bool rasterBase = g_rsValid && !g_rsHud;
+    const bool blendSame = rasterBase && !g_fxlRun &&
+        rs.blend == g_rs.blend &&
+        (!rs.blend || (rs.blendEq == g_rs.blendEq && rs.blendSrc == g_rs.blendSrc && rs.blendDst == g_rs.blendDst && rs.dstAlphaZero == g_rs.dstAlphaZero));
+    if (!blendSame) {
+        if (rs.blend) SetBlend(rs.blendEq == BE_REVSUB ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, MapBlend(rs.blendSrc), MapBlend(rs.blendDst), rs.dstAlphaZero == 2 ? 2 : (rs.dstAlphaZero ? 1 : 0));
+        else SetBlendOff();
+    }
+    const bool depthSame = rasterBase && !g_hrwFreshB &&
+        rs.depthTest == g_rs.depthTest &&
+        (!rs.depthTest || (rs.depthFunc == g_rs.depthFunc && rs.depthWrite == g_rs.depthWrite));
+    if (!depthSame) {
+        if (rs.depthTest && __builtin_expect(g_hrwFreshB && (g_hrwFreshDebug & 1), 0)) {  // (GXV_HRW_FRESH_DEBUG bit 1)
+            SetDepthTest(false);
+            SetDepthMask(false);
+        } else if (rs.depthTest) {
+            SetDepthTest(true, kCmp[rs.depthFunc & 7]);
+            SetDepthMask(rs.depthWrite != 0);
+        } else {
+            SetDepthTest(false);
+            SetDepthMask(false);
+        }
+    }
+    if (!rasterBase || rs.cull != g_rs.cull) SetCull(rs.cull);
+    const bool maskSame = rasterBase && !g_fxlRun &&
+        mfFull == g_mfApplied && rs.colorWrite == g_rs.colorWrite && rs.alphaWrite == g_rs.alphaWrite &&
+        g_passMaskAlpha == g_rsPassMaskAlpha && !__builtin_expect(g_zaWatch, 0);
+    if (!maskSame) {
+        if (__builtin_expect(mfFull, 0)) { g_zaInternal = true; SetColorMask(true, true); g_zaInternal = false; } // (GXV_MASKFULL=1/3/5: the alpha is dead after this draw: all four channels, so that it hides what is behind it)
+        else SetColorMask(rs.colorWrite != 0, !g_passMaskAlpha && rs.alphaWrite != 0);
+        g_mfApplied = mfFull;
+        g_rsPassMaskAlpha = g_passMaskAlpha;
+        if (__builtin_expect(g_fxlRun, 0) && rs.blend) {
+            // (GXV_FXLOWRES=1, a draw of the reduced-size run: an "over" draw also multiplies the target's alpha by 1 - its own; an additive one
+            // leaves it. The moved draws write no alpha of their own: fxl::Classify.)
+            if (rs.blendDst == BF_INV_SRC_ALPHA) {
+                SetBlend(GL_FUNC_ADD, MapBlend(rs.blendSrc), GL_ONE_MINUS_SRC_ALPHA, 3);
+                SetColorMask(true, true);
+            } else {
+                SetColorMask(true, false);
+            }
         }
     }
     g_rs = rs;
+    g_rsFbo = S.fbo;
+    g_rsInPass = g_inPass;
+    g_rsHud = false;
+    g_rsRtW = g_rtW;
+    g_rsRtH = g_rtH;
+    if (g_inPass) {
+        g_rsPassX = g_passX; g_rsPassY = g_passY; g_rsPassW = g_passW; g_rsPassH = g_passH; g_rsPassScale = g_passScale;
+    }
     g_rsValid = !kept; // (a kept scissor is not this state's: the next draw with the same state decides again)
     return true;
 }
@@ -6137,22 +6548,18 @@ void BindTexture(int unit, const TexBind& b, bool cheap = false, bool anisoScope
     Tex& t = g_tex[b.texId];
     BindTex(unit, t.id);
     GlState::LastTexBind& lb = S.lastBind[unit];
-    if (lb.texId == b.texId && lb.texGen == t.gen && lb.anisoGen == g_anisoGen && lb.rungSX == g_rungSX &&
-        lb.wrapS == b.wrapS && lb.wrapT == b.wrapT && lb.minFilter == b.minFilter && lb.magFilter == b.magFilter &&
-        lb.lodSteps == b.lodSteps && lb.cheap == cheap && lb.anisoScopeOff == anisoScopeOff)
-        return;
+    if (__builtin_expect(t.gen == 0, 0)) t.gen = NextTexGen();
+    const uint32_t k1 = static_cast<uint32_t>(b.wrapS & 7u)
+                      | (static_cast<uint32_t>(b.wrapT & 7u) << 3)
+                      | (static_cast<uint32_t>(b.minFilter & 7u) << 6)
+                      | (static_cast<uint32_t>(b.magFilter & 1u) << 9)
+                      | (static_cast<uint32_t>(static_cast<uint8_t>(b.lodSteps)) << 10)
+                      | (cheap ? (1u << 18) : 0u)
+                      | (anisoScopeOff ? (1u << 19) : 0u);
+    const uint64_t key = (static_cast<uint64_t>(t.gen) << 32) | k1;
+    if (lb.key == key) return;
     auto saveLastBind = [&]() {
-        lb.texId = b.texId;
-        lb.texGen = t.gen;
-        lb.anisoGen = g_anisoGen;
-        lb.rungSX = g_rungSX;
-        lb.wrapS = b.wrapS;
-        lb.wrapT = b.wrapT;
-        lb.minFilter = b.minFilter;
-        lb.magFilter = b.magFilter;
-        lb.lodSteps = b.lodSteps;
-        lb.cheap = cheap;
-        lb.anisoScopeOff = anisoScopeOff;
+        lb.key = (static_cast<uint64_t>(t.gen) << 32) | k1;
     };
     static const GLenum kWrap[3] = {GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT};
     static const GLenum kMin[6] = {GL_NEAREST, GL_LINEAR, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR,
@@ -6399,6 +6806,7 @@ void SetLayoutConstants(uint32_t layoutMask) {
     }
 }
 std::atomic<uint64_t> g_directDraws{0}, g_directFallbacks{0};
+uint64_t g_directDrawsLocal = 0;
 #endif
 
 // Program variants (BlendKey / VariantCmd in vgx_cmd.h). vitaGL compares, per draw, the
@@ -8944,9 +9352,13 @@ void StageFrameBegin() {
         const auto mi = g_stageSets.find(kMenuKey);
         if (mi != g_stageSets.end() && !mi->second.recs.empty()) target = kMenuKey;
     }
+    // Throttle clock/file syscalls during live steady play (every 16 frames); keep immediate on stage change, closed screen, or active menu recording.
+    const bool steadyLive = g_screenLive && g_stageRecKey != 0 && target == g_stageTarget;
+    const bool pollTick = !steadyLive || ((g_picSerial & 15u) == 0);
     // this frame's draws also go into the menu list: no stage yet, the pause menu waits for a choice, or the star select / galaxy map is up
-    const bool layerRecent = port_menu_layer_recent && port_menu_layer_recent() != 0;
-    g_menuRec = menuOn && (!g_stageRecKey || (port_screen_quiet && port_screen_quiet() == 1) || layerRecent);
+    const bool quietMenu = port_screen_quiet && port_screen_quiet() == 1;
+    const bool layerRecent = (!steadyLive || g_menuRec || quietMenu || pollTick) && port_menu_layer_recent && port_menu_layer_recent() != 0;
+    g_menuRec = menuOn && (!g_stageRecKey || quietMenu || layerRecent);
     if (MenuSplitMode()) { // (menutrim25) the frame's context, once (the host clock behind port_menu_layer_recent is too dear for every draw)
         g_msCtx.menuRec = g_menuRec;
         g_msCtx.noStage = !g_stageRecKey;
@@ -8955,9 +9367,12 @@ void StageFrameBegin() {
     }
     midhold26::FrameBegin(layerRecent); // (midload26)
     g_stageRecScenario = StageScenario(g_stageRecKey); // (seedrun31 A3: the hint this frame's new records get; 0 = not known)
-    PlayerFilePoll(NowMs()); // (firstuse24 r2)
-    StageJournalPoll(NowMs()); // (seedrun31 A3)
-    SeedWalkDrawnPoll(NowMs()); // (harvprep31, GXV_SEEDWALK=1 only)
+    if (pollTick) {
+        const double pollMs = NowMs();
+        PlayerFilePoll(pollMs); // (firstuse24 r2)
+        StageJournalPoll(pollMs); // (seedrun31 A3)
+        SeedWalkDrawnPoll(pollMs); // (harvprep31, GXV_SEEDWALK=1 only)
+    }
     if (!g_h25q.openSeen && g_h25q.target && g_screenLive && g_stageRecKey && g_stageRecKey == g_stageTarget && g_h25q.target == g_stageTarget) { // (hitch25) the queue at the first live frame
         g_h25q.openSeen = true;
         g_h25q.leftAtOpen = g_stageQueue.size();
@@ -9102,10 +9517,16 @@ inline bool DrawIsOrtho(const CmdBuf& buf, const DrawRec& r) {
 }
 void StageNoteRecord(Program& p, const DrawRec& r, uint32_t lb);
 inline void StageNote(const CmdBuf& buf, Program& p, const DrawRec& r, uint32_t blendKey) {
+    const uint32_t lb = ((static_cast<uint32_t>(r.layoutMask) & 0xFFFu) << 13) | (blendKey & 0x1FFFu);
+    if (__builtin_expect(!MenuSplitMode() && !g_menuRec && !p.playerRec, 1)) {
+        if (!g_stageRecKey || (p.recStage == g_stageRecKey && p.recLB == lb)) return;
+        StageNoteRecord(p, r, lb);
+        return;
+    }
     if (MenuSplitMode()) { // (menutrim25, GXV_STAGEQ_MENUSPLIT) the menu list records 2D draws anywhere and every draw of the menu scenes, each with its class; no 3D draw of play or of the pause menu
         const uint32_t tag = vgx::menusplit::RecordTag(g_msCtx, DrawIsOrtho(buf, r));
         if (tag) {
-            const uint32_t mlb = ((static_cast<uint32_t>(r.layoutMask) & 0xFFFu) << 13) | (blendKey & 0x1FFFu) | tag;
+            const uint32_t mlb = lb | tag;
             if (p.recMenuLB != (mlb | 0x80000000u)) {
                 p.recMenuLB = mlb | 0x80000000u;
                 if (r.vsId < g_vsSrc.size() && r.fsId < g_fsSrc.size() && g_vsSrc[r.vsId] && g_fsSrc[r.fsId] &&
@@ -9118,7 +9539,7 @@ inline void StageNote(const CmdBuf& buf, Program& p, const DrawRec& r, uint32_t 
             }
         }
     } else if (g_menuRec) { // (GXV_STAGEWARM_MENU) the menu list; the draw is also recorded under its stage below
-        const uint32_t mlb = ((static_cast<uint32_t>(r.layoutMask) & 0xFFFu) << 13) | (blendKey & 0x1FFFu);
+        const uint32_t mlb = lb;
         if (p.recMenuLB != (mlb | 0x80000000u)) {
             p.recMenuLB = mlb | 0x80000000u;
             if (r.vsId < g_vsSrc.size() && r.fsId < g_fsSrc.size() && g_vsSrc[r.vsId] && g_fsSrc[r.fsId] &&
@@ -9128,7 +9549,6 @@ inline void StageNote(const CmdBuf& buf, Program& p, const DrawRec& r, uint32_t 
     }
     if (p.playerRec) PlayerNote(p, r, blendKey); // (firstuse24, GXV_PLAYERWARM)
     if (!g_stageRecKey) return;
-    const uint32_t lb = ((static_cast<uint32_t>(r.layoutMask) & 0xFFFu) << 13) | (blendKey & 0x1FFFu);
     if (p.recStage == g_stageRecKey && p.recLB == lb) return;
     StageNoteRecord(p, r, lb);
 }
@@ -10287,21 +10707,28 @@ inline void StencilOn(uint8_t op) {
     // (GXV_SHADOW_STENCIL_BREAK, tests: the operation made wrong on purpose - 1 the back faces decrement, 2 no reset (ZERO keeps), 3 the
     // silhouette's SET keeps, 4 the fill's test is "equal"; every picture of a run must then differ from the switch off in some frame)
     static const long brk = DiagnosticInt("GXV_SHADOW_STENCIL_BREAK", 0);
-    if (brk) {
+    if (__builtin_expect(brk != 0, 0)) {
+        S.stencilOp = 0xFF;
         const uint8_t o = op & ST_OPMASK;
         if (brk == 1 && o == ST_INCR) op = static_cast<uint8_t>((op & ~ST_OPMASK) | ST_DECR);
-        else if (brk == 2 && o == ST_ZERO) { G(glDisable(GL_STENCIL_TEST)); return; }
-        else if (brk == 3 && o == ST_SET) { G(glDisable(GL_STENCIL_TEST)); return; }
-        else if (brk == 4 && o == ST_TEST) { G(glStencilFunc(GL_EQUAL, 0, 0xFF)); G(glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP)); G(glStencilMask(0xFF)); G(glEnable(GL_STENCIL_TEST)); return; }
+        else if (brk == 2 && o == ST_ZERO) { G(glDisable(GL_STENCIL_TEST)); S.stencilOn = 0; return; }
+        else if (brk == 3 && o == ST_SET) { G(glDisable(GL_STENCIL_TEST)); S.stencilOn = 0; return; }
+        else if (brk == 4 && o == ST_TEST) { G(glStencilFunc(GL_EQUAL, 0, 0xFF)); G(glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP)); G(glStencilMask(0xFF)); G(glEnable(GL_STENCIL_TEST)); S.stencilOn = 1; return; }
     }
+    const uint8_t sop = op & ST_OPMASK;
+    if (S.stencilOn == 1 && S.stencilOp == sop) return;
     // (dm65: the layout and the operations are port/shadow_stencil.h's, which tests/shstencil_test.cpp runs through a model of the stencil unit)
-    const port::shstencil::Setting st = port::shstencil::ForOp(op & ST_OPMASK);
+    const port::shstencil::Setting st = port::shstencil::ForOp(sop);
     static const GLenum kFn[3] = {GL_ALWAYS, GL_NOTEQUAL, GL_EQUAL};
     static const GLenum kAct[4] = {GL_KEEP, GL_REPLACE, GL_INCR, GL_DECR};
     G(glStencilFunc(kFn[st.func], st.ref, st.funcMask));
     G(glStencilOp(GL_KEEP, GL_KEEP, kAct[st.depthPass]));
     G(glStencilMask(st.writeMask));
-    G(glEnable(GL_STENCIL_TEST));
+    if (S.stencilOn != 1) {
+        G(glEnable(GL_STENCIL_TEST));
+        S.stencilOn = 1;
+    }
+    S.stencilOp = brk ? 0xFF : sop;
 }
 // ---- GXV_ALPHATEST_PREPASS (dread25; vgx_prepass.h has the argument, vgx_draw.cpp PrepassFs the front end's half): a record whose fragment shader is a PREPASS key is
 // drawn as a depth-only pass (the colour and alpha masked) and a colour pass (the colour variant: no `discard`; depth EQUAL, no depth write). Mode 1: the two together at the
@@ -10477,6 +10904,10 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
         return;
     }
     p.drawSerial = g_serial;
+    if (!g_inPass && !g_fxOpen && !hudn::g_hud.active && (S.fbo == g_efbFbo || S.fbo == ~0u)) {
+        if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
+        else if (S.fbo == ~0u) BindFbo(g_efbFbo);
+    }
     g_mfProgZero = p.fsAlphaZero; // (hsr24, GXV_MASKFULL=3)
     g_mfDrawFull = false; // (fix25: set again by ApplyRenderState)
 #ifdef __VGX_VITA__
@@ -10493,8 +10924,12 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
         InvalidateLayout();
         S.unit = -1;
         for (GLuint& t : S.tex) t = ~0u;
-        for (auto& lb : S.lastBind) lb.texId = ~0u; // (BindTexture's own short-circuit: GXV_GLCACHE=0 must rebind and re-apply the sampler state too)
+        InvalidateTexBind(); // (BindTexture's own short-circuit: GXV_GLCACHE=0 must rebind and re-apply the sampler state too)
+        S.stencilOn = -1;
+        S.stencilOp = 0xFF;
+        S.atocOn = AtocProbeOk() ? -1 : 0;
         if (!(g_rsValid && std::memcmp(&r.rs, &g_rs, sizeof r.rs) == 0)) {
+            g_rsValid = false;
             S.scissorOn = S.blendOn = S.depthTest = S.depthMask = S.cullOn = S.colorMask = -1;
             S.sc[2] = S.vp[2] = -1;
             S.zn = -1;
@@ -10503,14 +10938,22 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
         }
     }
     GLuint vbo, ibo;
+    uint32_t vtxBase = r.vtxOffset;
+    uint32_t idxByteOffset = static_cast<uint32_t>(r.idxOffset) * 2u;
     if (r.vbuf) {
 #if defined(GXV_DRAW_REJECT_COUNTERS) && GXV_DRAW_REJECT_COUNTERS
         if (r.vbuf >= g_sbuf.size() || !g_sbuf[r.vbuf].vbo) { DrawRejectNote(RejectStatic,buf,r); return; }
 #else
         if (r.vbuf >= g_sbuf.size() || !g_sbuf[r.vbuf].vbo) return;
 #endif
-        vbo = g_sbuf[r.vbuf].vbo;
-        ibo = g_sbuf[r.vbuf].ibo;
+        const StaticBuf& sb = g_sbuf[r.vbuf];
+        vbo = sb.vbo;
+        ibo = sb.ibo;
+        vtxBase += sb.vtxBase;
+        idxByteOffset += sb.idxBase;
+        if (sb.arenaPage >= 0 && static_cast<size_t>(sb.arenaPage) < g_staticArenaPages.size()) {
+            g_staticArenaPages[sb.arenaPage].lastDrawSerial = g_picSerial;
+        }
     } else {
 #if defined(GXV_DRAW_REJECT_COUNTERS) && GXV_DRAW_REJECT_COUNTERS
         if (r.vchunk >= g_streamVbo.size()) { DrawRejectNote(RejectStream,buf,r); return; }
@@ -10546,19 +10989,26 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
     // after glUseProgram / glUniform*, custom_shaders.c upload_uniforms; gxm.c scene_reset
     // restores the viewport and the region clip, nothing else).
     const bool sceneStart = (S.fbo != g_inUseFbo || g_fbDirty) && S.program == p.id;
-    const bool fresh = p.serial != g_serial || p.uniformBuffer != &buf || sceneStart;
+    const bool freshBuf = p.serial != g_serial || p.uniformBuffer != &buf;
+    const bool fresh = freshBuf || sceneStart;
 #ifdef __VGX_VITA__
     // cpu24, GXV_BE_USEPROG=1 (default 0): on the first draw of a program (fresh) that GXV_UNI_SHADOW serves, the shadow path below does
     // glUseProgram(0) + glUseProgram(id) anyway; vitaGL's glUseProgram only stores the current program and sets its dirty flags (patches 0005 / 0014 leave
     // it so; a no-op when the id is already current), so the call UseProgram would make first changes nothing that the pair does not set again.
     // Its bookkeeping (S.program, the counters, the dirty flags) is done here without the call. Exact: vitaGL ends in the same state.
+    bool shadowNeedZero = true;
+    bool shadowUseProgDeferred = false;
     if (g_f2.useProg && fresh && g_uniShadow && p.shadow) {
         if (S.program != p.id) {
             ++C.programUses;
             if (beprof::g_frame) ++beprof::g_progSwitches;
+            if (!g_noCache && S.program != ~0u) shadowNeedZero = false; // (vitaGL's cur_program is not p.id yet: glUseProgram(p.id) alone marks both stages dirty)
             S.program = p.id;
             g_uniDirtyV = g_uniDirtyF = true;
             ++g_f2UseProgSkipped;
+        } else if (!g_noCache) {
+            shadowUseProgDeferred = true;
+            shadowNeedZero = false;
         }
     } else
 #endif
@@ -10648,16 +11098,18 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
     // stages dirty, the ring copy kept: GXV_VGL_UNIREUSE points sceGxm at it again), and only blocks whose values differ from
     // vitaGL's are written. The same bytes reach vitaGL's buffers as with glUniform4fv / glUniformMatrix4fv.
     const bool viaShadow = g_uniShadow && p.shadow;
+    uint32_t vitaDirtyStages = 0;
     if (viaShadow) {
-        if (fresh) {
-            G(glUseProgram(0));
+        if (fresh && !shadowUseProgDeferred) {
+            if (shadowNeedZero) G(glUseProgram(0));
             G(glUseProgram(p.id));
             g_uniDirtyV = g_uniDirtyF = true;
+            vitaDirtyStages = 3u;
         }
         uint32_t wrote = 0;
         auto shadowBlock = [&](int s, int b, GLint words, size_t skip) {
             const bool hudB = b == UB_PROJ && projAlt;
-            if (!p.sh[s].ok || r.ublock[b] == kNoBlock || (!fresh && !(b == UB_PROJ && projForce) && p.applied[b] == r.ublock[b])) return;
+            if (!p.sh[s].ok || r.ublock[b] == kNoBlock || (!freshBuf && !(b == UB_PROJ && projForce) && p.applied[b] == r.ublock[b])) return;
             const float* src = hudB ? projAlt : (b == UB_TEV && p.tevGather ? gatherTev() : u + r.ublock[b] + skip);
             const size_t bytes = static_cast<size_t>(words) * sizeof(float);
             uint32_t w = 0;
@@ -10701,6 +11153,7 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
             vglUniformShadowWritten(p.id, wrote);
             if (wrote & 1u) g_uniDirtyV = true;
             if (wrote & 2u) g_uniDirtyF = true;
+            vitaDirtyStages |= wrote;
         }
     }
     const auto viaGl = [&](int s) { return !viaShadow || !p.sh[s].ok; };
@@ -10713,32 +11166,113 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
         C.uniformBytes += 64;
         if (beprof::g_frame) { ++beprof::g_uniCalls; beprof::g_uniBytes += 64; }
         g_uniDirtyV = true;
+#ifdef __VGX_VITA__
+        vitaDirtyStages |= 1u;
+#endif
     }
-    if (viaGl(US_MV) && p.mv != -1 && need(UB_MV, p.nMv * 4)) { up4(p.mv, p.nMv, u + r.ublock[UB_MV]); g_uniDirtyV = true; }
-    if (viaGl(US_TM) && p.tm != -1 && need(UB_TEXM, p.nTm * 4)) { up4(p.tm, p.nTm, u + r.ublock[UB_TEXM]); g_uniDirtyV = true; }
-    if (viaGl(US_PTM) && p.ptm != -1 && need(UB_TEXM, p.nPtm * 4, 96)) { up4(p.ptm, p.nPtm, u + r.ublock[UB_TEXM] + 96); g_uniDirtyV = true; }
+    if (viaGl(US_MV) && p.mv != -1 && need(UB_MV, p.nMv * 4)) { up4(p.mv, p.nMv, u + r.ublock[UB_MV]); g_uniDirtyV = true;
+#ifdef __VGX_VITA__
+        vitaDirtyStages |= 1u;
+#endif
+    }
+    if (viaGl(US_TM) && p.tm != -1 && need(UB_TEXM, p.nTm * 4)) { up4(p.tm, p.nTm, u + r.ublock[UB_TEXM]); g_uniDirtyV = true;
+#ifdef __VGX_VITA__
+        vitaDirtyStages |= 1u;
+#endif
+    }
+    if (viaGl(US_PTM) && p.ptm != -1 && need(UB_TEXM, p.nPtm * 4, 96)) { up4(p.ptm, p.nPtm, u + r.ublock[UB_TEXM] + 96); g_uniDirtyV = true;
+#ifdef __VGX_VITA__
+        vitaDirtyStages |= 1u;
+#endif
+    }
     if (viaGl(US_PAL) && p.pal != -1 && need(UB_PAL, p.nPal * 4)) {
         up4(p.pal, p.nPal, u + r.ublock[UB_PAL]);
         ++C.palCalls;
         C.palBytes += static_cast<uint32_t>(p.nPal) * 16u;
         g_uniDirtyV = true;
+#ifdef __VGX_VITA__
+        vitaDirtyStages |= 1u;
+#endif
     }
-    if (viaGl(US_LT) && p.lt != -1 && need(UB_LIGHT, p.nLt * 4)) { up4(p.lt, p.nLt, u + r.ublock[UB_LIGHT]); g_uniDirtyV = true; }
-    auto needTev = [&]() -> bool {
-        if (!p.tevGather) return need(UB_TEV, tevNeedWords);
-        if (r.ublock[UB_TEV] == kNoBlock) return false;
-        if (fresh || p.applied[UB_TEV] == kNoBlock) return true;
-        if (p.applied[UB_TEV] == r.ublock[UB_TEV]) return false;
-        const size_t baseA = r.ublock[UB_TEV], baseB = p.applied[UB_TEV], sz = buf.uni.size();
-        const GLint cnt = p.nTev > 32 ? 32 : p.nTev;
-        for (GLint i = 0; i < cnt; ++i) {
-            const size_t off = static_cast<size_t>(p.tevSrc[i]) * 4u;
-            if (baseA + off + 4u > sz || baseB + off + 4u > sz) return true;
-            if (!SameUniforms(u + baseA + off, u + baseB + off, 4u)) return true;
+    if (viaGl(US_LT) && p.lt != -1 && need(UB_LIGHT, p.nLt * 4)) { up4(p.lt, p.nLt, u + r.ublock[UB_LIGHT]); g_uniDirtyV = true;
+#ifdef __VGX_VITA__
+        vitaDirtyStages |= 1u;
+#endif
+    }
+    if (viaGl(US_TEV) && p.tev != -1 && p.nTev > 0 && r.ublock[UB_TEV] != kNoBlock) {
+        const bool sameOffset = !fresh && p.applied[UB_TEV] == r.ublock[UB_TEV];
+        if (!sameOffset) {
+            const bool tevCacheOn = (g_beFast2 ? g_f2.tevCache : (EnvInt("GXV_TEV_CACHE", 1) != 0)) && !g_noCache;
+            const GLint cnt = p.tevGather && p.nTev > 32 ? 32 : p.nTev;
+            const size_t upWords = static_cast<size_t>(cnt) * 4u;
+            const bool canReuseLastTev = tevCacheOn && !fresh && p.lastTev.size() == upWords;
+            bool skipUpload = false;
+            const float* src = nullptr;
+            bool safeToCache = false;
+            if (p.tevGather) {
+                if (!fresh && p.applied[UB_TEV] != kNoBlock) {
+                    bool diff = false;
+                    const size_t baseA = r.ublock[UB_TEV], baseB = p.applied[UB_TEV], sz = buf.uni.size();
+                    for (GLint i = 0; i < cnt; ++i) {
+                        const size_t off = static_cast<size_t>(p.tevSrc[i]) * 4u;
+                        if (baseA + off + 4u > sz || baseB + off + 4u > sz || !SameUniforms(u + baseA + off, u + baseB + off, 4u)) {
+                            diff = true;
+                            break;
+                        }
+                    }
+                    if (!diff) skipUpload = true;
+                }
+                if (!skipUpload) {
+                    src = gatherTev();
+                    safeToCache = true;
+                    if (canReuseLastTev && SameUniforms(p.lastTev.data(), src, upWords)) skipUpload = true;
+                }
+            } else {
+                const size_t off = r.ublock[UB_TEV];
+                const bool validRange = off <= buf.uni.size() && upWords <= buf.uni.size() - off;
+                if (validRange) {
+                    src = u + off;
+                    safeToCache = true;
+                    if (!fresh && p.applied[UB_TEV] != kNoBlock) {
+                        const size_t old = p.applied[UB_TEV];
+                        if (old <= buf.uni.size() && upWords <= buf.uni.size() - old && SameUniforms(u + old, src, upWords))
+                            skipUpload = true;
+                    }
+                    if (!skipUpload && canReuseLastTev && SameUniforms(p.lastTev.data(), src, upWords))
+                        skipUpload = true;
+                } else if (!need(UB_TEV, tevNeedWords)) {
+                    skipUpload = true;
+                }
+            }
+            if (!skipUpload) {
+                if (!src) src = gatherTev();
+                up4(p.tev, p.nTev, src);
+                if (tevCacheOn && safeToCache) {
+                    p.lastTev.resize(upWords);
+                    std::memcpy(p.lastTev.data(), src, upWords * sizeof(float));
+                } else {
+                    p.lastTev.clear();
+                }
+                g_uniDirtyF = true;
+#ifdef __VGX_VITA__
+                vitaDirtyStages |= 2u;
+#endif
+            }
         }
-        return false;
-    };
-    if (viaGl(US_TEV) && p.tev != -1 && p.nTev > 0 && needTev()) { up4(p.tev, p.nTev, gatherTev()); g_uniDirtyF = true; }
+    }
+#ifdef __VGX_VITA__
+    if (shadowUseProgDeferred && vitaDirtyStages != 3u) {
+        if (vglUseProgramClean) {
+            G(vglUseProgramClean(p.id, static_cast<uint8_t>(vitaDirtyStages)));
+            if (vitaDirtyStages & 1u) g_uniDirtyV = true;
+            if (vitaDirtyStages & 2u) g_uniDirtyF = true;
+        } else {
+            G(glUseProgram(0));
+            G(glUseProgram(p.id));
+            g_uniDirtyV = g_uniDirtyF = true;
+        }
+    }
+#endif
     for (int b = 0; b < UB_COUNT; ++b) {
         if (r.ublock[b] != kNoBlock || fresh) p.applied[b] = r.ublock[b];
     }
@@ -10790,14 +11324,18 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
 
 #ifdef __VGX_VITA__
     const bool direct = r.prim == PRIM_TRIANGLES && GxmDirectOn() && (!(r.layoutMask & VL_QALL) || DirectPackedOn()); // (GXV_VTXPACK: see DirectPackedOn)
+    const DirectMemo* directMemo = nullptr;
     if (direct) {
         // (GXV_BE_FAST: nothing to do when every location the layout leaves to a constant has its array off and its constant set,
         // which is exactly when SetLayoutConstants would call nothing)
         if (!g_beFast) SetLayoutConstants(r.layoutMask);
-        else if (const uint32_t cb = DirectFor(r.layoutMask).constBits; (cb & S.attrEnabled) || (cb & ~S.attrConstSet)) SetLayoutConstants(r.layoutMask);
+        else {
+            directMemo = &DirectFor(r.layoutMask);
+            if ((directMemo->constBits & S.attrEnabled) || (directMemo->constBits & ~S.attrConstSet)) SetLayoutConstants(r.layoutMask);
+        }
     } else
 #endif
-    SetLayout(vbo, r.layoutMask, r.vtxOffset);
+    SetLayout(vbo, r.layoutMask, vtxBase);
     BindElemBuf(ibo);
     DP(4);
 
@@ -10813,7 +11351,10 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
     TouchTarget(DN_KEEP, __builtin_expect(sfz::g_drawFills, 0) && !(g_ovX || g_ovY) ? 8 : 0); // (GXV_SILH_FUSE: the fused fill writes all four channels of every pixel; GXV_COLOR_LOADSKIP bit 8)
     const bool stOn = __builtin_expect(r.stOp != 0, 0) && S.fbo == g_efbFbo && StencilActive();
     if (stOn) StencilOn(r.stOp);
-    else if (__builtin_expect(r.stOp != 0, 0)) ++g_stMis;
+    else {
+        SetStencilOff();
+        if (__builtin_expect(r.stOp != 0, 0)) ++g_stMis;
+    }
     DP(5);
     BEPROF_MARK(kDrawTex);
     // (GXV_GPU_ATTRIB=1, TEST: an EFB triangle draw keeps only its first triangle)
@@ -10836,25 +11377,28 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
     if (direct) {
         // (the arrays SetLayout pointed at are not what vitaGL last drew from any more: the next ordinary draw points them again)
         InvalidateLayout();
-        if (vgx_vglDrawElementsDirect(mode, static_cast<GLsizei>(idxCount), static_cast<uint32_t>(r.idxOffset) * 2u, vbo, r.vtxOffset,
-                                  DirectLayoutFor(r.layoutMask))) {
-            g_directDraws.fetch_add(1, std::memory_order_relaxed);
+        if (vgx_vglDrawElementsDirect(mode, static_cast<GLsizei>(idxCount), idxByteOffset, vbo, vtxBase,
+                                  directMemo ? directMemo->table : DirectLayoutFor(r.layoutMask))) {
+            ++g_directDrawsLocal;
         } else {
             g_directFallbacks.fetch_add(1, std::memory_order_relaxed);
-            SetLayout(vbo, r.layoutMask, r.vtxOffset);
-            G(glDrawElements(mode, static_cast<GLsizei>(idxCount), GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(static_cast<size_t>(r.idxOffset) * 2)));
+            SetLayout(vbo, r.layoutMask, vtxBase);
+            G(glDrawElements(mode, static_cast<GLsizei>(idxCount), GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(static_cast<size_t>(idxByteOffset))));
         }
     } else
 #endif
-    G(glDrawElements(mode, static_cast<GLsizei>(idxCount), GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(static_cast<size_t>(r.idxOffset) * 2)));
+    G(glDrawElements(mode, static_cast<GLsizei>(idxCount), GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(static_cast<size_t>(idxByteOffset))));
     };
-    if (__builtin_expect(haloOn, 0)) HaloStamp(submit);
-    if (__builtin_expect(ownOn, 0)) { G(glEnable(GL_STENCIL_TEST)); G(glStencilMask(kOwnBit)); G(glStencilFunc(GL_ALWAYS, kOwnBit, kOwnBit)); G(glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE)); ++g_ownDraws; }
-    if (__builtin_expect(dmOn, 0)) { G(glEnable(GL_STENCIL_TEST)); G(glStencilMask(0x40)); G(glStencilFunc(GL_ALWAYS, 0x40, 0x40)); G(glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE)); }
+    if (__builtin_expect(haloOn, 0)) { HaloStamp(submit); S.stencilOn = 1; S.stencilOp = 0xFF; }
+    if (__builtin_expect(ownOn, 0)) { G(glEnable(GL_STENCIL_TEST)); G(glStencilMask(kOwnBit)); G(glStencilFunc(GL_ALWAYS, kOwnBit, kOwnBit)); G(glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE)); S.stencilOn = 1; S.stencilOp = 0xFF; ++g_ownDraws; }
+    if (__builtin_expect(dmOn, 0)) { G(glEnable(GL_STENCIL_TEST)); G(glStencilMask(0x40)); G(glStencilFunc(GL_ALWAYS, 0x40, 0x40)); G(glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE)); S.stencilOn = 1; S.stencilOp = 0xFF; }
     const bool atocDraw = __builtin_expect(atocbe::Mode() != 0, 0) && atocbe::Want(r.fsId); // (aa312, GXV_ATOC: alpha-to-coverage for this draw only)
-    if (__builtin_expect(atocDraw, 0)) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    if (__builtin_expect(atocDraw, 0)) {
+        if (S.atocOn != 1) { G(glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE)); S.atocOn = 1; }
+    } else {
+        SetAtocOff();
+    }
     submit();
-    if (__builtin_expect(atocDraw, 0)) glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
 #if defined(PORT_RUNTIME_DIAGNOSTICS) && PORT_RUNTIME_DIAGNOSTICS
     // Count actual linked programs, not generated keys or resident fallbacks.
     if (p.scalarSampling && !standIn && idxCount && S.fbo == g_efbFbo && !g_inPass &&
@@ -10944,29 +11488,33 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
         G(glStencilMask(0xFF));
         SetColorMask((cm & 1) != 0, (cm & 2) != 0);
         SetDepthMask(dm2 == 1);
+        S.stencilOn = 1;
+        S.stencilOp = 0xFF;
     }
-    if (__builtin_expect(dmOn, 0)) { G(glDisable(GL_STENCIL_TEST)); G(glStencilMask(0xFF)); }
-    if (__builtin_expect(ownOn, 0)) { G(glDisable(GL_STENCIL_TEST)); G(glStencilMask(0xFF)); }
-    if (__builtin_expect(haloOn, 0)) { G(glDisable(GL_STENCIL_TEST)); if (g_inpMark) G(glStencilMask(0xFF)); }
-    if (stOn) { G(glDisable(GL_STENCIL_TEST)); sten::AfterDraw(r); }
+    if (__builtin_expect(dmOn, 0)) { G(glDisable(GL_STENCIL_TEST)); G(glStencilMask(0xFF)); S.stencilOn = -1; S.stencilOp = 0xFF; }
+    if (__builtin_expect(ownOn, 0)) { G(glDisable(GL_STENCIL_TEST)); G(glStencilMask(0xFF)); S.stencilOn = -1; S.stencilOp = 0xFF; }
+    if (__builtin_expect(haloOn, 0)) { G(glDisable(GL_STENCIL_TEST)); if (g_inpMark) G(glStencilMask(0xFF)); S.stencilOn = -1; S.stencilOp = 0xFF; }
+    if (stOn) { sten::AfterDraw(r); }
     DP(6);
     BEPROF_MARK(kDrawCall);
-    if (beprof::g_frame) ++beprof::g_draws;
-    if (vtxfeed::g_on != 0 && vtxfeed::On()) vtxfeed::Note(r, p.layoutNeed); // (GXV_VTXFEED)
-    if (gpuscenes::g_cur) {
-        gpuscenes::NoteDraw(r, r.vsId < g_vsSrc.size() ? g_vsSrc[r.vsId] : nullptr); // (GXV_GPU_SCENES)
-        if (gpuscenes::g_mode >= 2) gpuscenes::NoteDrawDetail(buf, r);
-    }
-    if (lbake::g_mode) lbake::Note(buf, r); // (GXV_LIGHTBAKE census)
-    if (vtxc::g_on) vtxc::Note(buf, r); // (GXV_VTX_CENSUS)
-    if (g_tcHooks) TexCompDraw(buf, r); // (GXV_TEX_COMPRESS usage marks, GXV_TEXCOMP_CENSUS)
+    if (__builtin_expect(beprof::g_frame, 0)) ++beprof::g_draws;
+    if (__builtin_expect(g_drawAfterDiag, 0)) {
+        if (vtxfeed::g_on != 0 && vtxfeed::On()) vtxfeed::Note(r, p.layoutNeed); // (GXV_VTXFEED)
+        if (gpuscenes::g_cur) {
+            gpuscenes::NoteDraw(r, r.vsId < g_vsSrc.size() ? g_vsSrc[r.vsId] : nullptr); // (GXV_GPU_SCENES)
+            if (gpuscenes::g_mode >= 2) gpuscenes::NoteDrawDetail(buf, r);
+        }
+        if (lbake::g_mode) lbake::Note(buf, r); // (GXV_LIGHTBAKE census)
+        if (vtxc::g_on) vtxc::Note(buf, r); // (GXV_VTX_CENSUS)
+        if (g_tcHooks) TexCompDraw(buf, r); // (GXV_TEX_COMPRESS usage marks, GXV_TEXCOMP_CENSUS)
 #ifdef __VGX_VITA__
-    if (g_midFlushEvery && S.fbo == g_efbFbo) MidAfterDraw(r); // (GXV_MIDFLUSH)
-    if (__builtin_expect(g_midVerify, 0)) { // (GXV_MIDFLUSH_VERIFY: the draw stream's hash, FNV-1a over what identifies each draw; a flush must not change it)
-        const uint32_t k[6] = {r.vsId, r.fsId, r.idxCount, r.idxOffset, r.vtxOffset, S.fbo == g_efbFbo ? 1u : 0u};
-        for (uint32_t x : k) g_ring.hash = (g_ring.hash ^ x) * 16777619u;
-    }
+        if (g_midFlushEvery && S.fbo == g_efbFbo) MidAfterDraw(r); // (GXV_MIDFLUSH)
+        if (__builtin_expect(g_midVerify, 0)) { // (GXV_MIDFLUSH_VERIFY: the draw stream's hash, FNV-1a over what identifies each draw; a flush must not change it)
+            const uint32_t k[6] = {r.vsId, r.fsId, r.idxCount, r.idxOffset, r.vtxOffset, S.fbo == g_efbFbo ? 1u : 0u};
+            for (uint32_t x : k) g_ring.hash = (g_ring.hash ^ x) * 16777619u;
+        }
 #endif
+    }
     ++C.draws;
     C.drawIndices += r.idxCount;
     ++g_stats.drawCallsThisFrame;
@@ -12310,8 +12858,6 @@ void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole, bool clearStenci
 void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole) { ClearEfb(c, r, whole, false); }
 void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole, bool clearStencil) {
     if (!c.enable) return;
-    ZaGuard zaGuard(c.alpha && c.rgba[3] == 0.0f); // (fix25: a clear of the alpha to 0 is not a foreign alpha mask)
-    BindFbo(g_efbFbo);
     const float sx = ScaleX(), sy = ScaleY();
     int x0 = Rnd(r.x * sx), y0 = Rnd(r.y * sy), x1 = Rnd((r.x + r.w) * sx), y1 = Rnd((r.y + r.h) * sy);
     if (x0 < 0) x0 = 0;
@@ -12319,9 +12865,21 @@ void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole, bool clearStenci
     if (x1 > g_rtW) x1 = g_rtW;
     if (y1 > g_rtH) y1 = g_rtH;
     if (x1 <= x0 || y1 <= y0) return;
-    g_rsValid = false;
     const bool wholeRect = x0 == 0 && y0 == 0 && x1 == g_rtW && y1 == g_rtH;
     const bool ovsMargin = (g_ovX || g_ovY) && wholeRect && whole; // (the margin is cleared with the picture)
+    const bool wholeTarget = wholeRect && (ovsMargin || !(g_ovX || g_ovY));
+    if (dplan::g_deferredEfbClear.pending) {
+        const bool coversDeferred = wholeTarget &&
+            (!dplan::g_deferredEfbClear.spec.color || c.color) &&
+            (!dplan::g_deferredEfbClear.spec.alpha || c.alpha) &&
+            (!dplan::g_deferredEfbClear.spec.depth || c.depth);
+        dplan::FlushDeferredEfbClear(coversDeferred);
+    }
+    ZaGuard zaGuard(c.alpha && c.rgba[3] == 0.0f); // (fix25: a clear of the alpha to 0 is not a foreign alpha mask)
+    BindFbo(g_efbFbo);
+    SetStencilOff();
+    SetAtocOff();
+    g_rsValid = false;
     if (OvsTraceOn())
         port_log_summary("ovs: trace picture %u CLEAR: rect %d,%d..%d,%d %s, colour %d alpha %d depth %d", static_cast<unsigned>(g_ovsN.pics), x0, y0, x1, y1,
                          ovsMargin ? "with the margins" : wholeRect ? "the whole picture, NOT the margins (mid-picture)" : "a part", c.color ? 1 : 0, c.alpha ? 1 : 0, c.depth ? 1 : 0);
@@ -12329,7 +12887,6 @@ void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole, bool clearStenci
     if (wholeRect && (ovsMargin || !(g_ovX || g_ovY))) SetScissor(false);
     else SetScissor(true, x0, y0, x1 - x0, y1 - y0);
     bool colorByClear = c.color || c.alpha;
-    const bool wholeTarget = wholeRect && (ovsMargin || !(g_ovX || g_ovY));
     if (colorByClear && g_px.deadClear && PxEfbClearDead(c, x0, y0, x1, y1)) { // (GXV_PX_DEADCLEAR: the next draw covers it)
         colorByClear = false;
         ++g_pxN.clearColour;
@@ -12340,9 +12897,20 @@ void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole, bool clearStenci
         if (wholeRect && !(g_ovX || g_ovY) && c.rgba[3] == 0.0f) g_ownAlphaBox.ResetEmpty();
         else if (c.rgba[3] != 0.0f) g_ownAlphaBox.AddRect(x0, y0, x1, y1, g_rtW, g_rtH);
     }
+    bool depthPending = c.depth;
     if (colorByClear && c.color != c.alpha && g_quadClear) {
         // Colour without alpha or alpha without colour: glClear cannot be trusted
         // to honour the colour mask (vitaGL ignores it), a draw can.
+        if (depthPending) {
+            // Clear depth first via DN_CLEARED so DrawQuad does not load Frame N-1 depth tiles from CDRAM.
+            SetDepthMask(true);
+            G(glClearDepthf(c.z));
+            TouchTarget(wholeTarget ? DN_CLEARED : DN_KEEP, 0);
+            if (gpuscenes::g_mode >= 2) gpuscenes::NoteClear(false, true); // (GXV_GPU_SCENES=2)
+            G(glClear(GL_DEPTH_BUFFER_BIT));
+            ++C.clears;
+            depthPending = false;
+        }
         static const float zero[16] = {};
         if (ovsMargin) SetViewportWholeEfb();
         else SetViewport(0, 0, g_rtW, g_rtH);
@@ -12361,7 +12929,7 @@ void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole, bool clearStenci
         G(glClearColor(c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]));
         mask |= GL_COLOR_BUFFER_BIT;
     }
-    if (c.depth) {
+    if (depthPending) {
         SetDepthMask(true);
         G(glClearDepthf(c.z));
         mask |= GL_DEPTH_BUFFER_BIT;
@@ -12376,14 +12944,28 @@ void ClearEfb(const ClearSpec& c, const EfbRect& r, bool whole, bool clearStenci
         // (GXV_COLOR_LOADSKIP bit 1: a clear of every channel of the whole target, drawn by glClear itself: colorByClear is still set
         // here only if neither the dead-clear path nor the partial-channel quad took it)
         if (colorByClear && c.color && c.alpha) g_skipColor = SkipColorOf(c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]); // (GXV_COLOR_LOADSKIP bit 16)
-        TouchTarget((c.depth && wholeTarget) ? DN_CLEARED : DN_KEEP, (colorByClear && c.color && c.alpha && wholeTarget && g_efbSamples <= 1) ? 1 : 0);
+        TouchTarget((depthPending && wholeTarget) ? DN_CLEARED : DN_KEEP, (colorByClear && c.color && c.alpha && wholeTarget && g_efbSamples <= 1) ? 1 : 0);
         g_skipColor = SkipColor{};
         if (gpuscenes::g_mode >= 2) gpuscenes::NoteClear(colorByClear, c.depth); // (GXV_GPU_SCENES=2)
         G(glClear(mask));
+        if (clearStencil) S.stencilOn = -1;
+        S.stencilOp = 0xFF;
         ColorSkipDisarm();
         ++C.clears;
     }
 }
+namespace dplan {
+void FlushDeferredEfbClear(bool skipIfMatchingFullClear) {
+    if (!g_deferredEfbClear.pending) return;
+    const DeferredEfbClear def = g_deferredEfbClear;
+    g_deferredEfbClear.pending = false;
+    if (skipIfMatchingFullClear) return;
+    const bool wasInClear = g_inClear;
+    g_inClear = false;
+    ClearEfb(def.spec, def.rect, true, false);
+    g_inClear = wasInClear;
+}
+} // namespace dplan
 
 // GXV_POOL_MAX=<n> (default 16; 0 = no limit, the pool only shrinks by GXV_POOL_IDLE): a pool of n objects or more gives up the one
 // unused the longest for a new size instead of growing (RecycleFbo). Around water a copy can change size with every picture; each
@@ -12825,6 +13407,7 @@ int AcquireFbo(int w, int h, GLuint tex, bool wantDepth, bool guardName = false,
             SetupNewTexture(GL_NEAREST);
             f.depthTex = depthTex;
             G(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, f.depthTex, 0));
+            InvalidateTexBind();
             NoteGpuWrite(f.depthTex);
         } else {
             GLuint depthRb = 0;
@@ -13061,7 +13644,13 @@ int AcquireCopyTarget(uint32_t texId, int w, int h, int ew, int eh, bool guard) 
 void BeginPass(const PassCmd& p) {
     const bool pxScan = g_pxPassScan; // (GXV_PX_DEADCLEAR: the buffer's own pass, at dplan::g_cmd)
     g_pxPassScan = false;
+    const bool maskAlphaNext = g_passMaskAlphaNext;
+    g_passMaskAlphaNext = false;
+    g_passMaskAlpha = false;
     g_staticCrowdPassComplete = false;
+    SetStencilOff();
+    SetAtocOff();
+    S.stencilOp = 0xFF;
     // (GXV_PASSHALF: a pass at a fraction of the render scale; its target, its copies' sizes and its draws' viewports follow)
     const float f = g_passScaleNext;
     g_passScaleNext = 1.0f;
@@ -13159,12 +13748,14 @@ void BeginPass(const PassCmd& p) {
         g_passX = x0;
         g_passY = y0;
     }
+#if !defined(__VGX_VITA__)
     const GLenum st = G(glCheckFramebufferStatus(GL_FRAMEBUFFER));
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         VGX_LOG_N(8, "pass framebuffer %dx%d incomplete: 0x%X\n", w, h, st);
         failPass();
         return;
     }
+#endif
     if (p.atlasTex) {
         const int gx = Rnd(p.atlasGutter * sx), gy = Rnd(p.atlasGutter * sy);
         SetScissor(true, cx - gx, cy - gy, w + 2 * gx, h + 2 * gy);
@@ -13176,7 +13767,7 @@ void BeginPass(const PassCmd& p) {
     G(glClearColor(p.rgba[0], p.rgba[1], p.rgba[2], p.rgba[3]));
     G(glClearDepthf(p.z));
     GLbitfield clearMask = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT;
-    if (pxScan && g_px.deadClear && !p.atlasTex && st == GL_FRAMEBUFFER_COMPLETE) { // (GXV_PX_DEADCLEAR)
+    if (pxScan && g_px.deadClear && !p.atlasTex && !maskAlphaNext) { // (GXV_PX_DEADCLEAR)
         clearMask = PxPassClearMask();
         if (!(clearMask & GL_COLOR_BUFFER_BIT)) ++g_pxN.clearColour;
         if (!(clearMask & GL_DEPTH_BUFFER_BIT)) ++g_pxN.clearDepth;
@@ -13186,7 +13777,7 @@ void BeginPass(const PassCmd& p) {
         // (GXV_COLOR_LOADSKIP bit 2: the pass's clear covers all channels of the whole object: scissor off, colour mask all on, unless an atlas pass)
         if (clearMask & GL_COLOR_BUFFER_BIT) g_skipColor = SkipColorOf(p.rgba[0], p.rgba[1], p.rgba[2], p.rgba[3]); // (GXV_COLOR_LOADSKIP bit 16)
         TouchTarget((clearMask & GL_DEPTH_BUFFER_BIT) ? DN_CLEARED : DN_KEEP,
-                    ((clearMask & GL_COLOR_BUFFER_BIT) && !p.atlasTex && st == GL_FRAMEBUFFER_COMPLETE) ? 2 : 0);
+                    ((clearMask & GL_COLOR_BUFFER_BIT) && !p.atlasTex) ? 2 : 0);
         g_skipColor = SkipColor{};
         if (gpuscenes::g_mode >= 2) gpuscenes::NoteClear((clearMask & GL_COLOR_BUFFER_BIT) != 0, (clearMask & GL_DEPTH_BUFFER_BIT) != 0); // (GXV_GPU_SCENES=2)
         G(glClear(clearMask));
@@ -13194,7 +13785,8 @@ void BeginPass(const PassCmd& p) {
         ++C.clears;
     }
     g_inPass = true;
-    g_staticCrowdPassComplete = st == GL_FRAMEBUFFER_COMPLETE;
+    g_passMaskAlpha = maskAlphaNext;
+    g_staticCrowdPassComplete = true;
     g_rsValid = false;
 }
 
@@ -13213,6 +13805,10 @@ bool SanitizeCopyOnlyClear(const CopyTexCmd& c) {
 }
 
 void EndPass() { // back to the EFB
+    SetStencilOff();
+    SetAtocOff();
+    S.stencilOp = 0xFF;
+    g_passMaskAlpha = false;
     BindFbo(g_efbFbo);
     g_inPass = false;
     g_passSkipped = false;
@@ -13425,6 +14021,8 @@ void CopyTex(const CopyTexCmd& c) {
     const bool rectCmd = c.nzOn && !c.fromPass && !c.srcTex && !c.dstTexW && !c.depth && !c.fill && c.src.x == 0 && c.src.y == 0 &&
                          c.src.w == g_efbW && c.src.h == g_efbH && c.dstW == g_efbW && c.dstH == g_efbH && !SrectVerifyRun();
     if (!rectCmd) srect::ForgetId(c.texId);
+    if (dplan::g_deferredEfbClear.pending && !c.fromPass && !c.srcTex && !(c.fill && !c.depth) && !(c.depth && !g_hasDepthTex))
+        dplan::FlushDeferredEfbClear(false);
     BEPROF_CMARK(kcEntry);
     if (EfbSwap(c)) { srect::ForgetId(c.texId); beprof::CCount(beprof::ncSwaps); return; } // (GXV_EFBSWAP; the texture is now a buffer the EFB had)
     BEPROF_CMARK(kcSwapPrep); // (a swap refused: what it looked at)
@@ -13489,6 +14087,8 @@ void CopyTex(const CopyTexCmd& c) {
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     const bool fromPass = c.fromPass && g_pass >= 0;
     if (c.srcTex) {
@@ -13938,6 +14538,8 @@ void Begin(const CmdBuf& buf) {
     w = std::min(w, g_rtW - x);
     h = std::min(h, g_rtH - y);
     BindFbo(g_efbFbo);
+    SetStencilOff();
+    SetAtocOff();
     bool shown = false;
     H.targetSet = false;
     const bool fold = tailfoldbe::g_tf.fold; // (GXV_TAILFOLD=3: the picture is shown from the put-back's source texture, see "namespace tailfoldbe")
@@ -14293,6 +14895,8 @@ void Draw() {
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     UseProgram(g_prog);
     BindArrayBuf(0);
@@ -14530,6 +15134,12 @@ void OnDisp(const CopyDispCmd& c) {
 }
 } // namespace s26v
 
+bool CanDeferDispClear(const CopyDispCmd& c) {
+    return dplan::DeferDispClearOn() && c.clear.enable && !warp31::Busy() && !warp31::SnapSwapPending() && !directd::IsActive() &&
+           !g_hrwBPicture && !g_hrwFreshB && !tailfoldbe::g_tf.swapped && !g_capture && !c.keepTex && !VerifyRead(c) &&
+           !OvsWanted() && c.src.x <= 0 && c.src.y <= 0 && c.src.x + c.src.w >= g_efbW && c.src.y + c.src.h >= g_efbH;
+}
+
 void CopyDisp(const CopyDispCmd& c) {
     if (__builtin_expect(g_q60Probe, 0) && port_log_summary) {
         static unsigned pictures = 0, wrong = 0;
@@ -14562,13 +15172,18 @@ void CopyDisp(const CopyDispCmd& c) {
             d0 = g_ovsN.draws; w0 = g_ovsN.widened; o0 = g_ovsN.odd; m0 = g_ovsN.midClears; f0 = g_ovsN.fxPics; g0 = g_ovsN.fxDraws; s0 = g_ovsN.scisIn; n0 = g_ovsN.scisNear;
         }
     }
+    if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
     if (__builtin_expect(s26rt::g_verifyBlock != 0, 0)) s26v::OnDisp(c); // (scenes26: GXV_SCENES26_VERIFY; -1 until the first picture reads the switch)
     if (__builtin_expect(glow26v::g_mode != 0, 0)) glow26v::OnDisp(c); // (glow26: GXV_GLOW26_VERIFY; g_mode is -1 until the first picture reads the switch)
     sfz::OnDisp(c); // (silhfuse26: GXV_SILH_FUSE=2's picture read-back; nothing in any other mode)
     if (VerifyRead(c)) { Clear(c.clear, c.src, true); hudn::End(); return; } // (GXV_PASSVERIFY's reference runs: read back, nothing shown)
     msaaprobe::Draw(); // (aa25, GXV_MSAA_PROBE: diagnostic, off by default)
     if (__builtin_expect(warp31::Busy(), 0)) warp31::OnDisp(c); // (hrw31: GXV_HRW=5)
+    const bool canDefer = CanDeferDispClear(c);
     if (g_capture || g_presentHook) {
+        SetStencilOff();
+        SetAtocOff();
+        S.stencilOp = 0xFF;
         const float sx = ScaleX(), sy = ScaleY();
         int x = Rnd(c.src.x * sx), y = Rnd(c.src.y * sy), w = Rnd(c.src.w * sx), h = Rnd(c.src.h * sy);
         if (x < 0) x = 0;
@@ -14607,7 +15222,7 @@ void CopyDisp(const CopyDispCmd& c) {
             g_rsValid = false;
             g_inUseFbo = ~0u; // (the hook may alter the target; only its result certifies a new scene)
             dplan::g_afterHook = sceneTransition;
-            BindFbo(g_efbFbo);
+            if (!canDefer) BindFbo(g_efbFbo);
             tailfoldbe::SwapOut(); // (GXV_TAILFOLD=3: the EFB's own colour buffer before anything reads it)
             directd::Commit(); // (GXV_DIRECT_DISPLAY: the EFB goes on with another buffer when the host flipped this one; nothing with the switch off)
         }
@@ -14629,7 +15244,13 @@ void CopyDisp(const CopyDispCmd& c) {
     }
     if (c.keepTex) PrevKeep(c);
     warp31::SnapSwapCommit(); // (GXV_HRW_SNAP_SWAP: hand finished Picture A to W.tex and bind fresh EFB target right before Clear)
-    Clear(c.clear, c.src, true);
+    if (canDefer && !directd::IsActive()) {
+        dplan::g_deferredEfbClear.pending = true;
+        dplan::g_deferredEfbClear.spec = c.clear;
+        dplan::g_deferredEfbClear.rect = c.src;
+    } else {
+        Clear(c.clear, c.src, true);
+    }
 }
 
 // The frame's vertex arena goes into one buffer per chunk (CmdBuf::vtxChunks), its indices into one.
@@ -14810,6 +15431,7 @@ void MakeProgressDumpDisplay() {
     SetupNewTexture(GL_NEAREST);
     BindFbo(fbo);
     G(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0));
+    InvalidateTexBind();
     BindFbo(g_efbFbo);
     SetProgressDisplay(fbo, 480, 272, &DumpProgress);
 }
@@ -14875,6 +15497,7 @@ void SetRungFactors(int rung) {
     g_rung = rung;
     g_rungSX = static_cast<float>(autoq::RungAt(rung).w) / static_cast<float>(autoq::kBaseW);
     g_rungSY = static_cast<float>(autoq::RungAt(rung).h) / static_cast<float>(autoq::kBaseH);
+    InvalidateTexBind();
 }
 
 // ---- the EFB's multisampling (see g_efbSamples at the top)
@@ -14943,6 +15566,7 @@ void ResolveEfbMs() {
 #endif
 
 void EfbForRead() {
+    if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
 #if !defined(__VGX_VITA__)
     if (!g_efbMs.fbo) return;
     if (g_efbMs.dirty) ResolveEfbMs();
@@ -15400,6 +16024,7 @@ void SeamPresent() {
 
 bool ApplyRung(int rung, const char* why) {
     if (rung == g_rung || !g_efbFbo) return true;
+    if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
     ++g_v24RungChanges; // (vram24: the "[vram24]" line)
     srect::ForgetAll(); // (GXV_SHADOW_RECT: render targets resampled, renamed or given new storage below)
     if (gpuscenes::g_honest || gpuscenes::g_dwOn) gpuscenes::NoteConfigChange(); // (GXV_PACE23: the display scene's cost is measured afresh at the new size)
@@ -15511,6 +16136,8 @@ bool ApplyRung(int rung, const char* why) {
         BindFbo(g_efbFbo);
         SetViewport(0, 0, g_rtW, g_rtH);
         SetScissor(false);
+        SetStencilOff();
+        SetAtocOff();
         SetBlendOff();
         SetDepthTest(false);
         SetDepthMask(false);
@@ -17068,6 +17695,7 @@ void AnisoLatch() {
     if (g_anisoCensusOn && g_aniso) AnisoCensusLog("anisotropic filtering going off");
     g_aniso = g_anisoWanted;
     ++g_anisoGen;
+    InvalidateTexBind();
     if (g_anisoHook) g_anisoHook(g_aniso ? g_anisoFilter : 0u);
 }
 
@@ -19310,6 +19938,8 @@ bool PresentSharpenedToday(unsigned fbo, int x, int y, int w, int h, int dx, int
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     UseProgram(g_sharp.prog);
     BindTex(0, g_efbColor);
@@ -19542,6 +20172,8 @@ int PresentCharaAA(unsigned fbo, int x, int y, int w, int h, int dx, int dy, int
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     UseProgram(g_charaProg.prog);
     BindTex(0, g_efbColor);
@@ -19880,6 +20512,8 @@ bool PresentEdgeAAToday(unsigned fbo, int x, int y, int w, int h, int dx, int dy
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     BindTex(0, g_efbColor);
     ++C.layoutChanges;
@@ -20407,6 +21041,8 @@ bool PresentFastDraw(unsigned fbo, int x, int y, int w, int h, int dx, int dy, i
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     if (zprog) BindTex(1, depthTex); // (aa25: the EFB's depth on unit 1, before the colour so unit 0 is the active one after)
     BindTex(0, g_efbColor);
@@ -21057,6 +21693,8 @@ bool UpscaleDraw(unsigned fbo, int x, int y, int w, int h, int dx, int dy, int d
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     BindTex(0, g_efbColor);
     ++C.layoutChanges;
@@ -21364,7 +22002,11 @@ bool Init(int renderWidth, int renderHeight) {
     g_f2.cheapBlend = CheapBlendRead();
     g_f2.dm65t = Dm65tDrawRead();
     g_f2.dm58t = Dm58tDrawRead();
+    g_f2.maskFullMode = MaskFullModeRead();
+    g_f2.maskFullCensus = g_f2.maskFullMode == 2 || g_f2.maskFullMode == 4 || MaskFullCensusRead() || EnvInt("GXV_BE_PROF", 0) != 0;
+    g_f2.maskFullRgb8Fast = MaskFullRgb8FastRead();
     g_f2.useProg = EnvInt("GXV_BE_USEPROG", 0) != 0;
+    g_f2.tevCache = EnvInt("GXV_TEV_CACHE", 1) != 0;
     g_f2.lodPct = RungLodPctRead();
     g_f2.lodExtra = LodExtraRead(false);
     g_anisoMinSize = std::clamp<long>(EnvInt("GXV_ANISO_MINSIZE", 0), 0, 4096);
@@ -21419,12 +22061,15 @@ bool Init(int renderWidth, int renderHeight) {
         const uint32_t flags = (EnvInt("GXV_VGL_FRAGMEMO", 1) != 0 ? 1u : 0u) |
                                (EnvInt("GXV_VGL_UNIREUSE", 1) != 0 ? 2u : 0u) |
                                (EnvInt("GXV_VGL_UNIHIST", 1) != 0 ? 4u : 0u);
+        const uint32_t uniHistMax = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_VGL_UNIHIST_MAX", 256), 64, 4096));
 #ifdef __VGX_VITA__
-        if (vglSetUniHistCap) vglSetUniHistCap(4096u);
+        if (vglSetUniHistCap) vglSetUniHistCap(uniHistMax);
+        if (vglSetUniHistMaxBytes) vglSetUniHistMaxBytes(uniHistMax);
 #endif
         vglSetDrawCaches(flags);
-        autoq::Log("[vgl-cache] fragment-program memo %s, uniform-ring re-use %s, uniform-history %s (GXV_VGL_FRAGMEMO, GXV_VGL_UNIREUSE, GXV_VGL_UNIHIST)",
-                (flags & 1u) ? "on" : "off", (flags & 2u) ? "on" : "off", (flags & 4u) ? "on" : "off");
+        autoq::Log("[vgl-cache] fragment-program memo %s, uniform-ring re-use %s, uniform-history %s (max %u B; GXV_VGL_FRAGMEMO, GXV_VGL_UNIREUSE, GXV_VGL_UNIHIST, GXV_VGL_UNIHIST_MAX)",
+                (flags & 1u) ? "on" : "off", (flags & 2u) ? "on" : "off", (flags & 4u) ? "on" : "off",
+                static_cast<unsigned>(uniHistMax));
     }
     g_fboMaxUses = static_cast<uint32_t>(EnvInt("GXV_FBO_USES", 8));
     g_poolSkipRungHeld = EnvInt("GXV_RUNG_PREMULTI", 1) != 0; // (smooth23)
@@ -21887,6 +22532,7 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
     // (gpucut23, GXV_FIRSTCLEAR=1: the word of the last frame's present hook is kept for this frame's first scene - the hook ran at the end
     // of the frame before, nothing was drawn since, so that scene is certainly a new one for vitaGL and the plan decides its depth. With the
     // switch off it is dropped here as before, and a picture's first EFB scene always takes GXV_DEPTH_SKIP's rule: load.)
+    const bool prevHookShowed = g_afterHook;
     if (!FirstClearMode()) g_afterHook = false;
     g_inClear = false;
     g_cmd = 0;
@@ -21904,6 +22550,10 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
         if (kdArm) ++keepd::g_c.noPlan;
         return;
     }
+    const bool defPending = DeferDispClearOn() && g_deferredEfbClear.pending && g_deferredEfbClear.spec.enable && ClearCoversTarget(g_deferredEfbClear.rect);
+    const bool defFullDepth = defPending && g_deferredEfbClear.spec.depth;
+    const bool defFullColor = defPending && g_deferredEfbClear.spec.color;
+    const bool defFullAlpha = defPending && g_deferredEfbClear.spec.alpha;
     const size_t n = buf.cmds.size(), positions = 2 * n;
     for (const Cmd& c : buf.cmds)
         if (c.type == CMD_SHADER || c.type == CMD_PROGRAM || c.type == CMD_VARIANT || c.type == CMD_SET_TARGET) {
@@ -21917,7 +22567,10 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
     g_ev.assign(positions + 1, 0);
     g_fcq.assign(positions + 1, 0);
     static std::vector<uint8_t> taEstab; // (GXV_MASKFULL_TAIL: conservative per-position whole-EFB alpha establish marks)
-    if (tailAlphaOn) taEstab.assign(positions + 1, 0);
+    if (tailAlphaOn) {
+        taEstab.assign(positions + 1, 0);
+        if (defFullAlpha) taEstab[0] = 1;
+    }
     g_firstDraw = FirstDraw{};
     bool inPass = false;
     uint32_t passDirect = 0;
@@ -22134,9 +22787,9 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
             // (warp32, GXV_HRW=5: the first picture's snapshot reads the EFB's depth at the display copy. Without this the plan sees the copy's clear next, calls the depth
             // dead and the last scene does not store it: the snapshot then holds whatever the depth memory had (c101 pair 329: every pixel "near", the warp a screen of streaks))
             if (warp31::WantsDepth()) g_ev[p0] |= EV_READ;
-            // (Not a place where the EFB is left, although the console's present hook usually ends the EFB's scene here:
-            // while the loading screen is up it shows nothing, vitaGL goes on with the scene, and a scene planned to end
-            // here would not store what the next frame reads. So the scene before it is planned up to the end of the frame.)
+            // (GXV_DEFER_DISP_CLEAR: the display copy ends the main EFB scene cleanly; its clear is carried over to the start of the next picture)
+            if (prevHookShowed && CanDeferDispClear(buf.copyDisp[c.arg]))
+                g_ev[p0] |= EV_LEAVE;
             clearEvent(p1, buf.copyDisp[c.arg].clear, buf.copyDisp[c.arg].src);
             break;
         }
@@ -22144,6 +22797,7 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
             break;
         }
     }
+    g_passMaskAlphaNext = false; // (LateDirect above is planning-only; do not leave the flag armed for RunHoist)
     if (kdScan) {  // (keepdepth31: the plan's own events as port::keepdepth's flags; the display copy's read split into the picture's and the warp's)
         namespace kdn = port::keepdepth;
         const bool edgeRead = EdgeDepthEnv() && EdgeEnv() && (!port::q30lock::Active() || !g_lockEdgeInit || g_lockEdgeT.Value() > 0.0f || !port::q30lock::StepOn(port::q30lock::k4));
@@ -22156,7 +22810,7 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
             if (e & EV_FULL) k |= kdn::kFull;
             if ((p & 1) == 0 && buf.cmds[p / 2].type == CMD_DRAW) k |= kdn::kDrawn;  // (emufix31: a draw's own write, not a copy's clear)
         }
-        if (keepd::g_pending) keepd::g_nextDead = kdn::StartDead(keepd::g_ev.data(), positions);
+        if (keepd::g_pending) keepd::g_nextDead = defFullDepth || kdn::StartDead(keepd::g_ev.data(), positions);
         if (kdArm) {
             const kdn::Decision dec = kdn::Decide(keepd::g_ev.data(), positions, keepd::Allow2D());
             keepd::g_atWrites = 0;
@@ -22235,8 +22889,8 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
     if (s26On) {
         // GXV_TAILDEPTH (scenes26): does this picture's own start overwrite the depth whole before anything reads it (the same chain as g_live, with the tail taken as live)?
         // After enough such pictures in a row the next one is predicted to begin the same way and this picture's last scene does not store its depth.
-        bool startDead = false;
-        for (size_t p = 0; p < positions; ++p) {
+        bool startDead = defFullDepth;
+        for (size_t p = 0; p < positions && !startDead; ++p) {
             if (g_ev[p] & EV_READ) break;
             if (g_ev[p] & EV_FULL) { startDead = true; break; }
         }
@@ -22254,7 +22908,9 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
         // pre-establish EFB alpha read while an earlier picture dropped the alpha tail.
         const bool hrwPair = buf.hrwId != 0 || buf.hrwReplayId != 0 || buf.hrwFresh || hrwRetainOrReplay || g_hrwFreshB || g_hrwBPicture ||
                              warp31::PairActive() || warp31::Busy() || g_ownKeep;
-        const port::maskfull::StartAlpha start = port::maskfull::ClassifyStartAlpha(g_ev.data(), taEstab.data(), positions);
+        const port::maskfull::StartAlpha start = defFullAlpha
+            ? port::maskfull::StartAlpha::kCleanEstablish
+            : port::maskfull::ClassifyStartAlpha(g_ev.data(), taEstab.data(), positions);
         const port::maskfull::TailAlphaPredictor::ObserveResult obs = TailAlpha().Observe(true, start, hrwPair);
         if (obs.tripped) {
             static bool loggedTrip = false;
@@ -22284,6 +22940,9 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
         g_liveC[p] = (e & EV_RC) ? 1 : ((e & EV_FC) ? 0 : g_liveC[p + 1]);
         g_liveA[p] = maskfull::LiveAlphaStep(e, g_liveA[p + 1]); // (vgx_maskfull.h: EV_RA -> live, EV_FA -> dead, else as after)
     }
+    if (defFullDepth) g_live[0] = 0;
+    if (defFullColor) g_liveC[0] = 0;
+    if (defFullAlpha) g_liveA[0] = 0;
     if (g_tailAlphaDropped || g_tailAlphaWouldDrop) {
         g_liveATail.resize(positions + 1);
         port::maskfull::ComputeLiveAlpha(g_ev.data(), positions, 0, g_liveATail.data());
@@ -22357,6 +23016,8 @@ bool EfbDepthPlan(bool& load, bool& store) {
 //   GXV_PASSDIRECT2=0   off; 1 (default) on
 bool LateDirect(const CmdBuf& buf, size_t begin, PassCmd& ps, float f) {
     static const bool on = EnvInt("GXV_PASSDIRECT2", 1) != 0;
+    static const bool r4r8On = EnvInt("GXV_PASSDIRECT2_R4R8", 0) != 0;
+    g_passMaskAlphaNext = false;
     if (!on || GpupassOff(GP_PASSDIRECT2) || ps.directTex || ps.atlasTex || !port::getenv25::PassDirectOn()) return false;
     size_t end = begin + 1;
     while (end < buf.cmds.size() && buf.cmds[end].type != CMD_COPY_TEX && buf.cmds[end].type != CMD_PASS_BEGIN) ++end;
@@ -22364,15 +23025,67 @@ bool LateDirect(const CmdBuf& buf, size_t begin, PassCmd& ps, float f) {
     const CopyTexCmd& t = buf.copyTex[buf.cmds[end].arg];
     if (!t.fromPass || t.skip || t.depth || t.fill || t.srcTex || t.dstTexW || t.texId == 0) return false;
     if (t.dstW != ps.rect.w || t.dstH != ps.rect.h || t.src.x != ps.rect.x || t.src.y != ps.rect.y || t.src.w != ps.rect.w || t.src.h != ps.rect.h) return false;
-    // Colour rows: identity; alpha row: identity or a constant.
-    for (int r = 0; r < 3; ++r) {
-        if (t.add[r] != 0) return false;
-        for (int c = 0; c < 4; ++c)
-            if (t.mat[r][c] != (r == c ? 1.0f : 0.0f)) return false;
+    bool rgbIdent = true;
+    for (int r = 0; r < 3 && rgbIdent; ++r) {
+        if (t.add[r] != 0) rgbIdent = false;
+        for (int c = 0; c < 4 && rgbIdent; ++c)
+            if (t.mat[r][c] != (r == c ? 1.0f : 0.0f)) rgbIdent = false;
     }
-    const bool alphaIdentity = t.mat[3][0] == 0 && t.mat[3][1] == 0 && t.mat[3][2] == 0 && t.mat[3][3] == 1.0f && t.add[3] == 0;
-    const bool alphaConst = t.mat[3][0] == 0 && t.mat[3][1] == 0 && t.mat[3][2] == 0 && t.mat[3][3] == 0;
-    if (!alphaIdentity && !alphaConst) return false;
+    const bool alphaIdentity = rgbIdent && t.mat[3][0] == 0 && t.mat[3][1] == 0 && t.mat[3][2] == 0 && t.mat[3][3] == 1.0f && t.add[3] == 0;
+    const bool alphaConst = rgbIdent && t.mat[3][0] == 0 && t.mat[3][1] == 0 && t.mat[3][2] == 0 && t.mat[3][3] == 0;
+    bool r4r8Mono = false;
+    if (r4r8On && !alphaIdentity && !alphaConst && (t.gxFmt == 0x20 || t.gxFmt == 0x28)) {
+        r4r8Mono = true;
+        for (int r = 0; r < 4 && r4r8Mono; ++r) {
+            if (t.add[r] != 0.0f || t.mat[r][0] != 1.0f || t.mat[r][1] != 0.0f || t.mat[r][2] != 0.0f || t.mat[r][3] != 0.0f) r4r8Mono = false;
+        }
+    }
+    if (!alphaIdentity && !alphaConst && !r4r8Mono) return false;
+
+    auto findSrc = [&](bool frag, uint16_t id) -> const ShaderSource* {
+        if (frag) {
+            if (id < g_fsSrc.size() && g_fsSrc[id]) return g_fsSrc[id];
+        } else {
+            if (id < g_vsSrc.size() && g_vsSrc[id]) return g_vsSrc[id];
+        }
+        for (const ShaderSource* s : buf.shaders)
+            if (s && s->fragment == frag && s->id == id) return s;
+        return nullptr;
+    };
+    bool readsAlpha = false;
+    if (r4r8Mono) {
+        for (const Cmd& c : buf.cmds) {
+            if (c.type == CMD_DRAW) {
+                const DrawRec& dr = buf.draws[c.arg];
+                for (int m = 0; m < 8; ++m) {
+                    if (!(dr.texMask & (1u << m)) || dr.tex[m].texId != t.texId) continue;
+                    const ShaderSource* fss = findSrc(true, dr.fsId);
+                    const uint32_t chan = fss ? fss->texChan : 0xFFFFFFFFu;
+                    if (((chan >> (4 * m)) & 8u) != 0) { readsAlpha = true; break; }
+                }
+                if (readsAlpha) break;
+            } else if (c.type == CMD_COPY_TEX) {
+                const CopyTexCmd& u = buf.copyTex[c.arg];
+                if (u.srcTex == t.texId && (u.depth || u.mat[0][3] != 0 || u.mat[1][3] != 0 || u.mat[2][3] != 0 || u.mat[3][3] != 0)) {
+                    readsAlpha = true;
+                    break;
+                }
+            }
+        }
+        if (t.passMore) {
+            for (size_t j = end + 1; j < buf.cmds.size() && buf.cmds[j].type == CMD_COPY_TEX; ++j) {
+                const CopyTexCmd& u = buf.copyTex[buf.cmds[j].arg];
+                if (!u.fromPass || u.depth) return false;
+                for (int r = 0; r < 4; ++r)
+                    if (u.mat[r][3] != 0) { readsAlpha = true; break; }
+                if (!u.passMore) break;
+            }
+        }
+        if (ps.rgba[0] != ps.rgba[1] || ps.rgba[0] != ps.rgba[2]) return false;
+        if (readsAlpha && ps.rgba[0] != ps.rgba[3]) return false;
+    }
+
+    bool needMaskAlpha = false;
     for (size_t j = begin + 1; j < end; ++j) {
         if (buf.cmds[j].type != CMD_DRAW) {
             if (buf.cmds[j].type == CMD_TEX_UPLOAD || buf.cmds[j].type == CMD_TEX_FREE || buf.cmds[j].type == CMD_SET_TARGET) return false;
@@ -22384,7 +23097,64 @@ bool LateDirect(const CmdBuf& buf, size_t begin, PassCmd& ps, float f) {
         if (alphaConst) {
             const RenderState& rs = d.rs;
             const bool dstAlpha = rs.blend && (rs.blendSrc == BF_DST_ALPHA || rs.blendSrc == BF_INV_DST_ALPHA || rs.blendDst == BF_DST_ALPHA || rs.blendDst == BF_INV_DST_ALPHA);
-            if (rs.alphaWrite || rs.dstAlphaZero || dstAlpha) return false;
+            if (rs.dstAlphaZero || dstAlpha) return false;
+            if (rs.alphaWrite) {
+                if (t.gxFmt != 0x04) return false;
+                needMaskAlpha = true;
+            }
+        } else if (r4r8Mono) {
+            const RenderState& rs = d.rs;
+            if (!rs.colorWrite && !rs.alphaWrite) continue;
+            if (readsAlpha && (!rs.alphaWrite || !rs.colorWrite || rs.dstAlphaZero)) return false;
+            if (d.texMask != 0) return false;
+            const ShaderSource* vss = findSrc(false, d.vsId);
+            if (!vss) return false;
+            if (d.layoutMask & (VL_COL0 | VL_COL1)) {
+                const bool usesCol = (d.vsId < g_vsUsesCol.size() && g_vsUsesCol[d.vsId] != 0)
+                    ? (g_vsUsesCol[d.vsId] == 2u)
+                    : (vss->text.find("a_col0") != std::string::npos || vss->text.find("a_col1") != std::string::npos);
+                if (usesCol) return false;
+            }
+            const ShaderSource* fss = findSrc(true, d.fsId);
+            if (vss->usesLights || !fss) return false;
+            if (rs.blend && (rs.blendSrc == BF_DST_ALPHA || rs.blendSrc == BF_INV_DST_ALPHA || rs.blendDst == BF_DST_ALPHA || rs.blendDst == BF_INV_DST_ALPHA)) return false;
+            if (d.ublock[UB_LIGHT] != kNoBlock) {
+                if (static_cast<size_t>(d.ublock[UB_LIGHT]) + 16 > buf.uni.size()) return false;
+                const float* lv = buf.uni.data() + d.ublock[UB_LIGHT];
+                for (int k = 0; k < 4; ++k) {
+                    static const char* const kLtTok[4] = {"u_lt[0]", "u_lt[1]", "u_lt[2]", "u_lt[3]"};
+                    if (vss->text.find(kLtTok[k]) == std::string::npos) continue;
+                    const float* v = lv + k * 4;
+                    if (v[0] != v[1] || v[0] != v[2] || (readsAlpha && v[0] != v[3])) return false;
+                }
+            }
+            if (d.ublock[UB_TEV] != kNoBlock) {
+                if (fss->tevGather) {
+                    const int cnt = std::min<int>(fss->nTev, 32);
+                    for (int s = 0; s < cnt; ++s) {
+                        const size_t row = fss->tevSrc[s];
+                        if (row < 8u || row == static_cast<size_t>(TEV_FOGCOL / 4)) {
+                            const size_t off = static_cast<size_t>(d.ublock[UB_TEV]) + row * 4u;
+                            if (off + 4u > buf.uni.size()) return false;
+                            const float* v = buf.uni.data() + off;
+                            if (v[0] != v[1] || v[0] != v[2] || (row < 8u && readsAlpha && v[0] != v[3])) return false;
+                        }
+                    }
+                } else {
+                    if (static_cast<size_t>(d.ublock[UB_TEV]) + 32 > buf.uni.size()) return false;
+                    const float* tv = buf.uni.data() + d.ublock[UB_TEV];
+                    for (int k = 0; k < 8; ++k) {
+                        static const char* const kTevTok[8] = {"u_tev[0]", "u_tev[1]", "u_tev[2]", "u_tev[3]", "u_tev[4]", "u_tev[5]", "u_tev[6]", "u_tev[7]"};
+                        if (fss->text.find(kTevTok[k]) == std::string::npos) continue;
+                        const float* v = tv + k * 4;
+                        if (v[0] != v[1] || v[0] != v[2] || (readsAlpha && v[0] != v[3])) return false;
+                    }
+                    if (fss->nTev > 9 && static_cast<size_t>(d.ublock[UB_TEV]) + TEV_FOGCOL + 3 <= buf.uni.size()) {
+                        const float* fc = tv + TEV_FOGCOL;
+                        if (fc[0] != fc[1] || fc[0] != fc[2]) return false;
+                    }
+                }
+            }
         }
     }
     // Further copies of the pass (made from the destination texture now): they must not read its alpha.
@@ -22404,6 +23174,7 @@ bool LateDirect(const CmdBuf& buf, size_t begin, PassCmd& ps, float f) {
     if (!PassTargetOf(probe, direct, f) || direct != t.texId) return false;
     ps.directTex = t.texId;
     if (alphaConst) ps.rgba[3] = t.add[3] < 0 ? 0.0f : (t.add[3] > 1 ? 1.0f : t.add[3]);
+    if (alphaConst && needMaskAlpha) g_passMaskAlphaNext = true;
     return true;
 }
 
@@ -22577,6 +23348,7 @@ void PlanHoists(const CmdBuf& buf) {
 }
 // Right after the first copy (command i): the corner copy (command j) made from a small target of its own.
 void RunHoist(const CmdBuf& buf, size_t i, size_t j) {
+    g_passMaskAlphaNext = false;
     const CopyTexCmd& x = buf.copyTex[buf.cmds[i].arg];
     const CopyTexCmd& y = buf.copyTex[buf.cmds[j].arg];
     PassCmd ps;
@@ -23251,7 +24023,6 @@ bool FxEligible(const DrawRec& d) {
 }
 inline bool FxNeutral(uint8_t t) { return t == CMD_TEX_UPLOAD || t == CMD_TEX_FREE || t == CMD_BUF_UPLOAD || t == CMD_BUF_FREE; }
 std::vector<uint8_t> g_fxCmd; // per command: a draw of a run drawn at the reduced size
-bool g_fxOpen = false, g_fxAlpha = false;
 // ---- GXV_CLEARQ (pixcuts25; the front end's ClearQMark in vgx_draw.cpp has the conditions and the exactness argument)
 // The record is the game's EFB clear quad, proven to write one constant colour, alpha and depth to every pixel of the EFB: here it is made by ClearEfb's
 // glClear of colour, alpha and depth (the cheap clear program; vitaGL draws it as a flat quad with no Z-texture shader, no depth export; with GXV_COLOR_LOADSKIP
@@ -24069,6 +24840,103 @@ void Begin(const CmdBuf& buf, Guard& guard) {
     if (now - g_t0 >= static_cast<double>(g_logMs)) LogWindow(now);
 }
 } // namespace hsrx
+namespace opasort {
+static std::vector<Cmd> g_opaOrigScratch;
+struct Guard {
+    CmdBuf* b = nullptr;
+    ~Guard() { if (b) b->cmds.swap(g_opaOrigScratch); }
+};
+struct SortItem {
+    uint32_t vsFs;
+    uint32_t rsHash;
+    uint32_t tex0;
+    uint32_t vbuf;
+    Cmd cmd;
+};
+inline bool Enabled() {
+    static const bool on = EnvInt("GXV_BE_OPA_SORT", 1) != 0;
+    return on;
+}
+inline uint32_t RsHash(const RenderState& rs) {
+    static_assert(sizeof(RenderState) == 44, "unexpected RenderState size");
+    uint32_t w[11];
+    std::memcpy(w, &rs, sizeof w);
+    uint32_t h = w[0];
+    for (int i = 1; i < 11; ++i) h = (h * 0x9e3779b1u) ^ w[i];
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return h;
+}
+inline bool Eligible(const CmdBuf& buf, uint32_t drawIdx, bool atocOn, bool allowLequal) {
+    if (drawIdx >= buf.draws.size()) return false;
+    const DrawRec& r = buf.draws[drawIdx];
+    if (r.prim != PRIM_TRIANGLES || r.stOp || r.occ || r.clearQ || r.depthMark || r.hud || r.fuseFs || r.cover || r.coverCull) return false;
+    const RenderState& rs = r.rs;
+    if (rs.blend || !rs.depthTest || !rs.depthWrite || !rs.colorWrite || rs.alphaWrite) return false;
+    const uint8_t df = rs.depthFunc & 7u;
+    if (df != CMP_LESS && !(allowLequal && df == CMP_LEQUAL)) return false;
+    if (r.fsId >= g_fsSrc.size() || !g_fsSrc[r.fsId]) return false;
+    if (FsHasDiscard(r.fsId)) return false;
+    if (atocOn && g_fsSrc[r.fsId]->atoc) return false;
+    return true;
+}
+inline bool KeyLess(const SortItem& a, const SortItem& b) {
+    if (a.vsFs != b.vsFs) return a.vsFs < b.vsFs;
+    if (a.rsHash != b.rsHash) return a.rsHash < b.rsHash;
+    if (a.tex0 != b.tex0) return a.tex0 < b.tex0;
+    return a.vbuf < b.vbuf;
+}
+void Begin(const CmdBuf& buf, Guard& guard) {
+    if (!Enabled() || buf.cmds.size() < 2) return;
+    static std::vector<SortItem> run;
+    const bool atocOn = atocbe::Mode() != 0;
+    static const bool allowLequal = EnvInt("GXV_BE_OPA_SORT_LEQUAL", 0) != 0;
+    const size_t n = buf.cmds.size();
+    bool inPass = false;
+    for (size_t i = 0; i < n; ++i) {
+        const Cmd& c = buf.cmds[i];
+        if (!inPass && c.type == CMD_DRAW && Eligible(buf, c.arg, atocOn, allowLequal)) {
+            size_t j = i + 1;
+            while (j < n && buf.cmds[j].type == CMD_DRAW && Eligible(buf, buf.cmds[j].arg, atocOn, allowLequal)) ++j;
+            if (j - i >= 2) {
+                run.resize(j - i);
+                bool sorted = true;
+                for (size_t k = 0; k < j - i; ++k) {
+                    const Cmd& dc = buf.cmds[i + k];
+                    const DrawRec& dr = buf.draws[dc.arg];
+                    run[k] = SortItem{
+                        (static_cast<uint32_t>(dr.vsId) << 16) | dr.fsId,
+                        RsHash(dr.rs),
+                        (dr.texMask & 1u) ? dr.tex[0].texId : 0u,
+                        dr.vbuf,
+                        dc,
+                    };
+                    if (k > 0 && KeyLess(run[k], run[k - 1])) sorted = false;
+                }
+                if (!sorted) {
+                    if (!guard.b) {
+                        guard.b = const_cast<CmdBuf*>(&buf);
+                        g_opaOrigScratch = buf.cmds;
+                    }
+                    std::stable_sort(run.begin(), run.end(), KeyLess);
+                    for (size_t k = 0; k < j - i; ++k) guard.b->cmds[i + k] = run[k].cmd;
+                }
+            }
+            i = j - 1;
+            continue;
+        }
+        if (c.type == CMD_PASS_BEGIN) {
+            inPass = true;
+        } else if (c.type == CMD_COPY_TEX) {
+            const CopyTexCmd& t = buf.copyTex[c.arg];
+            if (t.skip ? t.fromPass : !(t.srcTex || (t.passMore && t.fromPass))) inPass = false;
+        } else if (c.type == CMD_SET_TARGET) {
+            inPass = false;
+        }
+    }
+}
+} // namespace opasort
 namespace gpuscenes {
 // (per fragment shader id: bit 31 known, bit 30 discard, bits 16..23 TEV stages, bits 8..15 texture reads (255 = more), 0..7 statements / 2)
 uint32_t g_fsInfo[4096];
@@ -24791,6 +25659,7 @@ bool FxScissorOf(const float rect[4], int W, int H, int pad, int& x, int& y, int
     return !(x == 0 && y == 0 && w == W && h == H);
 }
 void BeginFx(const CmdBuf& buf, size_t i) {
+    if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
     // (FxDecide checked all of this before the plan; should one still fail here, the plan's scene cut at this run does not
     // happen: drop the plan for the rest of the frame so that every later scene loads and stores its depth)
     if (OvsWanted() || VramFree(4) < kFxVramMin) { g_fxCmd.clear(); dplan::g_valid = false; return; } // (ovs31: the reduced-size run does not know the margins)
@@ -24820,6 +25689,8 @@ void BeginFx(const CmdBuf& buf, size_t i) {
     g_fxSceneStore = ri && ri->keep;
     SetViewport(0, 0, w, h);
     SetScissor(false);
+    SetStencilOff();
+    SetAtocOff();
     SetColorMask(true, true);
     SetDepthMask(true);
     const float fxlAlpha = g_fxlRun ? 1.0f : 0.0f;
@@ -26607,6 +27478,7 @@ void DepthSimBlit(bool toMemory) {
             G(glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, g_rtW, g_rtH, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr));
             SetupNewTexture(GL_NEAREST);
             G(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_dsim.tex, 0));
+    InvalidateTexBind();
         } else {
             if (!g_dsim.rb) G(glGenRenderbuffers(1, &g_dsim.rb));
             G(glBindRenderbuffer(GL_RENDERBUFFER, g_dsim.rb));
@@ -26779,6 +27651,7 @@ bool EmuColorLoad(unsigned tex) {
     S.colorMask = -1;
     if (S.scissorOn == 1) G(glEnable(GL_SCISSOR_TEST));
     G(glFramebufferTexture2D(kRead, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0));
+    InvalidateTexBind();
     G(glBindFramebuffer(GL_FRAMEBUFFER, S.fbo));
     return true;
 }
@@ -26966,6 +27839,8 @@ void RawConvert(const RawEntry& e) {
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     float m[16];
     for (int r = 0; r < 4; ++r)
@@ -27190,6 +28065,8 @@ void OnDisp(const CopyDispCmd& c) {
 void DrawBack(GLuint old) {
     static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, zero4[4] = {0, 0, 0, 0};
     BindFbo(g_efbFbo);
+    SetStencilOff();
+    SetAtocOff();
     BindTexForEdit(old);
     G(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
     G(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
@@ -27366,6 +28243,8 @@ bool EfbSwap(const CopyTexCmd& c) {
     BindFbo(g_efbFbo);
     AttachColor(fresh);
     g_rsValid = false;
+    SetStencilOff();
+    SetAtocOff();
     ++C.efbSwaps;
     ++g_efbSwapsTotal;
     HoistAtSwap(); // (GXV_HOIST_GRID=1: a hoist after this copy is made here, between the EFB's scene that ends and the draw-back quad)
@@ -27412,6 +28291,8 @@ bool EfbSwap(const CopyTexCmd& c) {
         G(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
         SetViewport(0, 0, g_rtW, g_rtH);
         SetScissor(false);
+        SetStencilOff();
+        SetAtocOff();
         SetBlendOff();
         SetDepthTest(false);
         SetDepthMask(false);
@@ -27592,7 +28473,6 @@ void NoteOffPicture() {
     }
 }
 std::atomic<int> g_quiet{0};             // (dd24) the last offer was held for a pair and nothing is in flight: the game thread may open the pair
-bool g_offered = false;         // Offer was asked this picture (the host's present hook ran as far as it)
 bool g_reported = false;        // the host said how the picture was shown
 bool g_flipped = false;
 vgx::dd::Reason g_why = vgx::dd::kHost;
@@ -28543,6 +29423,8 @@ void Calibrate(const CmdBuf& buf, const CopyTexCmd& c) {
     SetCull(CULL_NONE);
     SetDepthMask(false);
     SetColorMask(true, true);
+    SetStencilOff();
+    SetAtocOff();
     g_rsValid = false;
     float m16[16];
     for (int r = 0; r < 4; ++r)
@@ -29709,6 +30591,7 @@ bool FlipOn() { return FlipMax() > 0 && g_w.flipN < FlipMax() && static_cast<lon
 // no HUD layer on that picture, the draws-executed counter stayed 0, and g_hrwFreshB stayed set until the next first picture)
 bool PairActive() { return g_w.armed || g_w.drawPending || g_w.freshDone; } // (hud56: a pair's first picture, before its snapshot, or its second picture)
 bool Busy() { return g_w.armed || g_w.drawPending || g_w.freshDone || g_w.truthDump || (FlipMax() > 0 && FlipOn()); }
+bool SnapSwapPending() { return g_w.snapSwapPending; }
 // GXV_HRW_WARP_FRESH=0|1 (PATCH15, default 0): the player is drawn FRESH on the second picture (the half-rate world's partial draw, made by the undrawn turn with its
 // own camera and pose) over the warped scene, instead of being only moved by the warp. GXV_HRW_FRESH_BIAS (default 150 game units): how far his fresh draws are
 // pulled towards the camera in depth (they must win over the old player's own depth, which is still in the depth buffer; anything nearer than that in front of him
@@ -30559,6 +31442,9 @@ void GridQuad(bool fillsTarget) {
     ColorSkipDisarm();
 }
 void Plain(int w, int h) {  // (the state of a full-screen pass that writes everything)
+    SetStencilOff();
+    SetAtocOff();
+    S.stencilOp = 0xFF;
     SetViewport(0, 0, w, h);
     SetScissor(false);
     SetBlendOff();
@@ -30943,6 +31829,8 @@ bool OwnMarkToAlpha(bool tailReads = false) {
     if (live) SetBlend(GL_FUNC_ADD, GL_ZERO, GL_ONE, 2);   // (colour: what is there; alpha: the quad's. Not a colour mask on alpha alone: Vita3K's host crashed on that)
     else SetBlend(GL_FUNC_ADD, GL_ZERO, GL_ONE, 0);       // (colour and alpha: what is there)
     G(glEnable(GL_STENCIL_TEST));
+    S.stencilOn = 1;
+    S.stencilOp = 0xFF;
     G(glStencilMask(kOwnBit));
     const port::hrwgpu::OwnQuadPlan qp = port::hrwgpu::PlanOwnQuads(HrwOwnScissorOn(), live, g_ownDirty, g_rtW, g_rtH, g_ownAlphaBox, g_ownMarkBox);
     const uint64_t fullPx = static_cast<uint64_t>(g_rtW) * static_cast<uint64_t>(g_rtH);
@@ -30979,6 +31867,8 @@ bool OwnMarkToAlpha(bool tailReads = false) {
     SetScissor(false);
     G(glDisable(GL_STENCIL_TEST));
     G(glStencilMask(0xFF));
+    S.stencilOn = -1;
+    S.stencilOp = 0xFF;
     SetBlendOff();
     g_rsValid = false;
     if (live) { W.inpOwnDraws += g_ownDraws; ++W.inpOwnPasses; }
@@ -31551,11 +32441,15 @@ void DrawWarp(float tint = -1.0f, bool withBox = true, int part = 0) {  // (part
             G(glStencilFunc(GL_ALWAYS, 0, 0xFF));
             G(glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE));
             G(glEnable(GL_STENCIL_TEST));
+            S.stencilOn = 1;
+            S.stencilOp = 0xFF;
             SetScissor(true, W.halo.rect[0], W.halo.rect[1], W.halo.rect[2] - W.halo.rect[0], W.halo.rect[3] - W.halo.rect[1]);
             if (grid) GridQuad(false); else FullQuad(false);
         } else {
             G(glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP));
             G(glEnable(GL_STENCIL_TEST));
+            S.stencilOn = 1;
+            S.stencilOp = 0xFF;
             for (int pass = 0; pass < 2; ++pass) {  // (outline49: pass 0 = the stamp alone (low nibble 1), pass 1 = the second stamp alone (bit 0x10, no stamp, no fresh player))
                 if (pass == 0) G(glStencilFunc(GL_EQUAL, port::halo31::kStamp, 0x0F)); else G(glStencilFunc(GL_EQUAL, 0x10, 0x1F));
                 for (int b = 0; b < W.halo.n; ++b) {
@@ -31568,6 +32462,8 @@ void DrawWarp(float tint = -1.0f, bool withBox = true, int part = 0) {  // (part
             }
         }
         G(glDisable(GL_STENCIL_TEST));
+        S.stencilOn = -1;
+        S.stencilOp = 0xFF;
         SetScissor(false);
         SetViewport(0, 0, g_rtW, g_rtH);
         SetColorMask(true, true);
@@ -31821,11 +32717,15 @@ void InpaintReset() {
     SetScissor(true, W.inp.rect[0], W.inp.rect[1], W.inp.rect[2] - W.inp.rect[0], W.inp.rect[3] - W.inp.rect[1]);
     SetColorMask(false, false);
     G(glEnable(GL_STENCIL_TEST));
+    S.stencilOn = 1;
+    S.stencilOp = 0xFF;
     G(glStencilMask(0xFF));
     G(glStencilFunc(GL_ALWAYS, 0, 0xFF));
     G(glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE));
     DrawQuad(g_whiteTex, 0.0f, 0.0f, 1.0f, 1.0f, zero16, none);
     G(glDisable(GL_STENCIL_TEST));
+    S.stencilOn = -1;
+    S.stencilOp = 0xFF;
     SetScissor(false);
     SetColorMask(true, true);
     g_rsValid = false;
@@ -31857,12 +32757,16 @@ void InpaintPass() {
     SetBlend(GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     SetColorMask(true, false);
     G(glEnable(GL_STENCIL_TEST));
+    S.stencilOn = 1;
+    S.stencilOp = 0xFF;
     G(glStencilMask(0));
     G(glStencilFunc(GL_NOTEQUAL, port::shstencil::kOwnBit, port::shstencil::kOwnBit));   // (dm65: the fresh draws' bit)
     G(glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP));
     FullQuad(false);
     G(glDisable(GL_STENCIL_TEST));
     G(glStencilMask(0xFF));
+    S.stencilOn = -1;
+    S.stencilOp = 0xFF;
     SetScissor(false);
     SetBlendOff();
     SetColorMask(true, true);
@@ -31875,6 +32779,7 @@ void InpaintPass() {
 void FreshBegin() {
     State& W = g_w;
     if (!W.drawPending || W.freshDone) return;
+    if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
     if (g_hrwFreshDebug < 0) g_hrwFreshDebug = static_cast<int>(std::clamp<long>(EnvInt("GXV_HRW_FRESH_DEBUG", 0), 0, 3));
     W.freshDraws0 = C.draws;
     // (halo31, GXV_HRW_HALO: this pair's plan, if the stencil is there for it: no box; the stencil's rectangle reset; the buffer's draws stamp it)
@@ -32073,6 +32978,8 @@ void OnDisp(const CopyDispCmd& c) {
             BindFbo(g_efbFbo);
             Plain(g_rtW, g_rtH);
             G(glEnable(GL_STENCIL_TEST));
+            S.stencilOn = 1;
+            S.stencilOp = 0xFF;
             G(glStencilMask(0));
             G(glStencilFunc(GL_EQUAL, 0x40, 0x40));
             G(glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP));
@@ -32085,6 +32992,8 @@ void OnDisp(const CopyDispCmd& c) {
             DrawQuad(g_whiteTex, 0.0f, 0.0f, 1.0f, 1.0f, zero16, magenta);
             G(glDisable(GL_STENCIL_TEST));
             G(glStencilMask(0xFF));
+            S.stencilOn = -1;
+            S.stencilOp = 0xFF;
             SetColorMask(true, true);
             g_rsValid = false;
         }
@@ -32388,15 +33297,7 @@ void DoTexFree(uint32_t id) {
 void DoBufFree(uint32_t id) {
     if (g_validation) g_validation->Free(id);
     hsrx::DropStatic(id);
-    if (id < g_sbuf.size() && g_sbuf[id].vbo) {
-        StaticBuf& sb = g_sbuf[id];
-        G(glDeleteBuffers(1, &sb.vbo));
-        G(glDeleteBuffers(1, &sb.ibo));
-        if (S.arrayBuf == sb.vbo) S.arrayBuf = ~0u;
-        if (S.elemBuf == sb.ibo) S.elemBuf = ~0u;
-        InvalidateLayoutForVbo(sb.vbo);
-        sb = StaticBuf{};
-    }
+    ReleaseStaticBufSlot(id);
 }
 } // namespace hrwbe
 
@@ -32619,6 +33520,7 @@ namespace keepd {
 // left-out clear would have written, so it begins from the same depth as without the switch.
 void Next() {
     if (!g_pending || g_hrwBPicture) return;
+    if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
     g_pending = false;
     const bool writes = g_pendingWrites;
     g_pendingWrites = false;
@@ -32780,6 +33682,9 @@ static void ExecuteFrame(const CmdBuf& buf) {
 #endif
     g_pxBuf = &buf; // (GXV_PX_DEADCLEAR looks ahead in it)
     ++g_serial;
+    ++g_picSerial;
+    g_efbFmt = vgx::EfbPixelFormatNow ? vgx::EfbPixelFormatNow() : -1;
+    g_passMaskAlphaNext = false;
     // (GXV_STUTTER_LOG) this frame's costs, logged when it ends
     struct StutterScope { uint64_t frame; double t0; ~StutterScope() { StutterFrameEnd(frame, NowMs() - t0); } } stutterScope{buf.frame, NowMs()};
     g_beCpu0Ms = port_thread_cpu_us ? static_cast<double>(port_thread_cpu_us()) / 1000.0 : 0.0;
@@ -32833,6 +33738,7 @@ static void ExecuteFrame(const CmdBuf& buf) {
     g_progsThisFrame = 0;
     sfetch::FrameBegin(); // (GXV_SHADOWFETCH)
     sten::FrameBegin(); // (GXV_SHADOW_STENCIL)
+    g_drawAfterDiag = vtxfeed::On() || gpuscenes::g_on || lbake::g_mode != 0 || vtxc::g_on != 0 || g_tcHooks != 0 || g_midFlushEvery != 0 || g_midVerify;
     // Attribute constants are given again in every frame (see the notes at the top): the
     // first draw sets its whole layout, constants included.
     S.attrConstSet = 0;
@@ -32957,6 +33863,10 @@ static void ExecuteFrame(const CmdBuf& buf) {
                 tileCommands.owner->cmds.swap(g_tileCommands);
             }
         }
+    }
+    opasort::Guard opaGuard;
+    if (!hsrGuard.b && !g_capture && !g_validateFrame && !(hrwbe::g_replay || hrwbe::g_retain || g_hrwFreshB || g_hrwBPicture || warp31::Busy())) {
+        opasort::Begin(buf, opaGuard);
     }
     s26v::BeginPicture(); // (scenes26: GXV_SCENES26_VERIFY's block schedule)
     sfz::BeginPicture(); // (silhfuse26: GXV_SILH_FUSE's block schedule and census)
@@ -33172,16 +34082,9 @@ static void ExecuteFrame(const CmdBuf& buf) {
             const BufUpload& u = buf.bufUploads[c.arg];
             const double tUp = NowMs(); // (GXV_STUTTER_LOG)
             if (g_validation) g_validation->Upload(u);
-            if (g_sbuf.size() <= u.bufId) g_sbuf.resize(u.bufId + 64);
-            StaticBuf& sb = g_sbuf[u.bufId];
-            if (!sb.vbo) { G(glGenBuffers(1, &sb.vbo)); G(glGenBuffers(1, &sb.ibo)); }
-            BindArrayBuf(sb.vbo);
-            G(glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(u.vtx.size()), u.vtx.data(), g_staticUsage));
-            BindElemBuf(sb.ibo);
-            G(glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(u.idx.size() * 2), u.idx.data(), g_staticUsage));
+            UploadStaticBuf(u);
             C.staticUploads += 2;
             C.staticBytes += static_cast<uint32_t>(u.vtx.size() + u.idx.size() * 2);
-            InvalidateLayoutForVbo(sb.vbo); // new contents: pointers are set again
             hsrx::KeepStatic(u); // (GXV_SCENE0_DUMP: a copy for the dump's coverage of static draws)
             g_stFrame.bufMs += NowMs() - tUp;
             ++g_stFrame.bufUploads;
@@ -33191,16 +34094,7 @@ static void ExecuteFrame(const CmdBuf& buf) {
         case CMD_BUF_FREE:
             if (g_validation) g_validation->Free(c.arg);
             hsrx::DropStatic(c.arg);
-            if (c.arg < g_sbuf.size() && g_sbuf[c.arg].vbo) {
-                StaticBuf& sb = g_sbuf[c.arg];
-                G(glDeleteBuffers(1, &sb.vbo));
-                G(glDeleteBuffers(1, &sb.ibo));
-                // The names may be handed out again; a deleted buffer is also unbound by the GL.
-                if (S.arrayBuf == sb.vbo) S.arrayBuf = ~0u;
-                if (S.elemBuf == sb.ibo) S.elemBuf = ~0u;
-                InvalidateLayoutForVbo(sb.vbo);
-                sb = StaticBuf{};
-            }
+            ReleaseStaticBufSlot(c.arg);
             break;
         case CMD_PASS_BEGIN:
             crowdCapture = CrowdTerminal(buf, commandIndex, buf.passes[c.arg], crowdDraws);
@@ -33281,6 +34175,7 @@ static void ExecuteFrame(const CmdBuf& buf) {
             g_stats.programsUsedThisFrame = g_progsThisFrame;
             break;
         case CMD_SET_TARGET:
+            if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
             ResetCrowd();
             if (g_passSkipped) EndPass(); // (defensive: an offscreen pass whose allocation failed must not keep skipping the draws of the new target)
             {
@@ -33703,17 +34598,25 @@ static void ExecuteFrame(const CmdBuf& buf) {
     if ((g_tcHooks & 2) && vgx::texcomp::CensusPicture) vgx::texcomp::CensusPicture(); // (GXV_TEXCOMP_CENSUS)
     if ((g_tcHooks & 4) && vgx::automip::Picture) vgx::automip::Picture(); // (GXV_AUTOMIP=2)
     C = Counts{};
+#ifdef __VGX_VITA__
+    if (g_directDrawsLocal) {
+        g_directDraws.fetch_add(g_directDrawsLocal, std::memory_order_relaxed);
+        g_directDrawsLocal = 0;
+    }
+#endif
     // The host presents (and swaps) between frames: whatever is drawn next starts a scene.
     g_inUseFbo = ~0u;
     dplan::g_valid = false;
     // (gpucut23, GXV_FIRSTCLEAR=1: a present hook that showed the picture - CopyDisp's dplan::g_afterHook, set from its result: false while the
     // loading screen is up and vitaGL goes on with the scene - certifies that the next frame's first EFB scene is a new one; kept for it)
     if (!FirstClearMode()) dplan::g_afterHook = false;
+    DrainRetiredStaticArenaPages();
 }
 
 // BEGIN GPUPASS VERIFY
 // GXV_PASSVERIFY=<n> (see PassVerify above; desktop only).
 static void VerifyFrame(const CmdBuf& buf) {
+    if (dplan::g_deferredEfbClear.pending) dplan::FlushDeferredEfbClear(false);
     struct Pic { std::vector<uint8_t> px; int w = 0, h = 0; bool ok = false; Counts n; uint32_t planes = 0; };
     auto run = [&](bool ref, bool shadow, bool sim, Pic& out) {
         g_verify.refRun = ref;
@@ -33872,6 +34775,7 @@ static void VerifyFrame(const CmdBuf& buf) {
             if (runDraws) std::fprintf(stderr, "[passverify]     %u draws, textures%s\n", runDraws, texs.c_str());
         }
     }
+    g_passMaskAlphaNext = false;
     // GXV_PASSVERIFY_DUMP=<folder>: the reference and configured pictures of frames that differ, as raw RGBA (w x h, top row first)
     if (bc.pixels) {
         static const char* const dir = DiagnosticEnv("GXV_PASSVERIFY_DUMP");
@@ -33926,6 +34830,8 @@ void WarmMaskFullQuad() {
     if (done || MaskFullMode() != 5 || S.fbo != g_efbFbo || g_inPass || g_fxOpen || g_rtW <= 0 || !g_whiteTex) return;
     done = true;
     static const float zero[16] = {}, zero4[4] = {};
+    SetStencilOff();
+    SetAtocOff();
     SetBlendOff();
     SetDepthTest(false);
     SetDepthMask(false);
@@ -33946,6 +34852,8 @@ bool MaskFullDrawQuad(int why) {
         return false;
     }
     g_silhOccGlue.CloseForHook();
+    SetStencilOff();
+    SetAtocOff();
     ClearSpec cs;
     cs.enable = true; cs.color = false; cs.alpha = true; cs.depth = false;
     cs.rgba[0] = cs.rgba[1] = cs.rgba[2] = cs.rgba[3] = 0.0f;
@@ -34003,7 +34911,7 @@ void MaskFullEndOfPicture() {
 void DebugMaskFull(uint64_t out[8]) { out[0] = mfz::totMasked; out[1] = mfz::totQuads; out[2] = mfz::totArmed; out[3] = g_zaForeign; for (int i = 0; i < 4; ++i) out[4 + i] = mfz::totWhy[i]; }
 void Execute(const CmdBuf& buf) {
     LodSamplerPicture(); // (GXV_LODBIAS_SAMPLER: the census line; nothing until a draw carried a bias)
-    if (__builtin_expect(MaskFullMode() != 0, 0)) MaskFullPicture(); // (GXV_MASKFULL)
+    if (__builtin_expect(MaskFullMode() != 0 && (MaskFullZoneMode() || MaskFullCensusOn()), 0)) MaskFullPicture(); // (GXV_MASKFULL)
     static const long every = DiagnosticInt("GXV_PASSVERIFY", 0);
     static const long from = DiagnosticInt("GXV_PASSVERIFY_FROM", 0); // (first frame to verify)
     static long counter = 0;
@@ -34932,14 +35840,7 @@ void HrwRunResources(const CmdBuf& buf) {
             if (c.arg >= buf.bufUploads.size()) break;
             const BufUpload& u = buf.bufUploads[c.arg];
             if (g_validation) g_validation->Upload(u);
-            if (g_sbuf.size() <= u.bufId) g_sbuf.resize(u.bufId + 64);
-            StaticBuf& sb = g_sbuf[u.bufId];
-            if (!sb.vbo) { G(glGenBuffers(1, &sb.vbo)); G(glGenBuffers(1, &sb.ibo)); }
-            BindArrayBuf(sb.vbo);
-            G(glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(u.vtx.size()), u.vtx.data(), g_staticUsage));
-            BindElemBuf(sb.ibo);
-            G(glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(u.idx.size() * 2), u.idx.data(), g_staticUsage));
-            InvalidateLayoutForVbo(sb.vbo);
+            UploadStaticBuf(u);
             hsrx::KeepStatic(u);
             break;
         }
@@ -35573,15 +36474,22 @@ void Slow24Report(double windowS, double timedPictures, double allPictures) {
     for (const EfbSlot& k : g_efbKept) efbKept += k.fbo ? 1u : 0u;
     unsigned heldPool = 0;
     for (const PoolFbo& f : g_pool) heldPool += (f.held & ~PoolHeld::PRIME) ? 1u : 0u;
+    unsigned arenaLive = 0, arenaRetired = 0;
+    for (const StaticArenaPage& pg : g_staticArenaPages) {
+        if (!pg.vbo) continue;
+        if (pg.retired) ++arenaRetired;
+        else ++arenaLive;
+    }
     std::snprintf(line, sizeof line,
                   "be-prof sizes: pooled objects %u (%u held), render-target slots %u, texture slots %u (live textures %u), late deletes %u, written-by-name %u, "
                   "EFB spares %u, EFBSWAP2 raw %u / holds %u, premade %u, KEEP_RT spares %u, kept EFBs %u, programs %u, "
-                  "stage sets %u, stage queue %u, warm queue %u, stage pending %u, static buffers %u, stream buffers %u, shadow-fetch calibrations %u",
+                  "stage sets %u, stage queue %u, warm queue %u, stage pending %u, static buffers %u (active %u, arena %u live / %u retired), stream buffers %u, shadow-fetch calibrations %u",
                   static_cast<unsigned>(g_pool.size()), heldPool, static_cast<unsigned>(g_rtSlots.size()), static_cast<unsigned>(g_tex.size()), g_stats.textures,
                   static_cast<unsigned>(g_lateTex.size()), static_cast<unsigned>(g_texWrote.size()), static_cast<unsigned>(g_efbSpares.size()),
                   static_cast<unsigned>(g_raw.size()), static_cast<unsigned>(g_rawHolds.size()), static_cast<unsigned>(g_rungPre.size()),
                   static_cast<unsigned>(g_rtSpares.size()), efbKept, static_cast<unsigned>(g_programs.size()), static_cast<unsigned>(g_stageSets.size()), static_cast<unsigned>(g_stageQueue.size()),
                   static_cast<unsigned>(g_warm.size()), static_cast<unsigned>(g_stagePend.size()), static_cast<unsigned>(g_sbuf.size()),
+                  g_staticActiveCount, arenaLive, arenaRetired,
                   static_cast<unsigned>(g_streamVbo.size()), static_cast<unsigned>(sfetch::g_cal.size()));
     emit(line);
 }

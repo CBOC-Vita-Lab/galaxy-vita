@@ -289,7 +289,8 @@ class BootWatchTests(unittest.TestCase):
             self.assertIn(needle, glue)
         # Every start-up "no graphics context" ends in the parking helper, not in a bare abort.
         self.assertNotIn('port_fatal("vgx: no graphics context', glue)
-        self.assertEqual(glue.count("GraphicsFailed(kNoContext)"), 3)
+        # (3.2: the FrameSink free-slot wait also ends in the helper when the render thread failed to start)
+        self.assertEqual(glue.count("GraphicsFailed(kNoContext)"), 4)
 
     def test_disc_layer_keeps_its_counters_without_changing_reads(self):
         dvd = DVD.read_text()

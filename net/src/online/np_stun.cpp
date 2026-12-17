@@ -15,13 +15,23 @@ uint16_t Get16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
 uint32_t Get32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
 }  // namespace
 
-StunClient::StunClient() : env_(0), state_(IDLE), count_(0), distinct_(false) { memset(servers_, 0, sizeof servers_); }
+StunClient::StunClient() : env_(0), state_(IDLE), count_(0), distinct_(false), readyAt_(0) { memset(servers_, 0, sizeof servers_); }
 
 void StunClient::Reset() {
     state_ = IDLE;
     count_ = 0;
     distinct_ = false;
+    readyAt_ = 0;
     memset(servers_, 0, sizeof servers_);
+}
+
+bool StunClient::HasTwoDistinctAnswers() const {
+    for (int i = 0; i < count_; ++i) {
+        if (!servers_[i].answered) continue;
+        for (int j = 0; j < i; ++j)
+            if (servers_[j].answered && servers_[i].addr.ip != servers_[j].addr.ip) return true;
+    }
+    return false;
 }
 
 size_t StunClient::BuildRequest(uint8_t* out, const uint8_t txid[12]) {
@@ -103,6 +113,13 @@ void StunClient::Start(Env* env, const Addr* servers, int count, const StunConfi
 void StunClient::Tick() {
     if (state_ != RUNNING) return;
     const uint64_t now = env_->Now();
+    // Once >=2 distinct-IP STUN servers have answered, give any remaining slow/filtered port a short 300 ms grace window instead of stalling 7.25 s.
+    if (readyAt_ && now >= readyAt_) {
+        for (int i = 0; i < count_; ++i)
+            if (!servers_[i].answered) servers_[i].gaveUp = true;
+        state_ = DONE;
+        return;
+    }
     bool pending = false;
     for (int i = 0; i < count_; ++i) {
         Server& s = servers_[i];
@@ -138,6 +155,7 @@ bool StunClient::HandlePacket(const Addr& from, const uint8_t* data, size_t len)
             for (int k = 0; k < count_; ++k)
                 if (!servers_[k].answered && !servers_[k].gaveUp) all = false;
             if (all) state_ = Answered() > 0 ? DONE : FAILED;
+            else if (!readyAt_ && HasTwoDistinctAnswers()) readyAt_ = env_->Now() + 300;
         }
         return true;
     }

@@ -77,6 +77,7 @@ struct SelfKernel {
 struct ProofSlot {
     std::atomic<int> inUse{0};
     std::atomic<int> done{0};
+    std::atomic<int> abort{0};
     int cpu = -1;
     int mask = 0;
     unsigned long long wallUs = 0;
@@ -109,7 +110,13 @@ int ProofMain(SceSize args, void* argp) {
     const bool sampled = ThreadCpuUs(cpu0);
     const unsigned long long wall0 = sceKernelGetProcessTimeWide();
     unsigned long long wall = wall0;
-    while (wall - wall0 < port::cores::kProofSpinUs) wall = sceKernelGetProcessTimeWide();  // (the clock read is the work)
+    while (wall - wall0 < port::cores::kProofSpinUs) {
+        if (slot->abort.load(std::memory_order_relaxed)) {
+            slot->inUse.store(0, std::memory_order_release);
+            return 0;
+        }
+        wall = sceKernelGetProcessTimeWide();  // (the clock read is the work)
+    }
     // A failed final read must not underflow to an apparent 100% share.
     ProofClock clock;
     const bool valid = sampled && port::cores::FinishSample(clock, cpu0, wall0, cpuUs, wallUs);
@@ -125,12 +132,14 @@ int ProofMain(SceSize args, void* argp) {
 struct ProofApi {
     ProofSlot* slot_ = nullptr;
     bool started_ = false;
+    bool timedOut_ = false;
 
     int Create(int mask) {
         if (started_) {
             slot_ = nullptr;
             started_ = false;
         }
+        timedOut_ = false;
         if (!slot_) {
             for (unsigned i = 0u; i < kProofRingSize; ++i) {
                 const unsigned idx = (g_proofRingNext + i) & (kProofRingSize - 1u);
@@ -142,6 +151,7 @@ struct ProofApi {
             }
             if (!slot_) return -1;
             slot_->done.store(0, std::memory_order_relaxed);
+            slot_->abort.store(0, std::memory_order_relaxed);
             slot_->cpu = -1;
             slot_->mask = 0;
             slot_->wallUs = 0;
@@ -153,6 +163,7 @@ struct ProofApi {
     int Start(int id) {
         if (!slot_) return -1;
         started_ = true;
+        timedOut_ = false;
         slot_->inUse.store(1, std::memory_order_release);
         ProofSlot* slotPtr = slot_;
         const int rc = sceKernelStartThread(id, sizeof(ProofSlot*), &slotPtr);
@@ -164,9 +175,27 @@ struct ProofApi {
     int Wait(int id, unsigned timeoutUs) {
         SceUInt timeout = timeoutUs;
         const int rc = sceKernelWaitThreadEnd(id, nullptr, &timeout);
-        return rc < 0 ? rc : 0;
+        if (rc < 0) {
+            timedOut_ = true;
+            return rc;
+        }
+        return 0;
     }
-    void Delete(int id) { sceKernelDeleteThread(id); }
+    void Delete(int id) {
+        if (timedOut_) {
+            // Do not assume sceKernelDeleteThread succeeds on a still-running thread (fails with NOT_DORMANT):
+            // signal abort, demote priority, move off Core 3 so it can exit, and only delete once dormant.
+            if (slot_) slot_->abort.store(1, std::memory_order_release);
+            sceKernelChangeThreadPriority(id, 191);
+            sceKernelChangeThreadCpuAffinityMask(id, 0x10000 | 0x20000 | 0x40000);
+            SceUInt grace = 50000u;
+            if (sceKernelWaitThreadEnd(id, nullptr, &grace) >= 0) {
+                sceKernelDeleteThread(id);
+            }
+            return;
+        }
+        sceKernelDeleteThread(id);
+    }
     void Sleep(unsigned us) { sceKernelDelayThread(us); }
     bool Reported() { return slot_ && slot_->done.load(std::memory_order_acquire) != 0; }
     int Cpu() { return slot_ ? slot_->cpu : -1; }

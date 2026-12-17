@@ -1,0 +1,262 @@
+Patch 0055 (vp43): Global uniform-history byte cap API (vglSetUniHistMaxBytes), free program slot query (vglGetFreeProgramSlots), GXM default uniform pointer cache, and direct stream fast path polish.
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 3ccdd3a..a15c8ea 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -576,7 +576,7 @@ static unsigned program_slots_used;
+ #define VGL_UNI_HIST_BUDGET (512u * 1024u)
+ static uint32_t vgl_drawcache_flags = 0;
+ static uint32_t vgl_unif_epoch = 1;
+-static uint32_t vgl_uni_hist_cap = 0;
++static uint32_t vgl_uni_hist_max_bytes = 256u;
+ static uint32_t vgl_uni_hist_bytes = 0;
+ static uint32_t vgl_dc_stats[8] = {0}; // patched, memo hits, vertex copies, vertex re-uses, fragment copies, fragment re-uses, vertex bytes, fragment bytes
+ 
+@@ -589,8 +589,12 @@ void vglSetDrawCaches(uint32_t flags) {
+ 	vgl_drawcache_flags = flags;
+ }
+ 
++void vglSetUniHistMaxBytes(uint32_t max_bytes) {
++	vgl_uni_hist_max_bytes = max_bytes;
++}
++
+ void vglSetUniHistCap(uint32_t bytes) {
+-	vgl_uni_hist_cap = bytes;
++	vgl_uni_hist_max_bytes = bytes;
+ }
+ 
+ void vglGetDrawCacheStats(uint32_t *stats) {
+@@ -668,7 +672,7 @@ static inline __attribute__((always_inline)) uint32_t uni_hist_tag(const void *b
+ }
+ 
+ static inline __attribute__((always_inline)) void *uni_hist_find(program *p, int st, const void *buf, uint32_t n) {
+-	if (!p->unif_hdata[st] || p->unif_hsize[st] != n || (vgl_uni_hist_cap && n > vgl_uni_hist_cap))
++	if (!p->unif_hdata[st] || p->unif_hsize[st] != n || (vgl_uni_hist_max_bytes && n > vgl_uni_hist_max_bytes))
+ 		return NULL;
+ 	const uint32_t tag = uni_hist_tag(buf, n);
+ 	for (int i = 0; i < VGL_UNI_HIST; i++) {
+@@ -679,7 +683,7 @@ static inline __attribute__((always_inline)) void *uni_hist_find(program *p, int
+ }
+ 
+ static inline __attribute__((always_inline)) void uni_hist_add(program *p, int st, void *ring, const void *buf, uint32_t n) {
+-	if ((vgl_uni_hist_cap && n > vgl_uni_hist_cap) || (n & 3u) != 0)
++	if ((vgl_uni_hist_max_bytes && n > vgl_uni_hist_max_bytes) || (n & 3u) != 0)
+ 		return;
+ 	if (!p->unif_hdata[st]) {
+ 		if (n == 0 || n > 65536 || vgl_uni_hist_bytes + n * VGL_UNI_HIST > VGL_UNI_HIST_BUDGET)
+@@ -802,7 +806,7 @@ static inline __attribute__((always_inline)) void vgl_upload_vert_unifs(program
+ 		return;
+ 	}
+ 	void *hit = NULL;
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (hit = uni_hist_find(p, 0, p->unif_vbuffer, size))) {
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes) && (hit = uni_hist_find(p, 0, p->unif_vbuffer, size))) {
+ 		vgl_def_vert_buf = hit;
+ 		vgl_def_vert_buf_size = size;
+ 		sceGxmSetVertexDefaultUniformBuffer(gxm_context, hit);
+@@ -814,7 +818,7 @@ static inline __attribute__((always_inline)) void vgl_upload_vert_unifs(program
+ 	}
+ 	void *buffer = vglReserveVertexUniformBuffer(size);
+ 	vgl_wr_copy(buffer, p->unif_vbuffer, size);
+-	if (vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST)
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes))
+ 		uni_hist_add(p, 0, buffer, p->unif_vbuffer, size);
+ 	p->ring_v = buffer;
+ 	p->ring_gen_v = vgl_unif_pool_gen; // (read after the reservation: a rollover inside it has already counted)
+@@ -833,7 +837,7 @@ static inline __attribute__((always_inline)) void vgl_upload_frag_unifs(program
+ 		return;
+ 	}
+ 	void *hit = NULL;
+-	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (hit = uni_hist_find(p, 1, p->unif_fbuffer, size))) {
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes) && (hit = uni_hist_find(p, 1, p->unif_fbuffer, size))) {
+ 		vgl_def_frag_buf = hit;
+ 		vgl_def_frag_buf_size = size;
+ 		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, hit);
+@@ -845,7 +849,7 @@ static inline __attribute__((always_inline)) void vgl_upload_frag_unifs(program
+ 	}
+ 	void *buffer = vglReserveFragmentUniformBuffer(size);
+ 	vgl_wr_copy(buffer, p->unif_fbuffer, size);
+-	if (vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST)
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (vgl_uni_hist_max_bytes == 0 || size <= vgl_uni_hist_max_bytes))
+ 		uni_hist_add(p, 1, buffer, p->unif_fbuffer, size);
+ 	p->ring_f = buffer;
+ 	p->ring_gen_f = vgl_unif_pool_gen;
+@@ -2152,6 +2156,7 @@ typedef struct {
+ 
+ static int vgl_precomp_direct = 0;
+ static int vgl_direct_stream_fast = 1;
++static uint32_t vgl_direct_stream_hits = 0;
+ static uint32_t vgl_pc_stats[8]; // draws, records made, fallbacks, flushes, evictions, too big, init errors, draw errors
+ static vgl_pc_rec *vgl_pc_tab = NULL;
+ static uint8_t *vgl_pc_way = NULL;
+@@ -2162,6 +2167,10 @@ void vglSetDirectStreamFast(int enable) {
+ 	vgl_direct_stream_fast = enable ? 1 : 0;
+ }
+ 
++uint32_t vglGetDirectStreamHits(void) {
++	return vgl_direct_stream_hits;
++}
++
+ void vgl_precomp_direct_flush(void) {
+ 	if (!vgl_pc_tab)
+ 		return;
+@@ -2338,10 +2347,8 @@ static inline __attribute__((always_inline)) GLboolean vgl_direct_stream_try(GLs
+ 				sceGxmSetVertexStream(gxm_context, s++, cur_vao->vertex_attrib_value[attr_idx]);
+ 		}
+ 	}
++	vgl_direct_stream_hits++;
+ 	sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx_ptr, count);
+-#ifdef GXM_STATE_CACHE
+-	gxm_sc_vstream_valid &= ~1u;
+-#endif
+ 	return GL_TRUE;
+ }
+ 
+diff --git a/source/gxm.c b/source/gxm.c
+index 81e53ca..b532376 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -196,6 +196,8 @@ SceGxmTexture gxm_sc_ftex[SCE_GXM_MAX_TEXTURE_UNITS]; // and the descriptor's wo
+ uint32_t gxm_sc_ftex_valid; // Bit per fragment texture unit: the two above are what the context holds
+ const void *gxm_sc_vstream[SCE_GXM_MAX_VERTEX_STREAMS]; // Vertex stream base address last set on each stream slot
+ uint32_t gxm_sc_vstream_valid; // Bit per vertex stream slot: gxm_sc_vstream[idx] is what the context holds
++const void *gxm_sc_vunif_ptr = NULL; // Vertex default uniform buffer pointer the main context holds (NULL: not known)
++const void *gxm_sc_funif_ptr = NULL; // Fragment default uniform buffer pointer the main context holds (NULL: not known)
+ #endif
+ /* GXM_STATE_CACHE end */
+ 
+@@ -1692,6 +1694,10 @@ GLboolean scene_reset(void) {
+ 		}
+ 
+ 		scene_fail_streak = 0; // The scene began
++#ifdef GXM_STATE_CACHE
++		gxm_sc_vunif_ptr = NULL;
++		gxm_sc_funif_ptr = NULL;
++#endif
+ 		dirty_shader_frag_unifs = GL_TRUE;
+ 		dirty_shader_vert_unifs = GL_TRUE;
+ #ifdef VP29_SLOW24
+diff --git a/source/shared.h b/source/shared.h
+index d5665e2..9de0b32 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -1558,6 +1558,8 @@ static inline void gxm_sc_reset(void) {
+ 	gxm_sc_vprog = NULL;
+ 	gxm_sc_ftex_valid = 0;
+ 	gxm_sc_vstream_valid = 0;
++	gxm_sc_vunif_ptr = NULL;
++	gxm_sc_funif_ptr = NULL;
+ 	vgl_gxs_valid = 0;
+ 	vgl_tex_state_gen++;
+ }
+diff --git a/source/utils/gxm_cache.h b/source/utils/gxm_cache.h
+index 0e0b27b..9237c44 100644
+--- a/source/utils/gxm_cache.h
++++ b/source/utils/gxm_cache.h
+@@ -36,6 +36,8 @@ extern uint32_t vgl_gxs_mask;               // enabled groups (0 = the cache is
+ extern uint32_t vgl_gxs_calls[GXS_KINDS], vgl_gxs_skipped[GXS_KINDS];
+ extern const uint8_t vgl_gxs_group[GXS_KINDS];
+ extern uint32_t vgl_gxs_ubo_valid_v, vgl_gxs_ubo_valid_f; // (slots with a recorded buffer: uniform buffer objects; GXS_VUBO / GXS_FUBO use val[] as an 8-slot table)
++extern const void *gxm_sc_vunif_ptr;
++extern const void *gxm_sc_funif_ptr;
+ 
+ // True when the call must be forwarded (and records its arguments as the new current ones), false when it would set what the context already has.
+ static inline __attribute__((always_inline)) int vgl_gxs_need(SceGxmContext *ctx, int kind, const uint32_t *a, int n) {
+@@ -125,13 +127,49 @@ static inline __attribute__((always_inline)) int vgl_gxs_VertexTexture(SceGxmCon
+ 	return sceGxmSetVertexTexture(ctx, idx, tex);
+ }
+ static inline __attribute__((always_inline)) int vgl_gxs_VertexDefaultUBuf(SceGxmContext *ctx, const void *b) {
+-	if (!vgl_gxs_need(ctx, GXS_VDEFUBUF, GXS_ARGS1((uintptr_t)b), 1))
+-		return 0;
++	vgl_gxs_calls[GXS_VDEFUBUF]++;
++	if (ctx == gxm_context) {
++		if (b && b == gxm_sc_vunif_ptr) {
++			if (vgl_gxs_mask & GXS_GROUP_UBUF)
++				vgl_gxs_skipped[GXS_VDEFUBUF]++;
++			return 0;
++		}
++		int r = sceGxmSetVertexDefaultUniformBuffer(ctx, b);
++		if (r) {
++			gxm_sc_vunif_ptr = NULL;
++			vgl_gxs_valid &= ~(1u << GXS_VDEFUBUF);
++		} else {
++			gxm_sc_vunif_ptr = b;
++			if (vgl_gxs_mask & GXS_GROUP_UBUF) {
++				vgl_gxs_val[GXS_VDEFUBUF][0] = (uint32_t)(uintptr_t)b;
++				vgl_gxs_valid |= (1u << GXS_VDEFUBUF);
++			}
++		}
++		return r;
++	}
+ 	return sceGxmSetVertexDefaultUniformBuffer(ctx, b);
+ }
+ static inline __attribute__((always_inline)) int vgl_gxs_FragmentDefaultUBuf(SceGxmContext *ctx, const void *b) {
+-	if (!vgl_gxs_need(ctx, GXS_FDEFUBUF, GXS_ARGS1((uintptr_t)b), 1))
+-		return 0;
++	vgl_gxs_calls[GXS_FDEFUBUF]++;
++	if (ctx == gxm_context) {
++		if (b && b == gxm_sc_funif_ptr) {
++			if (vgl_gxs_mask & GXS_GROUP_UBUF)
++				vgl_gxs_skipped[GXS_FDEFUBUF]++;
++			return 0;
++		}
++		int r = sceGxmSetFragmentDefaultUniformBuffer(ctx, b);
++		if (r) {
++			gxm_sc_funif_ptr = NULL;
++			vgl_gxs_valid &= ~(1u << GXS_FDEFUBUF);
++		} else {
++			gxm_sc_funif_ptr = b;
++			if (vgl_gxs_mask & GXS_GROUP_UBUF) {
++				vgl_gxs_val[GXS_FDEFUBUF][0] = (uint32_t)(uintptr_t)b;
++				vgl_gxs_valid |= (1u << GXS_FDEFUBUF);
++			}
++		}
++		return r;
++	}
+ 	return sceGxmSetFragmentDefaultUniformBuffer(ctx, b);
+ }
+ // Uniform buffer objects: the buffer index is part of the key (eight slots, valid bit per slot); the kinds count the calls.
+@@ -178,8 +216,8 @@ static inline __attribute__((always_inline)) int vgl_gxs_FragmentUBO(SceGxmConte
+ #define sceGxmSetVertexUniformBuffer(ctx, i, b) vgl_gxs_VertexUBO(ctx, i, b)
+ #define sceGxmSetFragmentUniformBuffer(ctx, i, b) vgl_gxs_FragmentUBO(ctx, i, b)
+ // (a reserve binds a new default buffer itself: the cached pointer is no longer the current one)
+-#define sceGxmReserveVertexDefaultUniformBuffer(ctx, ...) ({ vgl_gxs_valid &= ~(1u << GXS_VDEFUBUF); sceGxmReserveVertexDefaultUniformBuffer(ctx, __VA_ARGS__); })
+-#define sceGxmReserveFragmentDefaultUniformBuffer(ctx, ...) ({ vgl_gxs_valid &= ~(1u << GXS_FDEFUBUF); sceGxmReserveFragmentDefaultUniformBuffer(ctx, __VA_ARGS__); })
++#define sceGxmReserveVertexDefaultUniformBuffer(ctx, ...) ({ SceGxmContext *_gxm_ctx = (ctx); if (_gxm_ctx == gxm_context) { gxm_sc_vunif_ptr = NULL; vgl_gxs_valid &= ~(1u << GXS_VDEFUBUF); } sceGxmReserveVertexDefaultUniformBuffer(_gxm_ctx, __VA_ARGS__); })
++#define sceGxmReserveFragmentDefaultUniformBuffer(ctx, ...) ({ SceGxmContext *_gxm_ctx = (ctx); if (_gxm_ctx == gxm_context) { gxm_sc_funif_ptr = NULL; vgl_gxs_valid &= ~(1u << GXS_FDEFUBUF); } sceGxmReserveFragmentDefaultUniformBuffer(_gxm_ctx, __VA_ARGS__); })
+ #endif // GXM_STATE_CACHE
+ 
+ #endif
+diff --git a/source/vgl.c b/source/vgl.c
+index a182645..894cf29 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -1052,6 +1052,8 @@ const uint8_t vgl_gxs_group[GXS_KINDS] = {
+ uint32_t vglSetStateCache(uint32_t mask) {
+ 	vgl_gxs_mask = mask & 0x3F;
+ 	vgl_gxs_valid = 0; // (the cache starts empty whenever the switch changes)
++	gxm_sc_vunif_ptr = NULL;
++	gxm_sc_funif_ptr = NULL;
+ 	return vgl_gxs_mask;
+ }
+ #else
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index c415dbb..1b7f92d 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1139,6 +1139,7 @@ GLboolean vglDirectPackedTypes(void);
+ #define VGL_DRAWCACHE_UNIREUSE 2
+ #define VGL_DRAWCACHE_UNIHIST  4
+ void vglSetDrawCaches(uint32_t flags);
++void vglSetUniHistMaxBytes(uint32_t max_bytes);
+ void vglSetUniHistCap(uint32_t bytes);
+ void vglGetDrawCacheStats(uint32_t *stats);
+ 
+@@ -1147,6 +1148,7 @@ void vglPrecompDirectDraws(int enable, uint32_t max_records);
+ void vglGetPrecompDirectStats(uint32_t *out8);
+ // Stream direct-draw fast path inside vglDrawElementsDirect (default ON = 1; 0 = fallback to glDrawElements)
+ void vglSetDirectStreamFast(int enable);
++uint32_t vglGetDirectStreamHits(void);
+ // VP24_NATIVE_COLOR (patch 0025): the program's fragment shader is a __nativecolor Cg program (programmable blending: it reads the
+ // colour surface with a FRAGCOLOR input); its fragment program is patched with no blend info. Call before its first draw.
+ void vglProgramNativeColor(GLuint prog, GLboolean on);

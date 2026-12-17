@@ -177,7 +177,7 @@ bool Supported(const uint8_t* p, const uint8_t* end) {
         const uint8_t r = p[1];
         return !(r == 0x45 || r == 0x47 || r == 0x48 || r == 0x52 || r == 0xFF);
     }
-    return c == 0x00 || c == 0x08 || c == 0x10 || c == 0x20 || c == 0x28 || c == 0x30 || c == 0x38 || c == 0x40 || c == 0x44 || c == 0x48 ||
+    return c == 0x00 || c == 0x08 || c == 0x10 || c == vgx::kNativeXfLeOp || c == 0x20 || c == 0x28 || c == 0x30 || c == 0x38 || c == 0x40 || c == 0x44 || c == 0x48 ||
            c == 0x59;
 }
 

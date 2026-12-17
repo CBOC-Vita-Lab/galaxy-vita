@@ -112,7 +112,7 @@ Result MapError(int rc, int* code) {
     switch (rc) {
     case MBEDTLS_ERR_SSL_WANT_READ: return T_WANT_READ;
     case MBEDTLS_ERR_SSL_WANT_WRITE: return T_WANT_WRITE;
-    case MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET: return T_WANT_READ;   // (tickets are ignored; read on)
+    case MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET: return T_NEW_TICKET;
     case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY: return T_CLOSED;
     case MBEDTLS_ERR_SSL_CONN_EOF: return T_EOF;
     case MBEDTLS_ERR_X509_CERT_VERIFY_FAILED: return T_CERT;

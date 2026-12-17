@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -128,6 +129,7 @@ def main():
     commit = sys.argv[5] if len(sys.argv) > 5 else "unknown"
     pgo_profile = os.environ.get("VITA_PGO_PROFILE", "")
     pgo_generate = os.environ.get("VITA_PGO_GENERATE") == "1"
+    thinlto = os.environ.get("TC_VGX_THINLTO", "0") == "1"
     if pgo_generate:
         pgo_profile = ""  # (recording: the units are instrumented, none is compiled with a profile)
     if pgo_profile and not Path(pgo_profile).is_file():
@@ -164,6 +166,7 @@ def main():
     # label32: the build label (it holds the commit, so it changes every build) goes only to the two units that print it; given to
     # every renderer unit, it made all 24 of them recompile on every build (~1 min a build) for two log lines.
     label_units = {"platform/vgx/vita/vgx_host_galaxy_vita.cpp", "platform/vgx/vita/vgx_host_vita.cpp"}
+    thinlto_objs, thinlto_sources = [], []
     for source, selection, group, reason in rows:
         if selection != "attempt":
             continue
@@ -188,6 +191,11 @@ def main():
                 extra.extend(["-O3", "-fno-math-errno"])
         # Experiment switch: extra compiler flags for every runtime unit (for example -ftrivial-auto-var-init=zero).
         extra = extra + shlex.split(os.environ.get("VITA_EXTRA_CFLAGS", ""))
+        is_thinlto = thinlto and (group == "vgx" or (source.startswith("platform/src/gx/") and source.endswith(".cpp")))
+        if is_thinlto:
+            if group == "SDK-short":
+                raise SystemExit(f"TC_VGX_THINLTO: SDK-short unit {source} cannot use ThinLTO")
+            extra.append("-flto=thin")
         # Profile-guided optimisation (build.py --pgo-profile, tools/pgo/README.md): the renderer's units, i.e. the vgx front end
         # and back end and the GX glue they are fed by.  Every other runtime unit stays as it was (the profile has nothing for it).
         if pgo_profile and source.endswith(".cpp") and source.startswith(PGO_PREFIXES):
@@ -195,12 +203,39 @@ def main():
         elif pgo_generate and source.endswith(".cpp") and source.startswith(PGO_PREFIXES):
             extra.append("-fprofile-generate")  # (the flag of the armhf harness: the profile's function hashes are the same)
         obj = out / "objects" / (source + ".obj")
+        if is_thinlto:
+            thinlto_objs.append(obj)
+            thinlto_sources.append(source)
         lines.append(f"build {obj}: cc {root / source}")
         lines.append(f"  cmd = {esc(shlex.join(cmd))}")
         lines.append(f"  extra = {esc(shlex.join(extra))}")
+    thinlto_obj = out / "vgx_gx_thinlto.o"
+    thinlto_list = out / "vgx_gx_thinlto.txt"
+    if thinlto and thinlto_objs:
+        clang_path = Path(bases[".cpp"][0])
+        clang_lld = clang_path.parent / "ld.lld"
+        lld = (
+            (str(clang_lld) if clang_path.is_absolute() and clang_lld.is_file() else None)
+            or shutil.which("ld.lld-18")
+            or shutil.which("ld.lld")
+            or "ld.lld"
+        )
+        lines.extend([
+            "",
+            "rule thinlto",
+            f"  command = {esc(shlex.quote(lld))} -r --lto-O3 --lto-CGO3 -m armelf --thinlto-jobs=4 -mllvm -emulated-tls -mllvm -function-sections -mllvm -data-sections -o $out $in > $out.log 2>&1 || {{ rm -f $out; cat $out.log; exit 1; }}",
+            "  description = THINLTO $out",
+            "",
+            f"build {thinlto_obj}: thinlto " + " ".join(str(o) for o in thinlto_objs),
+        ])
+        thinlto_list.write_text("\n".join(thinlto_sources) + "\n")
+    else:
+        thinlto_list.unlink(missing_ok=True)
+        thinlto_obj.unlink(missing_ok=True)
     (out / "build.ninja").write_text("\n".join(lines) + "\n")
     n = sum(1 for r in rows if r[1] == "attempt")
-    print(f"generated {out / 'build.ninja'}: {n} units ({sum(1 for r in rows if r[2] == 'vgx' and r[1] == 'attempt')} vgx), "
+    thinlto_note = f", {len(thinlto_objs)} thinlto" if thinlto_objs else ""
+    print(f"generated {out / 'build.ninja'}: {n} units ({sum(1 for r in rows if r[2] == 'vgx' and r[1] == 'attempt')} vgx{thinlto_note}), "
           f"{len(rows) - n} excluded")
 
 

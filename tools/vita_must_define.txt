@@ -70,6 +70,7 @@ __PortGXDedupOn                  # gx_dedup.inc (data): the switch byte; every o
 __PortGXDedupOnBP                # gx_dedup.inc (data): the BP writes go through the gate (GXV_GX_DEDUP_CLASSES)
 __PortGXDedupOnCX                # gx_dedup.inc (data): the CP / XF writes go through the gate
 __PortGXPeekConst                # platform/src/gx/gx_fifo.cpp: VGX constant-peek probe (BrightObj.cpp occlusion gate, weak)
+__PortGXNativeXfLive             # platform/src/gx/gx_fifo.cpp: GXV_NATIVE_XF live flag (inline GX helpers, weak)
 
 # --- keepawake33: OLED-safe VitaOS ~15 s auto-suspend guard during boot & shader compiles ---
 port_vgx_shader_compiling        # platform/vgx/src/vgx_backend_gl.cpp: 1 while sync Compile/Link or async worker compile is active
@@ -101,6 +102,8 @@ mp_ui_online_stats               # platform/src/mp/mp_ui_flow.cpp: Multiplayer m
 mp_service_live_stats            # platform/src/mp/mp_service.cpp: cached GET /v1/info live stats reader
 port_shader_sentinel_init        # vita/vgx-game/wait_wrap.cpp: two-strike SceShaccCg crash sentinel
 port_launch_guard_frame          # vita/vgx-game/entry.cpp: Boot-to-Title Launch Guard frame counter
+port_launch_guard_clear          # vita/vgx-game/entry.cpp: Boot-to-Title Launch Guard clear before Settings LoadExec
+__PortGXFifoReserve              # platform/src/gx/gx_fifo.cpp: publish + reserve contiguous FIFO room for ocean mesh/pack and replay25
 port_fast_tls_emutls_on          # vita/vgx-game/fast_tls.c: __emutls_get_address fast-path status
 
 # --- 3.1 Vita runtime bridges (weak-referenced or runtime-dispatched) ---

@@ -258,7 +258,8 @@ struct Mesh {
                 // step now, between two commands (what a writer does when it reaches the step: the bytes and their order are
                 // the same, the front end is told of them a little earlier).
                 if (__PortGXFifoBatch && !__PortGXFifoRoom(&dst, bytes + 2048)) {
-                    __PortGXFifoOverflow();
+                    if (__PortGXFifoReserve) __PortGXFifoReserve(bytes + 2048);
+                    else __PortGXFifoOverflow();
                     ++st.published;
                 }
                 if (__PortGXFifoRoom(&dst, bytes + 2048)) {

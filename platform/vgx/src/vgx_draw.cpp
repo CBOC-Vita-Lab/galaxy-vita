@@ -753,6 +753,8 @@ struct Resolved {
     float pixAlphaLo = 0.0f, pixAlphaHi = 1.0f;
     uint8_t pixTexK = 0, pixTexN = 0; // (GXV_PIX_CENSUS=2: the texture maps the shader reads, and those with a channel range)
     uint16_t pixFs = 0;
+    uint16_t bakeVs = 0xFFFF;
+    uint8_t bakeMask = 0;
 } cur;
 
 uint32_t g_blockOff[UB_COUNT] = {kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock};
@@ -1242,14 +1244,23 @@ bool TexBakeOn() {
     const bool on = VGX_KNOB(EnvInt("GXV_TEXBAKE", 0) != 0) != 0;
     return on;
 }
+bool TexBakePostOn() {
+    const bool on = VGX_KNOB(EnvInt("GXV_TEXBAKE_POST", 1) != 0) != 0;
+    return on;
+}
 // The texgens of `vs` whose matrix is baked when a draw with this key is CPU-transformed (a pure function of the key: the
 // matrix block (BuildMtxC, MtxReads, on either thread) and the vertices (EmitDraw) decide the same).
 uint8_t TexBakeMask(const VsKey& vs) {
     if (!TexBakeOn() || vs.perVtxPos || vs.lpMode()) return 0;
     uint8_t m = 0;
+    const uint8_t v2 = vs.texVec2Mask();
+    const bool postOn = TexBakePostOn();
     for (int i = 0; i < vs.numTexGens && i < 8; ++i) {
         const VsKey::TexGen& t = vs.tg[i];
         if (t.type != 0 || t.src < 5 || t.src > 12 || t.perVtxMtx || t.proj) continue;
+        // Post-transform matrices (`post == 1`) are 2D affine on vec2 outputs (`texV2(i)`), so compose xfPos + xfPost on CPU;
+        // normalized (`post == 2`) or projective `vec3` post-transforms fall back to GPU `UB_TEXM`.
+        if (t.post && (!postOn || t.post != 1 || !((v2 & (1u << i)) != 0 || vs.indScaled(i)))) continue;
         bool shared = false;
         for (int j = 0; j < vs.numTexGens && j < 8; ++j)
             if (j != i && vs.tg[j].type < 2 && vs.tg[j].src == t.src) shared = true;
@@ -1367,11 +1378,17 @@ uint64_t BuildMtxC(BlockCtx& c, const State& g, const VsKey& vs, bool soft) {
         const uint32_t ti = i < 4 ? bits(g.matIdxA, 6 + 6 * i, 6) : bits(g.matIdxB, 6 * (i - 4), 6);
         const uint32_t po = g.xfReg[0x50 + i] & 0x3F;
         const bool baked = ((bake >> i) & 1u) != 0;
+        const bool bakedPost = baked && vs.tg[i].post != 0;
         if (baked) std::memcpy(&tm[i * 12], kIdentRows, sizeof kIdentRows); // (the matrix rows are not read: not in `rows`)
         else use(ti);
-        for (int r = 0; r < 3; ++r) {
-            if (!baked) std::memcpy(&tm[i * 12 + r * 4], g.xfPos[ti + r < 64 ? ti + r : 63], 16);
-            if (!pack || anyPost) std::memcpy(&tm[96 + i * 12 + r * 4], g.xfPost[po + r < 64 ? po + r : 63], 16);
+        if (!baked) {
+            for (int r = 0; r < 3; ++r) std::memcpy(&tm[i * 12 + r * 4], g.xfPos[ti + r < 64 ? ti + r : 63], 16);
+        }
+        if (!pack || anyPost) {
+            if (bakedPost) std::memcpy(&tm[96 + i * 12], kIdentRows, sizeof kIdentRows);
+            else {
+                for (int r = 0; r < 3; ++r) std::memcpy(&tm[96 + i * 12 + r * 4], g.xfPost[po + r < 64 ? po + r : 63], 16);
+            }
         }
     }
     if (tmLen) PushBlock(c, UB_TEXM, tm, tmLen);
@@ -1406,11 +1423,13 @@ void MtxReads(const State& g, const VsKey& vs, bool soft, uint64_t& pos, uint32_
     for (int i = 0; i < vs.numTexGens; ++i) {
         const uint32_t ti = i < 4 ? bits(g.matIdxA, 6 + 6 * i, 6) : bits(g.matIdxB, 6 * (i - 4), 6);
         const uint32_t po = g.xfReg[0x50 + i] & 0x3F;
-        if (!((bake >> i) & 1u)) {
+        const bool baked = ((bake >> i) & 1u) != 0;
+        const bool bakedPost = baked && vs.tg[i].post != 0;
+        if (!baked) {
             used |= three(ti);
             pos |= three(ti);
         }
-        if (!pack || anyPost) post |= three(po);
+        if ((!pack || anyPost) && !bakedPost) post |= three(po);
     }
     bool pal = vs.perVtxPos != 0;
     for (int i = 0; i < vs.numTexGens; ++i) pal |= vs.tg[i].perVtxMtx != 0;
@@ -1540,6 +1559,37 @@ inline float S11Div255(int v) {
 inline float Pow2Exp(int sc) {
     return (sc >= -126 && sc <= 127) ? u2f(static_cast<uint32_t>(127 + sc) << 23) : std::ldexp(1.0f, sc);
 }
+// Exact 4-slot memo for FogVtxCoeffs (ported from Strikers v2.2): avoids recomputing the 65-point
+// double-precision division loop across consecutive fogged draws. Stored per BlockCtx owner so
+// GXV_SPLIT=2 Finisher + Player threads never race and incur zero TLS overhead.
+__attribute__((noinline)) FogVtxCoef FogLinearCached(split::BlockCtx& ctx,
+                                                      const uint32_t* bp, const uint32_t* xf,
+                                                      double a, double b, double c,
+                                                      double zn, double zf, bool ortho) {
+    const uint32_t b0 = bp[0xEE], b1 = bp[0xEF], b2 = bp[0xF0], b3 = bp[0xF1];
+    const uint32_t x0 = xf[0x1C], x1 = xf[0x1F], x2 = xf[0x24], x3 = xf[0x25];
+    if (ctx.fogLin) {
+        for (int i = 0; i < 4; ++i) {
+            const split::FogLinCacheEnt& e = ctx.fogLin->ent[i];
+            if (e.valid && e.ortho == ortho &&
+                e.bp[0] == b0 && e.bp[1] == b1 && e.bp[2] == b2 && e.bp[3] == b3 &&
+                e.xf[0] == x0 && e.xf[1] == x1 && e.xf[2] == x2 && e.xf[3] == x3) {
+                return e.coef;
+            }
+        }
+    }
+    const FogVtxCoef coef = FogVtxCoeffs(a, b, c, u2f(x2), u2f(x3), zn, zf, ortho);
+    if (ctx.fogLin) {
+        split::FogLinCacheEnt& dst = ctx.fogLin->ent[ctx.fogLin->next & 3u];
+        ctx.fogLin->next = static_cast<uint8_t>((ctx.fogLin->next + 1u) & 3u);
+        dst.ortho = ortho;
+        dst.bp[0] = b0; dst.bp[1] = b1; dst.bp[2] = b2; dst.bp[3] = b3;
+        dst.xf[0] = x0; dst.xf[1] = x1; dst.xf[2] = x2; dst.xf[3] = x3;
+        dst.coef = coef;
+        dst.valid = true; // stored last after all fields
+    }
+    return coef;
+}
 } // namespace
 // (reads of the registers: TEV colour / konst registers, BP 0x06-0x0E, 0x25-0x26, 0x42, 0xEE-0xF4; of the key: fog,
 // numIndStages (the split sends exactly these: vgx_fesplit.cpp, Tev))
@@ -1598,8 +1648,8 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
             float zf = oz / 16777215.0f, zn = (oz - sz) / 16777215.0f;
             if (zn < 0) zn = 0;
             if (zf > 1) zf = 1;
-            const FogVtxCoef c = FogVtxCoeffs(tb[TEV_FOG + 0], tb[TEV_FOG + 1], tb[TEV_FOG + 2], u2f(g.xfReg[0x24]), u2f(g.xfReg[0x25]), zn, zf,
-                                              (fs.fog & 8) != 0);
+            const FogVtxCoef c = FogLinearCached(bc, g.bp, g.xfReg, tb[TEV_FOG + 0], tb[TEV_FOG + 1], tb[TEV_FOG + 2], zn, zf,
+                                                 (fs.fog & 8) != 0);
             tb[TEV_FOG + 0] = c.c1;
             tb[TEV_FOG + 1] = 0.0f;
             tb[TEV_FOG + 2] = 0.0f;
@@ -2741,9 +2791,10 @@ inline bool FoldValuesOk() {
 }
 
 // The uniform blocks of the current state: built here, or (front-end split, vgx_fesplit.h) sent to the finishing thread.
+split::FogLinCache g_fogLinMain, g_fogLinWarm;
 inline split::BlockCtx MainBlockCtx() {
-    if (__builtin_expect(g_warmScope, 0)) return split::BlockCtx{&g_warmUni, g_warmBlockOff, g_warmBlockLen, g_blocksStale, false, g_frame}; // (prewarm24)
-    return split::BlockCtx{&g_buf.uni, g_blockOff, g_blockLen, g_blocksStale, true, g_frame};
+    if (__builtin_expect(g_warmScope, 0)) return split::BlockCtx{&g_warmUni, g_warmBlockOff, g_warmBlockLen, g_blocksStale, false, g_frame, &g_fogLinWarm}; // (prewarm24)
+    return split::BlockCtx{&g_buf.uni, g_blockOff, g_blockLen, g_blocksStale, true, g_frame, &g_fogLinMain};
 }
 // GXV_J3DNATIVE=5 (vgx_j3native2_draw.inc): whether what the templated runs sent last of these blocks is still the finishing thread's
 // current block; every send below clears its flag (the templated path sets it again after its own sends).
@@ -5316,7 +5367,10 @@ static int ExpandLinePoints(uint8_t gxPrim, uint32_t layoutMask, uint32_t count,
 // the registers as they are now (the block of the draw holds identity rows for them). False, with nothing changed, when the
 // layout lacks an attribute a baked texgen reads (the caller then draws the primitive with the vertex shader's transform).
 uint64_t g_texBakeDraws = 0, g_texBakeNew = 0, g_texBakeIdent = 0, g_texBakeUnsoft = 0; // (census: GXV_TEXBAKE=1 logs it now and then)
-float g_texBakeLast[8][8];                                                              // (the rows the draw before baked, per texgen)
+float g_texBakeLast[8][16];                                                             // (the rows the draw before baked, per texgen: 8 tex + 8 post)
+#if !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 static bool BakeTexCoords(uint8_t* v0, uint32_t count, const VtxLayout& L, uint32_t mask) {
     for (uint32_t m = mask; m; m &= m - 1)
         if (!(L.mask & (VL_TEX0 << (cur.vs.tg[__builtin_ctz(m)].src - 5)))) return false;
@@ -5326,16 +5380,29 @@ static bool BakeTexCoords(uint8_t* v0, uint32_t count, const VtxLayout& L, uint3
         const uint32_t ti = TexGenRow(g, i);
         const float* r0 = g.xfPos[ti < 64 ? ti : 63];
         const float* r1 = g.xfPos[ti + 1 < 64 ? ti + 1 : 63];
+        const bool hasPost = cur.vs.tg[i].post == 1;
+        const uint32_t po = hasPost ? (g.xfReg[0x50 + i] & 0x3F) : 0u;
+        const float* p0 = hasPost ? g.xfPost[po < 64 ? po : 63] : nullptr;
+        const float* p1 = hasPost ? g.xfPost[po + 1 < 64 ? po + 1 : 63] : nullptr;
         if (!SameWords(g_texBakeLast[i], r0, 4) || !SameWords(g_texBakeLast[i] + 4, r1, 4)) {
             changed = true;
             CopyWords(g_texBakeLast[i], r0, 4);
             CopyWords(g_texBakeLast[i] + 4, r1, 4);
         }
+        if (hasPost && (!SameWords(g_texBakeLast[i] + 8, p0, 4) || !SameWords(g_texBakeLast[i] + 12, p1, 4))) {
+            changed = true;
+            CopyWords(g_texBakeLast[i] + 8, p0, 4);
+            CopyWords(g_texBakeLast[i] + 12, p1, 4);
+        }
         // (the identity rows: the shader's dot product gives s and t as they are; nothing to do)
         static const float kId[8] = {1, 0, 0, 0, 0, 1, 0, 0};
-        if (SameWords(r0, kId, 4) && SameWords(r1, kId, 4)) continue;
+        const bool idTex = SameWords(r0, kId, 4) && SameWords(r1, kId, 4);
+        const bool idPost = !hasPost || (SameWords(p0, kId, 4) && SameWords(p1, kId, 4));
+        if (idTex && idPost) continue;
         ident = false;
         const float a0 = r0[0], a1 = r0[1], a2 = r0[2], a3 = r0[3], b0 = r1[0], b1 = r1[1], b2 = r1[2], b3 = r1[3];
+        const float p00 = idPost ? 1.0f : p0[0], p01 = idPost ? 0.0f : p0[1], p02 = idPost ? 0.0f : p0[2], p03 = idPost ? 0.0f : p0[3];
+        const float p10 = idPost ? 0.0f : p1[0], p11 = idPost ? 1.0f : p1[1], p12 = idPost ? 0.0f : p1[2], p13 = idPost ? 0.0f : p1[3];
         uint8_t* p = v0 + L.offTex[cur.vs.tg[i].src - 5];
         for (uint32_t k = 0; k < count; ++k, p += L.stride) {
             float st[2];
@@ -5345,8 +5412,13 @@ static bool BakeTexCoords(uint8_t* v0, uint32_t count, const VtxLayout& L, uint3
             // The console's GPU may sum otherwise: then a coordinate differs in its last bit at most.
             // (Kept scalar VFP rather than 2-lane float32x2_t NEON: ARMv7 Advanced SIMD flushes denormals to zero whereas VFPv3 preserves
             // gradual underflow, FMA contraction can differ on FMA targets, and p only guarantees 4-byte stride alignment.)
-            const float s = (a0 * st[0] + a2) + (a1 * st[1] + a3);
-            const float t = (b0 * st[0] + b2) + (b1 * st[1] + b3);
+            float s = idTex ? st[0] : ((a0 * st[0] + a2) + (a1 * st[1] + a3));
+            float t = idTex ? st[1] : ((b0 * st[0] + b2) + (b1 * st[1] + b3));
+            if (!idPost) {
+                const float s0 = s, t0 = t;
+                s = (p00 * s0 + p02) + (p01 * t0 + p03);
+                t = (p10 * s0 + p12) + (p11 * t0 + p13);
+            }
             st[0] = s;
             st[1] = t;
             std::memcpy(p, st, 8);
@@ -7210,11 +7282,9 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
     // GXV_TEXBAKE: the texture matrices of a CPU-transformed draw into its coordinates (its block holds identity rows for them)
     if (cur.soft && TexBakeOn()) {
         workload::FeScope feF(fe, workload::FeFold);
-        static uint16_t bakeVs = 0xFFFF;
-        static uint8_t bakeMask = 0;
-        if (bakeVs != cur.vsId) { bakeMask = TexBakeMask(cur.vs); bakeVs = cur.vsId; }
-        if (bakeMask) place(); // (GXV_SPLIT_COPY: BakeTexCoords rewrites them in place)
-        if (bakeMask && !BakeTexCoords(g_buf.vtx.data() + g_pendingVtxStart, count, L, bakeMask)) {
+        if (cur.bakeVs != cur.vsId) { cur.bakeMask = TexBakeMask(cur.vs); cur.bakeVs = cur.vsId; }
+        if (cur.bakeMask) place(); // (GXV_SPLIT_COPY: BakeTexCoords rewrites them in place)
+        if (cur.bakeMask && !BakeTexCoords(g_buf.vtx.data() + g_pendingVtxStart, count, L, cur.bakeMask)) {
             // (a texgen reads an attribute the vertices do not have, so the coordinate cannot carry the matrix: this primitive is
             // drawn as a large one is, transformed by the vertex shader with the real matrices; not folded either, since folding
             // needs the CPU transform. The next draw's resolution sees soft != cur.soft and builds its blocks again.)

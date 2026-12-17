@@ -1,26 +1,26 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.1.4",
-  "version": "3.1.4",
-  "date": "2026-12-14",
+  "releaseId": "galaxy-v3.2",
+  "version": "3.2",
+  "date": "2026-12-17",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "23cb8d2170fe267aaa11b5c2148ba7cb5c384bd4333349ca5323282322f708f9",
-    "runtimeSha256": "f5aff5e741ec0720457623278ab18cc9958285dbb4a466cca2cad6a7213361d9"
+    "sha256": "0a09394b44bc86e6c64ee2db089203607299d6e892b74fbbcdeaffcaf85ecd11",
+    "runtimeSha256": "f7e06d247c3c2589440e1ba1e78725f9c0d888d24f94bb472d540b71a38ddf7f"
   },
   "source": {
-    "revision": "3.1.4",
+    "revision": "3.2",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
-    "driver": "tools/vgx_build stages (source, lto, runtime+link) with ARMv7 Clang IR PGO profile tools/pgo/smg.profdata.gz (recorded on the final 3.1.2 code under qemu-arm, 21 routes) and PGO hot-function link ordering",
+    "driver": "tools/vgx_build stages (source, lto, runtime+link) with vgx+gx Clang ThinLTO (TC_VGX_THINLTO=1), ARMv7 Clang IR PGO profile tools/pgo/smg.profdata.gz (recorded on 3.2 under qemu-arm, 21 routes, 19,028 functions, 20.5B max count), and PGO .llvm.* hot-function link ordering",
     "PORT_RUNTIME_DIAGNOSTICS": 0,
     "PORT_LOGGING": 1,
     "PORT_SILENT_STDIO": true,
-    "gameLTO": "ThinLTO + ARMv7 Clang IR profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO section ordering",
+    "gameLTO": "ThinLTO + ARMv7 Clang IR profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO .llvm.* section ordering (vgx+gx ThinLTO via TC_VGX_THINLTO=1)",
     "rendererOpt": "-O3",
-    "vitaGL": "the 3.1 library source (tools/vitagl/dec9: a226645 + patches 0001-0042 & patches-post 0043-0050, reproduced byte for byte) + patches-post 0051-0052 (Wave 7 FP16FS SHADER_CACHE SHARK_LOG LOG_ERRORS STORE_DEPTH_STENCIL SKIP_SPLASHSCREEN STRICT_DRAW_COMPLIANCE, ring 8 MiB, RAM shader reader, vp36-vp38 FP16 fragment shader compilation with FP32 vertex precision, scoped AF, lazy shark allocation, per-draw upload optimizations)"
+    "vitaGL": "vdeps-32 (Wave 7 FP16 fragment shader compilation with FP32 vertex precision, scoped AF, lazy shark allocation, GXM 24-setter state cache vglSetStateCache(0x3F), lazy clear vglSetLazyClear, direct-draw fast stream path vglSetDirectStreamFast, precompiled direct draws vglPrecompDirectDraws(1, 2048) with VGL_PC_INFLIGHT=6 + 16-stream invalidation + OOB bounds guard + D-cache flush, vglUseProgramClean, direct_tex_identity sampler-switch skip, 4-entry constant-attribute vprog MRU, global 512 KiB uniform history capped at 256 B, VGL_MEM_EXTERNAL D-cache flush, OOM NULL guards, uniform-pool rollover state restore, mempool_mspace[255] bounds check, gpu_alloc_mipmaps_ex async transfer guard, and 16-byte uniform ring alignment)"
   },
   "toolchain": {
     "clang": "18.1.3",
@@ -33,11 +33,11 @@
     "destination": "ux0:data/smg/game"
   },
   "verification": {
-    "hostTests": "Host suites for the 3.1.2 changes: tools/test_perf312.sh and the unit tests under tests/.",
-    "emulator": "Compiler profile recorded on the final code under qemu-arm, 21 routes (every galaxy in Performance, six again in Quality), 19,008 functions; shader seed: the 3.1.1 seed + 118 programs from the test console's cache + 24 from the 3.1.2 console harvest (5,651), closure checked by tools/pack24/refill_pack.py.",
+    "hostTests": "Host suites and unit tests under tests/ and tools/ (including release30_gates.py, release_gates.py, vgx_autoq_clock, and test_player_audit.py).",
+    "emulator": "Compiler profile recorded on the 3.2 code under qemu-arm (an emulator, not the console), 21 routes, 19,028 functions; 5,651-shader 8ab5b3ee package unchanged (0 shader changes).",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "14 Dec 2026 (3.1.4): verified on real PS Vita (500 MHz, 4th core, 5,651-shader package seed, 0 compiler runs, 0 psp2core dumps) including Rolling Green Galaxy (TamakoroExLv1Galaxy:1, 59.8 fps, p99 16.7 ms). Earlier 14 Dec 2026 (3.1.3): verified across normal clean-cache boot, stock 444 MHz / 3-core / non-kubridge path (64 MiB main / 16 MiB circular vitaGL pools), forced Launch Guard Safe Mode (26 optional switches suppressed), and 2-stage Performance tour. Earlier 3.1.2 measurements (12-13 Dec 2026): Comet Observatory 57.7 fps, Good Egg 59.0, Honey Hive 52.8, Beach Bowl 44.1 (41.3-48.5), Freezeflame 58.7; full 5,651-shader console harvest and 21-route PGO profile."
+    "consoleRuns": "16 Dec 2026 (3.2, eboot f7e06d24...): one PS Vita, 5-stage scripted tour, alternating 3.2 and 3.1.4, average fps over every 5 s window. Performance (500 MHz, 4 cores, 3 runs each, 3.1.4 -> 3.2): Comet Observatory 57.6 -> 58.0, Good Egg 59.3 -> 59.5, Honeyhive 54.4 -> 54.7, Beach Bowl 44.1 -> 48.5 (high run-to-run variance: 40-49 vs 45-52), Freezeflame 58.6 -> 58.7. Stock (442 MHz measured, 3 cores, 4th core unused, 2 runs each): Comet Observatory 45.2 -> 52.0 (no drop to even 30; 3.1.4 dropped in both runs), Good Egg 56.5 -> 58.1, Honeyhive 52.9 -> 53.3, Beach Bowl 43.8 (37.0/50.6) -> 37.6, Freezeflame 57.8 -> 57.6. Quality (30, 2x MSAA, 1 run from an empty q30lock.txt): 29.5-30.1 fps. 0 crashes, 0 new psp2core dumps, 0 shader compiles in Performance across 12 tours; Beach Bowl ocean 0 'no room'; Launch Guard safe boot reached 'cleared (300 frames presented)'."
   },
   "publicReleaseAccepted": true
 }

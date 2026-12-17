@@ -8,7 +8,9 @@
 
 #ifdef __vita__
 #include <psp2/io/fcntl.h>
+#include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #endif
 
@@ -79,10 +81,11 @@ namespace {
 constexpr const char* kCrashPath = "ux0:data/smg/crash.txt";
 constexpr size_t kMinPthreadStackBytes = 128u * 1024u;
 
-SceKernelLwMutexWork sSfpMutex;
+alignas(8) SceKernelLwMutexWork sSfpMutex{};
 int sSfpGate = 0;   // 0 = uninit, 1 = initializing, 2 = ready, 3 = failed
 int sSfpOwner = 0;
 int sSfpDepth = 0;
+bool sSfpKernelLocked = false;  // only the owner accesses sSfpDepth and sSfpKernelLocked
 int sCrashEntered = 0;
 int sHardeningInit = 0;
 KubridgeExceptionHandler sOldHandlers[2] = {nullptr, nullptr};
@@ -94,7 +97,9 @@ bool SfpLockReady() noexcept {
     int zero = 0;
     if (s == 0 && __atomic_compare_exchange_n(&sSfpGate, &zero, 1, false,
                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        const int rc = sceKernelCreateLwMutex(&sSfpMutex, "gxv_sfp", 0, 0, nullptr);
+        // SCE_KERNEL_ATTR_THREAD_PRIO (0x2000): wake highest-priority waiter first to avoid FIFO priority inversion.
+        int rc = sceKernelCreateLwMutex(&sSfpMutex, "gxv_sfp", SCE_KERNEL_ATTR_THREAD_PRIO, 0, nullptr);
+        if (rc < 0) rc = sceKernelCreateLwMutex(&sSfpMutex, "gxv_sfp", 0, 0, nullptr);
         __atomic_store_n(&sSfpGate, rc >= 0 ? 2 : 3, __ATOMIC_RELEASE);
         return rc >= 0;
     }
@@ -102,6 +107,32 @@ bool SfpLockReady() noexcept {
         sceKernelDelayThread(100);
     }
     return __atomic_load_n(&sSfpGate, __ATOMIC_ACQUIRE) == 2;
+}
+
+void SfpLock() noexcept {
+    const int me = sceKernelGetThreadId();
+    if (__atomic_load_n(&sSfpOwner, __ATOMIC_ACQUIRE) == me) {
+        ++sSfpDepth;
+        return;
+    }
+    // Always claim the single atomic owner CAS word so a failed kernel lock
+    // still serializes against successful waiters instead of entering newlib unlocked.
+    const bool locked = SfpLockReady() && sceKernelLockLwMutex(&sSfpMutex, 1, nullptr) >= 0;
+    int none = 0;
+    while (!__atomic_compare_exchange_n(&sSfpOwner, &none, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        none = 0;
+        sceKernelDelayThread(50);
+    }
+    sSfpKernelLocked = locked;
+    sSfpDepth = 1;
+}
+
+void SfpUnlock() noexcept {
+    if (__atomic_load_n(&sSfpOwner, __ATOMIC_RELAXED) != sceKernelGetThreadId()) return;
+    if (--sSfpDepth > 0) return;
+    const bool locked = sSfpKernelLocked;
+    __atomic_store_n(&sSfpOwner, 0, __ATOMIC_RELEASE);
+    if (locked) sceKernelUnlockLwMutex(&sSfpMutex, 1);
 }
 
 void QueryGuestBounds(uintptr_t* m1Base, size_t* m1Size,
@@ -312,23 +343,11 @@ int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
                           void* (*start_routine)(void*), void* arg);
 
 void port_stdio_lock_acquire(void) {
-    if (!SfpLockReady()) return;
-    const int me = sceKernelGetThreadId();
-    if (__atomic_load_n(&sSfpOwner, __ATOMIC_RELAXED) == me) {
-        ++sSfpDepth;
-        return;
-    }
-    if (sceKernelLockLwMutex(&sSfpMutex, 1, nullptr) < 0) return;
-    sSfpDepth = 1;
-    __atomic_store_n(&sSfpOwner, me, __ATOMIC_RELAXED);
+    SfpLock();
 }
 
 void port_stdio_lock_release(void) {
-    if (!SfpLockReady()) return;
-    if (__atomic_load_n(&sSfpOwner, __ATOMIC_RELAXED) != sceKernelGetThreadId()) return;
-    if (--sSfpDepth > 0) return;
-    __atomic_store_n(&sSfpOwner, 0, __ATOMIC_RELAXED);
-    sceKernelUnlockLwMutex(&sSfpMutex, 1);
+    SfpUnlock();
 }
 
 void __wrap___sfp_lock_acquire(void) {
@@ -350,9 +369,9 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
                           void* (*start_routine)(void*), void* arg) {
     // Enforce >= 128 KiB pthread stack without altering FPSCR.FZ (gradual underflow required).
     bool needOverride = (attr == nullptr);
+    size_t stackSz = 0u;
     if (attr != nullptr) {
         void* customAddr = nullptr;
-        size_t stackSz = 0u;
         bool hasCustomStack = false;
         if constexpr (requires { pthread_attr_getstack(attr, &customAddr, &stackSz); }) {
             if (pthread_attr_getstack(attr, &customAddr, &stackSz) == 0 && customAddr != nullptr) {
@@ -365,20 +384,41 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
             }
         }
     }
+    int rc = 0;
+    size_t logStack = kMinPthreadStackBytes;
     if (!needOverride) {
-        return __real_pthread_create(thread, attr, start_routine, arg);
+        if (stackSz != 0u) logStack = stackSz;
+        rc = __real_pthread_create(thread, attr, start_routine, arg);
+    } else {
+        pthread_attr_t localAttr;
+        if (pthread_attr_init(&localAttr) != 0) {
+            if (attr != nullptr && pthread_attr_getstacksize(attr, &stackSz) == 0 && stackSz != 0u) {
+                logStack = stackSz;
+            }
+            rc = __real_pthread_create(thread, attr, start_routine, arg);
+        } else {
+            if (attr != nullptr) {
+                CopyPthreadAttr(attr, &localAttr);
+            }
+            pthread_attr_setstacksize(&localAttr, kMinPthreadStackBytes);
+            rc = __real_pthread_create(thread, &localAttr, start_routine, arg);
+            pthread_attr_destroy(&localAttr);
+        }
     }
-
-    pthread_attr_t localAttr;
-    if (pthread_attr_init(&localAttr) != 0) {
-        return __real_pthread_create(thread, attr, start_routine, arg);
+    if (rc != 0) {
+        SceKernelFreeMemorySizeInfo fm{};
+        fm.size = sizeof(fm);
+        const int krc = sceKernelGetFreeMemorySize(&fm);
+        const unsigned userKib = krc >= 0 ? static_cast<unsigned>(fm.size_user >> 10) : 0u;
+        const unsigned cdramKib = krc >= 0 ? static_cast<unsigned>(fm.size_cdram >> 10) : 0u;
+        if (port_log_summary) {
+            port_log_summary("[pthread] create failed r=%d stack=%u kfree(rc=%d u=%uKiB c=%uKiB)",
+                             rc, static_cast<unsigned>(logStack), krc, userKib, cdramKib);
+        } else {
+            sceClibPrintf("[pthread] create failed r=%d stack=%u kfree(rc=%d u=%uKiB c=%uKiB)\n",
+                          rc, static_cast<unsigned>(logStack), krc, userKib, cdramKib);
+        }
     }
-    if (attr != nullptr) {
-        CopyPthreadAttr(attr, &localAttr);
-    }
-    pthread_attr_setstacksize(&localAttr, kMinPthreadStackBytes);
-    const int rc = __real_pthread_create(thread, &localAttr, start_routine, arg);
-    pthread_attr_destroy(&localAttr);
     return rc;
 }
 
