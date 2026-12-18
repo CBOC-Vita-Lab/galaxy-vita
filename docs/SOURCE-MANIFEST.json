@@ -1,5 +1,5 @@
 {
-  "release": "galaxy-v3.2",
+  "release": "galaxy-v3.2.1",
   "scope": "Every source file of the release (decomp/, platform/, vita/, tests/, tools/, armhf/ and the root build files) with its SHA-256",
   "files": [
     {
@@ -5283,6 +5283,10 @@
       "sha256": "9e39af1fa724978f96f772b59240b50c9273fa5f0d0ef8a47552c15d8c5eab11"
     },
     {
+      "path": "decomp/include/Game/Ride/BallGoalDbg.hpp",
+      "sha256": "69fe74c5eb4d86107179ff296ab7a39d11afa9b8f9e585a660c29f00624a94d4"
+    },
+    {
       "path": "decomp/include/Game/Ride/BigBubble.hpp",
       "sha256": "e3caaf7c703a24ddb7c0f5b1740a712aef8ee6e8876b14d5b19b8ea072629ccc"
     },
@@ -5360,7 +5364,7 @@
     },
     {
       "path": "decomp/include/Game/Ride/Tamakoro.hpp",
-      "sha256": "7f5a8494ce5e2457ccaf10b136d61b5a35eab860f7f524badeb6942ab1af58b2"
+      "sha256": "0325dd6d65ebeb4b076e340c5e81425c429eff0ca97aaf9e8fd741cda375433d"
     },
     {
       "path": "decomp/include/Game/Ride/TamakoroTutorial.hpp",
@@ -10776,7 +10780,7 @@
     },
     {
       "path": "decomp/src/Game/Camera/CameraDirector.cpp",
-      "sha256": "e38bbfc5420f7bce6b03fc80f78ca0f440aa603bf6558c59e997ea9408b09ad6"
+      "sha256": "184365ece4025c412cc723c8bf744c21172207eead0ed05d3428fb5749a6ab9b"
     },
     {
       "path": "decomp/src/Game/Camera/CameraFix.cpp",
@@ -12644,7 +12648,7 @@
     },
     {
       "path": "decomp/src/Game/MapObj/BallOpener.cpp",
-      "sha256": "72d61483cdf415fa733a742940815baaf9a7e97e9c877e5196c6ddb74e7b1d33"
+      "sha256": "f68321f13f9963759222242c836f671165231f8fe5652cb6447ff2ee532939dc"
     },
     {
       "path": "decomp/src/Game/MapObj/BallRail.cpp",
@@ -13088,7 +13092,7 @@
     },
     {
       "path": "decomp/src/Game/MapObj/JumpHole.cpp",
-      "sha256": "7ad2e278ab7c374bc7c7425b188214f72123d7a912972eb7e3e5e5e1373bb8da"
+      "sha256": "04e7c16c31cc6819a9741245e3b810dca567622c526dc9c80a71e69e3ed08dc0"
     },
     {
       "path": "decomp/src/Game/MapObj/JumpStand.cpp",
@@ -14776,7 +14780,7 @@
     },
     {
       "path": "decomp/src/Game/Ride/Tamakoro.cpp",
-      "sha256": "46ef4506b07921aec09ec0c01e69dc432056b3b7a778ea3208f1237204b088d3"
+      "sha256": "241e2cac1879f7e77973ee7b44ffcc8ecdef2e723939d0c436d8ca1cb1ecdd4e"
     },
     {
       "path": "decomp/src/Game/Ride/TamakoroTutorial.cpp",
@@ -14788,7 +14792,7 @@
     },
     {
       "path": "decomp/src/Game/Scene/GameScene.cpp",
-      "sha256": "d3d754ddad5dc4b1b44ba97506f8ba7ed54a70b96c2d10e84e79a7cae341f018"
+      "sha256": "547ad757a1913b27618161f74cc4bcdae61971d749a1ef96fa0f3b45423f5a48"
     },
     {
       "path": "decomp/src/Game/Scene/GameSceneFunction.cpp",
@@ -19604,7 +19608,7 @@
     },
     {
       "path": "platform/include/port/free_camera.h",
-      "sha256": "a31d9449f8f1f5e85645c3ee9168d0b4c1d0dbd2141bf4398ff346371514b4ad"
+      "sha256": "1c3709affcd824ecff61bedb714a0dcb56b0bec06d5b4bed417e879aafdb0648"
     },
     {
       "path": "platform/include/port/frustum_batch.h",
@@ -20480,7 +20484,7 @@
     },
     {
       "path": "platform/src/gx/vgx_galaxy.cpp",
-      "sha256": "c4ad809342d7cbde99f1c89816a300ad009993d386ea73e178598433908cac96"
+      "sha256": "a7da47aaab19bfee3ef9b8df0b20eb8975191e0f7908427a21654f389b3ba0e4"
     },
     {
       "path": "platform/src/gx/vgx_galaxy.h",
@@ -23203,6 +23207,14 @@
       "sha256": "e53731e318df5f87db31ded76385e3866d0cda75132ac8f72339cc8cfb1d5642"
     },
     {
+      "path": "tests/kubridge_guard_stubs_data.cpp",
+      "sha256": "66d3f05e60cb5c2478a2c7b2645462ec325b1a365f8c7981b9558ccce15cc5ef"
+    },
+    {
+      "path": "tests/kubridge_guard_test.cpp",
+      "sha256": "480dd05d3f6c1c39762b4d7469075984712d49f400541b959491ae143b4c3f4a"
+    },
+    {
       "path": "tests/latency24_fast_test.cpp",
       "sha256": "e924021eda4a182047d37e6136b2419707d4b56f63d5cb789b74ba397ae0a5a5"
     },
@@ -25187,6 +25199,10 @@
       "sha256": "a9dc619a44912ed054f597758fb33cfcc2abdd26a72ab72f59e7908babe88e53"
     },
     {
+      "path": "tests/test_kubridge_guard_link.py",
+      "sha256": "147225cfa426d140d9601f251adc1c7d0ca1191d371e0315fe048c88ae115d90"
+    },
+    {
       "path": "tests/test_livearea_art.py",
       "sha256": "d89ee386bef3f1a72ba1310e69cce1b68b51857ba3813e135a1891639a47de6e"
     },
@@ -25216,7 +25232,7 @@
     },
     {
       "path": "tests/test_release_metadata.py",
-      "sha256": "99c426ec02f56be7d7982f89db96f101e71d17c47a2152127c8936565e425143"
+      "sha256": "1dd5195926520c6409b901a9f0621de8461a143eb5f55fbdc7c9866949b214c0"
     },
     {
       "path": "tests/test_stagetags_package.py",
@@ -29591,6 +29607,10 @@
       "sha256": "4d4920355b40a4bb52491f44360508ee9a85e12f7bc0d11ab9387fe2dbe0e048"
     },
     {
+      "path": "tools/test_kubridge_guard.sh",
+      "sha256": "f73d5591f78c2932db9308db9e04d07a60e2bba664ce80626f3bc922d1d1856b"
+    },
+    {
       "path": "tools/test_language.sh",
       "sha256": "aeb3d9f2608dbf6734f4f18776915897c24f6bf6643e29f1a47a2fe28c42be7a"
     },
@@ -32012,7 +32032,7 @@
     },
     {
       "path": "vita/vgx-game/CMakeLists.txt",
-      "sha256": "e1c079c70839214ec95692b2fb9ca4a7e826230990304a062329b5dac5d9b6ff"
+      "sha256": "0a80b86dda429eb689ef49a6063b9a03ae2137b01c30d76ee8c30e6cd7bad469"
     },
     {
       "path": "vita/vgx-game/alloc_wrap.cpp",
@@ -32032,7 +32052,7 @@
     },
     {
       "path": "vita/vgx-game/entry.cpp",
-      "sha256": "a289f0f2e60f5d3a8a30ce26e9a5952c9ecc4c61b8c3372b78c0c8be239727c0"
+      "sha256": "1398677d3a5466f00f8b3b4c5e1f16204de093ee518bcd512dccb275a0690d59"
     },
     {
       "path": "vita/vgx-game/env_wrap.cpp",
@@ -32053,6 +32073,10 @@
     {
       "path": "vita/vgx-game/fd_guard.cpp",
       "sha256": "739b5bdc0f3736f408d2cc7198c6b89d9de6b530a01377ae2dd31c9bf6d263e3"
+    },
+    {
+      "path": "vita/vgx-game/kubridge_guard.cpp",
+      "sha256": "952f32e9ad025d88c3ae81f95d440520f18c0b001a6526d6b9292d7b5f5e3bdb"
     },
     {
       "path": "vita/vgx-game/main.cpp",

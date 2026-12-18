@@ -50,8 +50,12 @@ class ReleaseMetadataTests(unittest.TestCase):
     def test_package_matches_manifest(self):
         package = ROOT / self.manifest["package"]["path"]
         if not package.is_file():
-            self.assertEqual(self.manifest["package"]["sha256"], PENDING)
-            self.skipTest("Galaxy-Vita.vpk is not in place yet")
+            if self.manifest["package"]["sha256"] == PENDING:
+                self.skipTest("Galaxy-Vita.vpk is not in place yet")
+            # A published tree: the VPK is a GitHub release download, never a committed file; its checksums are still recorded.
+            self.assertRegex(self.manifest["package"]["sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(self.manifest["package"]["runtimeSha256"], r"^[0-9a-f]{64}$")
+            self.skipTest("Galaxy-Vita.vpk is a release download, not part of this tree")
         self.assertEqual(sha(package.read_bytes()), self.manifest["package"]["sha256"])
         with zipfile.ZipFile(package) as vpk:
             self.assertIsNone(vpk.testzip())
@@ -71,6 +75,10 @@ class ReleaseMetadataTests(unittest.TestCase):
         for line in (ROOT / "SHA256SUMS").read_text().splitlines():
             digest, path = line.split("  ", 1)
             listed[path] = digest
+        package = self.manifest["package"]["path"]
+        if not (ROOT / package).is_file() and self.manifest["package"]["sha256"] != PENDING:
+            # A published tree lists the release VPK, which ships as a release download.
+            self.assertEqual(listed.pop(package, None), self.manifest["package"]["sha256"])
         self.assertEqual(set(listed), set(load_updater().repository_files()))
         for path, digest in listed.items():
             with self.subTest(path=path):

@@ -692,11 +692,13 @@ extern "C" __attribute__((noreturn, noinline)) void __wrap_abort(void) {
 #ifndef SMG_TITLE_ID
 #define SMG_TITLE_ID "SMGV00001"
 #endif
+// 3.2.1: only the PSVshellPlus kernel module counts. The profiles folder (ur0:data/PSVshell/profiles) is shared with the
+// original PSVshell, whose profile files may use another layout, so a folder alone must never trigger a write of the
+// PSVshellPlus "PSVS0300" file. (HasAnyClockPlugin still treats ur0:data/PSVshell as "some clock plug-in is installed".)
 static bool HasPsvshellPlus() {
     SceIoStat st{};
     return sceIoGetstat("ur0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0 ||
-           sceIoGetstat("ux0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0 ||
-           sceIoGetstat("ur0:data/PSVshell/profiles", &st) >= 0;
+           sceIoGetstat("ux0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0;
 }
 static bool HasAnyClockPlugin() {
     if (HasPsvshellPlus()) return true;
@@ -924,18 +926,59 @@ extern "C" void port_fast_tls_env(void) __attribute__((weak));
 extern "C" const char* port_fast_tls_reason(void) __attribute__((weak));  // (imp45: which layout check failed)
 extern "C" int port_fast_tls_delta(void) __attribute__((weak));           // (the slot's measured offset from the thread pointer)
 extern "C" int port_fast_tls_emutls_on(void) __attribute__((weak));       // (3.0.4: __emutls_get_address fast path armed)
+// (3.2.1) The release the player installed, for the log banner only. The multiplayer build id (3.0.0), protocol and fingerprint are not touched.
+#ifndef GXV_RELEASE_STRING
+#define GXV_RELEASE_STRING "3.2.1"
+#endif
+
+// (3.2.1) A start-up crash (issue #53) leaves launch_guard.txt above 0: the run never reached 300 game pictures or a clean exit. port_log_file keeps
+// only ONE previous log (log.txt.prev), so two more launches by the player lose the crashed run's log. Copy it to log.crash.txt first (the one
+// before to log.crash.1.txt). Best effort: every failure is ignored, nothing here can stop a boot. A copy is capped at 2 MiB (the log's head).
+static void KeepLogOfFailedLaunch() {
+    const SceUID gfd = sceIoOpen(SMG_DATA "/launch_guard.txt", SCE_O_RDONLY, 0);
+    if (gfd < 0) return;
+    char gbuf[16] = {};
+    const int gr = sceIoRead(gfd, gbuf, sizeof gbuf - 1);
+    sceIoClose(gfd);
+    if (gr <= 0 || std::atoi(gbuf) <= 0) return;
+    const SceUID in = sceIoOpen(SMG_DATA "/log.txt", SCE_O_RDONLY, 0);
+    if (in < 0) return;
+    static char tmp[] = SMG_DATA "/log.crash.tmp";
+    sceIoRemove(tmp);
+    const SceUID out = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (out < 0) { sceIoClose(in); return; }
+    static char chunk[16 * 1024];
+    long long total = 0;
+    bool ok = true;
+    for (;;) {
+        const int n = sceIoRead(in, chunk, sizeof chunk);
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        if (sceIoWrite(out, chunk, static_cast<SceSize>(n)) != n) { ok = false; break; }
+        total += n;
+        if (total >= (2ll << 20)) break;
+    }
+    sceIoClose(in);
+    sceIoClose(out);
+    if (!ok || total == 0) { sceIoRemove(tmp); return; }
+    sceIoRemove(SMG_DATA "/log.crash.1.txt");
+    sceIoRename(SMG_DATA "/log.crash.txt", SMG_DATA "/log.crash.1.txt");
+    if (sceIoRename(tmp, SMG_DATA "/log.crash.txt") < 0) sceIoRemove(tmp);
+}
+
 extern "C" int port_vita_game_entry(int argc, char** argv) {
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir(SMG_DATA, 0777);
     sceIoMkdir(SMG_DATA "/saves", 0777);
     sceIoMkdir(SMG_DATA "/shadercache", 0777);
+    KeepLogOfFailedLaunch();   // (3.2.1: before port_log_file rotates the previous log away)
     port_log_file(SMG_DATA "/log.txt");
     std::set_terminate(Port23Terminate);
     atexit(Port23AtExit);
     if (!PORT_RUNTIME_DIAGNOSTICS)
-        port_log_summary("Super Mario Galaxy Vita, basic log: frame rate and hitches every 5 s, picture-size changes, settings, errors; built %s %s",
-                         __DATE__, __TIME__);
-    port_log("kind=native_galaxy_vgx; build %s %s", __DATE__, __TIME__);
+        port_log_summary("Super Mario Galaxy Vita, basic log: frame rate and hitches every 5 s, picture-size changes, settings, errors; release %s; built %s %s",
+                         GXV_RELEASE_STRING, __DATE__, __TIME__);
+    port_log("kind=native_galaxy_vgx; release %s; build %s %s", GXV_RELEASE_STRING, __DATE__, __TIME__);
     // libstdc++ locks its mutexes and condition variables only when pthread_cancel is linked (__gthread_active_p); the link line
     // requires it (vita/vgx-game/CMakeLists.txt). One line so that a log shows it.
     port_log_summary("threads: libstdc++ locking %s", __gthread_active_p() ? "active" : "INACTIVE (std::mutex does nothing)");
@@ -1113,7 +1156,8 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
 #if GXV_PGO_GENERATE
     port_pgo_start();  // (GXV_PGO_DUMP_S from env.txt is read here)
 #endif
-    port_vita_hang_watch_start();  // (hang47: GXV_HANG_WATCH=<seconds>, default off; vita/runtime/memory.cpp)
+    port_vita_hang_watch_start();  // (hang47: GXV_HANG_WATCH=<seconds>, default off; vita/runtime/memory.cpp. Its thread priority 0x38 is refused
+                                   // by the system (0x80028023, seen on 3.2.1 rc1), so it stays off until the runtime is rebuilt with a user priority)
     // Version 1.1 player defaults: Mario's eyes (final TEV byte wrap), the Settings menu and button
     // remapping, the truthful loading bar, and the NEON/faster audio mixing kernels incl. the resampler and AFC decoder
     // ported from Producdevity's fork (bit-identical PCM to the

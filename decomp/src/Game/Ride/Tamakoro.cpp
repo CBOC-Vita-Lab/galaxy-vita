@@ -2,6 +2,7 @@
 #include "Game/GameAudio/AudTamakoroBgmCtrl.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/LiveActor/Nerve.hpp"
+#include "Game/Ride/BallGoalDbg.hpp"
 #include "Game/Ride/SphereAccelSensorController.hpp"
 #include "Game/Ride/TamakoroTutorial.hpp"
 #include "Game/Scene/SceneFunction.hpp"
@@ -152,6 +153,11 @@ void Tamakoro::init(const JMapInfoIter& rIter) {
         MR::initChildObj(mTutorial, rIter, 0);
     }
     makeActorAppeared();
+#ifdef TARGET_PC
+    if (BallGoalDbg::boardSeconds() >= 0.0f) {
+        MR::invalidateClipping(this);  // (repro: PETARI_BALL_BOARD) the ball runs even out of view
+    }
+#endif
 }
 
 void Tamakoro::initSensor() {
@@ -179,7 +185,64 @@ bool Tamakoro::ringMtxCallBack(TPos3f* pMtx, const JointControllerInfo& pJointCt
     return true;
 }
 
+#ifdef TARGET_PC
+const char* portTamakoroNerveName(const LiveActor* pBall) {
+    return const_cast< Tamakoro* >(static_cast< const Tamakoro* >(pBall))->dbgNerveName();
+}
+
+const char* Tamakoro::dbgNerveName() {
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByTutorial))) return "StandByTutorial";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByBind))) return "StandByBind";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindStart))) return "BindStart";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindStartLand))) return "BindStartLand";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvTutorial))) return "Tutorial";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvWait))) return "Wait";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvFall))) return "Fall";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvJump))) return "Jump";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvBumpWall))) return "BumpWall";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvLand))) return "Land";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHole))) return "JumpHole";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHoleSetUp))) return "JumpHoleSetUp";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHoleLaunch))) return "JumpHoleLaunch";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvDashRail))) return "DashRail";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvDashRailEnd))) return "DashRailEnd";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvRideRail))) return "RideRail";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvRideRailFastStart))) return "RideRailFastStart";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvRideRailFast))) return "RideRailFast";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvRideRailFastEnd))) return "RideRailFastEnd";
+    if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindEnd))) return "BindEnd";
+    return "?";
+}
+#endif
+
 void Tamakoro::control() {
+#ifdef TARGET_PC
+    BallGoalDbg::ballCheck(this);  // (3.2.1, #54/#55: GXV_HOLEGUARD) a NaN ball would take Mario and the camera with it
+    // (repro: PETARI_BALL_GOAL) riding = the player is on the ball and it is in play (not waiting to be boarded, in a hole, or ending)
+    {
+        const bool tutorialStandBy = isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByTutorial));
+        if (BallGoalDbg::boardDue(tutorialStandBy || isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByBind)))) {
+            if (tutorialStandBy) {
+                startRide();  // (what the tutorial sign does when its talk ends: the ball accepts a rider)
+            }
+            BallGoalDbg::boardPlace(this, mGravity, tutorialStandBy);
+        }
+        // the ride's tilt tutorial, if the A taps have not ended it after 10 s
+        if (BallGoalDbg::boardSeconds() >= 0.0f && isNerve(GET_NERVE(Tamakoro, TamakoroNrvTutorial)) && MR::isGreaterStep(this, 600)) {
+            port_log_summary("goal: PETARI_BALL_BOARD: tilt tutorial ended by the test switch");
+            requestTutorialEnd();
+        }
+    }
+    BallGoalDbg::rideTurn(this, !isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByBind)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByTutorial)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvTutorial)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindStart)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindStartLand)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindEnd)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHole)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHoleSetUp)) &&
+        !isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHoleLaunch)));
+#endif
     updateMoment();
     MR::rotateQuatMoment(&mBallRotateQuat, mMoment);
     updateAirTime();
@@ -402,6 +465,10 @@ bool Tamakoro::requestBind(HitSensor* pSensor) {
 
 bool Tamakoro::requestEndBind() {
     if (!isNerve(GET_NERVE(Tamakoro, TamakoroNrvBindEnd)) && !isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByBind))) {
+#ifdef TARGET_PC
+        BallGoalDbg::snap("Tamakoro::requestEndBind accepted", this, mGravity, mMarioFront, mPosition,
+                          TVec3f(mMarioFront * (-::sEndBindFrontPower) + mGravity * (-::sEndBindJumpPower)));
+#endif
         MR::startBckPlayer("SwingRopeSpin");
         MR::endBindAndPlayerForceJump(this, mMarioFront * (-::sEndBindFrontPower) + mGravity * (-::sEndBindJumpPower), 0);
         MR::hideModel(this);
@@ -886,12 +953,23 @@ void Tamakoro::exeBindEnd() {
         MR::startSound(this, "SE_SM_RIDE_END");
         MR::startSoundPlayer("SE_PV_JUMP_S", -1);
         MR::stopStageBGM(10);
+#ifdef TARGET_PC
+        BallGoalDbg::snap("exeBindEnd first step done", this, mGravity, mMarioFront, mPosition,
+                          TVec3f(mMarioFront * (-::sEndBindFrontPower) + mGravity * (-::sEndBindJumpPower)));
+#endif
     }
 
     if ((MR::isGreaterStep(this, 12) && MR::isOnGroundPlayer()) || MR::isGreaterStep(this, ::sForceBindEndTime)) {
         MR::startLastStageBGM();
+#ifdef TARGET_PC
+        BallGoalDbg::snap("requestAppearPowerStar", this, mGravity, mMarioFront, mPosition,
+                          TVec3f(mMarioFront * (-::sEndBindFrontPower) + mGravity * (-::sEndBindJumpPower)));
+#endif
         MR::requestAppearPowerStar(this, mPosition);
         kill();
+#ifdef TARGET_PC
+        BallGoalDbg::evt("Tamakoro killed", this);
+#endif
     }
 }
 

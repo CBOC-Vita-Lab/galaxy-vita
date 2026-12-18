@@ -21,7 +21,7 @@ if(VGL_SHADER_READER_ARCHIVE)
     set(vgl_archive "${VGL_SHADER_READER_ARCHIVE}")
 endif()
 set(SMG_TITLE_ID "SMGV00001" CACHE STRING "Title ID")
-add_executable(galaxy_native main.cpp entry.cpp settings_runtime.cpp title_art_runtime.cpp fd_guard.cpp)
+add_executable(galaxy_native main.cpp entry.cpp settings_runtime.cpp title_art_runtime.cpp fd_guard.cpp kubridge_guard.cpp)
 target_link_options(galaxy_native PRIVATE "-Wl,--wrap=_lseek_r" "-Wl,--wrap=fopen" "-Wl,--wrap=freopen" "-Wl,--wrap=fclose" "-Wl,--wrap=remove")
 # Profile recording on the console (environment VITA_PGO_GENERATE=1, as vita/CMakeLists.txt; tools/pgo/README.md): the instrumented game and
 # renderer need clang's profile runtime, which has no Vita platform. vita/pgo/ has the upstream writer sources (vendored, Apache-2.0 with the LLVM
@@ -329,7 +329,12 @@ if(kubridge_stub_lib)
     target_link_options(galaxy_native PRIVATE
         "-Wl,--require-defined=kuKernelRegisterExceptionHandler"
         "-Wl,--require-defined=kuKernelFlushCaches"
-        "-Wl,--require-defined=kuPowerGetSysClockFrequency")
+        "-Wl,--require-defined=kuPowerGetSysClockFrequency"
+        # kubridge_guard.cpp: every call (the port's and vitaGL's) goes through a check that the import is really linked; an
+        # older kubridge leaves kuPowerGetSysClockFrequency unlinked and a direct call jumps to address 0 (3.2 start-up crash)
+        "-Wl,--wrap=kuKernelFlushCaches"
+        "-Wl,--wrap=kuKernelRegisterExceptionHandler"
+        "-Wl,--wrap=kuPowerGetSysClockFrequency")
 endif()
 target_link_libraries(galaxy_native PRIVATE -Wl,--start-group "${RUNTIME_ARCHIVE}" smg_net
     -Wl,--whole-archive "${GAME_ARCHIVE}" -Wl,--no-whole-archive -Wl,--end-group ${smg_mbedtls_libs}
@@ -351,7 +356,7 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 # key art and logo, shipped as supplied (owner, 17 Nov; never regenerated). The loading-screen pictures are made from the player's own
 # title screen on the first start (title_art_runtime.cpp, docs/ASSETS.md).
 set(sys "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys")
-vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.20 NAME "Super Mario Galaxy"
+vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.21 NAME "Super Mario Galaxy"
     FILE "${sys}/icon0.png" sce_sys/icon0.png
     FILE "${sys}/pic0.png" sce_sys/pic0.png
     FILE "${sys}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png

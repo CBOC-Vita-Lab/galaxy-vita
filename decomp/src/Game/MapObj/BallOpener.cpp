@@ -2,6 +2,7 @@
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/Util.hpp"
+#include "Game/Ride/BallGoalDbg.hpp"
 
 void BallOpener_FORCE_MATCH_SDATA2() {
     (void)1.0f;
@@ -62,6 +63,9 @@ void BallOpener::initAfterPlacement() {
         mHoleGravity.set(0.0f, -1.0f, 0.0f);
     }
     mCone->setDirection(mHoleGravity);
+#ifdef TARGET_PC
+    BallGoalDbg::registerHole(this, &mHoleGravity, false);  // (repro: PETARI_BALL_GOAL)
+#endif
 }
 
 void BallOpener::control() {
@@ -145,6 +149,9 @@ void BallOpener::exeOpen() {
 
     if (MR::isGreaterEqualStep(this, ::sSetUpTime)) {
         MR::zeroVelocity(mBoundSensor->mHost);
+#ifdef TARGET_PC
+        BallGoalDbg::onEndBindSent(this, mBoundSensor->mHost);  // (repro: GXV_GOAL_LOG)
+#endif
         mBoundSensor->receiveMessage(ACTMES_END_BALL_BIND, getSensor("body"));
         mBoundSensor = nullptr;
         MR::startSound(this, "SE_OJ_BALL_OPN_OPEN");
@@ -165,6 +172,9 @@ void BallOpener::bindHole() {
     TVec3f position(previous);
     mBindVelocity += mHoleGravity * ::sGravityAcc;
 
+#ifdef TARGET_PC
+    const TVec3f portVelIn(mBindVelocity);  // (GXV_HOLEGUARD: for the log)
+#endif
     BindResult result;
     BindSphere sphere(previous, radius);
     MR::bindSpereToCone(&result, mBindVelocity, sphere, *mCone);
@@ -198,4 +208,7 @@ void BallOpener::bindHole() {
     if (position.squared(previous) < 0.1f * 0.1f) {
         mBindVelocity.zero();
     }
+#ifdef TARGET_PC
+    BallGoalDbg::holeBindCheck("BallOpener", this, mBoundSensor->mHost, &position, &mBindVelocity, previous, portVelIn, radius, result);  // (3.2.1, #54/#55)
+#endif
 }

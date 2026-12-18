@@ -2,6 +2,17 @@
 
 Thanks for playing! If something here bothers you, or you find something new, open an [issue on GitHub](https://github.com/CBOC-Vita-Lab/galaxy-vita/issues).
 
+## Open reports
+
+- **Blue screen at the end of the rolling-ball parts (#54, #55, open).** In Rolling Green Galaxy (jumping into the first hole) and Melty Molten Galaxy, Through the Meteor Storm (falling into the hole at the end of the rolling-ball mission), the screen turns blue. 3.1.4 fixed one cause in the Rolling Green hole code, but players still see it on 3.1.4 and 3.2, and the Melty Molten report goes back to 3.0.4. Fixed in 3.2.1: the goal hole could give the Star Ball an invalid position, which took Mario and the camera with it and left only the game's empty blue background on screen. Reproduced and fixed on a PS Vita at Melty Molten's goal. If you still see it on 3.2.1, please attach `ux0:data/smg/log.txt` copied before you start the game again (or `log.txt.prev` if you already restarted).
+- **Rosalina's eyes and the light from the lamp and castle at the start of the game (#56, open).** Reported as glitching eyelids on Rosalina and odd-looking light in the opening. We are looking into it and have no fix yet. A photo and your `log.txt` help.
+- **Life count back to 4 after closing the game (reported on #54).** One player sees the life count reset to 4 every time the game is closed and reopened. This is how the original game works: every time a save file is loaded, Mario starts with 4 lives.
+
+## Start-up and kubridge
+
+- **Older `kubridge` plug-ins (fixed in 3.2.1, #53).** 3.2 closed during start-up on a Vita with a `kubridge` older than 0.3.1. 3.2.1 starts normally and uses the same paths as 3.0.4 when `kubridge` can't answer (no cached streaming). The `log.txt` shows a `kubridge: 0 ...` line when that happens. Updating `kubridge` to 0.3.1 or newer is optional.
+- **Installed with an installer that brought its own `kubridge`?** It may be an older one. 3.2.1 works with it, so you don't need to change anything.
+
 ## Picture
 
 - **Good Egg, Star 2: strong glare inside the glass capsule (#43, open).** Some players see a mostly opaque, blown-out glow inside the glass shell (`ReverseGravityTowerPlanet`). Version 3.0.2 improved sun glare elsewhere, but this spot is not fixed yet. If you see it, please open an issue with a photo and your `log.txt`.
@@ -19,13 +30,13 @@ Thanks for playing! If something here bothers you, or you find something new, op
 - **Rare unseeded shader compiles in play:** the package ships a complete **5,651-shader Wave 7 FP16 native PS Vita seed pack** (seed `8ab5b3ee`, ABI `36a1ddf20df1d2e6`, preloaded into RAM in ~0.4 s) covering all 134 Galaxy:Scenario stops, 18 bosses, all 7 power-ups, multiplayer menus/puppets, and Settings. If an unusual state triggers a new shader, your memory card caches it once so it never compiles again.
 - **Loading screen and Settings background** use your own title screen (from your second start on). Delete `ux0:data/smg/art/title.rgba` to capture it again, or add `GXV_TITLEART=0` to `ux0:data/smg/env.txt` to switch it off.
 
-## Version 3.2
+## Version 3.2 and 3.2.1
 
 - **3.2 network changes are host-tested only:** 3.2's TLS 1.3 session-ticket handling, STUN fast-complete, and non-blocking HTTPS polling improvements have been verified in computer tests and have not yet been exercised in a live console online session.
 - **Remembered Quality-mode cuts across updates:** Quality mode remembers per-stage fallback steps in `ux0:data/smg/q30lock.txt` and decays them gradually across visits. Players updating from an older build may carry over earlier cuts for a few visits (deleting `ux0:data/smg/q30lock.txt` resets them immediately).
 - **Beach Bowl at 30 fps in Performance & Quality step-downs:** Beach Bowl's heaviest swimming stretch still steps to an even 30 fps in Performance mode at 500 MHz and steps down resolution/MSAA behind loading wipes in Quality mode.
 - **Launch Guard Safe Mode covers 3.2 switches:** 23 additional switches are wired into Launch Guard Safe Mode (49 total); see [If Something Goes Wrong](#if-something-goes-wrong) below if performance drops after repeated early crashes.
-- **Quality mode, Comet Observatory:** two rarely used fragment shaders are not yet in the 5,651-shader package, so the first time they are drawn there is one short pause (about 60 ms). They will be added to the package in 3.2.1.
+- **Quality mode, Comet Observatory (still true in 3.2.1):** two rarely used fragment shaders are not yet in the 5,651-shader package, so the first time they are drawn there is one short pause (about 60 ms). They are not in 3.2.1 either; they are planned for a later update.
 
 ## Multiplayer (3.0–3.2)
 
@@ -107,7 +118,7 @@ Nobody has seen any of these work on a Vita. They are written from the code and 
 - **Kitchen dome crash:** 2.3 fixes the fault we believe caused it, but it hasn't been confirmed. If the game still closes there, please send `log.txt` and the crash report (see below).
 
 ## Install
-- The game works on stock PS Vita and PS TV consoles (444 MHz, 3 cores) without PSVshellPlus or `kubridge`. Installing **`kubridge >= 0.3.1`** is optional and enables cached vertex streaming with smaller vitaGL pools for slightly lower CPU overhead.
+- The game works on stock PS Vita and PS TV consoles (444 MHz, 3 cores) without PSVshellPlus or `kubridge`. Installing **`kubridge >= 0.3.1`** is optional (3.2.1 also starts with an older `kubridge`) and enables cached vertex streaming with smaller vitaGL pools for slightly lower CPU overhead.
 - The game needs your own `RMGE01` (Wii, USA) disc image. Other regions aren't supported yet.
 - `libshacccg.suprx` must be set up on the Vita once (a standard Vita homebrew prerequisite extracted on-console via ShaRKBR33D; see [Install](MANUAL-INSTALL.md)).
 - **First boot / stuck on loading screen:** because the VPK ships all 5,651 precompiled shaders, a fresh install normally reaches the title screen in about 20 seconds (0 cold compiles). If the loading screen sits for more than 2 minutes, check that `ux0:data/smg/game/sys/fst.bin` is in place and attach `ux0:data/smg/log.txt` to an issue.
@@ -128,6 +139,7 @@ Nobody has seen any of these work on a Vita. They are written from the code and 
 ## If Something Goes Wrong
 - **Something looks or runs wrong:** the game keeps a short log in `ux0:data/smg/log.txt` (and the session before it in `log.txt.prev`): the frame rate and any stutters every few seconds, picture changes, settings and errors. Attach it to your [issue](https://github.com/CBOC-Vita-Lab/galaxy-vita/issues).
 - **The game closed by itself:** since 2.3 the last lines of `log.txt` say why, and the Vita saves a crash report as `ux0:data/psp2core-….psp2dmp`. Attach both to your issue. In 3.1+, the `kubridge` crash handler is opt-in (`GXV_CRASH_HANDLER=1` in `ux0:data/smg/env.txt`; off by default so older `kubridge` builds cannot deadlock and native `psp2core` dumps stay intact).
+- **The game closed in its first seconds (3.2.1+):** if a launch ends before 300 game frames are presented, the next start keeps that run's log as `ux0:data/smg/log.crash.txt` (the one before as `log.crash.1.txt`), because `log.txt.prev` only holds the last session. Attach `log.crash.txt` to your issue. The first line of `log.txt` names the release (`release 3.2.1`).
 - **Launch Guard Safe Mode (game feels slower after crashes or early exits):** if one or two launches end before 300 game frames are presented, Launch Guard automatically boots in Safe Mode (`launchguard: safe boot` in `log.txt`) and turns off optional optimizations until a normal run succeeds. Play for about 10 seconds past the loading screen so it clears itself, or delete `ux0:data/smg/launch_guard.txt`. To disable Launch Guard altogether, add `GXV_LAUNCH_GUARD=0` to `ux0:data/smg/env.txt`.
 - **The picture keeps changing sharpness, or you want it fixed:** add `GXV_AUTOQ=0` to `ux0:data/smg/env.txt` to keep the standard picture.
 - **The HD character textures don't look right:** delete `ux0:data/smg/hdtex.pack`, or add `GXV_HDTEX=0` to the same file, to use the originals. The game runs the same without the pack.

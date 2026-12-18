@@ -239,6 +239,16 @@ struct State {
         hasPrevBaseHoriz = false;
     }
 
+    // 3.2.1 guard: true if every persistent scalar/vector is finite and sane. A non-finite value here would
+    // re-apply a bad pose every turn (pull/floorLift/anchor* feed straight into the output position).
+    bool StateIsSane() const {
+        return IsFinite(yaw) && IsFinite(pitch) && IsFinite(velYaw) && IsFinite(velPitch) && IsFinite(pull) &&
+               IsFinite(floorLift) && IsFinite(anchorPitch) && IsFinite(lastBasePitch) && IsFinite(escapePitchRate) &&
+               IsFinite(recenterTargetYaw) && IsFinite(recenterTargetPitch) && IsFinite(anchorHoriz) &&
+               IsFinite(recenterTargetHoriz) && IsFinite(smoothUp) && IsFinite(prevBaseHoriz) &&
+               pull > 0.0f && pull <= 1.0f;
+    }
+
     bool IsNeutral() const {
         return !anchored &&
                std::fabs(yaw) < 1e-4f && std::fabs(pitch) < 1e-4f &&
@@ -345,9 +355,18 @@ struct State {
         out.pos = in.basePos;
         out.up = in.baseUp;
 
-        if (!IsFinite(in.basePos) || !IsFinite(in.baseWatch)) {
+        // 3.2.1 guard: reject non-finite or absurdly large (Length() would overflow to inf) base poses, and drop
+        // any corrupted internal state instead of re-applying it.
+        constexpr float kMaxCoord = 1.0e15f;
+        if (!IsFinite(in.basePos) || !IsFinite(in.baseWatch) ||
+            std::fabs(in.basePos.x) > kMaxCoord || std::fabs(in.basePos.y) > kMaxCoord || std::fabs(in.basePos.z) > kMaxCoord ||
+            std::fabs(in.baseWatch.x) > kMaxCoord || std::fabs(in.baseWatch.y) > kMaxCoord || std::fabs(in.baseWatch.z) > kMaxCoord) {
             ResetHard();
             return out;
+        }
+        if (!StateIsSane()) {
+            ResetHard();
+            smoothUp = {0.0f, 1.0f, 0.0f};
         }
 
         const float dt = IsFinite(in.dt) ? Clamp(in.dt, 0.004f, 0.05f) : (1.0f / 60.0f);
@@ -723,6 +742,10 @@ struct State {
             if (!Normalize(newUp)) newUp = AnyPerpendicular(front);
         }
 
+        if (!IsFinite(orbitedPos) || !IsFinite(newUp)) {
+            ResetHard();
+            return out;  // pass the game's own pose through
+        }
         out.modified = true;
         out.needsLosCheck = true;
         out.needsFloorCheck = true;
@@ -739,9 +762,10 @@ struct State {
     // Floor clearance is handled continuously by ApplyFloorLift() (zero binary 1-frame pops).
     Vec3 ApplyCollisionPull(const Vec3& watchPos, const Vec3& orbitedPos, float hitFraction,
                             const Vec3& hitNormal, const Vec3& orbitUp, float dt) {
+        if (!IsFinite(pull)) pull = 1.0f;  // 3.2.1 guard
         const Vec3 off = Sub(orbitedPos, watchPos);
         const float dist = Length(off);
-        if (!(dist > 1.0f)) return orbitedPos;
+        if (!(dist > 1.0f) || !IsFinite(dist)) return orbitedPos;
         const float clampedDt = IsFinite(dt) ? Clamp(dt, 0.004f, 0.05f) : (1.0f / 60.0f);
 
         float targetPull = 1.0f;
@@ -800,6 +824,10 @@ struct State {
         if (floorLift < 0.5f && targetLift <= 0.0f) floorLift = 0.0f;
         floorLift = Clamp(floorLift, 0.0f, kFloorClearance + 40.0f);
 
+        if (!IsFinite(orbitUp) || !IsFinite(pos)) {
+            floorLift = 0.0f;
+            return pos;
+        }
         const Vec3 lifted = Add(pos, Scale(orbitUp, floorLift));
         if (outUp != nullptr && floorLift > 0.5f) {
             Vec3 front = Sub(watchPos, lifted);

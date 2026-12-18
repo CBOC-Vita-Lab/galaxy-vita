@@ -1,3 +1,25 @@
+# Version 3.2.1 — December 2026
+
+**The start-up fix for 3.2, and the fix for the Star Ball blue screen.** If 3.2 closed by itself while starting on your PS Vita, or the screen turned blue at the end of a rolling-ball course, this is the update.
+
+### Fixes
+- **3.2 no longer closes at start-up on Vitas with an older `kubridge` plug-in (GitHub #53).** 3.2 asked `kubridge` for a function that only exists from version 0.3.1. On a console with an older `kubridge` loaded (for example one installed by another installer or an older plug-in pack), that request had nowhere to go and the game closed during start-up. 3.2.1 checks first. When `kubridge` can't answer, the game carries on the way 3.0.4 did, without the optional cached-streaming speed-up. A Vita with a current `kubridge` or with none at all behaves as in 3.2.
+- **Fixed the blue screen at the end of the Star Ball courses (#54, #55).** When the goal hole pulled the Star Ball to its centre, the ball could end up with an invalid position. Mario rides the ball and the camera follows them, so the camera went invalid too, and only the game's empty blue background was left on screen while the game itself kept running. We reproduced it on a PS Vita at the end of Melty Molten's Through the Meteor Storm. 3.2.1 throws away an invalid hole result and keeps the ball where it was, puts the ball back at its last good position if anything else ever breaks it, and keeps the camera's last good view if it ever comes out invalid. With the fix the ride ends normally and the Power Star appears, in Performance and in Quality mode. If you still see a blue screen, please attach `ux0:data/smg/log.txt` copied before you start the game again (or `log.txt.prev` if you already restarted): 3.2.1 writes `hole:`, `goal:` and `[camguard]` lines at that moment.
+- **The log says which version wrote it.** The first line of `ux0:data/smg/log.txt` now reads "release 3.2.1", so a report shows its version at a glance.
+- **A failed start keeps its log.** If the game closed during its last start, the next start saves that run's log as `log.crash.txt` before starting a new one. Attach it to your issue.
+- **A start-up memory line.** The log notes the free memory at start-up, to help with any future start-up report.
+- **PSVshell profiles.** The automatic 500 MHz profile is written only for PSVshellPlus, and never into the original PSVshell's folder.
+
+### Unchanged
+- The picture, the speed, the 5,651-shader package, saves, settings, `hdtex.pack` and multiplayer (build id `3.0.0`, protocol 5) are the same as 3.2. The new checks cost a few comparisons per picture.
+- Checked on a PS Vita (500 MHz, four cores): the end of Melty Molten's Through the Meteor Storm, with the blue screen reproduced when every new check was turned off and fixed with 3.2.1 as shipped, in Performance and in Quality mode (the ride ends and the Power Star appears); and a normal tour of the five test stages in which no check was ever needed. Earlier 3.2.1 checks: normal start-up, start-up as on a Vita with an older `kubridge`, all five test stages in Performance and Quality on both paths, with no crash and at least 16 MB of memory free on the heaviest stage.
+
+Still open: the Rosalina and lamp light reports (#56). See [Known Issues](KNOWN-ISSUES.md).
+
+Full release notes: [docs/RELEASE-NOTES-3.2.1.md](docs/RELEASE-NOTES-3.2.1.md) · Engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-321-changes).
+
+---
+
 # Version 3.2 — December 2026
 
 **A faster engine, a big lift for stock PS Vitas, and a long list of reliability fixes.** It looks the same as 3.1.4: no shader was changed, and the 5,651-shader package is unchanged. Saves, settings and `hdtex.pack` carry over, and multiplayer still uses build id `3.0.0` (protocol 5), the same as 3.0–3.1.4.

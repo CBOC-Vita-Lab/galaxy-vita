@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.2",
-  "sourceRevision": "3.2",
-  "driver": "python3 -I tools/vgx_build/build.py all --pgo-profile tools/pgo/smg.profdata.gz",
-  "note": "3.2 build, game+vgx+gx ThinLTO (TC_VGX_THINLTO=1), 21-route ARMv7 Clang IR PGO (19,028 functions, 20.5B max count), vdeps-32 libvitaGL, and 5,651-shader 8ab5b3ee Wave 7 FP16 seed.",
+  "releaseId": "galaxy-v3.2.1",
+  "sourceRevision": "3.2.1",
+  "driver": "python3 -I tools/vgx_build/build.py source / lto (PGO tools/pgo/smg.profdata.gz), then the runtime with -DGXV_SHADER_CACHE_PACK=1 -DSCE_AUDIO_OUT_SAMPLE_RATE_48000=48000, the newer VitaSDK psp2 headers on the include path and the wave7 vitaGL id, then link with the 8ab5b3ee seed",
+  "note": "3.2.1 build: the 3.2 tree plus the kubridge guard, log banner, kept crash log, start-up memory line and PSVshellPlus check (vita/vgx-game), the camera guard, Star Ball hole guard, free-camera hardening and goal-hole log (decomp, platform), rebuilt from source; vdeps-32 libvitaGL and the 5,651-shader 8ab5b3ee Wave 7 FP16 seed as in 3.2.",
   "sha256": {
-    "gameArchiveLto": "5cc450518d9e1fc3445b47f8b81fc2fe08faffb5334a5dcf2b7fd48e83338d35",
-    "runtimeArchive": "4d3dca513bd3d8d2d1abf3840a99d201332a203d50f95bfc11791679aedbc465",
-    "elf": "b3d53b1b51cef35d385b4e382f5a69f723f0ab5baf3c24d76f56df9f8f9bb1ba",
-    "velf": "823aa4b5556380d03c0e557ba2d6990acc4d73f200adabaf31a727d7c7330999",
-    "runtime": "f7e06d247c3c2589440e1ba1e78725f9c0d888d24f94bb472d540b71a38ddf7f"
+    "gameArchiveLto": "4a00df67772f7f2d0ebcd8537e490f9a5ac77b59c737ba909e7352e2f5c5979f",
+    "runtimeArchive": "9f77649c4d3d91e0d1df4e5fd8e1054cd6d5f35cfa69f398a7075053badb0fe8",
+    "elf": "210490196eedbc5469f46e7ebe55b517f93511e4b7448d5174287d263fd4b386",
+    "velf": "a9a9469642d7662298f85c0fbb9bd8538e1b8704f78dc534e9aa43963cc08820",
+    "runtime": "6adf07ab43d720cc8c9ac98c2c99d6f2d1e501eea407b8e011809aa0dd1169bb"
   }
 }

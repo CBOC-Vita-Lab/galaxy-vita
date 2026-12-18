@@ -209,6 +209,7 @@ unsigned long long GameSwapCount() {
 // line to read after a run on the console: the slowest of the three sets the frame rate.
 std::atomic<int64_t> sPlCpuUs{0};      // the player thread's CPU time at its last display copy
 std::atomic<int64_t> sGmWaitNs{0};     // game thread: time spent waiting for the player (full segment)
+std::atomic<uint32_t> sLastPictureDraws{0}, sLastPicturePrims{0}; // (repro: draw records / GX primitives of the last finished picture)
 std::atomic<uint64_t> sPlRecords{0}, sPlPrims{0}; // draw records / GX primitives of all frames so far (front end)
 struct PerfWindow {
     int64_t t0 = 0, work = 0, gameCpu = 0, plCpu = 0, beCpu = 0, beWall = 0, wait = 0;
@@ -2087,6 +2088,8 @@ void DisplayCopy() {
         sPlRecords.fetch_add(fs.drawCalls, std::memory_order_relaxed);
         sPlPrims.fetch_add(fs.prims, std::memory_order_relaxed);
     }
+    sLastPictureDraws.store(fs.drawCalls, std::memory_order_relaxed);  // (repro: GXV_GOAL_LOG reads these)
+    sLastPicturePrims.store(fs.prims, std::memory_order_relaxed);
     PORT_QEMU_FRAME_STATS(static_cast<uint32_t>(sFramesQueued.load()), fs.prims, fs.verts, fs.tris, fs.drawCalls, fs.streams);
     PORT_QEMU_MARK(static_cast<uint32_t>(sFramesQueued.load()));  // armhf/qemu harness: end of a game frame
     // GXV_STATS=<file>: the renderer's feature-usage report (what the game asked for that is
@@ -2189,6 +2192,8 @@ void SplitCore3Tick() {
 #endif
 // core3-38: the finishing thread's hook (vgx_fesplit.cpp ThreadMain): 0 wake, 1 job boundary (may nap), 2 about to block. No clock read unless the thread is on core 3.
 } // namespace
+
+extern "C" void port_gx_last_picture_draws(unsigned* d, unsigned* p) { *d = sLastPictureDraws.load(std::memory_order_relaxed); *p = sLastPicturePrims.load(std::memory_order_relaxed); }
 extern "C" void port_core3_finisher(int what) {
     static port::core3::Worker w(port::core3::RegisterThread("vgx-finish"));  // (only the finishing thread calls this)
     if (what == 0) w.Wake();

@@ -60,6 +60,9 @@ public:
     void exeRideRailFast();
     void exeRideRailFastEnd();
     void exeBindEnd();
+#ifdef TARGET_PC
+    const char* dbgNerveName();  // (repro: GXV_GOAL_LOG)
+#endif
     void addVelocityOperate();
     f32 updateRideRail();
     void updateVelocityNormal(f32);

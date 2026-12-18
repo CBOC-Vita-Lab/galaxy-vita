@@ -429,6 +429,31 @@ namespace {
                 sFreeCam.raycastSumNs += (port_host_time_ns() - rcT0);
                 ++sFreeCam.raycastTicks;
             }
+            // 3.2.1 guard: never hand the game a non-finite or degenerate free-camera pose. Fall back to the
+            // game's own pose (mPoseParam1 is untouched at this point) and drop the free-camera state.
+            {
+                const port::freecam::Vec3 fw = in.baseWatch;
+                port::freecam::Vec3 fr = port::freecam::Sub(fw, finalPos);
+                const float frLen = port::freecam::Length(fr);
+                const float upLen = port::freecam::Length(finalUp);
+                bool bad = !port::freecam::IsFinite(finalPos) || !port::freecam::IsFinite(finalUp) ||
+                           !(frLen > 1.0f) || !(upLen > 0.5f);
+                if (!bad) {
+                    const float c = port::freecam::Dot(fr, finalUp) / (frLen * upLen);
+                    bad = !(std::fabs(c) < 0.9999f);
+                }
+                if (bad) {
+                    sFreeCam.state.ResetHard();
+                    sFreeCam.lastModified = false;
+                    sFreeCam.turnBlend = 0.0f;
+                    sFreeCam.hasPreFreeCamPose = false;
+                    sFreeCam.lastHitFrac = 2.0f;
+                    sFreeCam.lastHitNormal = {0.0f, 0.0f, 0.0f};
+                    sFreeCam.lastDesiredLift = 0.0f;
+                    sFreeCam.lastEligible = eligible;
+                    return;
+                }
+            }
             dir->mPoseParam1->mPos.set(finalPos.x, finalPos.y, finalPos.z);
             dir->mPoseParam1->mUpVec.set(finalUp.x, finalUp.y, finalUp.z);
         }
@@ -537,6 +562,108 @@ CameraDirector::CameraDirector(const char* pName) : NameObj(pName) {
 void CameraDirector::init(const JMapInfoIter& rIter) {
 }
 
+#ifdef TARGET_PC
+// ---- GXV_CAMGUARD (3.2.1): keep the last good camera when the new one is non-finite / degenerate -------------------------------------
+// The view the renderer gets is the output of a chain of recursive filters (CameraViewInterpolator::reduceOscillation, OnlyCamera
+// mPoseParam, the camera man's own pose). One NaN/Inf/zero-rotation frame in any of them is fed back into itself every later frame,
+// so the picture stays empty (only the EFB clear colour (30,30,200) shows) while the game, sound and pause menu keep running.
+// 1 (default): detect after createViewMtx(), restore the last good state, and after 8 bad frames in a row force a camera reset.
+// 0: off (3.2 behaviour). GXV_CAMGUARD_LOG=1: log every bad episode; =2: also log the camera once per second.
+extern "C" void port_log_summary(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+namespace {
+    struct CamGuardState {
+        bool have = false;
+        TPos3f view;
+        TPos3f iMtx, iTargetMtx;
+        TVec3f iTargetPos;
+        f32 iFovy = 45.0f, iTargetFovy = 45.0f;
+        CameraPoseParam pose;
+        u32 badRun = 0, badTotal = 0, frame = 0;
+        const CameraDirector* owner = nullptr;
+    };
+    CamGuardState sCamGuard;
+
+    int camGuardMode() {
+        static const int m = [] { const char* e = std::getenv("GXV_CAMGUARD"); return (e && *e) ? std::atoi(e) : 1; }();
+        return m;
+    }
+    int camGuardLog() {
+        static const int m = [] { const char* e = std::getenv("GXV_CAMGUARD_LOG"); return (e && *e) ? std::atoi(e) : 1; }();
+        return m;
+    }
+    bool camMtxOk(const TPos3f& m) {
+        for (int i = 0; i < 3; ++i) {
+            f32 n2 = 0.0f;
+            for (int j = 0; j < 4; ++j) {
+                const f32 v = m.get(i, j);
+                if (!std::isfinite(v) || std::fabs(v) > 5.0e6f) return false;
+                if (j < 3) n2 += v * v;
+            }
+            if (!(n2 > 0.25f && n2 < 4.0f)) return false;  // a rotation row has length 1; all-zero (eye == target / up parallel) fails
+        }
+        return true;
+    }
+    bool camProjOk() {
+        const f32 fovy = MR::getFovy(), nz = MR::getNearZ(), fz = MR::getFarZ();
+        return std::isfinite(fovy) && fovy > 0.5f && fovy < 179.0f && std::isfinite(nz) && std::isfinite(fz) && nz > 0.0f && nz < fz;
+    }
+    void camGuardCheck(CameraDirector* dir) {
+        if (camGuardMode() == 0) return;
+        CamGuardState& g = sCamGuard;
+        if (g.owner != dir) { g = CamGuardState(); g.owner = dir; }
+        ++g.frame;
+        const CameraViewInterpolator* vi = dir->mViewInterpolator;
+        const TPos3f& view = MR::getCameraViewMtx();
+        const bool ok = camMtxOk(view) && camProjOk() && camMtxOk(vi->mMtx) && std::isfinite(vi->mFovy) && std::isfinite(vi->mTargetFovy);
+        if (camGuardLog() >= 2 && (g.frame % 60u) == 0u) {
+            TVec3f t; view.getTrans(t);
+            port_log_summary("[camguard] t=%u ok=%d view.t=(%.1f,%.1f,%.1f) fovy=%.2f near=%.1f far=%.0f man=%p", g.frame, ok ? 1 : 0, t.x, t.y, t.z,
+                     MR::getFovy(), MR::getNearZ(), MR::getFarZ(), static_cast< void* >(dir->getCurrentCameraMan()));
+        }
+        if (ok) {
+            g.badRun = 0;
+            g.have = true;
+            g.view.set(view);
+            g.iMtx.set(vi->mMtx);
+            g.iTargetMtx.set(vi->mTargetMtx);
+            g.iTargetPos.set(vi->mTargetPosition);
+            g.iFovy = vi->mFovy;
+            g.iTargetFovy = vi->mTargetFovy;
+            g.pose.copyFrom(*dir->mPoseParam1);
+            return;
+        }
+        ++g.badRun;
+        ++g.badTotal;
+        if (camGuardLog() >= 1 && (g.badRun == 1 || g.badRun == 8)) {
+            port_log_summary("[camguard] BAD camera (run %u, total %u, have-good=%d, free camera %s): fovy=%f near=%f far=%f", g.badRun, g.badTotal,
+                     g.have ? 1 : 0, sFreeCam.lastModified ? "steering" : "idle", MR::getFovy(), MR::getNearZ(), MR::getFarZ());
+        }
+        // the port's right-stick free camera keeps its own orbit state: a bad frame clears it, so it cannot feed the bad pose back next frame
+        sFreeCam.resetForNewDirector(dir);
+        if (!g.have) return;  // nothing good to go back to yet
+        // put every filter state and the published view back to the last good frame
+        CameraViewInterpolator* vi2 = dir->mViewInterpolator;
+        vi2->mMtx.set(g.iMtx);
+        vi2->mTargetMtx.set(g.iTargetMtx);
+        vi2->mTargetPosition.set(g.iTargetPos);
+        vi2->mFovy = g.iFovy;
+        vi2->mTargetFovy = g.iTargetFovy;
+        dir->mPoseParam1->copyFrom(g.pose);
+        dir->getCurrentCameraMan()->mPoseParam->copyFrom(g.pose);
+        dir->mOnlyCamera->mPoseParam->copyFrom(g.pose);
+        MR::setCameraViewMtx(g.view, false, false, g.iTargetPos);
+        MR::setFovy(g.iFovy);
+        if (!std::isfinite(MR::getNearZ()) || !(MR::getNearZ() > 0.0f) || !(MR::getNearZ() < MR::getFarZ())) MR::setNearZ(100.0f);
+        if (g.badRun >= 8) {  // the camera man keeps producing garbage: hard re-seed from the (restored) pose
+            dir->mViewInterpolator->mIsForceCameraChange = true;
+            dir->mOnlyCamera->mIsResetting = true;
+            dir->requestToResetCameraMan();
+            g.badRun = 0;
+        }
+    }
+}  // namespace
+#endif
+
 void CameraDirector::movement() {
     ::sUpdateCounter++;
 
@@ -548,6 +675,9 @@ void CameraDirector::movement() {
     applyFreeCamera(this);
 #endif
     createViewMtx();
+#ifdef TARGET_PC
+    camGuardCheck(this);
+#endif
     getCurrentCameraMan()->mMatrix.set(MR::getCameraInvViewMtx());
     mPoseParam2->copyFrom(*getCurrentCameraMan()->mPoseParam);
     calcSubjective();

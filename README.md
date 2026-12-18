@@ -1,4 +1,4 @@
-# Super Mario Galaxy for PS Vita — Version 3.2
+# Super Mario Galaxy for PS Vita — Version 3.2.1
 
 **The full Nintendo Wii classic running natively on PlayStation Vita: 60 FPS at native 960×544 in most galaxies (the heaviest moments step down to a steady 30), a 30 FPS Quality mode with 2× anti-aliasing, 5,651 shaders compiled ahead of time so the game doesn't pause to build them, right-stick Free Camera, and 2–4 player local and online multiplayer.**
 
@@ -6,13 +6,26 @@ No emulator, no PC streaming, no compromises on portability: Super Mario Galaxy'
 
 ![Good Egg Galaxy on a PS Vita running 3.1.2](store/screenshots/3.1.2/01-good-egg.png)
 
-[3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · [3.0 Showcase](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
+[3.2.1 Release Notes](docs/RELEASE-NOTES-3.2.1.md) · [3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · [3.0 Showcase](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
 
-> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install `Galaxy-Vita.vpk` over your existing install — your saves, settings, and `hdtex.pack` stay untouched, the 5,651 precompiled shaders come inside the VPK, and 3.2 uses the same multiplayer build id as 3.0–3.1.4 (`3.0.0`, protocol 5).
+> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install `Galaxy-Vita.vpk` over your existing install — your saves, settings, and `hdtex.pack` stay untouched, the 5,651 precompiled shaders come inside the VPK, and 3.2.1 uses the same multiplayer build id as 3.0–3.2 (`3.0.0`, protocol 5).
 
 ---
 
-## New in Version 3.2
+## New in Version 3.2.1
+
+**The start-up fix for 3.2, and the fix for the Star Ball blue screen.** If 3.2 closed by itself while starting on your Vita (GitHub #53), or the screen turned blue at the end of a rolling-ball course (#54, #55), this update fixes it.
+
+* **Starts normally with an older `kubridge`.** 3.2 asked `kubridge` for something only version 0.3.1 and newer has, so on a Vita with an older plug-in the game closed during start-up. 3.2.1 checks first, and when `kubridge` can't answer it carries on the way 3.0.4 did.
+* **No more blue screen at the end of the Star Ball courses (#54, #55).** The ride ends normally and the Power Star appears. Reproduced and fixed on a PS Vita.
+* **Everything else is the same.** Same picture, same speed, same 5,651 shaders, same saves and settings, same multiplayer.
+* **Easier bug reports.** The log now names the version, and a start that failed keeps its log as `log.crash.txt`.
+* **PSVshell profiles fixed.** The automatic 500 MHz profile is only written for PSVshellPlus.
+
+Full notes: [3.2.1 Release Notes](docs/RELEASE-NOTES-3.2.1.md) · Engineering details: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-321-changes).
+
+## Version 3.2 in brief
+
 
 A faster engine and a long list of reliability fixes, with the same picture as 3.1.4 (no shader changed). Measured on a PS Vita, alternating 3.2 and 3.1.4 on the same route:
 

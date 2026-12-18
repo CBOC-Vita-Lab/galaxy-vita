@@ -1,3 +1,4 @@
+#include "Game/Ride/BallGoalDbg.hpp"
 #include "Game/Scene/GameScene.hpp"
 #include "Game/Player/MarioAccess.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
@@ -664,6 +665,7 @@ void GameScene::update() {
                           isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive(), port_xskip_cinema_blank(), MR::getCurrentStageName(),
                           static_cast< int >(MR::getCurrentScenarioNo()));  // (xskip27: the markers of a skip; one story per stage entry)
     portScriptTurn(mPortScriptGen, isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive());  // (route24)
+    BallGoalDbg::turn();  // (repro: GXV_GOAL_LOG, a flag test unless a goal hole ended a Star Ball ride)
     portBootTurn(isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive());  // (fastboot32: PETARI_BOOT's "play began" line)
     portSurveyTurn(mPortScriptGen, isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive());  // (routes25: PETARI_SURVEY)
     port_domemap_turn(isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive() ? 1 : 0);  // (prog32a: PETARI_DOMEMAP_OPEN / _PICK_LOG)
