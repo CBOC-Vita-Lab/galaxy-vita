@@ -133,6 +133,8 @@ namespace BallGoalDbg {
         MR::zeroVelocity(pBall);
         if (fin3(rPrevious)) {
             pPosition->set(rPrevious);
+        } else if (fin3(pBall->mPosition)) {
+            pPosition->set(pBall->mPosition);  // (3.2.2) the bound sensor was NaN (the ball's rotation), its centre is fine: stay there
         } else {
             pPosition->set(pHole->mPosition);
             MR::resetPosition(pBall, *pPosition);

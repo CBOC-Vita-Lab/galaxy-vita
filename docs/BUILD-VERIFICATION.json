@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.2.1",
-  "sourceRevision": "3.2.1",
+  "releaseId": "galaxy-v3.2.2",
+  "sourceRevision": "3.2.2",
   "driver": "python3 -I tools/vgx_build/build.py source / lto (PGO tools/pgo/smg.profdata.gz), then the runtime with -DGXV_SHADER_CACHE_PACK=1 -DSCE_AUDIO_OUT_SAMPLE_RATE_48000=48000, the newer VitaSDK psp2 headers on the include path and the wave7 vitaGL id, then link with the 8ab5b3ee seed",
-  "note": "3.2.1 build: the 3.2 tree plus the kubridge guard, log banner, kept crash log, start-up memory line and PSVshellPlus check (vita/vgx-game), the camera guard, Star Ball hole guard, free-camera hardening and goal-hole log (decomp, platform), rebuilt from source; vdeps-32 libvitaGL and the 5,651-shader 8ab5b3ee Wave 7 FP16 seed as in 3.2.",
+  "note": "3.2.2 build: 3.2.1 plus the Star Ball fix at its cause (Tamakoro::updateMoment), the Star Ball state repair, the camera-depth LodCtrl near-player rule and whole-emitter thinning of small particle emitters (decomp), rebuilt from source with run_runtime_link_31.py --rebuild-all; vdeps-32 libvitaGL and the 5,651-shader 8ab5b3ee Wave 7 FP16 seed as in 3.2.",
   "sha256": {
-    "gameArchiveLto": "4a00df67772f7f2d0ebcd8537e490f9a5ac77b59c737ba909e7352e2f5c5979f",
-    "runtimeArchive": "9f77649c4d3d91e0d1df4e5fd8e1054cd6d5f35cfa69f398a7075053badb0fe8",
-    "elf": "210490196eedbc5469f46e7ebe55b517f93511e4b7448d5174287d263fd4b386",
-    "velf": "a9a9469642d7662298f85c0fbb9bd8538e1b8704f78dc534e9aa43963cc08820",
-    "runtime": "6adf07ab43d720cc8c9ac98c2c99d6f2d1e501eea407b8e011809aa0dd1169bb"
+    "gameArchiveLto": "5fdf701c44c2a265ad2d4f4d827878c7f6981ea45236437c52583f5e36195af6",
+    "runtimeArchive": "6339283c4c02bf6cba2f9f066919002eaa044a1123ce59c53e3248096531c1b9",
+    "elf": "344f7bd64361f85d047e16060bbd41f8461e5e34dfd3c9fc107196d3eaa90586",
+    "velf": "da608bd232ac132c350da96e0a4bf8ef3868349603b4967a15f9fbf2492512b2",
+    "runtime": "cae71fa796bcc055911764cabc6dbd9ad070a2d0747a75479c19ee8abf276f71"
   }
 }

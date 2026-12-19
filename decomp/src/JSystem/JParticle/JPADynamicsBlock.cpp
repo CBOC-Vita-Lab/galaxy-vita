@@ -3,6 +3,8 @@
 #include "JSystem/JParticle/JPAEmitter.hpp"
 #ifdef TARGET_PC
 #include "JSystem/JParticle/JPAParticle.hpp"  // (boss23 round 2: the new particles' size)
+#include "port/ptcl_thin.h"           // (lights56: GXV_PTCL_SMALLKEEP)
+#include "JSystem/JParticle/JPAEmitterManager.hpp"
 #endif
 
 namespace {
@@ -14,6 +16,16 @@ namespace {
         return reinterpret_cast< const f32* >(&JMath::sSinCosTable.table[static_cast< u16 >(v) >> 2])[1];
     }
 }
+
+#ifdef TARGET_PC
+namespace {
+// lights56 rc6: an emitter's slot in its manager's pool (port/ptcl_thin.h EmitterKeep), the same in every run that makes the same emitters
+inline uint32_t PortEmitterSlot(const JPABaseEmitter* e) {
+    const JPAEmitterManager* m = e->mpEmtrMgr;
+    return (m != nullptr && m->mPortEmtrArr != nullptr) ? static_cast< uint32_t >(e - m->mPortEmtrArr) : 0u;
+}
+}  // namespace
+#endif
 
 #ifdef TARGET_PC
 // GXV_PB_PTCL (Performance-mode visual budget, decomp/src/Game/LiveActor/LodCtrl.cpp): the emission of an emitter far from the camera
@@ -208,10 +220,30 @@ void JPADynamicsBlock::create(JPAEmitterWorkData* work) {
             f32 newPtclCount = emtr->mRate * (rateRndm * emtr->get_r_zp() + 1.0f);
 #ifdef TARGET_PC
             if (port_pb_ptcl_turn_factor() < 1.0f) {
-                const f32 pbScale = port_pb_ptcl_scale_at(emtr->mGlobalTrs.x, emtr->mGlobalTrs.y, emtr->mGlobalTrs.z);
-                if (pbScale < 1.0f) {
-                    newPtclCount *= pbScale;
-                    port_logic_count(13, 1);
+                // lights56 (#56; port/ptcl_thin.h, GXV_PTCL_SMALLKEEP): a small emitter (steady size rate x life <= N) is not thinned particle by
+                // particle. 2: it emits at its full rate or not at all (a stable hash of the emitter against the budget's scale); 5: not thinned;
+                // 1, 4: rc3's "under 2 a turn" not thinned.
+                const int smallMode = port::ptclthin::SmallKeepMode();
+                const bool log = port::ptclthin::SmallKeepLog();
+                const bool steady = (smallMode == 2 || smallMode == 5 || log)
+                                        ? port::ptclthin::SmallSteady(emtr->mRate, emtr->mRateStep, emtr->mLifeTime, port::ptclthin::SmallKeepN())
+                                        : false;
+                const bool smallKeep = smallMode == 5 ? steady && port::ptclthin::SmallKeepEmit()  // (GXV_PTCL_SMALLKEEP_EMIT)
+                                                      : (smallMode == 1 || smallMode == 4) ? emtr->mRate < 2.0f : false;
+                if (!smallKeep || log) {
+                    const f32 pbScale = port_pb_ptcl_scale_at(emtr->mGlobalTrs.x, emtr->mGlobalTrs.y, emtr->mGlobalTrs.z);
+                    if (pbScale < 1.0f) {
+                        if (log) port::ptclthin::SmallKeepEmitNote(emtr->mRate < 2.0f, steady);  // (the ptcl-small: line)
+                        if (smallMode == 2 && steady) {
+                            if (!port::ptclthin::EmitterKeep(PortEmitterSlot(emtr), pbScale, port::ptclthin::kSaltEmit)) {
+                                newPtclCount = 0.0f;  // (whole: left out this turn; kept ones emit at their full rate)
+                                port_logic_count(13, 1);
+                            }
+                        } else if (!smallKeep) {
+                            newPtclCount *= pbScale;
+                            port_logic_count(13, 1);
+                        }
+                    }
                 }
             }
             if (g_port_boss_ptcl_scale < 1.0f) {

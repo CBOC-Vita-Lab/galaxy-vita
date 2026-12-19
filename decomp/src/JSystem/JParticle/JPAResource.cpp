@@ -1,6 +1,7 @@
 #define JPA_LIST_DEFER_INLINE
 #define JPA_FIELD_BLOCK_DEFER_INLINE
 #include "JSystem/JParticle/JPAResource.hpp"
+#include <cstdlib>
 #include "JSystem/JKernel/JKRHeap.hpp"
 #include "JSystem/JParticle/JPABaseShape.hpp"
 #include "JSystem/JParticle/JPAChildShape.hpp"
@@ -106,6 +107,49 @@ bool sPtclThinCensus = false;      // (popin31: GXV_POPIN_CENSUS, read once an e
 unsigned sPtclThinCensusSkips = 0; // (... particles left out since the last report)
 unsigned long long sThinEmitters = 0, sThinFarEmitters = 0, sThinSeen = 0, sThinSkipped = 0, sThinFarSeen = 0;
 int64_t sThinT0 = 0;
+// lights56 rc6: an emitter's slot in its manager's pool (port/ptcl_thin.h EmitterKeep), the same in every run that makes the same emitters
+inline uint32_t PortEmitterSlot(const JPABaseEmitter* e) {
+    const JPAEmitterManager* m = e->mpEmtrMgr;
+    return (m != nullptr && m->mPortEmtrArr != nullptr) ? static_cast< uint32_t >(e - m->mPortEmtrArr) : 0u;
+}
+// GXV_PTCL_SMALLKEEP_LOG=1 (port/ptcl_thin.h): the "ptcl-small:" line. For the emitter draws the distance would thin, both rules are counted whatever
+// GXV_PTCL_SMALLKEEP is: rc3's (N or fewer particles now) and the steady size's (rate x life <= N), with the particles they hold.
+// rc5: the steady-small ones by distance (under D1, D1 to 2 x D1, beyond), to choose GXV_PTCL_SMALLKEEP_FAR.
+unsigned sSmallDraws = 0, sSmallWould = 0, sSmallRc3 = 0, sSmallSteady = 0, sSmallBoth = 0, sSmallFixed = 0, sSmallBand[3] = {0, 0, 0};
+unsigned long long sSmallPtRc3 = 0, sSmallPtSteady = 0, sSmallPtWould = 0, sSmallPtBand[3] = {0, 0, 0};
+inline void PortSmallKeepNote(JPABaseEmitter* emtr, int mode, float d2, const port::ptclthin::Cfg& c) {
+    const float n = port::ptclthin::SmallKeepN();
+    const unsigned live = emtr->getParticleNumber();
+    const bool fixed = emtr->checkFlag(JPADynFlag_FixedInterval) != 0;
+    const bool rc3 = static_cast< float >(live) <= n;
+    const bool steady = fixed ? rc3 : port::ptclthin::SmallSteady(emtr->mRate, emtr->mRateStep, emtr->mLifeTime, n);
+    ++sSmallWould;
+    sSmallPtWould += live;
+    if (fixed) ++sSmallFixed;
+    if (rc3) { ++sSmallRc3; sSmallPtRc3 += live; }
+    if (steady) {
+        ++sSmallSteady;
+        sSmallPtSteady += live;
+        const int b = d2 < c.d1 * c.d1 ? 0 : d2 < 4.0f * c.d1 * c.d1 ? 1 : 2;
+        ++sSmallBand[b];
+        sSmallPtBand[b] += live;
+    }
+    if (rc3 && steady) ++sSmallBoth;
+    if (++sSmallDraws < 8192 || !port_log_summary) return;
+    port::ptclthin::SmallKeepEmitCounts& e = port::ptclthin::EmitCounts();
+    const unsigned eT = e.thinned.exchange(0, std::memory_order_relaxed), eR = e.rc3.exchange(0, std::memory_order_relaxed),
+                   eS = e.steady.exchange(0, std::memory_order_relaxed);
+    port_log_summary("ptcl-small: GXV_PTCL_SMALLKEEP=%d N=%.0f: %u emitter draws in the thinning distance (%llu particles): %u with N or fewer now (rc3's "
+                     "draw rule, %llu particles), %u small by steady size (%llu particles), %u both, %u fixed-interval | emission turns GXV_PB_PTCL thins %u: "
+                     "%u under 2 a turn (rc3's rule), %u small by steady size | steady-small by distance (D0 %.0f D1 %.0f FAR %.2f EMIT %d): under D1 %u (%llu "
+                     "particles), D1 to 2xD1 %u (%llu), beyond %u (%llu)",
+                     mode, n, sSmallWould, sSmallPtWould, sSmallRc3, sSmallPtRc3, sSmallSteady, sSmallPtSteady, sSmallBoth, sSmallFixed, eT, eR, eS,
+                     c.d0, c.d1, port::ptclthin::SmallKeepFar(), port::ptclthin::SmallKeepEmit() ? 1 : 0, sSmallBand[0], sSmallPtBand[0], sSmallBand[1],
+                     sSmallPtBand[1], sSmallBand[2], sSmallPtBand[2]);
+    sSmallDraws = sSmallWould = sSmallRc3 = sSmallSteady = sSmallBoth = sSmallFixed = 0;
+    sSmallPtRc3 = sSmallPtSteady = sSmallPtWould = 0;
+    for (int b = 0; b < 3; ++b) sSmallBand[b] = 0, sSmallPtBand[b] = 0;
+}
 // set up for one emitter's draw: its kept fraction from its distance to the camera (work->mPosCamMtx is the camera matrix of this draw)
 inline void PortThinBegin(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
     sPtclThinKeep = 1.0f;
@@ -120,6 +164,28 @@ inline void PortThinBegin(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
     sPtclThinDry = port_ptcl_thin_dry && port_ptcl_thin_dry() != 0;
     const float d2 = dx * dx + dy * dy + dz * dz;
     sPtclThinKeep = port::ptclthin::KeepFraction(d2, c);
+    // lights56 (#56; port/ptcl_thin.h, GXV_PTCL_SMALLKEEP): a small emitter (a lamp / window glow: a few long-lived billboards re-spawned into pool slots,
+    // so the address hash re-rolls at every respawn and the glow pops on and off) saves nothing by thinning; only the big emitters pay it.
+    if (sPtclThinKeep < 1.0f) {
+        const int smallMode = port::ptclthin::SmallKeepMode();
+        if (port::ptclthin::SmallKeepLog()) PortSmallKeepNote(emtr, smallMode, d2, c);
+        if (smallMode == 1 || smallMode == 2 || smallMode == 3 || smallMode == 5) {
+            const float n = port::ptclthin::SmallKeepN();
+            const bool small = ((smallMode == 2 || smallMode == 5) && !emtr->checkFlag(JPADynFlag_FixedInterval))
+                                   ? port::ptclthin::SmallSteady(emtr->mRate, emtr->mRateStep, emtr->mLifeTime, n)  // (2, 5: by its steady size)
+                                   : static_cast< float >(emtr->getParticleNumber()) <= n;                         // (1, 3: by its particles now)
+            if (small) {
+                if (smallMode == 2) {
+                    // (2: whole or none, by a stable hash of the emitter against the same fraction: the same share on average, no blinking)
+                    sPtclThinKeep = port::ptclthin::EmitterKeep(PortEmitterSlot(emtr), sPtclThinKeep, port::ptclthin::kSaltDraw) ? 1.0f : 0.0f;
+                } else {
+                    // (5: whole out to GXV_PTCL_SMALLKEEP_FAR x D1, then its own ramp; 1, 3: whole at any distance)
+                    const float k = smallMode == 5 ? port::ptclthin::SmallKeepFraction(d2, c, port::ptclthin::SmallKeepFar()) : 1.0f;
+                    if (k > sPtclThinKeep) sPtclThinKeep = k;
+                }
+            }
+        }
+    }
     if (sPtclThinKeep < 1.0f && port_pb_ptcl_floor_d2 && d2 < port_pb_ptcl_floor_d2()) {
         sPtclThinKeep = 1.0f;  // (popin31: GXV_PB_MINPX: not under the floor here; popin31b: GXV_PB_MINPX_PARTICLE)
         if (port_popin_census_on && port_popin_ptcl_note && port_popin_census_on() != 0) port_popin_ptcl_note(3, 1);  // (popin31b: the census's price line)

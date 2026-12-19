@@ -1,4 +1,6 @@
 #include "Game/Ride/Tamakoro.hpp"
+#include <cmath>
+#include <cstring>
 #include "Game/GameAudio/AudTamakoroBgmCtrl.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/LiveActor/Nerve.hpp"
@@ -215,9 +217,93 @@ const char* Tamakoro::dbgNerveName() {
 }
 #endif
 
+#ifdef TARGET_PC
+// (3.2.2, #57) GXV_HOLEGUARD: 3.2.1 players' logs showed the ball's rotation going non-finite (its "Body" sensor NaN while its centre was
+// finite) before a JumpHole / BallOpener bound it, and later the ball NaN again every frame on a rail: something inside the ball stayed NaN.
+// Every frame, before and after the ball's own update, any non-finite part of its state is reset to a sane value; the first cases are logged
+// with the names of the fields and where it was found ("before" = made outside Tamakoro::control, "after" = made inside it this frame).
+namespace {
+    inline bool portFinQ(const TQuat4f& q) { return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w); }
+    inline bool portFinV(const TVec3f& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+}  // namespace
+
+void Tamakoro::portRepairState(const char* pWhere) {
+    char bad[256];
+    bad[0] = '\0';
+    s32 n = 0;
+    auto note = [&](const char* pName) {
+        if (n++ < 14) {
+            strncat(bad, n > 1 ? " " : "", sizeof(bad) - strlen(bad) - 1);
+            strncat(bad, pName, sizeof(bad) - strlen(bad) - 1);
+        }
+    };
+    if (!portFinQ(mBallRotateQuat)) note("ballRotate");
+    if (!portFinQ(mMarioRotateQuat)) note("marioRotate");
+    if (!portFinV(mMoment)) note("moment");
+    if (!portFinV(mRingUp)) note("ringUp");
+    if (!portFinV(mKickVel)) note("kickVel");
+    if (!portFinV(mMarioUp)) note("marioUp");
+    if (!portFinV(mMarioFront)) note("marioFront");
+    if (!portFinV(mMarioPos)) note("marioPos");
+    if (!portFinV(mDirectionToMario)) note("dirToMario");
+    if (!portFinV(mAccelDir)) note("accelDir");
+    if (!portFinV(mMarioBindRequestPos)) note("bindRequestPos");
+    if (!std::isfinite(mAccelRate)) note("accelRate");
+    if (!std::isfinite(mMarioRotateYAngle)) note("marioRotateY");
+    if (!std::isfinite(mMarioOffset)) note("marioOffset");
+    if (!std::isfinite(mMarioOffsetVelocity)) note("marioOffsetVel");
+    if (!portFinV(mGravity)) note("gravity");
+    if (n == 0) {
+        return;
+    }
+    static s32 sLogged = 0;
+    if (sLogged < 8) {
+        sLogged++;
+        port_log_summary("hole: Star Ball state non-finite %s its update: %s | nerve %s step %d | pos %.1f %.1f %.1f vel %.3f %.3f %.3f gravity %.3f %.3f %.3f "
+                         "moment %.4f %.4f %.4f | %s",
+                         pWhere, bad, dbgNerveName(), getNerveStep(), mPosition.x, mPosition.y, mPosition.z, mVelocity.x, mVelocity.y, mVelocity.z,
+                         mGravity.x, mGravity.y, mGravity.z, mMoment.x, mMoment.y, mMoment.z,
+                         BallGoalDbg::holeGuardMode() ? "reset (GXV_HOLEGUARD)" : "not corrected (GXV_HOLEGUARD=0)");
+    }
+    if (!BallGoalDbg::holeGuardMode()) {
+        return;
+    }
+    TVec3f up(0.0f, 1.0f, 0.0f);
+    if (portFinV(mGravity) && !MR::isNearZero(mGravity)) {
+        up = -mGravity;
+        MR::normalize(&up);
+    }
+    if (!portFinQ(mBallRotateQuat)) mBallRotateQuat.set(0.0f, 0.0f, 0.0f, 1.0f);
+    if (!portFinV(mMoment)) mMoment.zero();
+    if (!portFinV(mKickVel)) mKickVel.zero();
+    if (!portFinV(mAccelDir)) mAccelDir.zero();
+    if (!portFinV(mRingUp)) mRingUp = up;
+    if (!portFinV(mMarioUp)) mMarioUp = up;
+    if (!portFinV(mMarioFront) || MR::isNearZero(mMarioFront)) {
+        TVec3f front(0.0f, 0.0f, 1.0f);
+        if (MR::isSameDirection(front, mMarioUp)) {
+            front.set(1.0f, 0.0f, 0.0f);
+        }
+        front.orthogonalize(mMarioUp);
+        MR::normalize(&front);
+        mMarioFront = front;
+    }
+    if (!portFinQ(mMarioRotateQuat)) MR::makeQuatUpFront(&mMarioRotateQuat, mMarioUp, mMarioFront);
+    if (!portFinV(mDirectionToMario)) mDirectionToMario = mMarioUp;
+    if (!portFinV(mMarioPos) && portFinV(mPosition)) mMarioPos.scaleAdd(mBaseRadius, mDirectionToMario, mPosition);
+    if (!portFinV(mMarioBindRequestPos)) mMarioBindRequestPos = mMarioPos;
+    if (!std::isfinite(mAccelRate)) mAccelRate = 0.0f;
+    if (!std::isfinite(mMarioRotateYAngle)) mMarioRotateYAngle = 0.0f;
+    if (!std::isfinite(mMarioOffset)) mMarioOffset = 0.0f;
+    if (!std::isfinite(mMarioOffsetVelocity)) mMarioOffsetVelocity = 0.0f;
+    if (!portFinV(mGravity)) mGravity = -up;
+}
+#endif
+
 void Tamakoro::control() {
 #ifdef TARGET_PC
     BallGoalDbg::ballCheck(this);  // (3.2.1, #54/#55: GXV_HOLEGUARD) a NaN ball would take Mario and the camera with it
+    portRepairState("before");  // (3.2.2, #57)
     // (repro: PETARI_BALL_GOAL) riding = the player is on the ball and it is in play (not waiting to be boarded, in a hole, or ending)
     {
         const bool tutorialStandBy = isNerve(GET_NERVE(Tamakoro, TamakoroNrvStandByTutorial));
@@ -247,6 +333,9 @@ void Tamakoro::control() {
     MR::rotateQuatMoment(&mBallRotateQuat, mMoment);
     updateAirTime();
     updateRingUpVec();
+#ifdef TARGET_PC
+    portRepairState("after");  // (3.2.2, #57) before the rotation reaches the base matrix and the sensors
+#endif
     f32 speed = mVelocity.length();
     if (isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHole)) || isNerve(GET_NERVE(Tamakoro, TamakoroNrvJumpHoleSetUp))) {
         speed = 0.0f;
@@ -1008,6 +1097,17 @@ void Tamakoro::updateMoment() {
     if (isGroundMomentBall()) {
         TVec3f moment;
         const TVec3f* up;
+#ifdef TARGET_PC
+        // (3.2.2, #54 #55 #57) tmpVec lives for the whole block: declared in the else branch, *up was read after its lifetime. Off the
+        // ground (jump hole, rails) clang reused that stack slot and the moment came out NaN, then the ball's rotation, sensors, Mario
+        // and the camera (the blue screen / frozen picture). The Wii's compiler happened to leave the slot alone.
+        TVec3f tmpVec(-mGravity);
+        if (MR::isBindedGround(this)) {
+            up = MR::getGroundNormal(this);
+        } else {
+            up = &tmpVec;
+        }
+#else
         // TVec3f tmpVec;
         if (MR::isBindedGround(this)) {
             up = MR::getGroundNormal(this);
@@ -1015,6 +1115,7 @@ void Tamakoro::updateMoment() {
             TVec3f tmpVec(-mGravity);
             up = &tmpVec;
         }
+#endif
 
         MR::calcMomentRollBall(&moment, mVelocity, *up, mBaseRadius);
         MR::vecBlend(mMoment, moment, &mMoment, 0.25f);

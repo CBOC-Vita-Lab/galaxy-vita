@@ -1,9 +1,10 @@
-Super Mario Galaxy for PS Vita — Version 3.2.1
+Super Mario Galaxy for PS Vita — Version 3.2.2
 ==============================================
 
 Thanks for playing Super Mario Galaxy natively on PlayStation Vita! Version
-3.2.1 fixes the start-up crash some players had in 3.2 (a Vita with an older
-kubridge plug-in); everything else is as in 3.2. Version 3.2 upgrades the graphics library and renderer. On a stock 444 MHz / 3-core Vita,
+3.2.2 fixes the cause of the Star Ball blue screen and frozen picture, and
+keeps Toads and lamp glows looking right in Performance mode. Version 3.2.1
+fixed the start-up crash on a Vita with an older kubridge plug-in. Version 3.2 upgrades the graphics library and renderer. On a stock 444 MHz / 3-core Vita,
 Comet Observatory goes from 45 to 52 fps, and every test stage misses fewer
 frames at 500 MHz. Quality mode holds 30 fps with 2x anti-aliasing, and 5,651
 shaders come precompiled. Multiplayer works over local Wi-Fi and online, using

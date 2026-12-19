@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cmath>
 extern "C" float port_pb_lod_scale(void);
+extern "C" const TVec3f* port_safe_player_pos(void);
 #include "port/popin.h"
 #include "port/popin_site.h"
 #include "port/detail.h"
@@ -214,7 +215,17 @@ void LodCtrl::update() {
                 const f32 camDist = __builtin_sqrtf(cdx * cdx + cdy * cdy + cdz * cdz);
                 const f32 nearDist = camDist < distance ? camDist : distance;
                 const bool insideExtent = (ext >= 99999.0f) || (ext > 0.0f && nearDist <= ext + 600.0f);
-                if (!insideExtent) {
+                // #56: an NPC / camera-depth LodCtrl (_1B: Toads, Kinopio 1500 / 2500) is judged by the DEPTH along the view, not by Mario's distance, and the floor
+                // below (1000) is lower than the game's Middle distance: a Toad next to Mario at the usual 1200..1500 camera depth was shown Middle / Low (Performance only).
+                // Such an actor keeps the game's own distances while Mario is within the game's Low distance of it; farther ones are scaled as before (budget unchanged).
+                bool nearPlayer = false;
+                if (_1B && !insideExtent && port_safe_player_pos() != nullptr) {
+                    const TVec3f* pp = port_safe_player_pos();
+                    const f32 pdx = mActor->mPosition.x - pp->x, pdy = mActor->mPosition.y - pp->y, pdz = mActor->mPosition.z - pp->z;
+                    const f32 pd2 = pdx * pdx + pdy * pdy + pdz * pdz;
+                    nearPlayer = pd2 < lowDistance * lowDistance;
+                }
+                if (!insideExtent && !nearPlayer) {
                     lowDistance = PbLodDist(lowDistance, pbScale);
                     middleDistance = PbLodDist(middleDistance, pbScale);
                 }

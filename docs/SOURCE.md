@@ -1,5 +1,9 @@
 # Source Record
 
+## Version 3.2.2 (`galaxy-v3.2.2`)
+
+Version 3.2.1 plus: the `Tamakoro::updateMoment` lifetime fix and the Star Ball state repair (`decomp/src/Game/Ride/Tamakoro.cpp`, `decomp/include/Game/Ride/Tamakoro.hpp`, `decomp/include/Game/Ride/BallGoalDbg.hpp`), the camera-depth `LodCtrl` near-player rule (`decomp/src/Game/LiveActor/LodCtrl.cpp`), the small-emitter particle rule (`decomp/src/JSystem/JParticle/JPAResource.cpp`, `JPADynamicsBlock.cpp`, `platform/include/port/ptcl_thin.h`), release string `3.2.2` and bubble version `03.22` (`vita/vgx-game/entry.cpp`, `CMakeLists.txt`). Rebuilt from source with the 3.x recipe; vitaGL `vdeps-32` and the 5,651-shader `8ab5b3ee` seed as in 3.2.
+
 ## Version 3.2.1 (`galaxy-v3.2.1`)
 
 Version 3.2 plus the kubridge guard: `vita/vgx-game/kubridge_guard.cpp` and a `-Wl,--wrap` of `kuKernelFlushCaches`, `kuKernelRegisterExceptionHandler` and `kuPowerGetSysClockFrequency` in `vita/vgx-game/CMakeLists.txt`, and bubble version `03.21`. Every call to those three functions, the port's and vitaGL's, is checked at link time so a console whose `kubridge` is older than 0.3.1 never jumps to an unlinked import (GitHub #53). Only the link step was redone: the game LTO archive and the runtime archive are the 3.2 release's own, so the game code, the 5,651-shader seed (`8ab5b3ee`), `vdeps-32` and the PGO profile are unchanged. Multiplayer build id `3.0.0` (MP protocol `5`), saves and settings are unchanged. The engineering list is in [TECHNICAL.md](TECHNICAL.md#version-321-changes); package and executable SHA-256 checksums are recorded in [RELEASE.json](RELEASE.json) and [BUILD-VERIFICATION.json](BUILD-VERIFICATION.json).

@@ -1,3 +1,23 @@
+# Version 3.2.2 — December 2026
+
+**The Star Ball fix, all the way down.** 3.2.1 caught the blue screen at the end of the rolling-ball courses; 3.2.2 removes its cause, fixes the frozen picture some players still saw in Rolling Green, and brings two Performance-mode picture fixes from your reports.
+
+### Fixes
+- **The Star Ball's real bug is fixed (#54, #55, #57).** When the Star Ball left the ground, on a jump hole or a rail, the game worked out its spin from a value it read after that value had already gone out of scope. On the Wii the old value happened to still be there. On the Vita the compiler reuses that memory, so the spin came out invalid and took the ball, Mario and the camera with it: the blue screen in 3.2, and the frozen picture some players still saw in 3.2.1's Rolling Green (#57). The value now lasts as long as it's needed. On a PS Vita, the Melty Molten ride that reproduced the bug now finishes cleanly even with every 3.2.1 safety check turned off.
+- **A second safety net for the Star Ball.** 3.2.2 also checks the ball's own state every frame (its spin, and Mario's pose on it) and resets anything invalid, writing a `hole:` line to the log if it ever has to. 3.2.1's checks stay as well.
+- **Toads and other characters keep their full model up close in Performance mode (#56).** Performance mode switched nearby Toads (and the other characters that use the same detail switch, such as penguins and bunnies) to their simpler distant model too early. Characters near Mario now keep the full model; distant ones still use the cheaper one.
+- **Lamp and window glows no longer flicker in Performance mode (#56).** To save time, Performance mode thins out particle effects. Small glows, like the lamps in the opening town, could lose sparkles from one moment to the next. Small effects (16 particles or fewer at a time) are no longer thinned sparkle by sparkle: each one is drawn complete or, far away, left out, so a glow you can see stays steady. Big effects (dust, grass, snow) are thinned as before. If the lamps at the start still blink for you, please tell us on #56.
+
+### Unchanged
+- The 5,651-shader package, saves, settings, `hdtex.pack` and multiplayer (build id `3.0.0`, protocol 5) are the same as 3.2.1, and so is the speed: on a PS Vita in Performance, the Comet Observatory (the place with the most small effects) runs at 56.6 fps on average with the new rule and with 3.2.1's, and the opening town at 57.3 with both.
+- Checked on a PS Vita (500 MHz, four cores): Melty Molten's Through the Meteor Storm with every safety check turned off, in Performance and in Quality, and with the defaults: the ride ends, the Power Star appears and no invalid value appears anywhere; the opening town and the Comet Observatory in Performance with the new particle rule and with 3.2.1's, including screenshots taken at the same moments; and normal tours of the five test stages in Performance and in Quality, in which no safety check was ever needed. Our test shortcut could not reach Rolling Green's exact jump hole, but the log from #57 shows the same failure there.
+
+Still open: Mario's and Rosalina's eyes in close-ups (#56). See [Known Issues](KNOWN-ISSUES.md).
+
+Full release notes: [docs/RELEASE-NOTES-3.2.2.md](docs/RELEASE-NOTES-3.2.2.md) · Engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-322-changes).
+
+---
+
 # Version 3.2.1 — December 2026
 
 **The start-up fix for 3.2, and the fix for the Star Ball blue screen.** If 3.2 closed by itself while starting on your PS Vita, or the screen turned blue at the end of a rolling-ball course, this is the update.

@@ -1,16 +1,16 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.2.1",
-  "version": "3.2.1",
-  "date": "2026-12-18",
+  "releaseId": "galaxy-v3.2.2",
+  "version": "3.2.2",
+  "date": "2026-12-19",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "550b40a4c67e9ee1c805da2032eeeef14fd5d7c0300a07c60f7b74bcdf82e156",
-    "runtimeSha256": "6adf07ab43d720cc8c9ac98c2c99d6f2d1e501eea407b8e011809aa0dd1169bb"
+    "sha256": "94644287c0272d71e11e9fbe7d1ad72d1a8daf6a1aca0e010c311f7f4ce78fe8",
+    "runtimeSha256": "cae71fa796bcc055911764cabc6dbd9ad070a2d0747a75479c19ee8abf276f71"
   },
   "source": {
-    "revision": "3.2.1",
+    "revision": "3.2.2",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
@@ -21,7 +21,7 @@
     "gameLTO": "ThinLTO + ARMv7 Clang IR profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO .llvm.* section ordering (vgx+gx ThinLTO via TC_VGX_THINLTO=1)",
     "rendererOpt": "-O3",
     "vitaGL": "vdeps-32 (Wave 7 FP16 fragment shader compilation with FP32 vertex precision, scoped AF, lazy shark allocation, GXM 24-setter state cache vglSetStateCache(0x3F), lazy clear vglSetLazyClear, direct-draw fast stream path vglSetDirectStreamFast, precompiled direct draws vglPrecompDirectDraws(1, 2048) with VGL_PC_INFLIGHT=6 + 16-stream invalidation + OOB bounds guard + D-cache flush, vglUseProgramClean, direct_tex_identity sampler-switch skip, 4-entry constant-attribute vprog MRU, global 512 KiB uniform history capped at 256 B, VGL_MEM_EXTERNAL D-cache flush, OOM NULL guards, uniform-pool rollover state restore, mempool_mspace[255] bounds check, gpu_alloc_mipmaps_ex async transfer guard, and 16-byte uniform ring alignment)",
-    "note": "3.2.1 is the 3.2 build with the start-up kubridge guard (vita/vgx-game/kubridge_guard.cpp, -Wl,--wrap of kuKernelFlushCaches, kuKernelRegisterExceptionHandler and kuPowerGetSysClockFrequency) and bubble version 03.21. Only the link step was redone: the game LTO archive and the runtime archive are the 3.2 release's own."
+    "note": "3.2.2 is 3.2.1 plus the Star Ball fix at its cause (Tamakoro::updateMoment read a block-local after its lifetime), the Star Ball state repair, the camera-depth LodCtrl near-player rule and whole-emitter thinning of small particle emitters, rebuilt from source with the 3.x recipe (run_runtime_link_31.py --rebuild-all, the 8ab5b3ee seed); bubble version 03.22."
   },
   "toolchain": {
     "clang": "18.1.3",
@@ -38,7 +38,7 @@
     "emulator": "Compiler profile recorded on the 3.2 code under qemu-arm (an emulator, not the console), 21 routes, 19,028 functions; 5,651-shader 8ab5b3ee package unchanged (0 shader changes).",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "3.2.1 console checks (PS Vita, 500 MHz, four cores): normal start-up with kubridge 0.3.1+ (cached stream on, 'kubridge: 1'); start-up as with an older kubridge (GXV_KUBRIDGE_OFF=1, 'kubridge: 0', no-kubridge pools); all five tour stages in Performance and Quality on both paths, no crash, at least 16 MB free main memory on the heaviest stage; a failed start's log kept as log.crash.txt. The 3.2 measurements describe this build's game code."
+    "consoleRuns": "3.2.2 console checks (PS Vita, 500 MHz, four cores): Melty Molten's Through the Meteor Storm with every safety check turned off, in Performance and in Quality, and with the defaults: the ride ends, the Power Star appears and no invalid value appears anywhere; the opening town and the Comet Observatory in Performance with the new particle rule and with 3.2.1's, including screenshots taken at the same moments; and normal tours of the five test stages in Performance and in Quality, in which no safety check was ever needed. Our test shortcut could not reach Rolling Green's exact jump hole, but the log from #57 shows the same failure there."
   },
   "publicReleaseAccepted": true
 }

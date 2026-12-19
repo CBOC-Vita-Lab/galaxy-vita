@@ -1,5 +1,5 @@
 {
-  "release": "galaxy-v3.2.1",
+  "release": "galaxy-v3.2.2",
   "scope": "Every source file of the release (decomp/, platform/, vita/, tests/, tools/, armhf/ and the root build files) with its SHA-256",
   "files": [
     {
@@ -5284,7 +5284,7 @@
     },
     {
       "path": "decomp/include/Game/Ride/BallGoalDbg.hpp",
-      "sha256": "69fe74c5eb4d86107179ff296ab7a39d11afa9b8f9e585a660c29f00624a94d4"
+      "sha256": "bda3c71b6bfb21a5990ae72221adf6a915c5487f480a7be3828838f0d8781c3a"
     },
     {
       "path": "decomp/include/Game/Ride/BigBubble.hpp",
@@ -5364,7 +5364,7 @@
     },
     {
       "path": "decomp/include/Game/Ride/Tamakoro.hpp",
-      "sha256": "0325dd6d65ebeb4b076e340c5e81425c429eff0ca97aaf9e8fd741cda375433d"
+      "sha256": "bfebb9201aea9f011d07022ba5bec3d53e8bcac06c707080418aa09444bc6220"
     },
     {
       "path": "decomp/include/Game/Ride/TamakoroTutorial.hpp",
@@ -11908,7 +11908,7 @@
     },
     {
       "path": "decomp/src/Game/LiveActor/LodCtrl.cpp",
-      "sha256": "bebbdd5187283d3f25bc6eb0be0c3148e6dff007a87833e30beeb357a2c0c58c"
+      "sha256": "88063dc498bece7c47f3e7bd11a4e2155142da3f8d0e34c41a640c37892c3aad"
     },
     {
       "path": "decomp/src/Game/LiveActor/MaterialCtrl.cpp",
@@ -14780,7 +14780,7 @@
     },
     {
       "path": "decomp/src/Game/Ride/Tamakoro.cpp",
-      "sha256": "241e2cac1879f7e77973ee7b44ffcc8ecdef2e723939d0c436d8ca1cb1ecdd4e"
+      "sha256": "1643044ef35c06c55f35bad293d6709fec22c24fb8167ab8bf7630ea0d025bd1"
     },
     {
       "path": "decomp/src/Game/Ride/TamakoroTutorial.cpp",
@@ -16740,7 +16740,7 @@
     },
     {
       "path": "decomp/src/JSystem/JParticle/JPADynamicsBlock.cpp",
-      "sha256": "f0429a1a43eeac5ba81b1c073cc52279463031ab890a384afebd9cc0e8d71892"
+      "sha256": "cebdeea97319d473a7ef55b3e081bbee34328d71f42a3030a1b05db0604f3c64"
     },
     {
       "path": "decomp/src/JSystem/JParticle/JPAEmitter.cpp",
@@ -16776,7 +16776,7 @@
     },
     {
       "path": "decomp/src/JSystem/JParticle/JPAResource.cpp",
-      "sha256": "74aea559d848fdc8ca68531a676ea72a9714f0a18a1e66544571bfe65a1e5ace"
+      "sha256": "55f8981f5eeb7acd8365bfb4adf7d5dae51565be07e1dd420ddb4fb04de4ed66"
     },
     {
       "path": "decomp/src/JSystem/JParticle/JPAResourceLoader.cpp",
@@ -20060,7 +20060,7 @@
     },
     {
       "path": "platform/include/port/ptcl_thin.h",
-      "sha256": "32b667b015275272bddd52637d4edbf2053400395874ef1b5fa80f3397fcb711"
+      "sha256": "a7ebabdf2afb78148b4b98af7633874de88fcac3cace3666c2ecf077e88d551c"
     },
     {
       "path": "platform/include/port/ptr32.h",
@@ -24836,7 +24836,7 @@
     },
     {
       "path": "tests/ptcl_thin.cpp",
-      "sha256": "a75b0f3a110a58e8ec1b8de7ec14c848055b3c21b586d706f4266153e0a1e360"
+      "sha256": "14b4b2bcbafe7fdb670eb6e21314a92993861a892b8d826e382bf2da313166aa"
     },
     {
       "path": "tests/q30cushion.cpp",
@@ -32032,7 +32032,7 @@
     },
     {
       "path": "vita/vgx-game/CMakeLists.txt",
-      "sha256": "0a80b86dda429eb689ef49a6063b9a03ae2137b01c30d76ee8c30e6cd7bad469"
+      "sha256": "0adc14f5802fa8dd7a60cbf1eec2de5ce19522578f8f4acfbc9a42500c07278a"
     },
     {
       "path": "vita/vgx-game/alloc_wrap.cpp",
@@ -32052,7 +32052,7 @@
     },
     {
       "path": "vita/vgx-game/entry.cpp",
-      "sha256": "1398677d3a5466f00f8b3b4c5e1f16204de093ee518bcd512dccb275a0690d59"
+      "sha256": "fb48685d54fad33a929f6a1d28a50002d2e84230cada3e4b797e522f2f71720d"
     },
     {
       "path": "vita/vgx-game/env_wrap.cpp",

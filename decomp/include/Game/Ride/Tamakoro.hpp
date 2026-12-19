@@ -62,6 +62,7 @@ public:
     void exeBindEnd();
 #ifdef TARGET_PC
     const char* dbgNerveName();  // (repro: GXV_GOAL_LOG)
+    void portRepairState(const char* pWhere);  // (3.2.2, #57: GXV_HOLEGUARD) a non-finite rotation / Mario pose inside the ball is reset
 #endif
     void addVelocityOperate();
     f32 updateRideRail();

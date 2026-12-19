@@ -928,7 +928,7 @@ extern "C" int port_fast_tls_delta(void) __attribute__((weak));           // (th
 extern "C" int port_fast_tls_emutls_on(void) __attribute__((weak));       // (3.0.4: __emutls_get_address fast path armed)
 // (3.2.1) The release the player installed, for the log banner only. The multiplayer build id (3.0.0), protocol and fingerprint are not touched.
 #ifndef GXV_RELEASE_STRING
-#define GXV_RELEASE_STRING "3.2.1"
+#define GXV_RELEASE_STRING "3.2.2"
 #endif
 
 // (3.2.1) A start-up crash (issue #53) leaves launch_guard.txt above 0: the run never reached 300 game pictures or a clean exit. port_log_file keeps
