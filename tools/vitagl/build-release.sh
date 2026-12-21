@@ -3,7 +3,7 @@
 #   upstream vitaGL at 9bf3e3f4e55efd1f4a191b179144f7f9a98cd925 (https://github.com/Rinnegatamante/vitaGL)
 #   + tools/vitagl/prepare-source.py (patches/0001..0042, gpu_timers.py, fbo_msaa.py,
 #                                     inline option transforms, GXV_SHADER_CACHE_READER hook,
-#                                     and patches-post/0038..0060)
+#                                     and patches-post/0038..0061)
 #   + tools/vitagl/build-vitagl.sh with the selected variant's compile-time option set.
 #
 #   VGL_UPSTREAM=<vitaGL git clone> VGL_LIBS=<lib/ + include/ of the other Vita libraries> \

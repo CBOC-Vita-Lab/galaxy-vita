@@ -165,6 +165,18 @@ void __PortGXFxTevColor(u32 ra, u32 bg) {
 void __PortGXFxXF(u32 reg, const f32* words, u32 n) {
     u8* p = FxItem(5 + n * 4);
     u32 i;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (__PortGXNativeXfLive && n > 0 && n <= 16) {
+        // FEGX-O1: native-LE 0x5D payload consumed by FxMergeRun -> WriteXFLE (avoids double byte-swap).
+        u16 addr = (u16)(reg & 0xFFFFu);
+        u16 cnt = (u16)n;
+        p[0] = 0x5D;
+        memcpy(p + 1, &addr, 2);
+        memcpy(p + 3, &cnt, 2);
+        memcpy(p + 5, words, n * 4);
+        return;
+    }
+#endif
     p[0] = 0x10;
     p = FxPut32(p + 1, reg);
     for (i = 0; i < n; i++) {

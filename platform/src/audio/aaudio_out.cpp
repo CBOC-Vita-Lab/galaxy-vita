@@ -125,7 +125,7 @@ void checkVitaResumeStallLocked() {
         return;
     }
     const int64_t nowNs = port_host_time_ns();
-    if (port_vita_audio_is_held()) {
+    if (port_vita_audio_is_held() || port_vita_audio_reopening()) {
         sResumeAtNs = nowNs;
         return;
     }

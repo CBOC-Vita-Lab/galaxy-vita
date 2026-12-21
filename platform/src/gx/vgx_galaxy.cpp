@@ -661,6 +661,11 @@ vgx::CmdBuf* sFreeRing[kJobRing];
 vgx::CmdBuf* sJobRing[kJobRing];
 vgx::CmdBuf* sPoolBufs[kJobRing];
 unsigned sPoolCount = 0;
+size_t sPoolLastHost[kJobRing]{};
+size_t sPoolLastVtx[kJobRing]{};
+std::atomic<size_t> sSpscCensusRing{0};
+std::atomic<size_t> sSpscCensusVtx{0};
+std::atomic<unsigned> sSpscCensusBufs{0};
 alignas(64) std::atomic<uint32_t> sFreeHead{0};
 alignas(64) std::atomic<uint32_t> sFreeTail{0};
 alignas(64) std::atomic<uint32_t> sJobHead{0};
@@ -1642,6 +1647,19 @@ void RenderMain() {
             sBackSince.store(port_host_time_ns(), std::memory_order_relaxed);
         }
         if (sSpscOn) {
+            // Publish pool capacities while this render thread exclusively owns `job`,
+            // so port_vgx_census_log never reads sPoolBufs[i] vectors unlocked across std::swap.
+            size_t sumRing = 0, sumVtx = 0;
+            for (unsigned i = 0; i < sPoolCount; ++i) {
+                if (sPoolBufs[i] == job) {
+                    sPoolLastHost[i] = job->HostBytes();
+                    sPoolLastVtx[i] = job->vtx.capacity();
+                }
+                sumRing += sPoolLastHost[i];
+                sumVtx += sPoolLastVtx[i];
+            }
+            sSpscCensusRing.store(sumRing, std::memory_order_relaxed);
+            sSpscCensusVtx.store(sumVtx, std::memory_order_relaxed);
             if (newLimit) {
                 sQueueLimit = newLimit;
                 sQueueLimitAtomic.store(newLimit, std::memory_order_release);
@@ -1725,10 +1743,16 @@ bool EnsureThread(bool wait = true) {
         // move again in play. The front end's own buffer circulates with them (FrameSink swaps it for a free one), and the
         // front-end split's arenas are reserved when it starts.
         const vgx::arena::Floors& floors = vgx::arena::Get();
+        size_t initRing = 0, initVtx = 0;
         for (unsigned i = 0; i < sMaxInFlight + 1; ++i) {
             vgx::CmdBuf* cb = new vgx::CmdBuf();
             vgx::arena::Reserve(*cb, floors);
-            sPoolBufs[sPoolCount++] = cb;
+            const unsigned idx = sPoolCount++;
+            sPoolBufs[idx] = cb;
+            sPoolLastHost[idx] = cb->HostBytes();
+            sPoolLastVtx[idx] = cb->vtx.capacity();
+            initRing += sPoolLastHost[idx];
+            initVtx += sPoolLastVtx[idx];
             if (sSpscOn) {
                 const uint32_t fh = sFreeHead.load(std::memory_order_relaxed);
                 sFreeRing[fh & (kJobRing - 1)] = cb;
@@ -1737,6 +1761,9 @@ bool EnsureThread(bool wait = true) {
                 sFree.push_back(cb);
             }
         }
+        sSpscCensusRing.store(initRing, std::memory_order_relaxed);
+        sSpscCensusVtx.store(initVtx, std::memory_order_relaxed);
+        sSpscCensusBufs.store(sPoolCount, std::memory_order_release);
         vgx::arena::Reserve(vgx::Pending(), floors);
         // A fourth arena took 7.1 MiB away from stage loading. Borrow a
         // temporarily idle slot instead; never allocate another CmdBuf.
@@ -4685,19 +4712,16 @@ extern "C" void port_vgx_census_log(const char* when) {
     size_t ring = 0, vtx = 0, other = 0;
     unsigned bufs = 0;
     if (sSpscOn) {
-        for (unsigned i = 0; i < sPoolCount; ++i) {
-            const vgx::CmdBuf* b = sPoolBufs[i];
-            ring += b->HostBytes();
-            vtx += b->vtx.capacity();
-            ++bufs;
-        }
+        bufs = sSpscCensusBufs.load(std::memory_order_acquire);
+        ring = sSpscCensusRing.load(std::memory_order_relaxed);
+        vtx = sSpscCensusVtx.load(std::memory_order_relaxed);
     } else {
         std::lock_guard<port::LwMutex> lk(sMtx);
         for (const vgx::CmdBuf* b : sFree) { ring += b->HostBytes(); vtx += b->vtx.capacity(); ++bufs; }
         for (const vgx::CmdBuf* b : sJobs) { ring += b->HostBytes(); vtx += b->vtx.capacity(); ++bufs; }
     }
     const size_t pending = vgx::Pending().HostBytes();
-    other = ring - vtx;
+    other = ring >= vtx ? ring - vtx : 0;
     port_log_summary("vgx host memory %s: frame buffers %u KiB in %u (vertex arenas %u KiB, the rest %u KiB), the front end's own frame %u KiB, display-list cache %u KiB "
              "(+ %u KiB static in the back end), the game's `new` %u KiB",
              when, static_cast<unsigned>(ring / 1024), bufs, static_cast<unsigned>(vtx / 1024), static_cast<unsigned>(other / 1024),

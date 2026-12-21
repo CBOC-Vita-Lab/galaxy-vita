@@ -1,5 +1,13 @@
 # Source Record
 
+## Version 3.2.3 (`galaxy-v3.2.3`)
+
+Version 3.2.2 plus: Issue #56 visual fixes (`platform/vgx/src/vgx_automip.h`, `vgx_texcache.cpp`, `decomp/src/Game/System/ResourceHolder.cpp`), upgraded `libvitaGL` (`vdeps-323`, `tools/vitagl/patches-post/0061-vp49-direct-tex-stale-mip-sync-dd-vram-dcache-oom.patch`), hardware-proven defaults (`GXV_PREWARM312=1`, `GXV_IO_PREFETCH_MB=3`, `GXV_VGL_LOADFROM=1`, `GXV_VGL_UNIHIST=0`, `GXV_GPU_TIMER_PRIO=0xA1`, `GXV_PASSHALF=0` in Quality), ARM NEON 16-bit indexed `DecodeAttr`, 3-stage BE prefetch, zero-alloc opaque/atlas sorts, native-LE `0x5D` particle XF encoding, `MTXDELTA` dirty bitmasks, Star Ball / camera / audio / VitaOS / Safe Mode (`59` keys) hardening, `q30lock` build-version stamping, `MP_DIRECT_PORT=24120` on Vita, release string `3.2.3`, and bubble version `03.23` (`vita/vgx-game/entry.cpp`, `CMakeLists.txt`). Rebuilt with `run_runtime_link_31.py`, `vdeps-323`, and the unchanged 5,651-shader `8ab5b3ee` seed (`0` shader ABI changes).
+- **vitaGL (`vdeps-323`, [tools/vitagl/README.md](../tools/vitagl/README.md)):** built from upstream `Rinnegatamante/vitaGL` commit `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` + `tools/vitagl/patches/0001`–`0042` + `gpu_timers.py` + `fbo_msaa.py` + `build-vitagl.sh` inline transforms + `GXV_SHADER_CACHE_READER` hook + `tools/vitagl/patches-post/0038`–`0061` using `tools/vitagl/build-release.sh vdeps-323` (61/61 patches applied cleanly, 32/32 objects).
+  - Shipped `vdeps-323/lib/libvitaGL.a` SHA-256: `b177281dea71dc7dde06714bb903d4d7052e29ca81e5550787674ed95ba4ffd7` (1,358,436 bytes, 32 objects).
+  - Shipped `vdeps-323/include/vitaGL.h` SHA-256: `b854153b76d8c84bc68b8d450ad88acd32e361a8e09d5bb264fabc5f032f3a47` (93,664 bytes).
+- **Compiled-shader seed (`8ab5b3ee`, ABI `36a1ddf20df1d2e6`) and PGO profile (`tools/pgo/smg.profdata.gz`):** unchanged from 3.2–3.2.2.
+
 ## Version 3.2.2 (`galaxy-v3.2.2`)
 
 Version 3.2.1 plus: the `Tamakoro::updateMoment` lifetime fix and the Star Ball state repair (`decomp/src/Game/Ride/Tamakoro.cpp`, `decomp/include/Game/Ride/Tamakoro.hpp`, `decomp/include/Game/Ride/BallGoalDbg.hpp`), the camera-depth `LodCtrl` near-player rule (`decomp/src/Game/LiveActor/LodCtrl.cpp`), the small-emitter particle rule (`decomp/src/JSystem/JParticle/JPAResource.cpp`, `JPADynamicsBlock.cpp`, `platform/include/port/ptcl_thin.h`), release string `3.2.2` and bubble version `03.22` (`vita/vgx-game/entry.cpp`, `CMakeLists.txt`). Rebuilt from source with the 3.x recipe; vitaGL `vdeps-32` and the 5,651-shader `8ab5b3ee` seed as in 3.2.

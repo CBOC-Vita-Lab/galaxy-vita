@@ -7,6 +7,9 @@
 
 static int waitResults[4], waitCalls, released, deleted, started;
 extern "C" void port_log(const char*, ...) {}
+extern "C" void port_thread_register(const char*) {}
+extern "C" int port_vita_core3_available(void) { return 0; }
+extern "C" int port_vita_thread_core3(int, int) { return 0; }
 extern "C" uint64_t sceKernelGetProcessTimeWide() { return 0; }
 int sceAudioOutOpenPort(int, int, int, int) { return 7; }
 int sceAudioOutSetVolume(int, int, int*) { return 0; }

@@ -38,6 +38,7 @@
 #include "port/mp_bridge.h"  // MP3: D-pad down is the greeting in a session
 #include <cstring>
 #ifdef TARGET_PC
+#include "Game/Camera/CameraContext.hpp"
 #include "Game/Map/HitInfo.hpp"
 #include "Game/Util/AreaObjUtil.hpp"
 #include "Game/Util/MapUtil.hpp"
@@ -603,6 +604,17 @@ namespace {
         }
         return true;
     }
+    bool camVecFinite(const TVec3f& v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    }
+    bool camMtxFinite(const TPos3f& m) {
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                if (!std::isfinite(m.get(i, j))) return false;
+            }
+        }
+        return true;
+    }
     bool camProjOk() {
         const f32 fovy = MR::getFovy(), nz = MR::getNearZ(), fz = MR::getFarZ();
         return std::isfinite(fovy) && fovy > 0.5f && fovy < 179.0f && std::isfinite(nz) && std::isfinite(fz) && nz > 0.0f && nz < fz;
@@ -614,7 +626,8 @@ namespace {
         ++g.frame;
         const CameraViewInterpolator* vi = dir->mViewInterpolator;
         const TPos3f& view = MR::getCameraViewMtx();
-        const bool ok = camMtxOk(view) && camProjOk() && camMtxOk(vi->mMtx) && std::isfinite(vi->mFovy) && std::isfinite(vi->mTargetFovy);
+        const bool ok = camMtxOk(view) && camProjOk() && camMtxOk(vi->mMtx) && camMtxFinite(vi->mTargetMtx) &&
+                        camVecFinite(vi->mTargetPosition) && std::isfinite(vi->mFovy) && std::isfinite(vi->mTargetFovy);
         if (camGuardLog() >= 2 && (g.frame % 60u) == 0u) {
             TVec3f t; view.getTrans(t);
             port_log_summary("[camguard] t=%u ok=%d view.t=(%.1f,%.1f,%.1f) fovy=%.2f near=%.1f far=%.0f man=%p", g.frame, ok ? 1 : 0, t.x, t.y, t.z,
@@ -653,7 +666,19 @@ namespace {
         dir->mOnlyCamera->mPoseParam->copyFrom(g.pose);
         MR::setCameraViewMtx(g.view, false, false, g.iTargetPos);
         MR::setFovy(g.iFovy);
-        if (!std::isfinite(MR::getNearZ()) || !(MR::getNearZ() > 0.0f) || !(MR::getNearZ() < MR::getFarZ())) MR::setNearZ(100.0f);
+        f32 nz = MR::getNearZ();
+        f32 fz = MR::getFarZ();
+        const bool fzOk = std::isfinite(fz) && fz > 100.0f;
+        if (!std::isfinite(nz) || !(nz > 0.0f) || nz >= 800000.0f || (fzOk && !(nz < fz))) {
+            nz = 100.0f;
+            MR::setNearZ(nz);
+        }
+        if (!std::isfinite(fz) || !(fz > nz)) {
+            fz = 800000.0f;
+            if (CameraContext* ctx = MR::getSceneObj< CameraContext >(SceneObj_CameraContext)) {
+                ctx->setFarZ(fz);
+            }
+        }
         if (g.badRun >= 8) {  // the camera man keeps producing garbage: hard re-seed from the (restored) pose
             dir->mViewInterpolator->mIsForceCameraChange = true;
             dir->mOnlyCamera->mIsResetting = true;

@@ -218,11 +218,31 @@ struct Memory {
             if (e[i].gain[s] != v) { e[i].gain[s] = v; dirty = true; }
         }
     }
-    // "# q30lock v2\n<stage> <hex mask> <visits> [gains...]\n..." ; a line that does not parse is skipped. Returns the entries read. A v1 file (before 3e: bits 4.. meant other steps) is not read.
-    int Parse(const char* text, size_t len) {
+    // "# q30lock v5 build=<ver>: ...\n<stage> <hex mask> <visits> [gains...]\n..." ; a line that does not parse is skipped. Returns the entries read.
+    // A v1 file (before 3e: bits 4.. meant other steps) is not read. When expectBuild is set, a file from an older/other build resets cleanly (returns 0, marks dirty).
+    int Parse(const char* text, size_t len, const char* expectBuild = nullptr, bool* buildMismatch = nullptr) {
         n = 0;
+        if (buildMismatch) *buildMismatch = false;
         size_t p = 0;
         if (len >= 12 && std::strncmp(text, "# q30lock v1", 12) == 0) { dirty = false; return 0; }
+        if (expectBuild && *expectBuild) {
+            size_t flen = 0;
+            while (flen < len && text[flen] != '\n' && text[flen] != '\r') ++flen;
+            const size_t elen = std::strlen(expectBuild);
+            bool matched = false;
+            for (size_t i = 0; i + 6 + elen <= flen; ++i) {
+                if (std::memcmp(text + i, "build=", 6) == 0 && std::memcmp(text + i + 6, expectBuild, elen) == 0) {
+                    const size_t after = i + 6 + elen;
+                    const char ch = after < flen ? text[after] : '\0';
+                    if (ch == '\0' || ch == ' ' || ch == ':' || ch == ',' || ch == '\t') { matched = true; break; }
+                }
+            }
+            if (!matched) {
+                dirty = true;
+                if (buildMismatch) *buildMismatch = true;
+                return 0;
+            }
+        }
         while (p < len && n < kMemEntries) {
             size_t q = p;
             while (q < len && text[q] != '\n') ++q;
@@ -256,8 +276,10 @@ struct Memory {
         dirty = false;
         return n;
     }
-    int Format(char* out, size_t cap) const {
-        size_t used = static_cast<size_t>(std::snprintf(out, cap, "# q30lock v5: stage, steps in force when it held (hex, bit 0 = 3a ... bit 4 = 3e, 5 = 4, 6 = 5, 7 = 6, 8 = 3f, 9 = 3g, 10..14 = 3h..3l), visits, learned gain of each step in 0.01 ms (-1 unknown)\n"));
+    int Format(char* out, size_t cap, const char* buildVer = nullptr) const {
+        size_t used = (buildVer && *buildVer)
+            ? static_cast<size_t>(std::snprintf(out, cap, "# q30lock v5 build=%s: stage, steps in force when it held (hex, bit 0 = 3a ... bit 4 = 3e, 5 = 4, 6 = 5, 7 = 6, 8 = 3f, 9 = 3g, 10..14 = 3h..3l), visits, learned gain of each step in 0.01 ms (-1 unknown)\n", buildVer))
+            : static_cast<size_t>(std::snprintf(out, cap, "# q30lock v5: stage, steps in force when it held (hex, bit 0 = 3a ... bit 4 = 3e, 5 = 4, 6 = 5, 7 = 6, 8 = 3f, 9 = 3g, 10..14 = 3h..3l), visits, learned gain of each step in 0.01 ms (-1 unknown)\n"));
         for (int i = 0; i < n && used + 190 < cap; ++i) {
             used += static_cast<size_t>(std::snprintf(out + used, cap - used, "%s %04x %u", e[i].key, static_cast<unsigned>(e[i].mask), static_cast<unsigned>(e[i].visits)));
             for (int s = 0; s < kStepN; ++s) used += static_cast<size_t>(std::snprintf(out + used, cap - used, " %d", static_cast<int>(e[i].gain[s])));
@@ -443,7 +465,12 @@ public:
         if (!active_) return;
         if (!play || menu_) { lastPlayAt_ = now; CoverLocked(now, true); return; }   // (a picture that is not play is a cover; q30-28: a menu stage is judged by nothing)
         cover_ = false;
-        if (gpuKnown && gpuUs < 200000u) gpu_.Push(static_cast<float>(gpuUs) / 1000.0f);
+        if (gpuKnown && gpuUs < 200000u) {
+            const float gMs = static_cast<float>(gpuUs) / 1000.0f;
+            gpu_.Push(gMs);
+            st_.g += gMs;
+            ++st_.ng;
+        }
         WatchTrans(now, std::max(gpuKnown ? static_cast<float>(gpuUs) / 1000.0f : 0.0f, lastPair_));
         if (frontKnown && frontUs != 0 && frontUs < 200000u) front_.Push(static_cast<float>(frontUs) / 1000.0f);
         if (++tickN_ % 3u != 0u) return;   // (the percentiles every third picture)
@@ -556,6 +583,7 @@ private:
         heldConfirmed_ = false;
         escalated_ = false;
         pair_.Clear(); gpu_.Clear(); front_.Clear(); drawnR_.Clear(); undrawnR_.Clear();
+        lastGpuP95_ = 0.0f;
         win_ = Acc{}; st_ = Acc{}; sinceMiss_ = 0; missHead_ = 0; for (uint64_t& t : missAt_) t = 0;
         havePair_ = false;
         pairAcc_ = 0;
@@ -599,8 +627,11 @@ private:
                 const size_t u = std::strlen(used);
                 std::snprintf(used + u, sizeof used - u, "%s%s:%.0fs", u ? " " : "", StepLabel(s), static_cast<double>(usedUs_[s]) / 1e6);
             }
-        Logf("q30lock: stage %s: pictures %u, on 2-vblank cadence %.1f %%, misses %u, stalls %u, steps used {%s}, time at best quality %.1f %% of %.0f s, changes %u", key_, pictures_,
-             pictures_ ? 100.0 * onCadence_ / pictures_ : 0.0, misses_, stalls_, used[0] ? used : "none", secs > 0 ? 100.0 * static_cast<double>(bestUs_) / static_cast<double>(totalUs_) : 100.0, secs, changes_);
+        const double gpuMean = st_.ng ? st_.g / st_.ng : static_cast<double>(gpu_.Mean());
+        const double gpuP95 = static_cast<double>(gpu_.Count() > 0 ? gpu_.P95() : lastGpuP95_);
+        Logf("q30lock: stage %s: pictures %u, on 2-vblank cadence %.1f %%, misses %u, stalls %u, GPU mean %.1f ms p95 %.1f ms (%u), steps used {%s}, time at best quality %.1f %% of %.0f s, changes %u", key_, pictures_,
+             pictures_ ? 100.0 * onCadence_ / pictures_ : 0.0, misses_, stalls_, gpuMean, gpuP95, st_.ng, used[0] ? used : "none",
+             secs > 0 ? 100.0 * static_cast<double>(bestUs_) / static_cast<double>(totalUs_) : 100.0, secs, changes_);
         if (st_.np) Logf("q30lock: stage %s: %s (stage totals)", key_, PairText(st_));
         for (int s = 0; s < kStepN && clogN_ < 12; ++s) if (meter_[s].Used()) {   // (recover30)
             char name[24];
@@ -1067,7 +1098,7 @@ private:
              static_cast<double>(trans_.worst));
         trans_.on = false;
     }
-    void Reset3() { pair_.Clear(); gpu_.Clear(); front_.Clear(); havePair_ = false; pairAcc_ = 0; threatSince_ = 0; calmSince_ = 0; }
+    void Reset3() { if (gpu_.Count() > 0) lastGpuP95_ = gpu_.P95(); pair_.Clear(); gpu_.Clear(); front_.Clear(); havePair_ = false; pairAcc_ = 0; threatSince_ = 0; calmSince_ = 0; }
     void Publish() {
         O().mask.store(mask_, std::memory_order_relaxed);
         O().rev.fetch_add(1, std::memory_order_release);
@@ -1104,7 +1135,8 @@ private:
     bool gainKnown_[kStepN] = {}, noGain_[kStepN] = {};
     Ring pair_, gpu_, front_, drawnR_, undrawnR_;
     // q30-28: the real game pair = drawn turn + the undrawn turn after it (means over the census window / the stage, and the p95 of the last 48)
-    struct Acc { double d = 0, u = 0, p = 0; uint32_t nd = 0, nu = 0, np = 0; } win_, st_;
+    struct Acc { double d = 0, u = 0, p = 0, g = 0; uint32_t nd = 0, nu = 0, np = 0, ng = 0; } win_, st_;
+    float lastGpuP95_ = 0.0f;
     const char* PairText(const Acc& a) const {
         static thread_local char buf[4][220];
         static thread_local int k = 0;

@@ -505,6 +505,7 @@ static unsigned MeasureArmMHzQuick() {
 // at any time): a low-priority thread measures it every 30 s and logs a line when it moved by more than 10 MHz, and the first
 // time. GXV_CLOCK_WATCH=0: off.
 static std::atomic<bool> g_inPortBoot{false};         // keepawake33: true while port_boot() is running (covers GXV_VITA_SPLASH=0)
+static std::atomic<bool> g_bootDone{false};           // true once port_boot() has returned (for LiveArea suspend LaunchGuardClear)
 static std::atomic<bool> g_compileAwakeBoot{true};    // keepawake33: GXV_COMPILE_AWAKE snapshot before port_boot()
 static int ClockWatchThread(SceSize, void*) {
     // A lap on a busy core can be cut by the game's threads and read low, so the clock is the best of 8 laps over ~2 s, and a
@@ -665,6 +666,10 @@ static int DeferredArmClockRequest(SceSize, void*) {
         arm = scePowerSetArmClockFrequency(500);
         if (arm < 0) fallback = scePowerSetArmClockFrequency(444);
         NoteArmClockGot(arm < 0 ? 444 : 500);  // (GXV_CLOCK_KEEP)
+    } else {
+        // PSVshellPlus profile active at boot: record a 444 MHz floor so KeepClocks() lifts
+        // ARM back from 333 MHz after sleep without ever overriding a 500 MHz profile.
+        sKeptArm.store(444, std::memory_order_relaxed);
     }
     port_log_summary("clocks: 1 s into the process the ARM core measures %u MHz (%s; arm_rc=0x%08X fallback_rc=0x%08X); now %u MHz", pre,
                      pre < 470 ? "asked for 500" : "a profile is in place: no request", static_cast<unsigned>(arm),
@@ -781,6 +786,12 @@ extern "C" void port_launch_guard_clear(const char* why) {
 }
 
 extern "C" int port_vgx_vita_splash_active(void) __attribute__((weak));  // (vgx_host_galaxy_vita.cpp: the loading screen is up)
+extern "C" void port_vita_power_app_suspend(void) {
+    // Swiping the app closed cleanly from LiveArea after boot & splash finished is not an early crash.
+    if (!g_bootDone.load(std::memory_order_acquire)) return;
+    if (port_vgx_vita_splash_active && port_vgx_vita_splash_active()) return;
+    LaunchGuardClear("suspend");
+}
 extern "C" void port_launch_guard_frame(void) {
     if (g_lgCleared.load(std::memory_order_relaxed)) return;
     if (!g_lgArmed.load(std::memory_order_relaxed)) return;
@@ -806,15 +817,32 @@ static void LaunchGuardBegin() {
     g_lgArmed.store(true, std::memory_order_release);
     const auto mode = port::launchguard::Decide(prev);
     if (mode == port::launchguard::Mode::Safe) {
-        int suppressed = 0;
+        int suppressed = 0, kept = 0;
+        char keptBuf[256] = {};
+        size_t keptLen = 0;
         for (const char* key : port::launchguard::kSafeDisableKeys) {
             const char* cur = std::getenv(key);
             if (!(cur && *cur)) {
-                setenv(key, "0", 0);
+                setenv(key, "0", cur ? 1 : 0);
                 ++suppressed;
+            } else {
+                ++kept;
+                if (keptLen < sizeof(keptBuf) - 1) {
+                    const int n = std::snprintf(keptBuf + keptLen, sizeof(keptBuf) - keptLen, "%s%s=%s",
+                                                keptLen ? ", " : "", key, cur);
+                    if (n > 0) {
+                        const size_t avail = sizeof(keptBuf) - 1 - keptLen;
+                        keptLen += static_cast<size_t>(n) < avail ? static_cast<size_t>(n) : avail;
+                    }
+                }
             }
         }
-        port_log_summary("launchguard: safe boot (previous early crashes=%d; suppressed %d optional parallel/core default(s))", prev, suppressed);
+        if (kept > 0) {
+            port_log_summary("launchguard: safe boot (previous early crashes=%d; suppressed %d optional parallel/core default(s); kept %d from env.txt: %s)",
+                             prev, suppressed, kept, keptBuf);
+        } else {
+            port_log_summary("launchguard: safe boot (previous early crashes=%d; suppressed %d optional parallel/core default(s))", prev, suppressed);
+        }
     } else if (mode == port::launchguard::Mode::GaveUp) {
         port_log_summary("launchguard: previous early count=%d (> %d); normal defaults restored", prev, port::launchguard::kSafeMax);
     }
@@ -901,6 +929,7 @@ static void RequestBootClocksEarly() {
                 NoteArmClockGot(arm < 0 ? 444 : 500);  // (GXV_CLOCK_KEEP)
                 cpuReqMode = "immediate";
             } else {
+                sKeptArm.store(444, std::memory_order_relaxed);
                 cpuReqMode = "500-kept";
             }
         }
@@ -928,7 +957,7 @@ extern "C" int port_fast_tls_delta(void) __attribute__((weak));           // (th
 extern "C" int port_fast_tls_emutls_on(void) __attribute__((weak));       // (3.0.4: __emutls_get_address fast path armed)
 // (3.2.1) The release the player installed, for the log banner only. The multiplayer build id (3.0.0), protocol and fingerprint are not touched.
 #ifndef GXV_RELEASE_STRING
-#define GXV_RELEASE_STRING "3.2.2"
+#define GXV_RELEASE_STRING "3.2.3"
 #endif
 
 // (3.2.1) A start-up crash (issue #53) leaves launch_guard.txt above 0: the run never reached 300 game pictures or a clean exit. port_log_file keeps
@@ -1126,6 +1155,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     //  GXV_PREWARM312_DL_KIB (6144: the pass stops there), _DL_MAX (4096 lists), _FRAME_KIB (256 KiB of lists the game names a closed frame), _HOLD_MS (2500: the opening wipe
     //  waits for the walk at most this long). Lines: "prewarm312: stage ... screen open" (what was prewarmed: count, ms, KiB), "prewarm312: stage ... +1800 pictures / left"
     //  (display lists first built in play: target 0), and with 2 "prewarm312: N checked, M differ" (M must be 0; mode 2 saves nothing: every prewarmed list is built again at its draw).
+    setenv("GXV_PREWARM312", "1", 0);
     {
         const int pm = port::prewarm312::ModeFromText(getenv("GXV_PREWARM312"));
         if (pm > 0) {
@@ -1140,7 +1170,6 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
             port_log_summary("prewarm312: GXV_PREWARM312=%d: %d switches filled in:%s (a switch set in env.txt keeps its own value)", pm, filled, said);
         }
     }
-    setenv("GXV_PREWARM312", "0", 0);
     setenv("GXV_PREWARM312_DL_KIB", "6144", 0);
     setenv("GXV_PREWARM312_DL_MAX", "4096", 0);
     setenv("GXV_PREWARM312_FRAME_KIB", "256", 0);
@@ -1402,7 +1431,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     setenv("GXV_IO_LINE", "1", 0);
     setenv("GXV_IO_LEDGER_FILE", "ux0:data/smg/ioplay.txt", 0);
     setenv("GXV_IO_PREFETCH_LIST", "ux0:data/smg/ioplay.txt", 0);
-    setenv("GXV_IO_PREFETCH_MB", "0", 0);
+    setenv("GXV_IO_PREFETCH_MB", "3", 0);
     setenv("GXV_USERPACK", "0", 0);
     // packrefill25 (12 Nov): GXV_PACK_MISSLOG=0: 1 = one "pack-miss: <v|f>/<HH>/<HASH>.gxp stage=.. play=.. t=.. n=.." line per distinct shader text the packs did not answer (the
     //    key list a shader-pack refill tour collects; also with GXV_SHADERPACK=0) and a "pack: hits N misses M compiled-in-play K" line every 60 s. Counters only.
@@ -3109,6 +3138,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     port_log_flush();
     port_dvd_set_root(gameRoot);
     port_boot(gameRoot, SMG_DATA "/saves");
+    g_bootDone.store(true, std::memory_order_release);
     g_inPortBoot.store(false, std::memory_order_release);
     port_vgx_vita_log_memory("after port_boot");
     port_log_flush();

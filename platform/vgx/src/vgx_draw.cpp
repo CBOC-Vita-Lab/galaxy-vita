@@ -1559,34 +1559,90 @@ inline float S11Div255(int v) {
 inline float Pow2Exp(int sc) {
     return (sc >= -126 && sc <= 127) ? u2f(static_cast<uint32_t>(127 + sc) << 23) : std::ldexp(1.0f, sc);
 }
+// FEGX-O3: per-FogLinCache side-table caching precomputed FogHalfLane beside each FogLinCacheEnt slot
+// (avoids recomputing FogHalfLanes on FogLinearCached hits without TLS or header layout changes; each
+// FogLinCache* is exclusively owned by one thread — main, warm, finisher, or shadow — and cache-line separated).
+struct alignas(64) FogHalfOwner {
+    std::atomic<const split::FogLinCache*> owner{nullptr};
+    uint32_t c1Bits[4] = {};
+    uint32_t c0Bits[4] = {};
+    FogHalfLane lane[4] = {};
+    uint8_t valid[4] = {};
+};
+FogHalfOwner g_fogHalfOwners[8];
+inline FogHalfOwner* FogHalfOwnerFor(const split::FogLinCache* key) {
+    if (!key) return nullptr;
+    for (FogHalfOwner& o : g_fogHalfOwners) {
+        const split::FogLinCache* cur = o.owner.load(std::memory_order_acquire);
+        if (cur == key) return &o;
+        if (!cur) {
+            const split::FogLinCache* expected = nullptr;
+            if (o.owner.compare_exchange_strong(expected, key, std::memory_order_acq_rel, std::memory_order_acquire))
+                return &o;
+            if (expected == key) return &o;
+        }
+    }
+    return nullptr;
+}
 // Exact 4-slot memo for FogVtxCoeffs (ported from Strikers v2.2): avoids recomputing the 65-point
 // double-precision division loop across consecutive fogged draws. Stored per BlockCtx owner so
 // GXV_SPLIT=2 Finisher + Player threads never race and incur zero TLS overhead.
 __attribute__((noinline)) FogVtxCoef FogLinearCached(split::BlockCtx& ctx,
                                                       const uint32_t* bp, const uint32_t* xf,
                                                       double a, double b, double c,
-                                                      double zn, double zf, bool ortho) {
+                                                      double zn, double zf, bool ortho,
+                                                      FogHalfLane* outHalf = nullptr) {
     const uint32_t b0 = bp[0xEE], b1 = bp[0xEF], b2 = bp[0xF0], b3 = bp[0xF1];
     const uint32_t x0 = xf[0x1C], x1 = xf[0x1F], x2 = xf[0x24], x3 = xf[0x25];
+    FogHalfOwner* const halfOwner = outHalf ? FogHalfOwnerFor(ctx.fogLin) : nullptr;
     if (ctx.fogLin) {
         for (int i = 0; i < 4; ++i) {
             const split::FogLinCacheEnt& e = ctx.fogLin->ent[i];
             if (e.valid && e.ortho == ortho &&
                 e.bp[0] == b0 && e.bp[1] == b1 && e.bp[2] == b2 && e.bp[3] == b3 &&
                 e.xf[0] == x0 && e.xf[1] == x1 && e.xf[2] == x2 && e.xf[3] == x3) {
+                if (outHalf) {
+                    const uint32_t c1b = f2u(e.coef.c1), c0b = f2u(e.coef.c0);
+                    if (halfOwner && halfOwner->valid[i] && halfOwner->c1Bits[i] == c1b && halfOwner->c0Bits[i] == c0b) {
+                        *outHalf = halfOwner->lane[i];
+                    } else {
+                        const FogHalfLane l = FogHalfLanes(e.coef.c1, e.coef.c0);
+                        if (halfOwner) {
+                            halfOwner->c1Bits[i] = c1b;
+                            halfOwner->c0Bits[i] = c0b;
+                            halfOwner->lane[i] = l;
+                            halfOwner->valid[i] = 1;
+                        }
+                        *outHalf = l;
+                    }
+                }
                 return e.coef;
             }
         }
     }
     const FogVtxCoef coef = FogVtxCoeffs(a, b, c, u2f(x2), u2f(x3), zn, zf, ortho);
+    int slot = -1;
     if (ctx.fogLin) {
-        split::FogLinCacheEnt& dst = ctx.fogLin->ent[ctx.fogLin->next & 3u];
+        slot = static_cast<int>(ctx.fogLin->next & 3u);
+        split::FogLinCacheEnt& dst = ctx.fogLin->ent[slot];
         ctx.fogLin->next = static_cast<uint8_t>((ctx.fogLin->next + 1u) & 3u);
         dst.ortho = ortho;
         dst.bp[0] = b0; dst.bp[1] = b1; dst.bp[2] = b2; dst.bp[3] = b3;
         dst.xf[0] = x0; dst.xf[1] = x1; dst.xf[2] = x2; dst.xf[3] = x3;
         dst.coef = coef;
         dst.valid = true; // stored last after all fields
+    }
+    if (outHalf) {
+        const FogHalfLane l = FogHalfLanes(coef.c1, coef.c0);
+        if (halfOwner && slot >= 0) {
+            halfOwner->c1Bits[slot] = f2u(coef.c1);
+            halfOwner->c0Bits[slot] = f2u(coef.c0);
+            halfOwner->lane[slot] = l;
+            halfOwner->valid[slot] = 1;
+        }
+        *outHalf = l;
+    } else if (halfOwner && slot >= 0) {
+        halfOwner->valid[slot] = 0;
     }
     return coef;
 }
@@ -1648,14 +1704,15 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
             float zf = oz / 16777215.0f, zn = (oz - sz) / 16777215.0f;
             if (zn < 0) zn = 0;
             if (zf > 1) zf = 1;
+            FogHalfLane l{};
+            const bool wantHalf = (fs.fog & kFogHalfBit) != 0;
             const FogVtxCoef c = FogLinearCached(bc, g.bp, g.xfReg, tb[TEV_FOG + 0], tb[TEV_FOG + 1], tb[TEV_FOG + 2], zn, zf,
-                                                 (fs.fog & 8) != 0);
+                                                 (fs.fog & 8) != 0, wantHalf ? &l : nullptr);
             tb[TEV_FOG + 0] = c.c1;
             tb[TEV_FOG + 1] = 0.0f;
             tb[TEV_FOG + 2] = 0.0f;
             tb[TEV_FOG + 3] = c.c0;
-            if (fs.fog & kFogHalfBit) { // GXV_FS_HALF_FOG: row 11 sInv, c1s, bs hi, bs lo, and row 10's w = the flat factor (FogHalfLanes; row 9 stays for the ubershader)
-                const FogHalfLane l = FogHalfLanes(c.c1, c.c0);
+            if (wantHalf) { // GXV_FS_HALF_FOG: row 11 sInv, c1s, bs hi, bs lo, and row 10's w = the flat factor (cached in FogLinearCached; row 9 stays for the ubershader)
                 tb[TEV_INDMTX + 0] = l.sInv;
                 tb[TEV_INDMTX + 1] = l.c1s;
                 tb[TEV_INDMTX + 2] = l.bHi;
@@ -12755,7 +12812,8 @@ void AtlasPasses() {
                     }
                 }
                 if (safe) {
-                    std::stable_sort(run.begin(), run.end(), [](const Grp& x, const Grp& y) { return x.page < y.page; });
+                    // RB-12: std::sort with original command index (g.b) tie-breaker avoids std::stable_sort temp buffer heap alloc.
+                    std::sort(run.begin(), run.end(), [](const Grp& x, const Grp& y) { return x.page != y.page ? x.page < y.page : x.b < y.b; });
                     tmp.clear();
                     for (const Grp& g : run) tmp.insert(tmp.end(), out.begin() + g.b, out.begin() + g.e);
                     std::copy(tmp.begin(), tmp.end(), out.begin() + static_cast<std::ptrdiff_t>(i));

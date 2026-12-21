@@ -44,6 +44,12 @@ extern "C" void port_core3_finisher(int what) __attribute__((weak));
 extern "C" int64_t port_host_time_ns(void) __attribute__((weak));
 
 namespace vgx {
+#if !defined(VGX_CLONE_B)
+// FEGX-O2: defined in vgx_state.cpp (dirty row bitmasks updated at every XF matrix store site).
+extern uint64_t g_mtxPosUnsent;
+extern uint32_t g_mtxNrmUnsent;
+extern uint64_t g_mtxPostUnsent;
+#endif
 namespace split {
 
 bool g_on = false;
@@ -834,6 +840,7 @@ void Start() {
     F = new Finisher();
 #if !defined(VGX_CLONE_B)
     g_mtxSent.pos = 0; g_mtxSent.post = 0; g_mtxSent.nrm = 0;
+    g_mtxPosUnsent = ~0ull; g_mtxNrmUnsent = ~0u; g_mtxPostUnsent = ~0ull;
 #endif
     arena::ReserveSplit(F->draws, F->idx, F->uni, arena::Get()); // (they are swapped into the frame buffers: vgx_arena.h)
     if (Verify()) V = new Shadow();
@@ -1103,27 +1110,48 @@ uint64_t Mtx(uint16_t vsId, const VsKey& vs, bool soft, bool stale) {
 #if !defined(VGX_CLONE_B)
     if (MtxDeltaOn() && !two::On()) {
         MtxSent& ms = g_mtxSent;
+        // FEGX-O2: only rows never sent or modified since last OP_MTX send need memcmp/copy.
+        const uint64_t checkPos = pos & (~ms.pos | g_mtxPosUnsent);
+        const uint32_t checkNrm = nrm & (~ms.nrm | g_mtxNrmUnsent);
+        const uint64_t checkPost = post & (~ms.post | g_mtxPostUnsent);
+        sPos = 0; sNrm = 0; sPost = 0;
         uint32_t k = 0;
-        for (uint64_t m = pos; m; m &= m - 1) {
+        for (uint64_t m = checkPos; m; m &= m - 1) {
             const unsigned r = static_cast<unsigned>(__builtin_ctzll(m));
-            if ((ms.pos >> r & 1) && !std::memcmp(ms.xfPos[r], g.xfPos[r], 16)) sPos &= ~(1ull << r);
-            else { std::memcpy(ms.xfPos[r], g.xfPos[r], 16); ms.pos |= 1ull << r; ++k; }
+            if (!(ms.pos >> r & 1) || std::memcmp(ms.xfPos[r], g.xfPos[r], 16) != 0) {
+                std::memcpy(ms.xfPos[r], g.xfPos[r], 16);
+                ms.pos |= 1ull << r;
+                sPos |= 1ull << r;
+                ++k;
+            }
         }
+        g_mtxPosUnsent &= ~checkPos;
         uint32_t k3 = 0;
-        for (uint32_t m = nrm; m; m &= m - 1) {
+        for (uint32_t m = checkNrm; m; m &= m - 1) {
             const unsigned r = static_cast<unsigned>(__builtin_ctz(m));
-            if ((ms.nrm >> r & 1) && !std::memcmp(ms.xfNrm[r], g.xfNrm[r], 12)) sNrm &= ~(1u << r);
-            else { std::memcpy(ms.xfNrm[r], g.xfNrm[r], 12); ms.nrm |= 1u << r; ++k3; }
+            if (!(ms.nrm >> r & 1) || std::memcmp(ms.xfNrm[r], g.xfNrm[r], 12) != 0) {
+                std::memcpy(ms.xfNrm[r], g.xfNrm[r], 12);
+                ms.nrm |= 1u << r;
+                sNrm |= 1u << r;
+                ++k3;
+            }
         }
+        g_mtxNrmUnsent &= ~checkNrm;
         uint32_t k2 = 0;
-        for (uint64_t m = post; m; m &= m - 1) {
+        for (uint64_t m = checkPost; m; m &= m - 1) {
             const unsigned r = static_cast<unsigned>(__builtin_ctzll(m));
-            if ((ms.post >> r & 1) && !std::memcmp(ms.xfPost[r], g.xfPost[r], 16)) sPost &= ~(1ull << r);
-            else { std::memcpy(ms.xfPost[r], g.xfPost[r], 16); ms.post |= 1ull << r; ++k2; }
+            if (!(ms.post >> r & 1) || std::memcmp(ms.xfPost[r], g.xfPost[r], 16) != 0) {
+                std::memcpy(ms.xfPost[r], g.xfPost[r], 16);
+                ms.post |= 1ull << r;
+                sPost |= 1ull << r;
+                ++k2;
+            }
         }
+        g_mtxPostUnsent &= ~checkPost;
         n = 18 + 4 * k + 3 * k3 + 4 * k2;
     } else {
         g_mtxSent.pos = 0; g_mtxSent.post = 0; g_mtxSent.nrm = 0;
+        g_mtxPosUnsent = ~0ull; g_mtxNrmUnsent = ~0u; g_mtxPostUnsent = ~0ull;
     }
 #endif
     uint32_t* p = Begin(OP_MTX, n);

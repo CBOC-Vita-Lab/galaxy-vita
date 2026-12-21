@@ -772,7 +772,7 @@ bool MpGather::getCode(char* out, size_t cap, uint64_t t) {
     memcpy(m_secret, secret, sizeof secret);
     m_secret[4] &= 0x0F;   // (36 bits: the short code's; the long one carries the same)
     m_codeAt = t;
-    if (m_c->redirectGuestsCode(ip, MP_DIRECT_DEFAULT_PORT, m_secret)) {
+    if (m_c->redirectGuestsCode(ip, MP_DIRECT_PORT, m_secret)) {
         m_codeSub = CODE_REDIRECTING;
         snapshotHeads();
         m_prevUntil = t + kArrivingMs + kFollowMs;

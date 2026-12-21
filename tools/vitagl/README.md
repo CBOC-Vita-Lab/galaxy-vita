@@ -1,6 +1,6 @@
 # vitaGL for the Galaxy port
 
-The port draws through [vitaGL](https://github.com/Rinnegatamante/vitaGL). Version 3.2 links `vdeps-32`, a patched vitaGL built cleanly from upstream commit `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` plus the full patch series in this folder (`patches/0001`–`0042`, `gpu_timers.py`, `fbo_msaa.py`, inline option transforms, `GXV_SHADER_CACHE_READER`, and `patches-post/0038`–`0060`). Everything needed to reproduce that exact library is in this folder.
+The port draws through [vitaGL](https://github.com/Rinnegatamante/vitaGL). Version 3.2.3 links `vdeps-323` (updating 3.2's `vdeps-32`), a patched vitaGL built cleanly from upstream commit `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` plus the full patch series in this folder (`patches/0001`–`0042`, `gpu_timers.py`, `fbo_msaa.py`, inline option transforms, `GXV_SHADER_CACHE_READER`, and `patches-post/0038`–`0061`). Everything needed to reproduce that exact library is in this folder.
 
 ## Version 3.2 recipe (variant `vdeps-32`, default)
 
@@ -28,7 +28,7 @@ VGL_UPSTREAM=vitagl-upstream VGL_PREPARE_ONLY=1 VGL_OUT=/tmp/vitagl-vdeps32 \
   3. `patches/0025`–`0027`
   4. `build-vitagl.sh` inline transforms (`vgl_log -> msc_vgl_printf`, `ALIGNED_POOL`, `DEPTH_HINT`, `UNIFORM_PINGPONG`, `DEPTH_SAMPLE`, `MASK_SKIP`)
   5. `patches/0028`–`0042`
-  6. `patches-post/0038`–`0060` (inserting the `GXV_SHADER_CACHE_READER` hook in `source/custom_shaders.c` before `0047`)
+  6. `patches-post/0038`–`0061` (inserting the `GXV_SHADER_CACHE_READER` hook in `source/custom_shaders.c` before `0047`)
 - **Toolchain:** VitaSDK GCC 15.2.0 (`arm-vita-eabi-gcc`, `arm-vita-eabi-g++`, `arm-vita-eabi-ar`)
 - **Compiler flags:**
   - Common: `-O3 -ffast-math -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -mfp16-format=ieee -ffunction-sections -fdata-sections`
@@ -40,12 +40,15 @@ VGL_UPSTREAM=vitagl-upstream VGL_PREPARE_ONLY=1 VGL_OUT=/tmp/vitagl-vdeps32 \
   `DRAW_SPEEDHACK` `INDICES_SPEEDHACK` `SAMPLERS_SPEEDHACK` `GXM_STATE_CACHE` `LAZY_CLEAR` `HAVE_SCRATCH_MEMORY`
   `GXV_SHADER_CACHE_READER` `VP23_F16_FAST` `VP23_DS_LEAKFIX` `VP24_NATIVE_COLOR` `VP24_RT_LASTFRAME`
   `VP26_VALID_REGION` `VP26_SKIP_COLOR` `VP26_LOADFROM_INIT` `VP26_SURFACE_RETRY` `VP27_DISPLAY_MODE` `VP28_DIRECT_DISPLAY` `VP29_SLOW24` `VP31_FINISH_NOSCENE`
-- **Shipped `vdeps-32` SHA-256 checksums:**
+- **Shipped `vdeps-323` SHA-256 checksums (61 patches, through `0061`):**
+  - `lib/libvitaGL.a`: `b177281dea71dc7dde06714bb903d4d7052e29ca81e5550787674ed95ba4ffd7` (1,358,436 bytes, 32 object files)
+  - `include/vitaGL.h`: `b854153b76d8c84bc68b8d450ad88acd32e361a8e09d5bb264fabc5f032f3a47` (93,664 bytes)
+- **Prior `vdeps-32` SHA-256 checksums (60 patches, through `0060`):**
   - `lib/libvitaGL.a`: `fd76ef31336fada5b7eb3b5a207ff1b379a4f393bec42b9c69c4df17afe1e031` (1,351,114 bytes, 32 object files)
   - `include/vitaGL.h`: `fd5fd45c5d348145e065c21a0c93d4faaf33774e4cf9c8162c8757181dee1dc2` (93,325 bytes)
 - **Linking with `tools/vgx_build/build.py`:** `vdeps-32/lib/libvitaGL.a` includes `GXV_SHADER_CACHE_READER` (`port_vgx_shader_cache_reader_driver_v1`), so pass `--shader-reader "$VGL_DEPS/lib/libvitaGL.a"` (or set `VGL_SHADER_READER_ARCHIVE="$VGL_DEPS/lib/libvitaGL.a"`).
 
-### Patches 0053–0060 (`patches-post/`, new in 3.2 `vdeps-32`)
+### Patches 0053–0061 (`patches-post/`, 3.2 `vdeps-32` and 3.2.3 `vdeps-323`)
 
 | Patch | Define | What it does |
 |---|---|---|
@@ -57,6 +60,7 @@ VGL_UPSTREAM=vitagl-upstream VGL_PREPARE_ONLY=1 VGL_OUT=/tmp/vitagl-vdeps32 \
 | `0058-vp46-dcache-flush-oom-and-state-invariants` | none | `vgl_dcache_flush` for cached / `VGL_MEM_EXTERNAL` pools, OOM NULL guards, uniform-pool rollover state restore (`vgl_unif_saved_*`), and 16-byte uniform ring alignment |
 | `0059-vp47-direct-tex-identity-useprogram-clean-constattr-mru` | none | `vglUseProgramClean`, `direct_tex_identity` sampler-switch skip (`vgl_direct_tex_prog`, `vgl_direct_tex_prev_ident`), 4-entry constant-attribute `vprog` MRU, and scene-mode stream flush |
 | `0060-vp48-precomp-inflight6-oob-dcache-mempool-bounds-tex-inval` | none | Full 16-stream invalidation after `sceGxmDrawPrecomputed` (`gxm_sc_vstream_valid = 0`), `VGL_PC_INFLIGHT = 6`, precomp slot D-cache flush, VBO/IBO OOB bounds check in `vglDrawElementsDirect`, `vgl_direct_tex_prog` invalidation on blit/depth-texture bind, and `mempool_mspace[type]` unsigned bounds guards |
+| `0061-vp49-direct-tex-stale-mip-sync-dd-vram-dcache-oom` | none | Persistent `vgl_direct_tex_stale` mask for non-identity sampler-gap safety (`RND-2`), `sceGxmTransferDownscale` result check + `sceGxmTransferFinish()` mip sync (`RND-1`), Direct Display `VGL_MEM_VRAM` check (reason 9) and lock-free `vglGetDisplayFlipFailures()` (`RND-3`), `STRICT_DRAW_COMPLIANCE` `is_packed[i]` / disabled-attr-0 fix, 64-byte D-cache flush alignment + `vglSetAllowKubridgeFlush()`, `vgl_compiler_init_failed` latch + `vglShaderCompilerLockInit()` in `init_gxm()`, and `glNamedBufferSubData` negative-size / cached-memory DMA guards |
 
 ## Historical recipe (1.0 variant `nhustd`)
 

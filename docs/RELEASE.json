@@ -1,16 +1,16 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.2.2",
-  "version": "3.2.2",
-  "date": "2026-12-19",
+  "releaseId": "galaxy-v3.2.3",
+  "version": "3.2.3",
+  "date": "2026-12-21",
   "titleId": "SMGV00001",
   "package": {
     "path": "Galaxy-Vita.vpk",
-    "sha256": "94644287c0272d71e11e9fbe7d1ad72d1a8daf6a1aca0e010c311f7f4ce78fe8",
-    "runtimeSha256": "cae71fa796bcc055911764cabc6dbd9ad070a2d0747a75479c19ee8abf276f71"
+    "sha256": "e90cccdd193b3868f7bd565172dd2962a3f7318dcebdbadd0af30a788b274332",
+    "runtimeSha256": "1592947e6df481f5f6fe54e1191c0594c2d7692818f1bae260dc58fb0fe6b832"
   },
   "source": {
-    "revision": "3.2.2",
+    "revision": "3.2.3",
     "manifest": "docs/SOURCE-MANIFEST.json"
   },
   "buildOptions": {
@@ -20,8 +20,8 @@
     "PORT_SILENT_STDIO": true,
     "gameLTO": "ThinLTO + ARMv7 Clang IR profile-guided (tools/pgo/smg.profdata.gz), ld.lld -r --lto-O3 -function-sections, emulated TLS, -fno-math-errno, -fno-unwind-tables, PGO .llvm.* section ordering (vgx+gx ThinLTO via TC_VGX_THINLTO=1)",
     "rendererOpt": "-O3",
-    "vitaGL": "vdeps-32 (Wave 7 FP16 fragment shader compilation with FP32 vertex precision, scoped AF, lazy shark allocation, GXM 24-setter state cache vglSetStateCache(0x3F), lazy clear vglSetLazyClear, direct-draw fast stream path vglSetDirectStreamFast, precompiled direct draws vglPrecompDirectDraws(1, 2048) with VGL_PC_INFLIGHT=6 + 16-stream invalidation + OOB bounds guard + D-cache flush, vglUseProgramClean, direct_tex_identity sampler-switch skip, 4-entry constant-attribute vprog MRU, global 512 KiB uniform history capped at 256 B, VGL_MEM_EXTERNAL D-cache flush, OOM NULL guards, uniform-pool rollover state restore, mempool_mspace[255] bounds check, gpu_alloc_mipmaps_ex async transfer guard, and 16-byte uniform ring alignment)",
-    "note": "3.2.2 is 3.2.1 plus the Star Ball fix at its cause (Tamakoro::updateMoment read a block-local after its lifetime), the Star Ball state repair, the camera-depth LodCtrl near-player rule and whole-emitter thinning of small particle emitters, rebuilt from source with the 3.x recipe (run_runtime_link_31.py --rebuild-all, the 8ab5b3ee seed); bubble version 03.22."
+    "vitaGL": "vdeps-323 (vdeps-32 plus tools/vitagl/patches-post/0061-vp49-direct-tex-stale-mip-sync-dd-vram-dcache-oom.patch: persistent vgl_direct_tex_stale mask for direct-draw sampler gaps, gpu_alloc_mipmaps_ex GXM transfer sync + CPU fallback D-cache flush, vglMakeDisplayTexture VRAM check + lock-free vglGetDisplayFlipFailures counter, STRICT_DRAW_COMPLIANCE packed/attr0 guard, 64-byte aligned vgl_dcache_flush, vglSetAllowKubridgeFlush, shader compiler init failure latch, and glNamedBufferSubData bounds checks)",
+    "note": "3.2.3 is 3.2.2 plus Issue #56 visual fixes (automip::Coverage opaque alpha preservation for Rosalina's eyes/eyelids; C183 BaseCloud extended to VROrbit.bdl), vdeps-323 libvitaGL patch 0061, hardware-proven default speedups (GXV_PREWARM312=1, GXV_IO_PREFETCH_MB=3, GXV_VGL_LOADFROM=1, GXV_VGL_UNIHIST=0, GXV_GPU_TIMER_PRIO=0xA1, GXV_PASSHALF=0 in Quality, NEON 16-bit indexed DecodeAttr, 3-stage BE prefetch, zero-alloc opaque/atlas sorts, particle XF native-LE 0x5D, MTXDELTA dirty masks), Star Ball / camera / audio / VitaOS / Safe Mode hardening (59 Safe Mode keys), and MP_DIRECT_PORT=24120 on Vita; rebuilt with run_runtime_link_31.py and the 8ab5b3ee 5,651-shader seed; bubble version 03.23."
   },
   "toolchain": {
     "clang": "18.1.3",
@@ -38,7 +38,7 @@
     "emulator": "Compiler profile recorded on the 3.2 code under qemu-arm (an emulator, not the console), 21 routes, 19,028 functions; 5,651-shader 8ab5b3ee package unchanged (0 shader changes).",
     "physicalVita": true,
     "desktopInstaller": false,
-    "consoleRuns": "3.2.2 console checks (PS Vita, 500 MHz, four cores): Melty Molten's Through the Meteor Storm with every safety check turned off, in Performance and in Quality, and with the defaults: the ride ends, the Power Star appears and no invalid value appears anywhere; the opening town and the Comet Observatory in Performance with the new particle rule and with 3.2.1's, including screenshots taken at the same moments; and normal tours of the five test stages in Performance and in Quality, in which no safety check was ever needed. Our test shortcut could not reach Rolling Green's exact jump hole, but the log from #57 shows the same failure there."
+    "consoleRuns": "3.2.3 console checks on a real PS Vita (0 crashes, 0 core dumps, 0 shader compiles across all tours): Launch Guard Safe Mode (59 keys suppressed, cleared at 300 frames); Gateway Galaxy C183 VROrbit.bdl Cloud01k check; 5-stage Performance tours at 500 MHz / 4 cores (loadfrom=11,948, 0 fallbacks; Observatory 57.70 fps / 0 hitches, Good Egg 59.65 fps / 0 hitches, Honeyhive 54.46 fps, Beach Bowl 43.05-48.19 fps / 0 hitches, Freezeflame 58.90 fps / -29% missed vs 3.2.2); Quality 30 from clean q30lock.txt with GXV_PASSHALF=0 (29.65-30.11 fps, 0 compiles, 0 false seamless hitches); and TRUE Stock 442 MHz / 3-core tour (core3=0, loadfrom=12,269, 0 fallbacks; Beach Bowl 46.04 fps vs 37.57 in 3.2.0, Observatory 52.56, Good Egg 58.63 / 0 hitches, Honeyhive 53.02, Freezeflame 57.86)."
   },
   "publicReleaseAccepted": true
 }

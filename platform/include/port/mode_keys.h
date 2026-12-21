@@ -232,6 +232,7 @@ inline constexpr Row kRows[] = {
     {"GXV_Q30_MSAA", "-", "1", "g30 Wave 4 Quality max-out: starts Quality 30 at rung 7 (960x544 hardware 2x MSAA, auto-disables post-process edge5 blur) with auto step-down to rung 6 (1x + edge5) before any detail cut"},
     {"GXV_Q30_MSAA_STENCIL", "-", "1", "g30 Wave 4 Quality max-out: keeps Vita shadow-stencil optimization active under 2x MSAA (Vita-only guard in MsaaStencilOn)"},
     {"GXV_MP_DET_LOD", "1", "1", "g30 Wave 8: deterministic lockstep-safe visual-only LOD (mLogicFreeJoints != 0) recovers CPU headroom during multiplayer"},
+    {"GXV_PASSHALF", "2", "0", "3.2.3: full-size bloom blur in Quality 30 (proven 30 fps with 11-14 ms GPU headroom), half-size in Performance"},
     // GXV_INDPREV (row removed 25 Nov to make room: it set nothing in either mode): candidate, off: refraction/haze source is one picture old; scene saving
     // unproven and never run on a console; needs console stills (GXV_INDPREV_AB=30 for A/B) before Performance takes it.
 };

@@ -85,8 +85,8 @@ __wrap___aeabi_memcpy8:
     // Both dst and src are 4-byte aligned and n >= 32: 32-byte integer ldmia/stmia loop.
     push    {r4-r10, lr}
 .Lloop32:
-    pld     [r1, #64]
-    pld     [r1, #128]
+    // RC-11: single prefetch 3 cache lines ahead per 32-byte step (avoids redundant duplicate pld).
+    pld     [r1, #96]
     ldmia   r1!, {r3-r10}
     stmia   r0!, {r3-r10}
     subs    r2, r2, #32

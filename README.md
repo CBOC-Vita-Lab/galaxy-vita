@@ -1,4 +1,4 @@
-# Super Mario Galaxy for PS Vita — Version 3.2.2
+# Super Mario Galaxy for PS Vita — Version 3.2.3
 
 **The full Nintendo Wii classic running natively on PlayStation Vita: 60 FPS at native 960×544 in most galaxies (the heaviest moments step down to a steady 30), a 30 FPS Quality mode with 2× anti-aliasing, 5,651 shaders compiled ahead of time so the game doesn't pause to build them, right-stick Free Camera, and 2–4 player local and online multiplayer.**
 
@@ -6,13 +6,24 @@ No emulator, no PC streaming, no compromises on portability: Super Mario Galaxy'
 
 ![Good Egg Galaxy on a PS Vita running 3.1.2](store/screenshots/3.1.2/01-good-egg.png)
 
-[3.2.2 Release Notes](docs/RELEASE-NOTES-3.2.2.md) · [3.2.1 Release Notes](docs/RELEASE-NOTES-3.2.1.md) · [3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · [3.0 Showcase](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
+[3.2.3 Release Notes](docs/RELEASE-NOTES-3.2.3.md) · [3.2.2 Release Notes](docs/RELEASE-NOTES-3.2.2.md) · [3.2.1 Release Notes](docs/RELEASE-NOTES-3.2.1.md) · [3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · [3.0 Showcase](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
 
-> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install `Galaxy-Vita.vpk` over your existing install — your saves, settings, and `hdtex.pack` stay untouched, the 5,651 precompiled shaders come inside the VPK, and 3.2.2 uses the same multiplayer build id as 3.0–3.2 (`3.0.0`, protocol 5).
+> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install `Galaxy-Vita.vpk` over your existing install — your saves, settings, and `hdtex.pack` stay untouched, the 5,651 precompiled shaders come inside the VPK, and 3.2.3 uses the same multiplayer build id as 3.0–3.2.2 (`3.0.0`, protocol 5).
 
 ---
 
-## New in Version 3.2.2
+## New in Version 3.2.3
+
+**Faster on stock Vitas, smoother stage starts, sharper Quality bloom, and graphics & stability fixes.**
+
+* **Stock PS Vita boost (442 MHz, 3 cores):** Beach Bowl `37.57 → 46.04 FPS` (`+8.47 FPS`, `36%` fewer missed frames), Observatory `51.96 → 52.56 FPS`, Good Egg `58.06 → 58.63 FPS` (`0` hitches, worst frame `50.1 ms`), Freezeflame `57.61 → 57.86 FPS`.
+* **Smoother stage starts & 500 MHz Performance:** pre-builds stage display lists behind loading wipes (`GXV_PREWARM312=1`) with `3 MiB` disc prefetch and direct EFB colour-load reuse (`GXV_VGL_LOADFROM=1`: ~12,000 scene loads/tour, `0` fallbacks); Freezeflame `58.44 → 58.90 FPS` (`-29%` missed frames vs 3.2.2), Good Egg `59.65 FPS` (`0` hitches), Observatory `57.70 FPS` (`0` hitches).
+* **Picture fixes (#56 & Quality mode):** fixes Rosalina's white eyes and missing eyelids (`automip::Coverage()` opaque alpha preservation), fixes Gateway Galaxy's skybox clouds (`VROrbit.bdl`), restores full-resolution bloom in Quality mode (`29.65–30.11 FPS`, `0` shader compiles), and stamps `q30lock.txt` per release so upgrades start fresh.
+* **Upgraded `libvitaGL` (`vdeps-323`) & stability hardening:** patch `0061` (stale-sampler unit mask, synchronised GXM mipmap downscale + D-cache flush, VRAM display-texture guard, bounds checks), Star Ball / camera audit fixes, cleaner audio reopen & sleep/resume recovery, Play by Address UDP port `24120` on Vita, and `59` hardware-verified Safe Mode keys.
+
+Full notes: [3.2.3 Release Notes](docs/RELEASE-NOTES-3.2.3.md) · Engineering details: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-323-changes).
+
+## Version 3.2.2 in brief
 
 **The Star Ball fix, all the way down.** 3.2.1 caught the blue screen at the end of the rolling-ball courses; 3.2.2 removes its cause and fixes the frozen picture some players still saw in Rolling Green (#54, #55, #57).
 

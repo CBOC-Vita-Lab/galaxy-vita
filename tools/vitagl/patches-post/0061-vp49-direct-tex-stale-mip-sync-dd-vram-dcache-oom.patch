@@ -1,0 +1,826 @@
+Patch 0061 (vp49): Direct-draw stale texture mask, mipmap transfer sync, Direct Display VRAM/flip hardening, STRICT_DRAW_COMPLIANCE packed-attribute fix, and D-cache/compiler/buffer OOM hardening:
+- custom_shaders.c / shared.h / framebuffers.c / rt_gpu.c / textures.c / gxm.c (RND-2): add persistent vgl_direct_tex_stale mask so non-identity programs mark overwritten GXM fragment texture units stale, direct_sync_textures / direct_setup_shader_textures check (vgl_tex_unit_dirty | vgl_direct_tex_stale), identity programs clear only their own texunit_mask, and every full dirty reset resets vgl_direct_tex_stale = ~0u.
+- utils/gpu_utils.c (RND-1): check sceGxmTransferDownscale(...) == 0, flush sceGxmTransferFinish() before CPU fallback and after the mip-generation loop before vglInitLinearTexture(), flush cached destinations, and stamp tex->last_frame = vgl_framecount when hardware transfers ran.
+- gxm.c / vitaGL.h (RND-3): require VGL_MEM_VRAM (reason 9) in vglMakeDisplayTexture() and atomically count failed sceDisplaySetFrameBuf() calls in display_queue_callback via vglGetDisplayFlipFailures() (no logging in callback).
+- custom_shaders.c (STRICT_DRAW_COMPLIANCE): fix is_packed[attr_idx] -> is_packed[i], guard disabled attribute 0 (packed_compatible), and skip disabled attributes in _glMultiDrawArrays_CustomShadersIMPL and _glDrawArrays_CustomShadersIMPL.
+- utils/mem_utils.c / vitaGL.h / gxm.c / utils/glsl_utils.{c,h} / buffers.c / utils/wrcopy.c: align vgl_dcache_flush() ranges to 64-byte cache lines and add vglSetAllowKubridgeFlush(); add vgl_compiler_init_failed latch in vgl_ensure_shader_compiler() (reset in glReleaseShaderCompiler()) and call vglShaderCompilerLockInit() in init_gxm(); guard negative size / offset overflow in glNamedBufferSubData and avoid DMA copies behind dirty D-cache in buffers.c and utils/wrcopy.c.
+
+diff --git a/source/buffers.c b/source/buffers.c
+index c0bb2e8..c18f734 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -484,10 +484,11 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ 			vgl_fast_memcpy(gpu_buf->ptr, data, size);
+ 		} else
+ #endif
+-		{
++		if (vgl_addr_needs_dcache_flush(gpu_buf->ptr)) {
++			vgl_fast_memcpy(gpu_buf->ptr, data, size);
++			vgl_dcache_flush(gpu_buf->ptr, (size_t)size);
++		} else {
+ 			vgl_wr_copy(gpu_buf->ptr, data, size); // patch 0041: NEON/DMA write copy into uncached pool when vglSetWriteCopy asks
+-			if (vgl_addr_needs_dcache_flush(gpu_buf->ptr))
+-				vgl_dcache_flush(gpu_buf->ptr, (size_t)size);
+ 		}
+ 	}
+ }
+@@ -523,14 +524,14 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
+ 	} else if (!gpu_buf->ptr) {
+ 		SET_GL_ERROR(GL_OUT_OF_MEMORY)
+-	} else if (offset < 0 || offset + size > gpu_buf->size) {
++	} else if (offset < 0 || size < 0 || offset > gpu_buf->size || size > gpu_buf->size - offset) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE)
+ 	} else if (size == 0) {
+ 		vgl_log("%s:%d glNamedBufferSubData called with size 0. Skipping...\n", __FILE__, __LINE__);
+ 		return;
+ 	}
+ #else
+-	if (!gpu_buf || !gpu_buf->ptr || size == 0)
++	if (!gpu_buf || !gpu_buf->ptr || offset < 0 || size <= 0)
+ 		return;
+ #endif
+ 
+@@ -556,17 +557,14 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ #endif
+ 		}
+ 
+-		// Copying up previous data combined to modified data
+-#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+-		if (vgl_stream_is_cached_addr(gpu_buf->ptr) || vgl_stream_is_cached_addr(ptr)) {
++		// Copying up previous data combined to modified data (never sceDmacMemcpy behind dirty ARM D-cache)
++		if (vgl_addr_needs_dcache_flush(ptr) || vgl_addr_needs_dcache_flush(gpu_buf->ptr)) {
+ 			if (offset > 0)
+ 				vgl_fast_memcpy(ptr, gpu_buf->ptr, offset);
+ 			vgl_fast_memcpy(ptr + offset, data, size);
+ 			if (gpu_buf->size - size - offset > 0)
+ 				vgl_fast_memcpy(ptr + offset + size, (uint8_t *)gpu_buf->ptr + offset + size, gpu_buf->size - size - offset);
+-		} else
+-#endif
+-		{
++		} else {
+ 			if (offset > 0)
+ 				vgl_memcpy(ptr, gpu_buf->ptr, offset);
+ 			vgl_memcpy(ptr + offset, data, size);
+@@ -608,10 +606,11 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 			vglStreamMarkDirty(dst, (size_t)size);
+ 		} else
+ #endif
+-		{
++		if (vgl_addr_needs_dcache_flush(dst)) {
++			vgl_fast_memcpy(dst, data, size);
++			vgl_dcache_flush(dst, (size_t)size);
++		} else {
+ 			vgl_wr_copy(dst, data, size); // patch 0041
+-			if (vgl_addr_needs_dcache_flush(dst))
+-				vgl_dcache_flush(dst, (size_t)size);
+ 		}
+ 	}
+ }
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 66f496f..cade5ec 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -1594,12 +1594,14 @@ void reset_custom_shaders(void) {
+ 	vgl_uni_hist_gen = 0;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ 	vgl_direct_tex_prog = NULL;
+ 	vgl_direct_tex_prev_ident = 0;
+ }
+ 
+ uint32_t vgl_tex_state_gen = 1;
+ uint32_t vgl_tex_unit_dirty = ~0u;
++uint32_t vgl_direct_tex_stale = ~0u;
+ void *vgl_direct_tex_prog = NULL;
+ uint8_t vgl_direct_tex_prev_ident = 0;
+ 
+@@ -1610,6 +1612,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
+ 	vgl_direct_tex_prog = NULL;
+ 	vgl_direct_tex_prev_ident = 0;
++	vgl_direct_tex_stale = ~0u;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+@@ -1738,13 +1741,19 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	GLboolean is_packed[VERTEX_ATTRIBS_NUM];
+-	vgl_memset(is_packed, GL_TRUE, p->attr_num * sizeof(GLboolean));
++	// upstream c5f2359 / a5c5448: attribute 0 disabled (a constant) = nothing to pack against
++	GLboolean packed_compatible = cur_vao->vertex_attrib_state & (1 << p->attr_map[0]) ? GL_TRUE : GL_FALSE;
++	vgl_memset(is_packed, packed_compatible, p->attr_num * sizeof(GLboolean));
+ #else
+ 	GLboolean is_packed = p->attr_num > 1;
+ 	if (is_packed) {
+ #endif
+ 		for (int i = 0; i < p->attr_num; i++) {
+ 			uint8_t attr_idx = p->attr_map[i];
++#ifdef STRICT_DRAW_COMPLIANCE
++			if (!(cur_vao->vertex_attrib_state & (1 << attr_idx)))
++				continue; // disabled attributes use their constant value (upstream c5f2359)
++#endif
+ 			vbo *attr_vbo = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
+ 			if (attr_vbo) {
+ #ifdef STRICT_DRAW_COMPLIANCE
+@@ -1758,8 +1767,8 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ #endif
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 			} else {
+-				if (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
+-					is_packed[attr_idx] = GL_FALSE;
++				if (packed_compatible && !(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
++					is_packed[i] = GL_FALSE; // upstream 7fac544: indexed by draw slot (read as is_packed[i] below), not by attribute
+ 				}
+ #endif
+ 			}
+@@ -1864,6 +1873,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
+ 	vgl_direct_tex_prog = NULL;
+ 	vgl_direct_tex_prev_ident = 0;
++	vgl_direct_tex_stale = ~0u;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+@@ -1991,13 +2001,19 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	GLboolean is_packed[VERTEX_ATTRIBS_NUM];
+-	vgl_memset(is_packed, GL_TRUE, p->attr_num * sizeof(GLboolean));
++	// upstream c5f2359 / a5c5448: attribute 0 disabled (a constant) = nothing to pack against
++	GLboolean packed_compatible = cur_vao->vertex_attrib_state & (1 << p->attr_map[0]) ? GL_TRUE : GL_FALSE;
++	vgl_memset(is_packed, packed_compatible, p->attr_num * sizeof(GLboolean));
+ #else
+ 	GLboolean is_packed = p->attr_num > 1;
+ 	if (is_packed) {
+ #endif
+ 		for (int i = 0; i < p->attr_num; i++) {
+ 			uint8_t attr_idx = p->attr_map[i];
++#ifdef STRICT_DRAW_COMPLIANCE
++			if (!(cur_vao->vertex_attrib_state & (1 << attr_idx)))
++				continue; // disabled attributes use their constant value (upstream c5f2359)
++#endif
+ 			vbo *attr_vbo = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
+ 			if (attr_vbo) {
+ #ifdef STRICT_DRAW_COMPLIANCE
+@@ -2011,8 +2027,8 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 			} else {
+-				if (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
+-					is_packed[attr_idx] = GL_FALSE;
++				if (packed_compatible && !(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[attr_idx] && cur_vao->vertex_attrib_offsets[attr_idx] >= cur_vao->vertex_attrib_offsets[p->attr_map[0]])) {
++					is_packed[i] = GL_FALSE; // upstream 7fac544: indexed by draw slot (read as is_packed[i] below), not by attribute
+ 				}
+ #endif
+ 			}
+@@ -2144,7 +2160,8 @@ static __attribute__((noinline)) void direct_setup_shader_textures(program *p) {
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 	const uint32_t check_mask = ~0u;
+ #else
+-	const uint32_t check_mask = (same_prog || (p->direct_tex_identity && vgl_direct_tex_prev_ident)) ? vgl_tex_unit_dirty : ~0u;
++	const uint32_t check_mask = same_prog ? vgl_tex_unit_dirty :
++		((p->direct_tex_identity && vgl_direct_tex_prev_ident && ((vgl_samplers_active_mask & p->frag_texunit_mask) == 0)) ? (vgl_tex_unit_dirty | vgl_direct_tex_stale) : ~0u);
+ #endif
+ 	uint32_t fmask = 0;
+ 	uint8_t ident = (p->max_vert_texunit_idx == 0);
+@@ -2366,10 +2383,17 @@ static inline __attribute__((always_inline)) void direct_sync_textures(program *
+ #else
+ 	const uint8_t ident_ok = p->direct_tex_identity & vgl_direct_tex_prev_ident & ((vgl_samplers_active_mask & p->frag_texunit_mask) == 0);
+ #endif
+-	if (__builtin_expect((!ident_ok && vgl_direct_tex_prog != (void *)p) || (vgl_tex_unit_dirty & mask) != 0, 0)) {
++	const uint32_t dirty_mask = ident_ok ? (vgl_tex_unit_dirty | vgl_direct_tex_stale) : vgl_tex_unit_dirty;
++	if (__builtin_expect((!ident_ok && vgl_direct_tex_prog != (void *)p) || (dirty_mask & mask) != 0, 0)) {
+ 		direct_setup_shader_textures(p);
+ 		vgl_direct_tex_prog = (void *)p;
+ 		vgl_direct_tex_prev_ident = p->direct_tex_identity;
++		if (p->direct_tex_identity) {
++			vgl_direct_tex_stale &= ~p->texunit_mask;
++		} else {
++			const uint32_t stale_units = (p->max_frag_texunit_idx >= 32) ? ~0u : ((1u << p->max_frag_texunit_idx) - 1u);
++			vgl_direct_tex_stale |= stale_units;
++		}
+ 		vgl_tex_unit_dirty &= ~p->texunit_mask;
+ 	}
+ }
+@@ -2662,6 +2686,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 	vgl_direct_tex_prog = NULL;
+ 	vgl_direct_tex_prev_ident = 0;
++	vgl_direct_tex_stale = ~0u;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+@@ -3011,6 +3036,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
+ 	VGL_STREAM_FLUSH_IF_NEEDED()
+ 	vgl_direct_tex_prog = NULL;
+ 	vgl_direct_tex_prev_ident = 0;
++	vgl_direct_tex_stale = ~0u;
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required
+@@ -3621,6 +3647,7 @@ void glDeleteProgram(GLuint prog) {
+ 			vgl_direct_tex_prog = NULL;
+ 			vgl_direct_tex_prev_ident = 0;
+ 			vgl_tex_unit_dirty = ~0u;
++			vgl_direct_tex_stale = ~0u;
+ 		}
+ 		vgl_reset_draw_caches(p);
+ 		p->unif_vsize = 0;
+@@ -3768,6 +3795,7 @@ void glLinkProgram(GLuint progr) {
+ 		vgl_direct_tex_prog = NULL;
+ 		vgl_direct_tex_prev_ident = 0;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 	}
+ 	vgl_memset(p->direct_key, 0, sizeof(p->direct_key));
+ 	vgl_memset(p->direct_extra, 0, sizeof(p->direct_extra));
+@@ -4460,6 +4488,7 @@ inline void glUniform1i(GLint location, GLint v0) {
+ 			u->sampler_index = v0;
+ 			vgl_tex_state_gen++;
+ 			vgl_tex_unit_dirty = ~0u;
++			vgl_direct_tex_stale = ~0u;
+ 			vgl_direct_tex_prog = NULL;
+ 			vgl_direct_tex_prev_ident = 0;
+ 			program *cp = cur_program ? &progs[cur_program - 1] : NULL;
+@@ -4498,6 +4527,7 @@ inline void glUniform1iv(GLint location, GLsizei count, const GLint *value) {
+ 			u->sampler_index = value[0];
+ 			vgl_tex_state_gen++;
+ 			vgl_tex_unit_dirty = ~0u;
++			vgl_direct_tex_stale = ~0u;
+ 			vgl_direct_tex_prog = NULL;
+ 			vgl_direct_tex_prev_ident = 0;
+ 			program *cp = cur_program ? &progs[cur_program - 1] : NULL;
+@@ -5821,6 +5851,7 @@ void vglOverrideTexFormat(GLenum target) {
+ 	if (tex2d_override != prev) {
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 		vgl_direct_tex_prog = NULL;
+ 		vgl_direct_tex_prev_ident = 0;
+ 	}
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 77958e2..2cfddd8 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -940,7 +940,9 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 	sceGxmSetFragmentTexture(gxm_context, 0, tex);
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ 	vgl_direct_tex_prog = NULL;
++	vgl_direct_tex_prev_ident = 0;
+ 	
+ 	// Set stencil func to keep original data
+ 	sceGxmSetFrontStencilFunc(gxm_context,
+@@ -1007,7 +1009,9 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 	}
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ 	vgl_direct_tex_prog = NULL;
++	vgl_direct_tex_prev_ident = 0;
+ 	validate_depth_test();
+ 	change_depth_write((depth_mask_state && depth_test_state) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 	refresh_stencil_settings();
+@@ -1063,7 +1067,9 @@ GLint vglFramebufferDepthTexture(GLuint fb) {
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ 	vgl_direct_tex_prog = NULL;
++	vgl_direct_tex_prev_ident = 0;
+ 	return row;
+ }
+ #endif
+@@ -1093,7 +1099,9 @@ void vglTexImageDepthBuffer(GLenum target) {
+ 		tex->gxm_tex_ver++;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 		vgl_direct_tex_prog = NULL;
++		vgl_direct_tex_prev_ident = 0;
+ 	} break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+diff --git a/source/gxm.c b/source/gxm.c
+index 1f4b075..46acda9 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -510,6 +510,12 @@ static void shader_patcher_host_free_cb(void *user_data, void *mem) {
+ 	vgl_free(mem);
+ }
+ 
++static volatile uint32_t vgl_display_flip_failures = 0;
++
++uint32_t vglGetDisplayFlipFailures(void) {
++	return __atomic_load_n(&vgl_display_flip_failures, __ATOMIC_RELAXED);
++}
++
+ // sceDisplay callback
+ static void display_queue_callback(const void *callbackData) {
+ 	// Populating sceDisplay framebuffer parameters
+@@ -539,7 +545,8 @@ static void display_queue_callback(const void *callbackData) {
+ 		vgl_display_cb(cb_data->addr);
+ 
+ 	// Setting sceDisplay framebuffer
+-	sceDisplaySetFrameBuf(&display_fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++	if (sceDisplaySetFrameBuf(&display_fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0)
++		__atomic_fetch_add(&vgl_display_flip_failures, 1u, __ATOMIC_RELAXED);
+ 
+ 	// Performing VSync if enabled
+ 	if (vsync_interval)
+@@ -644,6 +651,7 @@ int garbage_collector(unsigned int args, void *arg) {
+ }
+ 
+ GLboolean vgl_lazy_shader_compiler = GL_FALSE;
++static GLboolean vgl_compiler_init_failed = GL_FALSE;
+ 
+ void vglSetLazyShaderCompiler(GLboolean enable) {
+ 	vgl_lazy_shader_compiler = enable ? GL_TRUE : GL_FALSE;
+@@ -675,7 +683,10 @@ GLboolean start_shader_compiler(void) {
+ 		shark_install_log_cb(shark_log_cb);
+ 		shark_set_warnings_level(SHARK_WARN_HIGH);
+ #endif
++		__atomic_store_n(&vgl_compiler_init_failed, GL_FALSE, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&is_shark_online, GL_TRUE, __ATOMIC_RELEASE);
++	} else {
++		__atomic_store_n(&vgl_compiler_init_failed, GL_TRUE, __ATOMIC_RELEASE);
+ 	}
+ 
+ 	return online;
+@@ -684,9 +695,15 @@ GLboolean start_shader_compiler(void) {
+ GLboolean vgl_ensure_shader_compiler(void) {
+ 	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
+ 		return GL_TRUE;
++	if (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE))
++		return GL_FALSE;
+ 	vgl_compiler_lock();
+ 	GLboolean ok = GL_TRUE;
+-	if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)) {
++	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)) {
++		ok = GL_TRUE;
++	} else if (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE)) {
++		ok = GL_FALSE;
++	} else {
+ 		if (port_vita_arena_bypass_push)
+ 			port_vita_arena_bypass_push();
+ 		ok = start_shader_compiler();
+@@ -718,6 +735,9 @@ void init_gxm(void) {
+ 	sceRazorGpuCaptureEnableSalvage("ux0:data/vitagl_gpucrash.sgx");
+ #endif
+ 
++	// Ensure shader compiler lock exists before any thread can invoke vgl_ensure_shader_compiler()
++	vglShaderCompilerLockInit();
++
+ 	// Initializing runtime shader compiler (unless deferred until first uncached compile)
+ 	if (!vgl_lazy_shader_compiler) {
+ 		start_shader_compiler();
+@@ -2301,6 +2321,7 @@ void glReleaseShaderCompiler(void) {
+ 		shark_end();
+ 		__atomic_store_n(&is_shark_online, GL_FALSE, __ATOMIC_RELEASE);
+ 	}
++	__atomic_store_n(&vgl_compiler_init_failed, GL_FALSE, __ATOMIC_RELEASE);
+ 	vgl_compiler_unlock();
+ }
+ 
+@@ -2351,6 +2372,10 @@ int vglMakeDisplayTexture(GLuint name) {
+ 		vgl_dd_note_fail(2, t, name, 0); // (no storage, or not 4096-aligned)
+ 		return 0;
+ 	}
++	if (vgl_mem_get_type_by_addr(t->data) != VGL_MEM_VRAM) {
++		vgl_dd_note_fail(9, t, name, 0); // (spilled outside CDRAM)
++		return 0;
++	}
+ 	if (vgl_dd_sync_for(t))
+ 		return 1;
+ 	if (sceGxmTextureGetFormat(&t->gxm_tex) != SCE_GXM_TEXTURE_FORMAT_A8B8G8R8 || (sceGxmTextureGetType(&t->gxm_tex) != SCE_GXM_TEXTURE_LINEAR && sceGxmTextureGetType(&t->gxm_tex) != SCE_GXM_TEXTURE_LINEAR_STRIDED)) {
+@@ -2375,7 +2400,7 @@ int vglMakeDisplayTexture(GLuint name) {
+ }
+ 
+ // Fills out[0..9] with the details of the last refusal (reason 1 name/count/not started, 2 storage or alignment, 3 format/type, 4 stride/size, 5 sync
+-// object; the texture's name, status, data pointer, format word, type word, stride, width, height; the display textures made so far) and returns
++// object, 9 outside CDRAM; the texture's name, status, data pointer, format word, type word, stride, width, height; the display textures made so far) and returns
+ // how many refusals there have been. 0: none.
+ uint32_t vglGetDisplayFailure(uint32_t *out) {
+ 	if (out)
+@@ -2420,6 +2445,7 @@ GLboolean vglSetTexAlphaOne(GLuint name, GLboolean on) {
+ 	t->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ 	return GL_TRUE;
+ }
+ 
+diff --git a/source/rt_gpu.c b/source/rt_gpu.c
+index db2da68..dcc520f 100644
+--- a/source/rt_gpu.c
++++ b/source/rt_gpu.c
+@@ -12,6 +12,7 @@ void vglSetAnisotropicFilter(uint32_t sceFilter) {
+ 		vgl_aniso_min = v;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 		vgl_direct_tex_prog = NULL;
+ 		vgl_direct_tex_prev_ident = 0;
+ 	}
+diff --git a/source/shared.h b/source/shared.h
+index 8192682..8c088d7 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -1352,6 +1352,7 @@ static inline __attribute__((always_inline)) GLboolean vgl_scene_ready(void) {
+ GLboolean start_shader_compiler(void); // Starts a shader compiler instance
+ extern GLboolean vgl_lazy_shader_compiler; // Defer loading libshacccg until first uncached compile
+ GLboolean vgl_ensure_shader_compiler(void); // Thread-safe lazy shader compiler startup
++int vglShaderCompilerLockInit(void);
+ void vgl_compiler_lock(void);
+ void vgl_compiler_unlock(void);
+ 
+@@ -1578,6 +1579,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ }
+ extern uint32_t vgl_tex_state_gen;
+ extern uint32_t vgl_tex_unit_dirty;
++extern uint32_t vgl_direct_tex_stale;
+ extern void *vgl_direct_tex_prog;
+ extern uint8_t vgl_direct_tex_prev_ident;
+ extern uint32_t vgl_samplers_active_mask;
+@@ -1613,6 +1615,7 @@ static inline __attribute__((always_inline)) void gxm_sc_reset(void) {
+ 	vgl_gxs_valid = 0;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ 	vgl_direct_tex_prog = NULL;
+ 	vgl_direct_tex_prev_ident = 0;
+ }
+@@ -1650,6 +1653,7 @@ static inline __attribute__((always_inline)) int gxm_sc_set_ftex(SceGxmContext *
+ 		vgl_direct_tex_prog = NULL;
+ 		vgl_direct_tex_prev_ident = 0;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 		int r = sceGxmSetFragmentTexture(ctx, idx, tex);
+ 		if (r) {
+ 			gxm_sc_ftex_valid &= ~bit;
+@@ -1667,6 +1671,7 @@ static inline __attribute__((always_inline)) int gxm_sc_set_ftex(SceGxmContext *
+ 		vgl_direct_tex_prog = NULL;
+ 		vgl_direct_tex_prev_ident = 0;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 	}
+ 	return sceGxmSetFragmentTexture(ctx, idx, tex);
+ }
+diff --git a/source/textures.c b/source/textures.c
+index 0fca621..5929d26 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -278,6 +278,7 @@ static inline __attribute__((always_inline)) void _glTexParameterx(texture *tex,
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexParameteri(texture *tex, GLenum target, GLenum pname, GLint param) {
+@@ -475,6 +476,7 @@ static inline __attribute__((always_inline)) void _glTexParameteri(texture *tex,
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexImage2D_CubeIMPL(texture *tex, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *data, int index) {
+@@ -596,6 +598,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_CubeIMPL(texture
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture *tex, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *data) {
+@@ -956,6 +959,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {
+@@ -1339,6 +1343,7 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ void _glCompressedTexImage2D(texture *tex, GLenum target, GLint level, GLenum internalFormat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) {
+@@ -1751,6 +1756,7 @@ void _glCompressedTexImage2D(texture *tex, GLenum target, GLint level, GLenum in
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ /*
+@@ -1771,6 +1777,7 @@ void glPixelStorei(GLenum pname, GLint param) {
+ 	}
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ inline __attribute__((always_inline)) void glGenTextures(GLsizei n, GLuint *res) {
+@@ -2313,6 +2320,7 @@ static void _glGenerateMipmapTex(texture *tex, GLboolean generate, int max_level
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ static void _glGenerateMipmap(GLenum target, GLboolean generate, int max_levels) {
+@@ -2783,6 +2791,7 @@ void glSamplerParameteri(GLuint target, GLenum pname, GLint param) {
+ 	}
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) {
+@@ -2847,12 +2856,14 @@ void vglTexAnisoOff(GLboolean off) {
+ 			tex->gxm_tex_ver++;
+ 			vgl_tex_state_gen++;
+ 			vgl_tex_unit_dirty = ~0u;
++			vgl_direct_tex_stale = ~0u;
+ 		}
+ 	} else if (minf == SCE_GXM_TEXTURE_FILTER_LINEAR) {
+ 		ti->control_words[0] = ((vgl_aniso_min << 10) & 0xC00) | (ti->control_words[0] & 0xFFFFF3FF);
+ 		tex->gxm_tex_ver++;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 	}
+ #else
+ 	(void)off;
+@@ -2919,6 +2930,7 @@ GLboolean vglTexMakeTiledTarget(void) {
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ 	return GL_TRUE;
+ }
+ GLboolean vglTexIsTiled(void) {
+@@ -2991,6 +3003,7 @@ void vglSetupTexture(GLenum target, void *data, SceGxmTextureFormat format, SceG
+ 	tex->gxm_tex_ver++;
+ 	vgl_tex_state_gen++;
+ 	vgl_tex_unit_dirty = ~0u;
++	vgl_direct_tex_stale = ~0u;
+ }
+ 
+ void vglOverloadTexDataPointer(GLenum target, void *data) {
+@@ -3012,6 +3025,7 @@ void vglOverloadTexDataPointer(GLenum target, void *data) {
+ 		tex->gxm_tex_ver++;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+@@ -3037,6 +3051,7 @@ void vglOverloadTexPaletteDataPointer(GLenum target, void *data) {
+ 		tex->gxm_tex_ver++;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+@@ -3059,6 +3074,7 @@ SceGxmTexture *vglGetGxmTexture(GLenum target) {
+ 		tex->gxm_tex_ver++;
+ 		vgl_tex_state_gen++;
+ 		vgl_tex_unit_dirty = ~0u;
++		vgl_direct_tex_stale = ~0u;
+ 		return &tex->gxm_tex;
+ 	default:
+ 		SET_GL_ERROR_WITH_RET(GL_INVALID_ENUM, NULL)
+diff --git a/source/utils/glsl_utils.c b/source/utils/glsl_utils.c
+index 7de3337..86dbbb8 100644
+--- a/source/utils/glsl_utils.c
++++ b/source/utils/glsl_utils.c
+@@ -187,6 +187,10 @@ int vglEnableAsyncCompiler(void) {
+ 	return 0;
+ }
+ 
++int vglShaderCompilerLockInit(void) {
++	return vglEnableAsyncCompiler();
++}
++
+ int vgl_compiler_enabled(void) {
+ 	return vgl_compiler_mutex_on;
+ }
+diff --git a/source/utils/glsl_utils.h b/source/utils/glsl_utils.h
+index 67ad5d0..d876365 100644
+--- a/source/utils/glsl_utils.h
++++ b/source/utils/glsl_utils.h
+@@ -54,6 +54,7 @@ extern glsl_override_t glsl_override;
+ #define GLSL_LOW() (glsl_override.active ? glsl_override.low : glsl_precision_low)
+ #define GLSL_FS_ONLY() (glsl_override.active ? glsl_override.fs_only : glsl_precision_fs_only)
+ int vgl_compiler_enabled(void);
++int vglShaderCompilerLockInit(void);
+ void vgl_compiler_lock(void);
+ void vgl_compiler_unlock(void);
+ extern GLenum prev_shader_type;
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 5487897..3c24e44 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -1010,10 +1010,14 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 			if (copy_bytes > size)
+ 				copy_bytes = size;
+ 			vgl_memcpy(texture_data, old_data, copy_bytes);
++			if (__builtin_expect(vgl_addr_needs_dcache_flush(texture_data), 0))
++				vgl_dcache_flush(texture_data, copy_bytes);
+ 			gpu_free_texture_data(tex);
+ 		}
+ 
+ 		// Performing a chain downscale process to generate requested mipmaps
++		GLboolean pending_transfer = GL_FALSE;
++		GLboolean had_transfer = GL_FALSE;
+ 		if (generate) {
+ 			SceGxmTransferFormat fmt = tex_format_to_transfer(format);
+ 			uint8_t *curPtr = (uint8_t *)texture_data;
+@@ -1029,15 +1033,24 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 				uint32_t curSrcStride = VGL_ALIGN(curWidth, 8);
+ 				uint32_t curDstStride = VGL_ALIGN(curWidth >> 1, 8);
+ 				uint8_t *dstPtr = curPtr + jumps[j];
++				int hw_ok = 0;
+ 				if (curWidth <= 1024 && curHeight <= 1024) {
+-					sceGxmTransferDownscale(
++					hw_ok = (sceGxmTransferDownscale(
+ 						fmt, curPtr, 0, 0,
+ 						curWidth, curHeight,
+ 						curSrcStride * bpp,
+ 						fmt, dstPtr, 0, 0,
+ 						curDstStride * bpp,
+-						NULL, 0, NULL);
+-				} else { // sceGxmTransferDownscale doesn't support higher sizes, so we go for CPU downscaling
++						NULL, 0, NULL) == 0);
++				}
++				if (hw_ok) {
++					pending_transfer = GL_TRUE;
++					had_transfer = GL_TRUE;
++				} else { // sceGxmTransferDownscale unsupported size or format rejection: fall back to CPU downscaling
++					if (pending_transfer) {
++						sceGxmTransferFinish();
++						pending_transfer = GL_FALSE;
++					}
+ 					for (int y = 0, y2 = 0; y < curHeight; y += 2, y2++) {
+ 						uint8_t *srcLine = curPtr + curSrcStride * bpp * y;
+ 						uint8_t *dstLine = dstPtr + curDstStride * bpp * y2;
+@@ -1045,11 +1058,18 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 							sceClibMemcpy(dstLine + x2 * bpp, srcLine + x * bpp, bpp);
+ 						}
+ 					}
++					if (__builtin_expect(vgl_addr_needs_dcache_flush(dstPtr), 0))
++						vgl_dcache_flush(dstPtr, jumps[j + 1]);
+ 				}
+ 				curPtr = dstPtr;
+ 				curWidth /= 2;
+ 				curHeight /= 2;
+ 			}
++			// Ensure all async hardware downscale transfers finish before any 3D draw samples mip levels 1..N
++			if (pending_transfer) {
++				sceGxmTransferFinish();
++				pending_transfer = GL_FALSE;
++			}
+ 		}
+ 
+ 		// Initializing texture in sceGxm
+@@ -1061,7 +1081,9 @@ void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 		tex->status = TEX_VALID;
+ 		tex->data = texture_data;
+ #ifndef TEXTURES_SPEEDHACK
+-		if (texture_data != old_data)
++		if (had_transfer)
++			tex->last_frame = vgl_framecount;
++		else if (texture_data != old_data)
+ 			tex->last_frame = OBJ_NOT_USED;
+ #endif
+ #ifdef HAVE_TEX_CACHE
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index 3a4fb54..b2c925c 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -633,23 +633,49 @@ vglMemType vgl_mem_get_type_by_addr(void *addr) {
+ extern void kuKernelFlushCaches(const void *ptr, SceSize len) __attribute__((weak));
+ extern int kuPowerGetSysClockFrequency(void) __attribute__((weak));
+ 
++static GLboolean vgl_allow_kubridge_flush = GL_TRUE;
++static int vgl_kubridge_flush_state = -1; // -1: unprobed, 0: unavailable/disallowed, 1: available
++
++void vglSetAllowKubridgeFlush(GLboolean allow) {
++	GLboolean want = allow ? GL_TRUE : GL_FALSE;
++	__atomic_store_n(&vgl_allow_kubridge_flush, want, __ATOMIC_RELEASE);
++	__atomic_store_n(&vgl_kubridge_flush_state, want ? -1 : 0, __ATOMIC_RELEASE);
++}
++
+ void vgl_dcache_flush(const void *addr, size_t size) {
+ 	if (!addr || !size)
+ 		return;
+-	static int kubridge_state = -1; // -1: unprobed, 0: unavailable, 1: available
+-	if (kubridge_state < 0) {
+-		void (*ku_flush)(const void *, SceSize) = kuKernelFlushCaches;
+-		int (*ku_clk)(void) = kuPowerGetSysClockFrequency;
+-		__asm__ volatile("" : "+r"(ku_flush), "+r"(ku_clk));
+-		kubridge_state = (ku_flush != NULL && (ku_clk == NULL || ku_clk() > 0)) ? 1 : 0;
+-	}
+-	if (kubridge_state > 0) {
+-		kuKernelFlushCaches(addr, (SceSize)size);
++	int st = __atomic_load_n(&vgl_kubridge_flush_state, __ATOMIC_ACQUIRE);
++	if (__builtin_expect(st < 0, 0)) {
++		if (!__atomic_load_n(&vgl_allow_kubridge_flush, __ATOMIC_ACQUIRE)) {
++			st = 0;
++		} else {
++			void (*ku_flush)(const void *, SceSize) = kuKernelFlushCaches;
++			int (*ku_clk)(void) = kuPowerGetSysClockFrequency;
++			__asm__ volatile("" : "+r"(ku_flush), "+r"(ku_clk));
++			st = (ku_flush != NULL && ku_clk != NULL && ku_clk() > 0) ? 1 : 0;
++		}
++		__atomic_store_n(&vgl_kubridge_flush_state, st, __ATOMIC_RELEASE);
++	}
++	uintptr_t start = (uintptr_t)addr & ~(uintptr_t)63u;
++	uintptr_t end = ((uintptr_t)addr + size + 63u) & ~(uintptr_t)63u;
++	if (end <= start)
++		return;
++	if (st > 0) {
++		kuKernelFlushCaches((const void *)start, (SceSize)(end - start));
+ 		return;
+ 	}
+ 	vglMemType type = vgl_mem_get_type_by_addr((void *)addr);
+ 	if ((unsigned)type < VGL_MEM_ALL && mempool_uid[type] >= 0) {
+-		sceKernelSyncVMDomain(mempool_uid[type], (void *)addr, (SceSize)size);
++		int r = sceKernelSyncVMDomain(mempool_uid[type], (void *)start, (SceSize)(end - start));
++		if (r < 0) {
++			static GLboolean warned_syncvm = GL_FALSE;
++			if (!warned_syncvm) {
++				warned_syncvm = GL_TRUE;
++				vgl_log("[VGL_DCACHE] warning: sceKernelSyncVMDomain(type=%d, uid=0x%08X, addr=%p, size=%u) failed: 0x%08X\n",
++					(int)type, (unsigned)mempool_uid[type], (void *)start, (unsigned)(end - start), (unsigned)r);
++			}
++		}
+ 	}
+ }
+ 
+diff --git a/source/utils/wrcopy.c b/source/utils/wrcopy.c
+index 1f84e97..35ee696 100644
+--- a/source/utils/wrcopy.c
++++ b/source/utils/wrcopy.c
+@@ -3,6 +3,7 @@
+  *  - vgl_wr_copy: NEON 64B / vstm 128B / DMA copies into uncached pools (stream buffers, uniform ring) with mode 3 -> mode 1 NEON fallback.
+  *  - vgl_tex_copy: DMA engine contiguous linear texture upload copy (8 KiB+, full span strictly below 0x81000000).
+  */
++#include "../shared.h"
+ #include <stdint.h>
+ #include <string.h>
+ #include <psp2/kernel/clib.h>
+@@ -145,6 +146,12 @@ void vglTextureCopyStats(uint32_t *out6) {
+ 		out6[i] = vgl_tex_stat[i];
+ }
+ void vgl_tex_copy(void *dst, const void *src, uint32_t n) {
++	if (__builtin_expect(vgl_addr_needs_dcache_flush(dst), 0)) {
++		vgl_tex_stat[3]++;
++		vgl_fast_memcpy(dst, src, n);
++		vgl_dcache_flush(dst, n);
++		return;
++	}
+ 	const int m = vgl_tex_mode;
+ 	if (m == 0) {
+ 		vgl_fast_memcpy(dst, src, n);
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index c28300d..4bdeb7c 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1302,6 +1302,7 @@ uint32_t vglGetDirectFlips(void);
+ uint32_t vglGetDirectRefusals(void);
+ uint32_t vglGetDisplayTextures(void);
+ uint32_t vglGetDisplayFailure(uint32_t *out); // patch 0032: the last vglMakeDisplayTexture refusal's details (10 words); returns the refusal count
++uint32_t vglGetDisplayFlipFailures(void); // patch 0061: count of failed sceDisplaySetFrameBuf calls in display_queue_callback
+ 
+ // Replaces original texture data pointer with a new one in a GL texture.
+ void vglOverloadTexDataPointer(GLenum target, void *data);
+@@ -1423,6 +1424,7 @@ void vglReserveTextureLevels(GLsizei width, GLsizei height, GLint levels);
+ // object and touching no GXM state, so any thread but the GL thread's may call it. 0: both entries are in the cache; else see
+ // custom_shaders.c (bit 0x100: a failure; -1: cannot run).
+ int vglEnableAsyncCompiler(void);
++int vglShaderCompilerLockInit(void);
+ int vglCompileShaderPairToCache(const char *vs_src, const char *fs_src, GLboolean fs_low_precision, int *compiled);
+ 
+ // Allows to swap between triple and double buffering. Default value: GL_TRUE.
+@@ -1534,6 +1536,9 @@ void vglSetLazyClear(GLboolean on);
+ // Returns number of unused custom program slots (MAX_CUSTOM_PROGRAMS - live).
+ unsigned vglGetFreeProgramSlots(void);
+ 
++// Safe Mode gate for kubridge D-cache flush probing/calls (default GL_TRUE; GL_FALSE forces sceKernelSyncVMDomain fallback).
++void vglSetAllowKubridgeFlush(GLboolean allow);
++
+ // Allows vitaGL to use newlib memory once all internal mempools are exhausted. Default value: GL_TRUE.
+ void vglUseExtraMem(GLboolean usage);
+ 

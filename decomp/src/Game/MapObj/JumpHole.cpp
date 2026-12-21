@@ -227,14 +227,16 @@ void JumpHole::bindHole() {
     }
 
     mBindVelocity *= MR::calcNerveValue(this, ::sForceSetStartTime, ::sForceSetEndTime, ::sBallToCenterFreq, ::sBallToCenterEndFreq);
-    mBoundSensor->mHost->mVelocity.set(position - previous);
-
-    if (position.squared(previous) < 0.1f * 0.1f) {
-        mBindVelocity.zero();
-    }
 #ifdef TARGET_PC
-    BallGoalDbg::holeBindCheck("JumpHole", this, mBoundSensor->mHost, &position, &mBindVelocity, previous, portVelIn, radius, result);  // (3.2.1, #54/#55)
+    if (!BallGoalDbg::holeBindCheck("JumpHole", this, mBoundSensor->mHost, &position, &mBindVelocity, previous, portVelIn, radius, result))  // (3.2.1, #54/#55)
 #endif
+    {
+        mBoundSensor->mHost->mVelocity.set(position - previous);
+
+        if (position.squared(previous) < 0.1f * 0.1f) {
+            mBindVelocity.zero();
+        }
+    }
 }
 
 void JumpHole::initParabola(const TVec3f& rPosition) {

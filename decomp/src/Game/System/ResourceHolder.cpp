@@ -228,12 +228,12 @@ ResFileInfo* ResourceHolder::createAndRegisterObject(const char* pName, void* pD
     if (strstr(pName, ".bdl") != nullptr) {
         OSLockMutex(&MR::MutexHolder< 0 >::sMutex);
 #ifdef __vita__
-        if (MR::strcasecmp(pName, "CometNearOrbitSky.bdl") == 0) {
+        if (MR::strcasecmp(pName, "CometNearOrbitSky.bdl") == 0 || MR::strcasecmp(pName, "VROrbit.bdl") == 0) {
             const char* enabled = std::getenv("GXV_TITLE_CLOUD");
             if (!enabled || std::strcmp(enabled, "0") != 0) {
                 const s32 n = mArchive->getResSize(pData);
                 const bool applied = n > 0 && port::titlecloud::BaseCloud(pData, static_cast<size_t>(n));
-                port_log_summary("C183: title Cloud01k %s (%d BDL bytes)",
+                port_log_summary("C183: %s Cloud01k %s (%d BDL bytes)", pName,
                                  applied ? "base-level linear sampler" : "authored sampler: unmatched model", n);
             }
         }

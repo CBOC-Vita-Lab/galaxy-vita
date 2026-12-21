@@ -6,6 +6,7 @@
 // failed seek (the callers all handle that: the loading screen falls back to a plain background, a pack that cannot be read is
 // not used). Every other seek goes on to the library unchanged.
 #include <errno.h>
+#include <fcntl.h>
 #include <reent.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,6 +30,52 @@ void port_vita_arena_bypass_push(void) __attribute__((weak));
 void port_vita_arena_bypass_pop(void) __attribute__((weak));
 off_t __real__lseek_r(struct _reent* reent, int fd, off_t offset, int whence);
 
+#ifdef __vita__
+static int sLseekLayoutFallback = 0;  // 0 = direct sceIoLseek32 fast path, 1 = fallback to __real__lseek_r
+static int sLseekSelfTestRan = 0;
+
+static void RunLseekLayoutSelfTest() {
+    if (__atomic_exchange_n(&sLseekSelfTestRan, 1, __ATOMIC_ACQ_REL) != 0) return;
+    static const char* const kProbePaths[] = {
+        "app0:eboot.bin",
+        "ux0:data/smg/log.txt",
+    };
+    int fd = -1;
+    const char* usedPath = nullptr;
+    for (const char* path : kProbePaths) {
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            usedPath = path;
+            break;
+        }
+    }
+    if (fd < 0) return;
+    bool ok = false;
+    void* descriptor = __vita_fd_grab(fd);
+    if (descriptor) {
+        const auto* raw = static_cast<const unsigned char*>(descriptor);
+        SceUID uid = -1;
+        memcpy(&uid, raw, sizeof(uid));
+        const bool isFile = (raw[4] == 0);
+        const long posCur = isFile ? sceIoLseek32(uid, 0, SEEK_CUR) : -1;
+        const long posEnd = isFile ? sceIoLseek32(uid, 0, SEEK_END) : -1;
+        const long pos4 = (isFile && posEnd >= 4) ? sceIoLseek32(uid, 4, SEEK_SET) : 4;
+        __vita_fd_drop(descriptor);
+        struct _reent* r = _REENT;
+        const off_t realEnd = __real__lseek_r(r, fd, 0, SEEK_END);
+        ok = isFile && posCur == 0 && posEnd >= 0 && pos4 == 4 && realEnd == static_cast<off_t>(posEnd);
+    }
+    close(fd);
+    if (!ok) {
+        __atomic_store_n(&sLseekLayoutFallback, 1, __ATOMIC_RELEASE);
+        if (port_log_summary) {
+            port_log_summary("io: lseek newlib descriptor layout self-test FAILED on %s; falling back to __real__lseek_r",
+                             usedPath ? usedPath : "probe");
+        }
+    }
+}
+#endif
+
 off_t __wrap__lseek_r(struct _reent* reent, int fd, off_t offset, int whence) {
     void* descriptor = (fd >= 0) ? __vita_fd_grab(fd) : nullptr;
     if (!descriptor) {
@@ -39,6 +86,10 @@ off_t __wrap__lseek_r(struct _reent* reent, int fd, off_t offset, int whence) {
         return static_cast<off_t>(-1);
     }
 #ifdef __vita__
+    if (__atomic_load_n(&sLseekLayoutFallback, __ATOMIC_ACQUIRE) != 0) {
+        __vita_fd_drop(descriptor);
+        return __real__lseek_r(reent, fd, offset, whence);
+    }
     // VitaSDK's linked newlib _lseek_r reads SceUID at offset 0 and descriptor type at offset 4.
     // Keep this single grabbed reference across sceIoLseek32 so dropping then re-grabbing fd
     // cannot race with close/reopen on another thread.
@@ -103,7 +154,12 @@ FILE* __wrap_freopen(const char* path, const char* mode, FILE* stream) {
 }
 int __real_fclose(FILE* stream);
 static int sFcloseLock = 1;   // (read once, by port_fd_guard_configure, before the threads that matter exist; a plain int: a stale 1 only keeps the lock)
-void port_fd_guard_configure(const char* fcloseLock) { sFcloseLock = !(fcloseLock && fcloseLock[0] == '0'); }
+void port_fd_guard_configure(const char* fcloseLock) {
+    sFcloseLock = !(fcloseLock && fcloseLock[0] == '0');
+#ifdef __vita__
+    RunLseekLayoutSelfTest();
+#endif
+}
 int __wrap_fclose(FILE* stream) {
     if (!sFcloseLock) return __real_fclose(stream);
     StdioLockGuard hold;

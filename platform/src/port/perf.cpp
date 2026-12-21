@@ -4859,6 +4859,9 @@ const char* LockFilePath() {
     const char* e = getenv("GXV_Q30_LOCK_FILE");
     return e && *e ? e : "ux0:data/smg/q30lock.txt";
 }
+#ifndef GXV_Q30_BUILD_STAMP
+#define GXV_Q30_BUILD_STAMP "3.2.3"
+#endif
 void LockMemLoad() {
     if (sLockMemLoaded) return;
     sLockMemLoaded = true;
@@ -4867,13 +4870,18 @@ void LockMemLoad() {
     static char buf[8192];
     const size_t n = fread(buf, 1, sizeof buf, f);
     fclose(f);
-    const int got = sLockMem.Parse(buf, n);
-    port_log_summary("q30lock: %d stages read from %s", got, LockFilePath());
+    bool mismatch = false;
+    const int got = sLockMem.Parse(buf, n, GXV_Q30_BUILD_STAMP, &mismatch);
+    if (mismatch) {
+        port_log_summary("q30lock: stale list at %s (not build=%s): reset for fresh measurements", LockFilePath(), GXV_Q30_BUILD_STAMP);
+    } else {
+        port_log_summary("q30lock: %d stages read from %s (build=%s)", got, LockFilePath(), GXV_Q30_BUILD_STAMP);
+    }
 }
 void LockMemSave() {
     if (!sLockMem.dirty) return;
     static char buf[8192];
-    const int n = sLockMem.Format(buf, sizeof buf);
+    const int n = sLockMem.Format(buf, sizeof buf, GXV_Q30_BUILD_STAMP);
     if (CardAsyncOn()) {
         // hitch30: this runs on the thread that ends a picture (LockDrain, from port_q30lock_picture): create + remove + rename of the card file was
         // 0.4-0.6 s in play each time the ladder learned something. Queued now; the card-write thread does it. A full queue leaves the memory dirty:

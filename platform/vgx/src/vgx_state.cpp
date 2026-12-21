@@ -28,6 +28,12 @@
 namespace vgx {
 
 State g;
+#if !defined(VGX_CLONE_B)
+// FEGX-O2: rows of xfPos/xfNrm/xfPost modified since the last OP_MTX delta send (read/cleared by vgx_fesplit.cpp).
+uint64_t g_mtxPosUnsent = ~0ull;
+uint32_t g_mtxNrmUnsent = ~0u;
+uint64_t g_mtxPostUnsent = ~0ull;
+#endif
 
 static GuestHooks g_hooks;
 bool FixLodBias() {
@@ -649,6 +655,21 @@ static void LightFactsUpdate(uint32_t l) {
     g.ltDist1 = nd;
     g.xfKeyDirty = true;
 }
+#if !defined(VGX_CLONE_B)
+static inline void MarkMtxPosUnsent(uint64_t mask) { g_mtxPosUnsent |= mask; }
+static inline void MarkMtxNrmUnsent(uint32_t mask) { g_mtxNrmUnsent |= mask; }
+static inline void MarkMtxPostUnsent(uint64_t mask) { g_mtxPostUnsent |= mask; }
+#else
+static inline void MarkMtxPosUnsent(uint64_t) {}
+static inline void MarkMtxNrmUnsent(uint32_t) {}
+static inline void MarkMtxPostUnsent(uint64_t) {}
+#endif
+static inline uint64_t RowSpanMask64(uint32_t r0, uint32_t r1) {
+    return r1 - r0 >= 63 ? ~0ull : ((1ull << (r1 - r0 + 1)) - 1ull) << r0;
+}
+static inline uint32_t RowSpanMask32(uint32_t r0, uint32_t r1) {
+    return r1 - r0 >= 31 ? ~0u : ((1u << (r1 - r0 + 1)) - 1u) << r0;
+}
 static void WriteXFWord(uint32_t a, uint32_t w) {
     // (the register block first: the single words the game sends, matrix indices, texture-coordinate set-up, projection, are
     // nearly all there, and the ranges do not overlap, so the order does not matter)
@@ -661,15 +682,15 @@ static void WriteXFWord(uint32_t a, uint32_t w) {
         }
     } else if (a < 0x100) {
         float& f = g.xfPos[a >> 2][a & 3];
-        if (f2u(f) != w) { f = u2f(w); g.xfPosRowsDirty |= 1ull << (a >> 2); }
+        if (f2u(f) != w) { f = u2f(w); const uint64_t bit = 1ull << (a >> 2); g.xfPosRowsDirty |= bit; MarkMtxPosUnsent(bit); }
     } else if (a >= 0x400 && a < 0x460) {
         const uint32_t o = a - 0x400;
         float& f = g.xfNrm[o / 3][o % 3];
-        if (f2u(f) != w) { f = u2f(w); g.xfMtxDirty = true; }
+        if (f2u(f) != w) { f = u2f(w); g.xfMtxDirty = true; MarkMtxNrmUnsent(1u << (o / 3)); }
     } else if (a >= 0x500 && a < 0x600) {
         const uint32_t o = a - 0x500;
         float& f = g.xfPost[o >> 2][o & 3];
-        if (f2u(f) != w) { f = u2f(w); g.xfMtxDirty = true; }
+        if (f2u(f) != w) { f = u2f(w); g.xfMtxDirty = true; MarkMtxPostUnsent(1ull << (o >> 2)); }
     } else if (a >= 0x600 && a < 0x680) {
         const uint32_t o = a - 0x600;
         uint32_t& d = g.xfLight[o >> 4][o & 15];
@@ -708,7 +729,7 @@ void WriteXF(uint32_t addr, uint32_t count, const uint32_t* w) {
     // instead of a classification per word.
     if (count == 12 && addr <= 244 && (addr & 3u) == 0) {
         const uint32_t row = addr >> 2;
-        if (StorePositionRows(g.xfPos[row], w)) g.xfPosRowsDirty |= 7ull << row;
+        if (StorePositionRows(g.xfPos[row], w)) { const uint64_t m = 7ull << row; g.xfPosRowsDirty |= m; MarkMtxPosUnsent(m); }
         return;
     }
     if (count > 1) {
@@ -716,8 +737,9 @@ void WriteXF(uint32_t addr, uint32_t count, const uint32_t* w) {
             float* dst = &g.xfPos[0][0] + addr; // rows of 4 are contiguous in address order
             if (!SameWords(dst, w, count)) {
                 CopyWords(dst, w, count);
-                const uint32_t r0 = addr >> 2, r1 = (addr + count - 1) >> 2;
-                g.xfPosRowsDirty |= (r1 - r0 >= 63 ? ~0ull : ((1ull << (r1 - r0 + 1)) - 1ull) << r0);
+                const uint64_t m = RowSpanMask64(addr >> 2, (addr + count - 1) >> 2);
+                g.xfPosRowsDirty |= m;
+                MarkMtxPosUnsent(m);
             }
             return;
         }
@@ -735,12 +757,20 @@ void WriteXF(uint32_t addr, uint32_t count, const uint32_t* w) {
         }
         if (addr >= 0x400 && addr + count <= 0x460) {
             float* dst = &g.xfNrm[0][0] + (addr - 0x400);
-            if (!SameWords(dst, w, count)) { CopyWords(dst, w, count); g.xfMtxDirty = true; }
+            if (!SameWords(dst, w, count)) {
+                CopyWords(dst, w, count);
+                g.xfMtxDirty = true;
+                MarkMtxNrmUnsent(RowSpanMask32((addr - 0x400) / 3, (addr + count - 1 - 0x400) / 3));
+            }
             return;
         }
         if (addr >= 0x500 && addr + count <= 0x600) {
             float* dst = &g.xfPost[0][0] + (addr - 0x500);
-            if (!SameWords(dst, w, count)) { CopyWords(dst, w, count); g.xfMtxDirty = true; }
+            if (!SameWords(dst, w, count)) {
+                CopyWords(dst, w, count);
+                g.xfMtxDirty = true;
+                MarkMtxPostUnsent(RowSpanMask64((addr - 0x500) >> 2, (addr + count - 1 - 0x500) >> 2));
+            }
             return;
         }
     }
@@ -775,17 +805,24 @@ void WriteXFBE(uint32_t addr, uint32_t count, const uint8_t* be) {
     if (count > 1 && count <= 16 && RegShadow() == 1) { // (GXV_REGSHADOW: the matrix memories in one pass)
         if (addr < 0x100 && addr + count <= 0x100) {
             if (SwapStoreDiff(&g.xfPos[0][0] + addr, be, count)) {
-                const uint32_t r0 = addr >> 2, r1 = (addr + count - 1) >> 2;
-                g.xfPosRowsDirty |= (r1 - r0 >= 63 ? ~0ull : ((1ull << (r1 - r0 + 1)) - 1ull) << r0);
+                const uint64_t m = RowSpanMask64(addr >> 2, (addr + count - 1) >> 2);
+                g.xfPosRowsDirty |= m;
+                MarkMtxPosUnsent(m);
             }
             return;
         }
         if (addr >= 0x400 && addr + count <= 0x460) {
-            if (SwapStoreDiff(&g.xfNrm[0][0] + (addr - 0x400), be, count)) g.xfMtxDirty = true;
+            if (SwapStoreDiff(&g.xfNrm[0][0] + (addr - 0x400), be, count)) {
+                g.xfMtxDirty = true;
+                MarkMtxNrmUnsent(RowSpanMask32((addr - 0x400) / 3, (addr + count - 1 - 0x400) / 3));
+            }
             return;
         }
         if (addr >= 0x500 && addr + count <= 0x600) {
-            if (SwapStoreDiff(&g.xfPost[0][0] + (addr - 0x500), be, count)) g.xfMtxDirty = true;
+            if (SwapStoreDiff(&g.xfPost[0][0] + (addr - 0x500), be, count)) {
+                g.xfMtxDirty = true;
+                MarkMtxPostUnsent(RowSpanMask64((addr - 0x500) >> 2, (addr + count - 1 - 0x500) >> 2));
+            }
             return;
         }
     }
@@ -890,7 +927,7 @@ static inline __attribute__((always_inline)) void WriteXFRegLE(uint32_t addr, ui
 void WriteXFLE(uint32_t addr, uint32_t count, const uint8_t* le) {
     if (count == 12 && addr <= 244 && (addr & 3u) == 0) {
         const uint32_t row = addr >> 2;
-        if (StorePositionRowsLE(g.xfPos[row], le)) g.xfPosRowsDirty |= 7ull << row;
+        if (StorePositionRowsLE(g.xfPos[row], le)) { const uint64_t m = 7ull << row; g.xfPosRowsDirty |= m; MarkMtxPosUnsent(m); }
         return;
     }
     if (addr >= 0x1000 && addr + count <= 0x1058) {
@@ -900,17 +937,24 @@ void WriteXFLE(uint32_t addr, uint32_t count, const uint8_t* le) {
     if (count > 1 && count <= 16 && RegShadow() == 1) {
         if (addr < 0x100 && addr + count <= 0x100) {
             if (StoreDiffLE(&g.xfPos[0][0] + addr, le, count)) {
-                const uint32_t r0 = addr >> 2, r1 = (addr + count - 1) >> 2;
-                g.xfPosRowsDirty |= (r1 - r0 >= 63 ? ~0ull : ((1ull << (r1 - r0 + 1)) - 1ull) << r0);
+                const uint64_t m = RowSpanMask64(addr >> 2, (addr + count - 1) >> 2);
+                g.xfPosRowsDirty |= m;
+                MarkMtxPosUnsent(m);
             }
             return;
         }
         if (addr >= 0x400 && addr + count <= 0x460) {
-            if (StoreDiffLE(&g.xfNrm[0][0] + (addr - 0x400), le, count)) g.xfMtxDirty = true;
+            if (StoreDiffLE(&g.xfNrm[0][0] + (addr - 0x400), le, count)) {
+                g.xfMtxDirty = true;
+                MarkMtxNrmUnsent(RowSpanMask32((addr - 0x400) / 3, (addr + count - 1 - 0x400) / 3));
+            }
             return;
         }
         if (addr >= 0x500 && addr + count <= 0x600) {
-            if (StoreDiffLE(&g.xfPost[0][0] + (addr - 0x500), le, count)) g.xfMtxDirty = true;
+            if (StoreDiffLE(&g.xfPost[0][0] + (addr - 0x500), le, count)) {
+                g.xfMtxDirty = true;
+                MarkMtxPostUnsent(RowSpanMask64((addr - 0x500) >> 2, (addr + count - 1 - 0x500) >> 2));
+            }
             return;
         }
     }
@@ -1105,6 +1149,9 @@ void InitState(State& s) {
         g_clipDirty = true;
         g_layoutDirtyMask = 0xFF;
         g_ourLayoutDirty = true;
+        MarkMtxPosUnsent(~0ull);
+        MarkMtxNrmUnsent(~0u);
+        MarkMtxPostUnsent(~0ull);
     }
 }
 void ResetState() { J3n2Flush(); InitState(g); }
@@ -1381,6 +1428,7 @@ inline bool NeonScaleOk(float scale) {
 template <int IDX, int TYPE, int N, bool PAD, bool LE, bool POS_DEFAULTS = false, bool NEON = true>
 __attribute__((noinline)) uint32_t DecodeAttr(const uint8_t* s, uint8_t* o, uint32_t count, uint32_t ss, uint32_t os, const uint8_t* adata,
                                               uint32_t astride, uint32_t maxOff, float scale) {
+    uint32_t oob = 0;
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(VGX_NO_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     if constexpr (IDX == 0 && TYPE == C_F32 && !PAD && (N == 2 || N == 3)) {
         if constexpr (N == 2) {
@@ -1498,8 +1546,61 @@ __attribute__((noinline)) uint32_t DecodeAttr(const uint8_t* s, uint8_t* o, uint
             }
         }
     }
+    if constexpr (NEON && IDX == 2 && !PAD && !POS_DEFAULTS && (N == 2 || N == 3) && (TYPE == C_S16 || TYPE == C_F32)) {
+        // Melee 8bc19e2: 16-bit indexed S16/F32 attributes (2 vertices per iteration; unaligned-safe via memcpy / byte-lane vst1_u8).
+        if (count >= 2 && NeonDecodeMode() != 0 && (TYPE == C_F32 || NeonScaleOk(scale))) {
+            if constexpr (TYPE == C_S16) {
+                const float32x4_t vs = vdupq_n_f32(scale);
+                for (; count >= 2; count -= 2, s += 2 * ss, o += 2 * os) {
+                    const uint32_t off0 = static_cast<uint32_t>(be16(s)) * astride;
+                    const uint32_t off1 = static_cast<uint32_t>(be16(s + ss)) * astride;
+                    const bool b0 = off0 > maxOff, b1 = off1 > maxOff;
+                    oob |= static_cast<uint32_t>(b0 | b1);
+                    const uint8_t* e0 = b0 ? kZero : adata + off0;
+                    const uint8_t* e1 = b1 ? kZero : adata + off1;
+                    uint32_t w0, w1;
+                    std::memcpy(&w0, e0, 4);
+                    std::memcpy(&w1, e1, 4);
+                    int16x4_t hxy = vreinterpret_s16_u64(vcreate_u64(static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32)));
+                    if constexpr (!LE) hxy = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_s16(hxy)));
+                    const float32x4_t f = vmulq_f32(vcvtq_f32_s32(vmovl_s16(hxy)), vs);
+                    vst1_u8(o, vreinterpret_u8_f32(vget_low_f32(f)));
+                    vst1_u8(o + os, vreinterpret_u8_f32(vget_high_f32(f)));
+                    if constexpr (N == 3) {
+                        uint16_t z0, z1;
+                        std::memcpy(&z0, e0 + 4, 2);
+                        std::memcpy(&z1, e1 + 4, 2);
+                        int16x4_t hz = vreinterpret_s16_u64(vcreate_u64(static_cast<uint64_t>(z0) | (static_cast<uint64_t>(z1) << 16)));
+                        if constexpr (!LE) hz = vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_s16(hz)));
+                        const uint32x4_t wz = vreinterpretq_u32_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(hz)), vs));
+                        const uint32_t fz0 = vgetq_lane_u32(wz, 0), fz1 = vgetq_lane_u32(wz, 1);
+                        std::memcpy(o + 8, &fz0, 4);
+                        std::memcpy(o + os + 8, &fz1, 4);
+                    }
+                }
+            } else {
+                for (; count >= 2; count -= 2, s += 2 * ss, o += 2 * os) {
+                    const uint32_t off0 = static_cast<uint32_t>(be16(s)) * astride;
+                    const uint32_t off1 = static_cast<uint32_t>(be16(s + ss)) * astride;
+                    const bool b0 = off0 > maxOff, b1 = off1 > maxOff;
+                    oob |= static_cast<uint32_t>(b0 | b1);
+                    const uint8_t* e0 = b0 ? kZero : adata + off0;
+                    const uint8_t* e1 = b1 ? kZero : adata + off1;
+                    uint8x8_t xy0 = vld1_u8(e0), xy1 = vld1_u8(e1);
+                    if constexpr (!LE) { xy0 = vrev32_u8(xy0); xy1 = vrev32_u8(xy1); }
+                    vst1_u8(o, xy0);
+                    vst1_u8(o + os, xy1);
+                    if constexpr (N == 3) {
+                        const uint32_t z0 = rd32(e0 + 8, LE), z1 = rd32(e1 + 8, LE);
+                        std::memcpy(o + 8, &z0, 4);
+                        std::memcpy(o + os + 8, &z1, 4);
+                    }
+                }
+            }
+            if (count == 0) return oob;
+        }
+    }
 #endif
-    uint32_t oob = 0;
     const uint32_t* const lut = (TYPE == C_S8 || TYPE == C_U8) ? ByteLut(TYPE == C_S8, scale) : nullptr;
     for (uint32_t v = 0; v < count; ++v, s += ss, o += os) {
         const uint8_t* e = AttrElem<IDX>(s, adata, astride, maxOff, oob);
@@ -3901,7 +4002,11 @@ void FxMergeRun(const uint8_t* p, uint32_t n) {
         const uint8_t t = *q;
         if (t == 0x62) q += 9;
         else if (t == 0x10 && end - q >= 5) q += 5u + ((be16(q + 1) & 0xFu) + 1u) * 4u;
-        else if (t == 0x40) { q += 10; ++calls; }
+        else if (t == kNativeXfLeOp && end - q >= 5) {
+            const uint32_t cnt = le16(q + 3);
+            if (cnt == 0 || cnt > 16) break;
+            q += 5u + cnt * 4u;
+        } else if (t == 0x40) { q += 10; ++calls; }
         else break;
     }
     const bool memo = calls >= 2;
@@ -3920,6 +4025,12 @@ void FxMergeRun(const uint8_t* p, uint32_t n) {
             const uint32_t cnt = (be16(p + 1) & 0xFu) + 1u, addr = be16(p + 3);
             if (static_cast<uint32_t>(end - p) < 5u + cnt * 4u) break;
             WriteXFBE(addr, cnt, p + 5);
+            if (addr + cnt > 0x100) g_fxMemo.valid = false; // (only matrix memory below 0x100 is known to leave a decode as it was)
+            p += 5u + cnt * 4u;
+        } else if (t == kNativeXfLeOp && end - p >= 5) {
+            const uint32_t addr = le16(p + 1), cnt = le16(p + 3);
+            if (cnt == 0 || cnt > 16 || static_cast<uint32_t>(end - p) < 5u + cnt * 4u) break;
+            WriteXFLE(addr, cnt, p + 5);
             if (addr + cnt > 0x100) g_fxMemo.valid = false; // (only matrix memory below 0x100 is known to leave a decode as it was)
             p += 5u + cnt * 4u;
         } else if (t == 0x40 && end - p >= 10) {
@@ -4174,7 +4285,7 @@ static uint32_t ProcessStreamT(const uint8_t* p, uint32_t nbytes, bool inList, b
             if (end - p < 4) { cut = cmdStart; break; }
             const uint32_t addr = le16(p);
             const uint32_t n = le16(p + 2);
-            if (static_cast<uint32_t>(end - p) < 4u + n * 4u) { cut = cmdStart; break; }
+            if (n == 0 || n > 16 || static_cast<uint32_t>(end - p) < 4u + n * 4u) { cut = cmdStart; break; }
             p += 4;
             if (noopMode == 1 && XfIsNoopLE(addr, n, p)) { // (GXV_NOOP_FILTER)
                 p += n * 4u;

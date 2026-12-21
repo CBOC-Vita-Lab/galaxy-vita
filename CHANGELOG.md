@@ -1,3 +1,30 @@
+# Version 3.2.3 — December 2026
+
+**Faster on stock Vitas, smoother stage starts, sharper Quality bloom, and graphics & stability fixes.** 3.2.3 fixes Rosalina's white eyes and missing eyelids (#56), fixes Gateway Galaxy's skybox clouds, eliminates display-list stutter spikes on stage entry, enables direct EFB colour-load reuse by default (boosting stock 444 MHz / 3-core Beach Bowl by +8.5 fps), upgrades `libvitaGL` (`vdeps-323`), and hardens Star Ball, camera, audio, VitaOS, and Safe Mode paths.
+
+### Picture fixes
+- **Rosalina's white eyes and missing eyelids fixed (#56):** `automip::Coverage()` no longer scales opaque alpha texels downward when texture coverage exceeds 50%, keeping `Rosetta_eye_Lid` and `Rosetta_eyeball` mips above the game's alpha-test threshold while preserving thin cutout alpha coverage (`tests/automip_coverage_test.cpp`).
+- **Gateway Galaxy skybox clouds fixed (#56):** extended the `C183` `BaseCloud` linear sampler fix to `VROrbit.bdl` (`Cloud01k`).
+- **Full-resolution Quality bloom (`GXV_PASSHALF=0` in Quality):** Quality mode keeps full-resolution bloom passes at 29.65–30.11 fps across all five test stages (`0` shader compiles, `0` false `[seamless]` hitches).
+- **Per-build `q30lock.txt` versioning:** stamps `ux0:data/smg/q30lock.txt` with the build release so upgrades do not inherit old Quality cuts.
+
+### Performance and stutter reduction
+- **Stock PS Vita (442 MHz, 3 cores, `core3=0`):** Beach Bowl `37.57 → 46.04 fps` (`+8.47 fps`, `-36%` missed frames), Comet Observatory `51.96 → 52.56 fps` (`0` hitches), Good Egg `58.06 → 58.63 fps` (`-29%` missed frames, `0` hitches, worst `83–117 → 50.1 ms`), Freezeflame `57.61 → 57.86 fps`.
+- **Overclocked PS Vita (500 MHz, 4 cores):** Freezeflame `58.44 → 58.90 fps` (`-29%` missed frames vs 3.2.2), Good Egg `59.65–59.69 fps` (`0` hitches, worst `33.4 ms`), Comet Observatory `57.70–57.77 fps` (`0` hitches, worst `33.4 ms`), Honeyhive `54.46 fps`, Beach Bowl `43.0–48.2 fps` (`0` hitches, worst `50.1 ms`).
+- **New defaults:** behind-wipe display-list prewarming (`GXV_PREWARM312=1`) + `3 MiB` disc prefetch (`GXV_IO_PREFETCH_MB=3`), direct EFB colour-load reuse (`GXV_VGL_LOADFROM=1`, ~12,000 loads/tour, `0` fallbacks), `GXV_VGL_UNIHIST=0`, `GXV_GPU_TIMER_PRIO=0xA1`, ARM NEON 16-bit indexed vertex attribute decoding, 3-stage BE prefetch (`GXV_BE_UPF`), zero-allocation opaque/atlas sorts, native-LE `0x5D` particle XF encoding, and `MTXDELTA` dirty bitmasks.
+
+### Graphics library (`vdeps-323`) & stability fixes
+- **`libvitaGL` patch `0061` (`vdeps-323`):** persistent `vgl_direct_tex_stale` mask for direct-draw shaders with sampler-unit gaps, `gpu_alloc_mipmaps_ex` GXM transfer sync + CPU fallback D-cache flush, `vglMakeDisplayTexture` VRAM validation + lock-free `vglGetDisplayFlipFailures` counter, `STRICT_DRAW_COMPLIANCE` packed/attr-0 guard, 64-byte aligned `vgl_dcache_flush`, `vglSetAllowKubridgeFlush`, compiler-init failure latch, and `glNamedBufferSubData` bounds checks.
+- **Star Ball & camera audit fixes:** fixed stale-pointer UAF risk in `BallGoalDbg` (`GXV_GOAL_LOG=0` default, stage/camera reset), fixed `BallOpener` / `JumpHole` velocity ordering, guarded `Tamakoro` degenerate quats / collinear vectors / non-finite `mMarioPos`, guarded `CameraDirector` `farZ` / target matrices and `FreeCamera` `baseUp`.
+- **VitaOS, audio, network & Safe Mode:** PSVshell 444 MHz resume floor, `audio.cpp` DMA drain + 1 s cooldown + 8 ms fade-in + watchdog guard, single bounded 3 s `SfpLock` deadline, `crash.txt` → `crash.prev.txt` rotation, `fd_guard` one-time `lseek` layout self-test, `MP_DIRECT_PORT=24120` on Vita (protocol-compatible with `41100` peers), and 10 new Safe Mode keys (`59` total, hardware-verified).
+
+### Unchanged
+- Same 5,651-shader `8ab5b3ee` package (ABI `36a1ddf20df1d2e6`), saves, settings, `hdtex.pack`, and multiplayer (build id `3.0.0`, protocol 5).
+
+Full release notes: [docs/RELEASE-NOTES-3.2.3.md](docs/RELEASE-NOTES-3.2.3.md) · Engineering notes: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-323-changes).
+
+---
+
 # Version 3.2.2 — December 2026
 
 **The Star Ball fix, all the way down.** 3.2.1 caught the blue screen at the end of the rolling-ball courses; 3.2.2 removes its cause, fixes the frozen picture some players still saw in Rolling Green, and brings two Performance-mode picture fixes from your reports.

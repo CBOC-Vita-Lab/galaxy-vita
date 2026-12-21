@@ -173,6 +173,7 @@ extern "C" void vglSetLazyShaderCompiler(GLboolean enable) __attribute__((weak))
 extern "C" void vglAllocTextureMips(GLenum target) __attribute__((weak));
 extern "C" void vglAllocTextureMipsLevels(GLenum target, int levels) __attribute__((weak));
 extern "C" void vglSetupCachedStream(uint32_t slice_bytes, void (*flush)(void*, uint32_t)) __attribute__((weak));
+extern "C" void vglSetAllowKubridgeFlush(unsigned char allow) __attribute__((weak));
 extern "C" void vglSetStreamFlushAtScene(GLboolean on) __attribute__((weak));
 extern "C" void vglPrecompDirectDraws(int enable, uint32_t max_records) __attribute__((weak));
 extern "C" {
@@ -2083,9 +2084,12 @@ SeedMarker CheckSeedMarker(const char* marker, const char* stamp, uint64_t size,
 bool DirEmpty(const char* path) {
     const SceUID d = sceIoDopen(path);
     if (d < 0) return true;
-    SceIoDirent e{};
     bool empty = true;
-    while (empty && sceIoDread(d, &e) > 0) empty = e.d_name[0] == '.';
+    while (empty) {
+        SceIoDirent e{};
+        if (sceIoDread(d, &e) <= 0) break;
+        empty = e.d_name[0] == '.';
+    }
     sceIoDclose(d);
     return empty;
 }
@@ -2093,9 +2097,11 @@ std::vector<std::string> ListDir(const char* path, bool dirs) {
     std::vector<std::string> out;
     const SceUID d = sceIoDopen(path);
     if (d < 0) return out;
-    SceIoDirent e{};
-    while (sceIoDread(d, &e) > 0)
+    for (;;) {
+        SceIoDirent e{};
+        if (sceIoDread(d, &e) <= 0) break;
         if (e.d_name[0] != '.' && (SCE_S_ISDIR(e.d_stat.st_mode) != 0) == dirs) out.emplace_back(e.d_name);
+    }
     sceIoDclose(d);
     return out;
 }
@@ -2601,10 +2607,17 @@ bool StartGl(char* error, size_t errorSize) {
     long streamCached = 1, streamCachedKib = 1024;
     EnvLong("GXV_VGL_STREAM_CACHED", streamCached, 0, 1);
     EnvLong("GXV_VGL_STREAM_CACHED_KIB", streamCachedKib, 256, 8192);
-    const bool kubridgeReady = (streamCached != 0) && (vglSetupCachedStream != nullptr) &&
+    long kuFlush = 1;
+    EnvLong("GXV_VGL_KUFLUSH", kuFlush, 0, 1);
+    const bool kubridgeAvail = ((streamCached != 0) || (kuFlush != 0)) &&
                                (kuKernelFlushCaches != nullptr) &&
                                (kuPowerGetSysClockFrequency != nullptr) &&
                                (kuPowerGetSysClockFrequency() > 0);
+    const bool kubridgeReady = (streamCached != 0) && (vglSetupCachedStream != nullptr) && kubridgeAvail;
+    if (vglSetAllowKubridgeFlush && (!kuFlush || !kubridgeAvail)) {
+        vglSetAllowKubridgeFlush(0);
+        port_log("[vgx-vita] kubridge cache flush disabled (GXV_VGL_KUFLUSH=%ld kubridgeAvail=%d)", kuFlush, kubridgeAvail ? 1 : 0);
+    }
     const bool useCachedStream = streamCached && vglSetupCachedStream && kubridgeReady;
     long scratchStream = useCachedStream ? 1 : 0;
     EnvLong("GXV_VITA_SCRATCH", scratchStream, 0, 1);
@@ -2757,13 +2770,13 @@ bool StartGl(char* error, size_t errorSize) {
             port_log("[vgx-vita] GXV_VGL_MASKKEEP=1 ignored: this vitaGL has no vglSetMaskKeep (patches/0018, MASK_KEEP)");
         }
     }
-    // GXV_VGL_LOADFROM=1 (default 0, console A/B; vitaGL tools/vitagl/patches/0019 built with COLOR_LOAD_FROM): after GXV_EFBSWAP(2)
+    // GXV_VGL_LOADFROM=1 (default 1 since 3.2.3; vitaGL tools/vitagl/patches/0019 built with COLOR_LOAD_FROM): after GXV_EFBSWAP(2)
     // hands the EFB's colour buffer to a copy texture, the EFB's next scene loads its colour tiles from that buffer (the colour
     // surface's background texture) instead of the back end drawing it back with a full-screen quad. Same picture if the console
     // loads a scene's colour from the background texture as GXM's surface layout says; the back end's "efbswap2:" line and
     // "vitaGL COLOR_LOAD_FROM" (diagnostic builds) count them.
     {
-        long loadFrom = 0;
+        long loadFrom = 1;
         EnvLong("GXV_VGL_LOADFROM", loadFrom, 0, 1);
         if (loadFrom && vglColorLoadFrom) {
             vgx::backend::SetColorLoadHook([](unsigned tex) { return vglColorLoadFrom(static_cast<GLuint>(tex)) == GL_TRUE; });
@@ -3040,9 +3053,12 @@ bool StartGl(char* error, size_t errorSize) {
         const long directFast = vgx::EnvInt("GXV_VGL_DIRECT_FAST", 1) != 0 ? 1 : 0;
         if (vglSetDirectStreamFast) vglSetDirectStreamFast(directFast ? 1 : 0);
 
+        const long uniHistOn = vgx::EnvInt("GXV_VGL_UNIHIST", 0) != 0 ? 1 : 0;
         const long uniHistMax = std::clamp(vgx::EnvInt("GXV_VGL_UNIHIST_MAX", 256), 64L, 4096L);
         if (vglSetUniHistMaxBytes) vglSetUniHistMaxBytes(static_cast<uint32_t>(uniHistMax));
 
+        long loadFromLog = 1;
+        EnvLong("GXV_VGL_LOADFROM", loadFromLog, 0, 1);
         long ringCdramLog = 0;
         EnvLong("GXV_VGL_RING_MEM_CDRAM", ringCdramLog, 0, 1);
 
@@ -3052,12 +3068,13 @@ bool StartGl(char* error, size_t errorSize) {
                  tiledDepth, vglSetTiledOffscreenDepth ? "on" : "absent",
                  resCompMips, vglReserveCompressedMips ? "on" : "absent",
                  precomp, precompCap, vglPrecompDirectDraws ? "on" : "absent");
-        GXV_BASIC_LOG("vitagl32: state_cache=0x%lX(%s%s) lazy_clear=%ld(%s) direct_fast=%ld(%s) precomp=%ld/%ld(%s) unihist_max=%ld(%s) ring_cdram=%ld(%s)",
+        GXV_BASIC_LOG("vitagl32: state_cache=0x%lX(%s%s) lazy_clear=%ld(%s) direct_fast=%ld(%s) precomp=%ld/%ld(%s) unihist_max=%ld(%s) loadfrom=%ld(%s) ring_cdram=%ld(%s)",
                       stateCache, vglSetStateCache ? (stateCache ? "on" : "off") : "absent", maskGuardActive ? ",maskGuard" : "",
                       lazyClear, vglSetLazyClear ? (lazyClear ? "on" : "off") : "absent",
                       directFast, vglSetDirectStreamFast ? (directFast ? "on" : "off") : "absent",
                       precomp, precompCap, vglPrecompDirectDraws ? (precomp ? "on" : "off") : "absent",
-                      uniHistMax, vglSetUniHistMaxBytes ? "on" : "absent",
+                      uniHistMax, vglSetUniHistMaxBytes ? (uniHistOn ? "on" : "off") : "absent",
+                      loadFromLog, vglColorLoadFrom ? (loadFromLog ? "on" : "off") : "absent",
                       ringCdramLog, vglSetUniformRingMem ? (ringCdramLog ? "on" : "off") : "absent");
     }
     if (vglMemTotal(VGL_MEM_VRAM) == 0 && vglMemTotal(VGL_MEM_RAM) == 0) {
@@ -4128,7 +4145,7 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
     // scenes23 (basic log, every 600 presents while GXV_COLOR_LOADSKIP / GXV_VGL_LOADFROM / GXV_VGL_VALIDREGION is set): what vitaGL did with
     // the changed scene begins. "begin failures" must stay 0 (each one drops the draw that began a scene, three in a frame drop the rest
     // of the frame); "refused" > 0 means GXM said no to a changed colour surface (patch 0028 then begins it as it is and stops asking).
-    static const bool beginLog = [] { long a = 0, b = 0, c = 0; EnvLong("GXV_COLOR_LOADSKIP", a, 0, 31); EnvLong("GXV_VGL_LOADFROM", b, 0, 1);
+    static const bool beginLog = [] { long a = 0, b = 1, c = 0; EnvLong("GXV_COLOR_LOADSKIP", a, 0, 31); EnvLong("GXV_VGL_LOADFROM", b, 0, 1);
                                       EnvLong("GXV_VGL_VALIDREGION", c, 0, 1); return a != 0 || b != 0 || c != 0; }();
     if (beginLog && g_presented % 600 == 0)
         GXV_BASIC_LOG("[vgx-vita] vgl-scenes: %llu presents; cheap colour loads %u, loads from another buffer %u (fell back %u), valid-region scenes %u (refused %u); "

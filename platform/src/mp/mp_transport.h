@@ -18,7 +18,11 @@
 #define MP_SESSION_PORT 0x5347   // "SG": the session socket on the VLink (DESIGN.md section 3)
 #define MP_LAN_PORT 0x5348       // discovery beacons (Same Wi-Fi / Nearby)
 #define MP_ADDR_BROADCAST 0xFFFFFFFFu
+#ifdef __vita__
+#define MP_DIRECT_PORT 24120     // netx: internet by address: the host's UDP port (below Vita's 32768 bind limit, matching vlink 24100/24110; 24121..24127 when taken)
+#else
 #define MP_DIRECT_PORT 41100     // netx: internet by address: the host's UDP port (41101..41107 when taken)
+#endif
 
 struct MpAddr {
     uint32_t host;   // VLink virtual IP / loopback endpoint id; MP_ADDR_BROADCAST = every console on the link

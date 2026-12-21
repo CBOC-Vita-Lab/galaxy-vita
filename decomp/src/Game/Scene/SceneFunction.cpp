@@ -406,6 +406,8 @@ namespace {
         uint8_t* scratch = nullptr;                            // verify: the buffer a pass is re-run into
         uint32_t scratchCap = 0;
         uint32_t noRoomRun = 0, lastMarks = 0;
+        bool savedNativeXfValid = false;
+        uint8_t savedNativeXf = 0;
     };
     PortLateState sLateState;
     bool portPipeOverlapped() { return sPortPipe.Overlapped() || (sLate != nullptr && sLate->Overlapped()); }
@@ -726,6 +728,7 @@ namespace {
             st.cur.models.push_back(std::make_pair(0u, port::pipe25::HStr(DrawBufferHolder::portPipeGroupName(type))));  // (heap36: HStr: the name's characters are host memory)
             st.startPtr = __PortGXFifoPtr;
             st.startFlips = port_gx_seg_flips();
+            __PortGXNativeXfLive = 0;  // keep in-place VERIFY pass BE 0x10, matching scratch re-run
             st.pending = true;
         }
         st.tokId.push_back(id);
@@ -779,6 +782,11 @@ namespace {
             if (!verify && !port_gx_raw_open()) {
                 return false;
             }
+            if (verify) {
+                st.savedNativeXf = __PortGXNativeXfLive;
+                st.savedNativeXfValid = true;
+                __PortGXNativeXfLive = 0;  // force consistent BE 0x10 XF encoding during VERIFY
+            }
             st.verify = verify;
             st.dropped = st.pending = st.broken = false;
             st.n = 0;
@@ -793,6 +801,10 @@ namespace {
             DrawBufferHolder::portPipeRecord(nullptr, nullptr);
             DrawBufferHolder::portPipeLateHooks(nullptr, false);
             if (verify) {
+                if (st.savedNativeXfValid) {
+                    __PortGXNativeXfLive = st.savedNativeXf;
+                    st.savedNativeXfValid = false;
+                }
                 if (st.dropped || st.tokId.empty() || st.store.passes.size() != st.tokId.size()) {
                     return 0;
                 }
@@ -916,6 +928,10 @@ namespace {
         void AbandonNow(bool verify) override {
             PortLateState& st = sLateState;
             if (verify) {
+                if (st.savedNativeXfValid) {
+                    __PortGXNativeXfLive = st.savedNativeXf;
+                    st.savedNativeXfValid = false;
+                }
                 st.dropped = true;  // (the passes already ran in place; this picture is not compared)
                 st.pending = false;
                 return;

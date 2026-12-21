@@ -16,13 +16,18 @@
 namespace port {
 
 namespace fastclock_detail {
+// RC-10: g_last_us on its own 64-byte cache line (read-mostly anchor; only CAS-advanced every ~33.5 s
+// so 4-core readers keep the line Shared in L1 without ldrexd/strexd bouncing across all 21 call sites).
 alignas(64) inline std::atomic<uint64_t> g_last_us{0};
-inline std::atomic<uint32_t> g_reseed_req{0};
+alignas(64) inline std::atomic<uint32_t> g_reseed_req{0};
 inline std::atomic<uint32_t> g_reseed_done{0};
 
 // Maximum negative 32-bit delta treated as a preempted reader behind a concurrent updater (2 s).
 // Anything more negative (e.g. a 35.8..71.55 min gap without a resume callback) reseeds from Wide.
 static constexpr int32_t kMaxStaleLagUs = -2000000;
+// Read-mostly anchor advance threshold (~33.55 s): avoids CAS-storing on every call while keeping
+// the anchor fresh well ahead of 32-bit wrap (~35.8 min signed) and 1-minute gap checks.
+static constexpr uint32_t kAnchorAdvanceUs = (1u << 25);
 
 template <typename ReadWide>
 inline uint64_t reseed_process_time_us(std::atomic<uint64_t>& last_us, ReadWide read_wide) {
@@ -68,6 +73,16 @@ inline uint64_t extend_process_time_us(std::atomic<uint64_t>& last_us,
         const int32_t delta = static_cast<int32_t>(low - static_cast<uint32_t>(prev));
         if (__builtin_expect(delta > 0, 1)) {
             const uint64_t cand = prev + static_cast<uint64_t>(delta);
+            if (__builtin_expect(static_cast<uint32_t>(delta) < kAnchorAdvanceUs, 1)) {
+                // Read-mostly fast path: verify anchor didn't advance (e.g., concurrent resume reseed)
+                // without issuing an exclusive store / CAS.
+                const uint64_t cur = last_us.load(std::memory_order_relaxed);
+                if (__builtin_expect(cur == prev, 1)) {
+                    return cand;
+                }
+                prev = cur;
+                continue;
+            }
             if (last_us.compare_exchange_weak(prev, cand, std::memory_order_relaxed,
                                               std::memory_order_relaxed)) {
                 return cand;

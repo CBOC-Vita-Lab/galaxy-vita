@@ -97,6 +97,17 @@ constexpr const char* kSafeDisableKeys[] = {
     "GXV_VGL_FRAGMEMO",
     "GXV_VGL_UNIREUSE",
     "GXV_VGL_UNIHIST",
+    // 3.2.3 runtime switches
+    "GXV_PREWARM312",
+    "GXV_TEXWARM",
+    "GXV_TEXWARM_ENUM",
+    "GXV_DL_KEEP_MIB",
+    "GXV_IO_PREFETCH_MB",
+    "GXV_VGL_LOADFROM",
+    "GXV_VGL_KUFLUSH",
+    "GXV_BE_UPF",
+    "GXV_BE_PLANPF",
+    "GXV_LATEDIRECT_MEMO",
 };
 
 } // namespace port::launchguard

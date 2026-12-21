@@ -358,9 +358,11 @@ struct State {
         // 3.2.1 guard: reject non-finite or absurdly large (Length() would overflow to inf) base poses, and drop
         // any corrupted internal state instead of re-applying it.
         constexpr float kMaxCoord = 1.0e15f;
-        if (!IsFinite(in.basePos) || !IsFinite(in.baseWatch) ||
+        if (!IsFinite(in.basePos) || !IsFinite(in.baseWatch) || !IsFinite(in.baseUp) ||
             std::fabs(in.basePos.x) > kMaxCoord || std::fabs(in.basePos.y) > kMaxCoord || std::fabs(in.basePos.z) > kMaxCoord ||
-            std::fabs(in.baseWatch.x) > kMaxCoord || std::fabs(in.baseWatch.y) > kMaxCoord || std::fabs(in.baseWatch.z) > kMaxCoord) {
+            std::fabs(in.baseWatch.x) > kMaxCoord || std::fabs(in.baseWatch.y) > kMaxCoord || std::fabs(in.baseWatch.z) > kMaxCoord ||
+            std::fabs(in.baseUp.x) > kMaxCoord || std::fabs(in.baseUp.y) > kMaxCoord || std::fabs(in.baseUp.z) > kMaxCoord ||
+            !(LengthSq(in.baseUp) > 1e-12f)) {
             ResetHard();
             return out;
         }

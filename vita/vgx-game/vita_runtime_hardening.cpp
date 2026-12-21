@@ -8,6 +8,7 @@
 
 #ifdef __vita__
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
@@ -79,7 +80,9 @@ namespace {
 }
 
 constexpr const char* kCrashPath = "ux0:data/smg/crash.txt";
+constexpr const char* kCrashPrevPath = "ux0:data/smg/crash.prev.txt";
 constexpr size_t kMinPthreadStackBytes = 128u * 1024u;
+constexpr SceUInt kStdioLockTimeoutUs = 3000000u;
 
 alignas(8) SceKernelLwMutexWork sSfpMutex{};
 int sSfpGate = 0;   // 0 = uninit, 1 = initializing, 2 = ready, 3 = failed
@@ -103,7 +106,9 @@ bool SfpLockReady() noexcept {
         __atomic_store_n(&sSfpGate, rc >= 0 ? 2 : 3, __ATOMIC_RELEASE);
         return rc >= 0;
     }
+    const uint64_t gateDeadline = sceKernelGetProcessTimeWide() + static_cast<uint64_t>(kStdioLockTimeoutUs);
     while (__atomic_load_n(&sSfpGate, __ATOMIC_ACQUIRE) == 1) {
+        if (sceKernelGetProcessTimeWide() >= gateDeadline) return false;
         sceKernelDelayThread(100);
     }
     return __atomic_load_n(&sSfpGate, __ATOMIC_ACQUIRE) == 2;
@@ -117,9 +122,22 @@ void SfpLock() noexcept {
     }
     // Always claim the single atomic owner CAS word so a failed kernel lock
     // still serializes against successful waiters instead of entering newlib unlocked.
-    const bool locked = SfpLockReady() && sceKernelLockLwMutex(&sSfpMutex, 1, nullptr) >= 0;
+    // Share one 3 s deadline across both the LwMutex wait and the CAS spin so crash logging can never deadlock.
+    const uint64_t deadline = sceKernelGetProcessTimeWide() + static_cast<uint64_t>(kStdioLockTimeoutUs);
+    bool locked = false;
+    if (SfpLockReady()) {
+        const uint64_t now = sceKernelGetProcessTimeWide();
+        if (now < deadline) {
+            SceUInt timeout = static_cast<SceUInt>(deadline - now);
+            locked = (sceKernelLockLwMutex(&sSfpMutex, 1, &timeout) >= 0);
+        }
+    }
     int none = 0;
     while (!__atomic_compare_exchange_n(&sSfpOwner, &none, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (sceKernelGetProcessTimeWide() >= deadline) {
+            if (locked) sceKernelUnlockLwMutex(&sSfpMutex, 1);
+            return;
+        }
         none = 0;
         sceKernelDelayThread(50);
     }
@@ -428,8 +446,16 @@ void port_vita_runtime_hardening_init(void) {
     const char* env = std::getenv("GXV_CRASH_HANDLER");
     const bool wantHandler = (env && *env && std::atoi(env) != 0);
     int installed = 0;
-    const char* handlerNote = "off (GXV_CRASH_HANDLER=0)";
+    const char* handlerNote = (env && *env) ? "off (GXV_CRASH_HANDLER=0)" : "off (GXV_CRASH_HANDLER unset)";
     if (wantHandler) {
+        SceIoStat st{};
+        if (sceIoGetstat(kCrashPath, &st) >= 0 && st.st_size > 0) {
+            sceIoRemove(kCrashPrevPath);
+            if (sceIoRename(kCrashPath, kCrashPrevPath) >= 0 && port_log_summary) {
+                port_log_summary("hardening: previous crash report: crash.prev.txt (%llu bytes)",
+                                 static_cast<unsigned long long>(st.st_size));
+            }
+        }
         const SceUID fd = sceIoOpen(kCrashPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
         if (fd >= 0) {
             sceIoClose(fd);

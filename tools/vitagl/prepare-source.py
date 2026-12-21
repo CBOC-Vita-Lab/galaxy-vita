@@ -3,7 +3,7 @@
 
 Applies the Galaxy port's full vitaGL patch stack (upstream 9bf3e3f + patches/0001-0042 +
 gpu_timers.py + fbo_msaa.py + build-vitagl.sh inline option transforms +
-GXV_SHADER_CACHE_READER hook + patches-post/0038-0060) cleanly with zero rejects.
+GXV_SHADER_CACHE_READER hook + patches-post/0038-0061) cleanly with zero rejects.
 
 Usage:
     python3 -I tools/vitagl/prepare-source.py --upstream <vitaGL-clone> --out <dest-dir>

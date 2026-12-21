@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.2.2",
-  "sourceRevision": "3.2.2",
+  "releaseId": "galaxy-v3.2.3",
+  "sourceRevision": "3.2.3",
   "driver": "python3 -I tools/vgx_build/build.py source / lto (PGO tools/pgo/smg.profdata.gz), then the runtime with -DGXV_SHADER_CACHE_PACK=1 -DSCE_AUDIO_OUT_SAMPLE_RATE_48000=48000, the newer VitaSDK psp2 headers on the include path and the wave7 vitaGL id, then link with the 8ab5b3ee seed",
-  "note": "3.2.2 build: 3.2.1 plus the Star Ball fix at its cause (Tamakoro::updateMoment), the Star Ball state repair, the camera-depth LodCtrl near-player rule and whole-emitter thinning of small particle emitters (decomp), rebuilt from source with run_runtime_link_31.py --rebuild-all; vdeps-32 libvitaGL and the 5,651-shader 8ab5b3ee Wave 7 FP16 seed as in 3.2.",
+  "note": "3.2.3 build: 3.2.2 plus Issue #56 fixes (automip::Coverage, VROrbit.bdl BaseCloud), vdeps-323 libvitaGL patch 0061, hardware-proven CPU/FE/BE/stutter defaults (GXV_PREWARM312=1, GXV_IO_PREFETCH_MB=3, GXV_VGL_LOADFROM=1, GXV_VGL_UNIHIST=0, GXV_GPU_TIMER_PRIO=0xA1, GXV_PASSHALF=0 in Quality, NEON 16-bit indexed DecodeAttr, BE prefetch, zero-alloc sorts, native-LE 0x5D particle XF, MTXDELTA dirty masks), and Star Ball/camera/audio/VitaOS/Safe Mode hardening; linked with vdeps-323 libvitaGL and the 5,651-shader 8ab5b3ee Wave 7 FP16 seed.",
   "sha256": {
-    "gameArchiveLto": "5fdf701c44c2a265ad2d4f4d827878c7f6981ea45236437c52583f5e36195af6",
-    "runtimeArchive": "6339283c4c02bf6cba2f9f066919002eaa044a1123ce59c53e3248096531c1b9",
-    "elf": "344f7bd64361f85d047e16060bbd41f8461e5e34dfd3c9fc107196d3eaa90586",
-    "velf": "da608bd232ac132c350da96e0a4bf8ef3868349603b4967a15f9fbf2492512b2",
-    "runtime": "cae71fa796bcc055911764cabc6dbd9ad070a2d0747a75479c19ee8abf276f71"
+    "gameArchiveLto": "bb4eb95cc0b20f65244d7ddb31097c4f47e40b85621ac77875373bb8e8cd00a5",
+    "runtimeArchive": "7cab1b17278d2024257f7fe2f66597dfebe81b9f00458956a7792e41bc3a5198",
+    "elf": "0cc291490b1d1a6c7f36cdfd6b30009882020cf4aaa1afeb6f88d51ac02870d8",
+    "velf": "7d308b03e693b9ca83455498969914436d8c7a75bd6aac9df1d86fa7a5159dc6",
+    "runtime": "1592947e6df481f5f6fe54e1191c0594c2d7692818f1bae260dc58fb0fe6b832"
   }
 }

@@ -73,7 +73,20 @@ inline void Start() {
         if (uid < 0) { Log("[vgx-vita] core3 probe stopped: create rc=0x%X; no fallback on a user core", static_cast<unsigned>(uid)); return false; }
         const int result = sceKernelStartThread(uid, 0, nullptr);
         if (result < 0) {
+#if defined(__vita__)
+            // Demote priority, move affinity off Core 3, wait 50 ms grace, and only delete if dormant/dead/deleted.
+            sceKernelChangeThreadPriority(uid, 191);
+            sceKernelChangeThreadCpuAffinityMask(uid, 0x70000);
+            sceKernelDelayThread(50000u);
+            SceKernelThreadInfo info{};
+            info.size = sizeof(info);
+            constexpr uint32_t kDeletable = SCE_THREAD_DORMANT | SCE_THREAD_DEAD | SCE_THREAD_DELETED;
+            if (sceKernelGetThreadInfo(uid, &info) >= 0 && (static_cast<uint32_t>(info.status) & kDeletable) != 0u) {
+                sceKernelDeleteThread(uid);
+            }
+#else
             sceKernelDeleteThread(uid);
+#endif
             Log("[vgx-vita] core3 probe stopped: start rc=0x%X", static_cast<unsigned>(result));
             return false;
         }

@@ -3441,10 +3441,12 @@ uint64_t NowUs() { return sceKernelGetProcessTimeWide(); }
 // The watcher runs on the back end's core (1) at priority 0x60, above the game's threads (0x90/0x9F) and below the clocks
 // (0x50): it wakes for a few microseconds per poll.
 // GXV_AUTOQ_TIMERS=0: the frame fence clock even with a vitaGL that has GPU timers (default 1: the timers when there are).
-// The timers' watcher (vitaGL's thread "vgl_rt_gpu") also runs on core 1 at priority GXV_GPU_TIMER_PRIO (default 0x8F); it blocks in
-// sceGxmNotificationWait once per scene, no polling.
+// The timers' watcher (vitaGL's thread "vgl_rt_gpu") runs on core GXV_GPU_TIMER_CORE (default 1 = 0x20000; 2 = 0x40000; 3 = 0x80000)
+// at priority GXV_GPU_TIMER_PRIO (default 0x8F); it blocks in sceGxmNotificationWait once per scene, no polling.
 bool Start() {
     const char* te = std::getenv("GXV_AUTOQ_TIMERS");
+    const int core = static_cast<int>(std::clamp(EnvInt("GXV_GPU_TIMER_CORE", 1), 1L, 3L));
+    const int aff = 0x10000 << core; // 1=core1 (0x20000), 2=core2 (0x40000), 3=core3 (0x80000)
     // (vglRtLastGpuFrame copies the library's whole struct to the caller's: a library whose struct is larger than this file's mirror would write
     // past it. A library without vglRtGpuFrameSize is the one this file was written for (vp30: five fields, 16 bytes).)
     const bool frameFits = !vglRtGpuFrameSize || vglRtGpuFrameSize() == sizeof(VgxRtGpuFrame);
@@ -3457,10 +3459,10 @@ bool Start() {
         g_timerRingGuard = guard && vglRtSetRingGuard && vglRtRingDrops;
         if (g_timerRingGuard) vglRtSetRingGuard(1);
         if (guard) Log("[autoq] GPU timer ring guard: %s", g_timerRingGuard ? "on" : "unavailable in this driver");
-        const int prio = static_cast<int>(std::clamp(EnvInt("GXV_GPU_TIMER_PRIO", 0x8F), 0x40L, 0xBFL));
-        vglRtSetup(kVglRtGpuTimers, prio, 0x20000);
+        const int prio = static_cast<int>(std::clamp(EnvInt("GXV_GPU_TIMER_PRIO", 0xA1), 0x40L, 0xBFL));
+        vglRtSetup(kVglRtGpuTimers, prio, aff);
         g_timers = true;
-        Log("[autoq] GPU clock: vitaGL's GPU timers (a notification per scene, watcher on core 1, prio 0x%X)", prio);
+        Log("[autoq] GPU clock: vitaGL's GPU timers (a notification per scene, watcher on core %d, prio 0x%X)", core, prio);
         return true;
     }
     if (&query_fence == nullptr || query_fence.address == nullptr) {
@@ -3471,12 +3473,12 @@ bool Start() {
     if (const char* e = std::getenv("GXV_AUTOQ_POLL_US"); e && *e) g_pollUs = std::clamp(std::atol(e), 100L, 4000L);
     g_sema = sceKernelCreateSema("vgx_gpuclock", 0, 0, 1 << 20, nullptr);
     if (g_sema < 0) return false;
-    const SceUID t = sceKernelCreateThread("vgx-gpuclock", &WatcherMain, 0x60, 16 * 1024, 0, 0x20000, nullptr);
+    const SceUID t = sceKernelCreateThread("vgx-gpuclock", &WatcherMain, 0x60, 16 * 1024, 0, aff, nullptr);
     if (t < 0 || sceKernelStartThread(t, 0, nullptr) < 0) {
         Log("[autoq] no GPU clock: the watcher thread could not start (0x%X)", static_cast<unsigned>(t));
         return false;
     }
-    Log("[autoq] GPU clock: vitaGL's scene notification, polled every %ld us on core 1", g_pollUs);
+    Log("[autoq] GPU clock: vitaGL's scene notification, polled every %ld us on core %d", g_pollUs, core);
     return true;
 }
 

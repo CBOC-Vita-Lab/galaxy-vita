@@ -1762,15 +1762,20 @@ void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload
         if (dxt) {
             std::vector<uint8_t> cur(static_cast<size_t>(o.width) * o.height * 4), next;
             DecodeTexture(static_cast<const uint8_t*>(o.data), o.width, o.height, fmt, nullptr, 0, 0, cur.data());
-            uint32_t lw = o.width, lh = o.height;
-            while ((lw >> 1) >= 4 && (lh >> 1) >= 4) { // (the rule of the authored chains with mipClamp: down to 4 x 4, which compressed blocks need)
-                uint32_t nw, nh;
-                Downsample(cur.data(), lw, lh, next, nw, nh);
-                chain.emplace_back(Dxt1Size(nw, nh));
-                EncodeDxt1(next.data(), nw, nh, chain.back().data());
-                extraBytes += static_cast<uint32_t>(chain.back().size());
-                cur.swap(next);
-                lw = nw; lh = nh;
+            if (!automip::Opaque(cur)) {
+                // EncodeDxt1 writes opaque blocks only; never strip alpha if GXV_DXT1=2 uploaded a cut-out as TF_DXT1.
+                r = kAmAlpha;
+            } else {
+                uint32_t lw = o.width, lh = o.height;
+                while ((lw >> 1) >= 4 && (lh >> 1) >= 4) { // (the rule of the authored chains with mipClamp: down to 4 x 4, which compressed blocks need)
+                    uint32_t nw, nh;
+                    Downsample(cur.data(), lw, lh, next, nw, nh);
+                    chain.emplace_back(Dxt1Size(nw, nh));
+                    EncodeDxt1(next.data(), nw, nh, chain.back().data());
+                    extraBytes += static_cast<uint32_t>(chain.back().size());
+                    cur.swap(next);
+                    lw = nw; lh = nh;
+                }
             }
         } else if (opaque && caps.mipGen) {
             extraBytes = static_cast<uint32_t>(up.levels[0].size() / 3); // (what the back end's levels will hold)
@@ -1792,7 +1797,9 @@ void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload
             if (!opaque && c.alphaMode != 2) automip::Coverage(all); // (GXV_AUTOMIP_ALPHA=2: the plain box average of the alpha, to show what the coverage rule is for)
             for (size_t k = 1; k < all.size(); ++k) { extraBytes += static_cast<uint32_t>(all[k].size()); chain.push_back(std::move(all[k])); }
         }
-        if (AmLiveExtra() + extraBytes > c.budget) r = kAmBudget;
+        if (r != kAmCandidate) {
+            // (rejected after decode, e.g. alpha texture under GXV_DXT1=2)
+        } else if (AmLiveExtra() + extraBytes > c.budget) r = kAmBudget;
         else {
             if (!chain.empty()) for (auto& lv : chain) up.levels.push_back(std::move(lv));
             else up.genMips = true;

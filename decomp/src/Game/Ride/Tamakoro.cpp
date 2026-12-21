@@ -223,7 +223,13 @@ const char* Tamakoro::dbgNerveName() {
 // Every frame, before and after the ball's own update, any non-finite part of its state is reset to a sane value; the first cases are logged
 // with the names of the fields and where it was found ("before" = made outside Tamakoro::control, "after" = made inside it this frame).
 namespace {
-    inline bool portFinQ(const TQuat4f& q) { return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w); }
+    inline bool portFinQ(const TQuat4f& q) {
+        if (!(std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w))) {
+            return false;
+        }
+        const f32 n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        return std::isfinite(n2) && n2 >= 1e-12f;
+    }
     inline bool portFinV(const TVec3f& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 }  // namespace
 
@@ -278,8 +284,16 @@ void Tamakoro::portRepairState(const char* pWhere) {
     if (!portFinV(mKickVel)) mKickVel.zero();
     if (!portFinV(mAccelDir)) mAccelDir.zero();
     if (!portFinV(mRingUp)) mRingUp = up;
-    if (!portFinV(mMarioUp)) mMarioUp = up;
-    if (!portFinV(mMarioFront) || MR::isNearZero(mMarioFront)) {
+    if (!portFinV(mMarioUp) || MR::isNearZero(mMarioUp)) mMarioUp = up;
+    bool frontBad = !portFinV(mMarioFront) || MR::isNearZero(mMarioFront);
+    if (!frontBad) {
+        TVec3f u = mMarioUp;
+        MR::normalize(&u);
+        TVec3f f = mMarioFront;
+        MR::normalize(&f);
+        frontBad = !portFinV(u) || !portFinV(f) || MR::isSameDirection(f, u);
+    }
+    if (frontBad) {
         TVec3f front(0.0f, 0.0f, 1.0f);
         if (MR::isSameDirection(front, mMarioUp)) {
             front.set(1.0f, 0.0f, 0.0f);
@@ -290,7 +304,18 @@ void Tamakoro::portRepairState(const char* pWhere) {
     }
     if (!portFinQ(mMarioRotateQuat)) MR::makeQuatUpFront(&mMarioRotateQuat, mMarioUp, mMarioFront);
     if (!portFinV(mDirectionToMario)) mDirectionToMario = mMarioUp;
-    if (!portFinV(mMarioPos) && portFinV(mPosition)) mMarioPos.scaleAdd(mBaseRadius, mDirectionToMario, mPosition);
+    if (!portFinV(mMarioPos)) {
+        if (portFinV(mPosition)) {
+            mMarioPos.scaleAdd(mBaseRadius, mDirectionToMario, mPosition);
+        } else {
+            const TVec3f* p = MR::getPlayerPos();
+            if (p && portFinV(*p)) {
+                mMarioPos = *p;
+            } else {
+                mMarioPos.zero();
+            }
+        }
+    }
     if (!portFinV(mMarioBindRequestPos)) mMarioBindRequestPos = mMarioPos;
     if (!std::isfinite(mAccelRate)) mAccelRate = 0.0f;
     if (!std::isfinite(mMarioRotateYAngle)) mMarioRotateYAngle = 0.0f;

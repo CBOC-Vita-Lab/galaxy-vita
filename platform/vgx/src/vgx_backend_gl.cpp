@@ -855,6 +855,7 @@ constexpr uint32_t kStaticArenaVtxBytes = 512u << 10;
 constexpr uint32_t kStaticArenaIdxBytes = 128u << 10;
 constexpr uint32_t kStaticArenaMaxVtxSlice = 256u * 1024u;
 constexpr uint32_t kStaticArenaMaxIdxSlice = 128u * 1024u;
+constexpr size_t kStaticArenaMaxLivePages = 6u; // (~3.75 MiB cap when GXV_STATIC_ARENA=1; excess falls back to standalone VBO/IBO)
 std::vector<StaticBuf> g_sbuf; // by BufUpload::bufId
 std::vector<StaticArenaPage> g_staticArenaPages;
 int32_t g_activeStaticArenaPage = -1;
@@ -1930,27 +1931,29 @@ void Report(double nowMs) {
 void FrameBegin() {
     if (!g_on || g_started) return;
     static unsigned tries = 0;
-    const int timerPrio = static_cast<int>(std::clamp<long>(EnvInt("GXV_GPU_TIMER_PRIO", 0x8F), 0x40, 0xBF));
-    if (vglRtSetupScenes && vglRtTagScene && vgx_vglRtReadScenes) g_timers = vglRtSetupScenes(timerPrio, 0x20000) != 0;
+    const int timerPrio = static_cast<int>(std::clamp<long>(EnvInt("GXV_GPU_TIMER_PRIO", 0xA1), 0x40, 0xBF));
+    const int timerCore = static_cast<int>(std::clamp<long>(EnvInt("GXV_GPU_TIMER_CORE", 1), 1, 3));
+    const int timerAff = 0x10000 << timerCore; // 1=core1 (0x20000), 2=core2 (0x40000), 3=core3 (0x80000)
+    if (vglRtSetupScenes && vglRtTagScene && vgx_vglRtReadScenes) g_timers = vglRtSetupScenes(timerPrio, timerAff) != 0;
     if (!g_timers && ++tries < 600 && vglRtSetupScenes) return;
     g_started = true;
     if (g_mode == 0) {
         if (port_log_summary && g_p60)
-            port_log_summary("pace60: the scene timers' split (TA, EFB/pass 3D, display 3D) for automatic quality's GPU model: %s",
-                             g_timers ? "vertex and fragment completion of every scene; watchers on core 1" : "NONE (this vitaGL has no scene timers): GXV_PACE60 stays idle");
+            port_log_summary("pace60: the scene timers' split (TA, EFB/pass 3D, display 3D) for automatic quality's GPU model: %s (core %d)",
+                             g_timers ? "vertex and fragment completion of every scene" : "NONE (this vitaGL has no scene timers): GXV_PACE60 stays idle", timerCore);
         if (!g_honest) return;
         if (port_log_summary)
-            port_log_summary("pace23: GPU busy time from the scene timers, the display scene's wait for its buffer left out (%s)",
-                             g_timers ? "vertex and fragment completion of every scene; watchers on core 1" : "no scene timers in this vitaGL: the timers' own busy time stays");
+            port_log_summary("pace23: GPU busy time from the scene timers, the display scene's wait for its buffer left out (%s, core %d)",
+                             g_timers ? "vertex and fragment completion of every scene" : "no scene timers in this vitaGL: the timers' own busy time stays", timerCore);
         autoq::HonestBusyEnable(g_timers);
         return;
     }
     if (g_honest) autoq::HonestBusyEnable(g_timers);
     if (port_log_summary)
-        port_log_summary("gpu-scenes: GXV_GPU_SCENES=%d: %s%s", g_mode,
-                         g_timers ? "vertex and fragment completion of every scene (vitaGL scene timers, watchers on core 1)"
+        port_log_summary("gpu-scenes: GXV_GPU_SCENES=%d: %s (core %d)%s", g_mode,
+                         g_timers ? "vertex and fragment completion of every scene (vitaGL scene timers)"
                                   : "CPU-side counts only (this vitaGL has no scene timers, or its GPU timers are off)",
-                         g_mode >= 2 ? "; every 5 s also the top scene slots by 3D (gpu-scenes top: lines)" : "");
+                         timerCore, g_mode >= 2 ? "; every 5 s also the top scene slots by 3D (gpu-scenes top: lines)" : "");
 }
 // Execute's end: the picture's last scene is closed, the finished scenes' times are taken, every 5 s the line.
 void FrameEnd() {
@@ -3279,29 +3282,34 @@ inline void UploadStaticBuf(const BufUpload& u) {
                 g_staticArenaPages[pageIdx].retired = true;
                 g_activeStaticArenaPage = -1;
             }
+            size_t livePages = 0;
+            for (const StaticArenaPage& p : g_staticArenaPages) if (p.vbo) ++livePages;
             pageIdx = -1;
-            for (size_t i = 0; i < g_staticArenaPages.size(); ++i) {
-                if (!g_staticArenaPages[i].vbo) { pageIdx = static_cast<int32_t>(i); break; }
+            if (livePages < kStaticArenaMaxLivePages) {
+                for (size_t i = 0; i < g_staticArenaPages.size(); ++i) {
+                    if (!g_staticArenaPages[i].vbo) { pageIdx = static_cast<int32_t>(i); break; }
+                }
+                if (pageIdx < 0) {
+                    pageIdx = static_cast<int32_t>(g_staticArenaPages.size());
+                    g_staticArenaPages.push_back(StaticArenaPage{});
+                }
+                StaticArenaPage& np = g_staticArenaPages[pageIdx];
+                np = StaticArenaPage{};
+                G(glGenBuffers(1, &np.vbo));
+                G(glGenBuffers(1, &np.ibo));
+                BindArrayBuf(np.vbo);
+                G(glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(kStaticArenaVtxBytes), nullptr, g_staticUsage));
+                BindElemBuf(np.ibo);
+                G(glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(kStaticArenaIdxBytes), nullptr, g_staticUsage));
+                InvalidateLayoutForVbo(np.vbo);
+                np.vtxCap = kStaticArenaVtxBytes;
+                np.idxCap = kStaticArenaIdxBytes;
+                vOff = 0;
+                iOff = 0;
+                g_activeStaticArenaPage = pageIdx;
             }
-            if (pageIdx < 0) {
-                pageIdx = static_cast<int32_t>(g_staticArenaPages.size());
-                g_staticArenaPages.push_back(StaticArenaPage{});
-            }
-            StaticArenaPage& np = g_staticArenaPages[pageIdx];
-            np = StaticArenaPage{};
-            G(glGenBuffers(1, &np.vbo));
-            G(glGenBuffers(1, &np.ibo));
-            BindArrayBuf(np.vbo);
-            G(glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(kStaticArenaVtxBytes), nullptr, g_staticUsage));
-            BindElemBuf(np.ibo);
-            G(glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(kStaticArenaIdxBytes), nullptr, g_staticUsage));
-            InvalidateLayoutForVbo(np.vbo);
-            np.vtxCap = kStaticArenaVtxBytes;
-            np.idxCap = kStaticArenaIdxBytes;
-            vOff = 0;
-            iOff = 0;
-            g_activeStaticArenaPage = pageIdx;
         }
+        if (pageIdx >= 0) {
         StaticArenaPage& pg = g_staticArenaPages[pageIdx];
 #if defined(__VGX_VITA__) && !defined(VGX_GL_STUB) && !defined(VGX_STUB_FN)
         if (pg.lastDrawSerial == 0 && pg.liveAllocs > 0) {
@@ -3371,6 +3379,7 @@ inline void UploadStaticBuf(const BufUpload& u) {
         sb.arenaPage = pageIdx;
         placedInArena = true;
 #endif
+        }
     }
     if (!placedInArena) {
         G(glGenBuffers(1, &sb.vbo));
@@ -6314,7 +6323,12 @@ bool ApplyRenderState(const RenderState& rs, const DrawRec* d = nullptr) {
     }
     g_mfDrawFull = mfFull;
     if (rsSame && mfFull == g_mfApplied) return true;
-    if (__builtin_expect(hudn::g_hud.active, 0)) { g_ovsAx = g_ovsAy = 1.0f; return HudApplyRenderState(rs); } // (GXV_HUD_NATIVE: a 2D tail drawn into the display)
+    if (__builtin_expect(hudn::g_hud.active, 0)) { // (GXV_HUD_NATIVE: a 2D tail drawn into the display)
+        g_ovsAx = g_ovsAy = 1.0f;
+        // RB-11: HUD same-state early-out when target FBO and RenderState match the last HUD draw.
+        if (g_rsValid && g_rsHud && S.fbo == g_rsFbo && SameStruct(rs, g_rs)) return true;
+        return HudApplyRenderState(rs);
+    }
     const bool geomSame = targetSame && !SanMode() && !g_px.scissor &&
                           !(g_ovX | g_ovY) && !g_hoistClip.on && !g_ovsStretchX && !g_ovsStretchY && !ovsFillRec && !g_hrwFreshB &&
                           rs.scX == g_rs.scX && rs.scY == g_rs.scY && rs.scW == g_rs.scW && rs.scH == g_rs.scH &&
@@ -15897,6 +15911,7 @@ const char* const kSeamKindName[SK_COUNT] = {"size", "multisampling", "edge smoo
                                              "anisotropic filtering", "upscaler", "pacing"};
 struct SeamWatch {
     bool on = false;
+    bool covered = false;     // behind a wipe / quiet screen or stage load (not a visible gameplay hitch)
     uint8_t kind = 0;
     char what[176] = "";
     double workMs = 0;        // the change's own work on the back end's thread (ApplyRung; 0 for a latch)
@@ -15915,6 +15930,12 @@ double g_seamLastPresentMs = 0, g_seamLastIvMs = 0;
 uint64_t g_seamUpPresents = 0;    // upscaled presents (UpscaleDraw), for the upscaler's on/off transitions
 uint64_t g_seamUpSeen = 0;
 int g_seamUpWas = -1;
+uint64_t g_seamHudTakenSeen = 0;  // hud-native presents (hudn::g_hud.taken), to ignore per-frame hud-native upscaler toggles
+int g_seamHudWas = -1;
+inline bool SeamCoveredNow() {
+    return (port_screen_quiet && port_screen_quiet() != 0) ||
+           (port_scene_loading_active && port_scene_loading_active() != 0);
+}
 struct SeamStats {
     uint32_t n[SK_COUNT] = {};
     uint32_t transitions = 0, hitches = 0, stale = 0, cleared = 0, made = 0, held = 0, deadline = 0, wrongSkips = 0, lazy = 0, keptOld = 0;
@@ -15941,6 +15962,7 @@ void SeamBegin(uint8_t kind, const char* what, double workMs = 0.0, unsigned cle
     if (!w) return; // (eight at once: the rest are counted by the summary only)
     *w = SeamWatch{};
     w->on = true;
+    w->covered = SeamCoveredNow();
     w->kind = kind;
     std::snprintf(w->what, sizeof w->what, "%s", what);
     w->workMs = workMs;
@@ -15984,21 +16006,29 @@ void SeamPresent() {
     const double now = NowMs();
     const double iv = g_seamLastPresentMs > 0.0 ? now - g_seamLastPresentMs : 0.0;
     g_seamLastPresentMs = now;
+    const bool covered = SeamCoveredNow();
     // (the upscaler on or off: by whether this picture was upscaled; it follows the size and the edge step)
     const int up = g_seamUpPresents != g_seamUpSeen ? 1 : 0;
     g_seamUpSeen = g_seamUpPresents;
-    if (g_seamUpWas >= 0 && up != g_seamUpWas) SeamBegin(SK_UPSCALE, up ? "on (the picture is enlarged through the upscaler)" : "off (plain present)");
+    const int hudNow = hudn::g_hud.taken != g_seamHudTakenSeen ? 1 : 0;
+    g_seamHudTakenSeen = hudn::g_hud.taken;
+    const bool hudToggled = g_seamHudWas >= 0 && hudNow != g_seamHudWas;
+    g_seamHudWas = hudNow;
+    // Ignore per-frame hud-native upscaler toggles and behind-wipe/loading flips so they never log false hitches.
+    if (g_seamUpWas >= 0 && up != g_seamUpWas && !hudNow && !hudToggled && !covered)
+        SeamBegin(SK_UPSCALE, up ? "on (the picture is enlarged through the upscaler)" : "off (plain present)");
     g_seamUpWas = up;
     if (iv <= 0.0) return;
     g_seamLastIvMs = iv;
     for (SeamWatch& w : g_seamW) {
         if (!w.on) continue;
+        if (covered) w.covered = true;
         w.iv[w.n++] = iv;
         if (w.n < 4) continue;
         w.on = false;
         double worst = 0;
         for (double x : w.iv) worst = std::max(worst, x - w.base);
-        const bool hitch = w.base > 0.0 && std::max({w.iv[0], w.iv[1], w.iv[2], w.iv[3]}) > w.base * 1.25 + 2.0;
+        const bool hitch = !w.covered && w.base > 0.0 && std::max({w.iv[0], w.iv[1], w.iv[2], w.iv[3]}) > w.base * 1.25 + 2.0;
         const unsigned made = static_cast<unsigned>(g_poolMade - w.made0), stale = static_cast<unsigned>(g_seamStaleReads - w.stale0),
                        wrong = g_rtWrongSkips - static_cast<unsigned>(w.wrong0);
         SeamStats& s = g_seamStats;
@@ -16006,15 +16036,16 @@ void SeamPresent() {
         s.made += made;
         s.stale += stale;
         s.wrongSkips += wrong;
-        if (worst > s.worst) { s.worst = worst; s.worstKind = w.kind; }
+        if (!w.covered && worst > s.worst) { s.worst = worst; s.worstKind = w.kind; }
         char prep[48] = "";
         if (w.kind == SK_SIZE || w.kind == SK_SAMPLES) std::snprintf(prep, sizeof prep, "waited %u pictures for its pieces; ", w.prepFrames);
         autoq::LogSummary("[seamless] %s: %s: the change %.1f ms on the back end; pictures %.1f / %.1f / %.1f / %.1f ms (before %.1f ms; worst %+.1f ms: %s); %s"
                           "render targets made in play %u; stale reads %u; wrong skips %u; targets without their picture %u",
-                          kSeamKindName[w.kind], w.what, w.workMs, w.iv[0], w.iv[1], w.iv[2], w.iv[3], w.base, worst, hitch ? "HITCH" : "smooth", prep, made,
+                          kSeamKindName[w.kind], w.what, w.workMs, w.iv[0], w.iv[1], w.iv[2], w.iv[3], w.base, worst,
+                          w.covered ? "covered" : (hitch ? "HITCH" : "smooth"), prep, made,
                           stale, wrong, w.cleared);
     }
-    if (iv < 250.0) { // (a load or a stall is no picture interval)
+    if (!covered && iv < 250.0) { // (a load, wipe or stall is no gameplay picture interval)
         g_seamIv[g_seamIvN % 8u] = iv;
         ++g_seamIvN;
     }
@@ -21856,6 +21887,169 @@ int PlayerLookText(char* buf, size_t n) {
                          EdgeEnv(), EdgeNativeEnv(), pp.mode ? (pp.mode == 1 ? "1 (rectangle left out of the edge pass)" : "2 (lighter edge pass in the rectangle)") : "off");
 }
 
+// ---- L-gxm (ported from Melee HD vgx_gxm_engine.inc): 100% render-identical back-end CPU wins
+// GXV_BE_UPF=1 (default 1; 0 = off): 3-stage software prefetch in ExecuteFrame for next draws' DrawRec, Program, uniform blocks & shadow buffers.
+// GXV_BE_PLANPF=1 (default 1; 0 = off): lookahead prefetch in PlanFrame and opasort::Begin.
+// GXV_LATEDIRECT_MEMO=1 (default 1; 0 = off): per-frame cached sorted unique texId set for LateDirect's TexAlphaRead + shader token mask memo.
+namespace gxmeng {
+bool g_upf = true;
+uint32_t g_upfLines = 32;
+uint64_t g_upfHints = 0;
+bool g_ldMemo = true;
+bool g_planPf = true;
+uint64_t g_epoch = 0; // (++ at every ExecuteFrame)
+void Configure() {
+    g_upf = EnvInt("GXV_BE_UPF", 1) != 0;
+    g_upfLines = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_BE_UPF_LINES", 32), 4, 128));
+    g_ldMemo = EnvInt("GXV_LATEDIRECT_MEMO", 1) != 0;
+    g_planPf = EnvInt("GXV_BE_PLANPF", 1) != 0;
+    autoq::Log("[gxm-be] uniform prefetch GXV_BE_UPF=%d (lines %u), plan-walk prefetch GXV_BE_PLANPF=%d, LateDirect memo GXV_LATEDIRECT_MEMO=%d",
+               g_upf ? 1 : 0, g_upfLines, g_planPf ? 1 : 0, g_ldMemo ? 1 : 0);
+}
+inline void Pld(const void* p) { __builtin_prefetch(p, 0, 3); }
+inline void Pldw(const void* p) { __builtin_prefetch(p, 1, 3); }
+inline void Range(const void* p, uint32_t bytes, uint32_t& budget, bool write) {
+    if (!bytes || !budget) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(31);
+    uint32_t n = static_cast<uint32_t>(((reinterpret_cast<uintptr_t>(p) & 31u) + bytes + 31u) >> 5);
+    if (n > budget) n = budget;
+    budget -= n;
+    for (uint32_t i = 0; i < n; ++i) {
+        const void* q = reinterpret_cast<const void*>(a + i * 32u);
+        if (write) Pldw(q); else Pld(q);
+    }
+    g_upfHints += n;
+}
+inline uint32_t BlockWords(const Program& p, int b) {
+    switch (b) {
+    case UB_PROJ: return 16;
+    case UB_MV: return static_cast<uint32_t>(p.nMv) * 4u;
+    case UB_TEXM: { const uint32_t tm = static_cast<uint32_t>(p.nTm) * 4u, ptm = p.nPtm ? 96u + static_cast<uint32_t>(p.nPtm) * 4u : 0u; return tm > ptm ? tm : ptm; }
+    case UB_PAL: return static_cast<uint32_t>(p.nPal) * 4u;
+    case UB_LIGHT: return static_cast<uint32_t>(p.nLt) * 4u;
+    case UB_TEV: return p.tevGather ? (static_cast<uint32_t>(p.tevMaxRow) + 1u) * 4u : static_cast<uint32_t>(p.nTev) * 4u;
+    default: return 0;
+    }
+}
+inline Program* ProgramFor(const DrawRec& d) {
+    const uint32_t key = (static_cast<uint32_t>(d.vsId) << 16) | d.fsId;
+    if (g_programLast.p && g_programLast.key == key) return g_programLast.p;
+    const ProgramFront& fr = g_programFront[((d.vsId * 7u + d.fsId) * 2654435761u) >> 22];
+    return fr.p && fr.key == key ? fr.p : nullptr;
+}
+inline void NextDraws(const CmdBuf& buf, size_t ci, uint32_t (&out)[3]) {
+    const size_t n = buf.cmds.size(), nd = buf.draws.size();
+    int k = 0;
+    for (size_t j = ci + 1; j < n && j < ci + 9 && k < 3; ++j)
+        if (buf.cmds[j].type == CMD_DRAW && buf.cmds[j].arg < nd) out[k++] = buf.cmds[j].arg;
+    for (; k < 3; ++k) out[k] = ~0u;
+}
+void Ahead(const CmdBuf& buf, size_t ci) {
+    uint32_t nx[3];
+    NextDraws(buf, ci, nx);
+    if (nx[2] != ~0u) { uint32_t b = 6; Range(&buf.draws[nx[2]], sizeof(DrawRec), b, false); }
+    if (nx[1] != ~0u) {
+        if (Program* p2 = ProgramFor(buf.draws[nx[1]])) {
+            Pld(p2);
+            Pld(reinterpret_cast<const char*>(p2) + 64);
+            Pld(&p2->sh[0]);
+            Pld(reinterpret_cast<const char*>(&p2->sh[0]) + 32);
+            Pld(reinterpret_cast<const char*>(&p2->sh[0]) + 64);
+        }
+    }
+    if (nx[0] == ~0u) return;
+    const DrawRec& d = buf.draws[nx[0]];
+    Program* p = ProgramFor(d);
+    if (!p || !p->ok) return;
+    const float* u = buf.uni.data();
+    const size_t un = buf.uni.size();
+    const bool fresh = p->serial != g_serial || p->uniformBuffer != &buf;
+    uint32_t budget = g_upfLines;
+    static const int kStage[UB_COUNT][2] = {{US_PROJ, -1}, {US_MV, -1}, {US_TM, US_PTM}, {US_PAL, -1}, {US_LT, -1}, {US_TEV, -1}};
+    for (int b = 0; b < UB_COUNT && budget; ++b) {
+        const uint32_t off = d.ublock[b];
+        if (off == kNoBlock || off >= un) continue;
+        if (!fresh && p->applied[b] == off) continue;
+        uint32_t words = BlockWords(*p, b);
+        if (!words) continue;
+        if (off + words > un) words = static_cast<uint32_t>(un - off);
+        Range(u + off, words * 4u, budget, false);
+        for (int s : kStage[b]) {
+            if (s < 0 || !p->sh[s].ok) continue;
+            const uint32_t sw = s == US_PTM ? static_cast<uint32_t>(p->nPtm) * 4u
+                              : s == US_TM ? static_cast<uint32_t>(p->nTm) * 4u
+                              : (b == UB_LIGHT ? static_cast<uint32_t>(p->nLt) * 4u
+                              : (b == UB_TEV ? static_cast<uint32_t>(p->nTev) * 4u : words));
+            if (p->sh[s].v) Range(p->sh[s].v, sw * 4u, budget, true);
+            if (p->sh[s].f) Range(p->sh[s].f, sw * 4u, budget, true);
+        }
+    }
+}
+inline void PlanAhead(const CmdBuf& buf, size_t i) {
+    const size_t k = i + 6;
+    if (k < buf.cmds.size() && buf.cmds[k].type == CMD_DRAW && buf.cmds[k].arg < buf.draws.size()) {
+        const char* r = reinterpret_cast<const char*>(&buf.draws[buf.cmds[k].arg]);
+        Pld(r); Pld(r + 32); Pld(r + 64); Pld(r + 96);
+    }
+}
+struct AlphaReadMemo {
+    const CmdBuf* buf = nullptr;
+    uint64_t frame = ~0ull, epoch = ~0ull;
+    size_t cmds = 0;
+    uint32_t shaderRegs = ~0u;
+    std::vector<uint32_t> ids; // sorted, unique
+};
+AlphaReadMemo g_arm;
+inline const ShaderSource* FsFor(const CmdBuf& buf, uint16_t id) {
+    if (id < g_fsSrc.size() && g_fsSrc[id]) return g_fsSrc[id];
+    for (const ShaderSource* s : buf.shaders)
+        if (s && s->fragment && s->id == id) return s;
+    return nullptr;
+}
+bool TexAlphaRead(const CmdBuf& buf, uint32_t texId) {
+    if (g_arm.buf != &buf || g_arm.frame != buf.frame || g_arm.epoch != g_epoch || g_arm.cmds != buf.cmds.size() || g_arm.shaderRegs != g_shaderRegs) {
+        g_arm.buf = &buf;
+        g_arm.epoch = g_epoch;
+        g_arm.frame = buf.frame;
+        g_arm.cmds = buf.cmds.size();
+        g_arm.shaderRegs = g_shaderRegs;
+        g_arm.ids.clear();
+        for (const Cmd& c : buf.cmds) {
+            if (c.type == CMD_DRAW) {
+                const DrawRec& dr = buf.draws[c.arg];
+                const ShaderSource* fss = nullptr;
+                bool looked = false;
+                for (int m = 0; m < 8; ++m) {
+                    if (!(dr.texMask & (1u << m))) continue;
+                    if (!looked) { fss = FsFor(buf, dr.fsId); looked = true; }
+                    const uint32_t chan = fss ? fss->texChan : 0xFFFFFFFFu;
+                    if (((chan >> (4 * m)) & 8u) != 0) g_arm.ids.push_back(dr.tex[m].texId);
+                }
+            } else if (c.type == CMD_COPY_TEX) {
+                const CopyTexCmd& u = buf.copyTex[c.arg];
+                if (u.depth || u.mat[0][3] != 0 || u.mat[1][3] != 0 || u.mat[2][3] != 0 || u.mat[3][3] != 0) g_arm.ids.push_back(u.srcTex);
+            }
+        }
+        std::sort(g_arm.ids.begin(), g_arm.ids.end());
+        g_arm.ids.erase(std::unique(g_arm.ids.begin(), g_arm.ids.end()), g_arm.ids.end());
+    }
+    return std::binary_search(g_arm.ids.begin(), g_arm.ids.end(), texId);
+}
+struct TokEntry { const ShaderSource* s; uint64_t hash; size_t len; uint8_t mask; };
+TokEntry g_tok[256] = {};
+uint32_t TokMask(const ShaderSource* s, bool tev) {
+    TokEntry& e = g_tok[((reinterpret_cast<uintptr_t>(s) >> 4) ^ (tev ? 0x80u : 0u)) & 255u];
+    if (e.s == s && e.hash == s->keyHash && e.len == s->text.size()) return e.mask;
+    static const char* const kTev[8] = {"u_tev[0]", "u_tev[1]", "u_tev[2]", "u_tev[3]", "u_tev[4]", "u_tev[5]", "u_tev[6]", "u_tev[7]"};
+    static const char* const kLt[8] = {"u_lt[0]", "u_lt[1]", "u_lt[2]", "u_lt[3]", "u_lt[4]", "u_lt[5]", "u_lt[6]", "u_lt[7]"};
+    uint8_t m = 0;
+    for (int k = 0; k < 8; ++k)
+        if (s->text.find(tev ? kTev[k] : kLt[k]) != std::string::npos) m |= static_cast<uint8_t>(1u << k);
+    e = TokEntry{s, s->keyHash, s->text.size(), m};
+    return m;
+}
+} // namespace gxmeng
+
 bool Init(int renderWidth, int renderHeight) {
 #if defined(GXV_DRAW_REJECT_COUNTERS) && GXV_DRAW_REJECT_COUNTERS
     g_drawReject=DrawRejectCounters{};
@@ -21910,6 +22104,7 @@ bool Init(int renderWidth, int renderHeight) {
     beprof::Configure(); // (GXV_BE_PROF)
     bepld::Configure(); // (GXV_BE_PLD)
     bemerge::Configure(); // (GXV_BE_MERGE)
+    gxmeng::Configure(); // (GXV_BE_UPF, GXV_BE_PLANPF, GXV_LATEDIRECT_MEMO)
     lbake::g_mode = static_cast<int>(std::clamp<long>(EnvInt("GXV_LIGHTBAKE", 0), 0, 2)); // (census only: 1 and 2 both count)
     vtxc::g_on = EnvInt("GXV_VTX_CENSUS", 0) != 0 ? 1 : 0;
     if (vtxc::g_on) autoq::Log("[vtx25] GXV_VTX_CENSUS=1: the \"vtx25-lit:\" line (draws and indices by size, light loops and dead light terms); reads only");
@@ -22060,7 +22255,7 @@ bool Init(int renderWidth, int renderHeight) {
     if (vglSetDrawCaches) {
         const uint32_t flags = (EnvInt("GXV_VGL_FRAGMEMO", 1) != 0 ? 1u : 0u) |
                                (EnvInt("GXV_VGL_UNIREUSE", 1) != 0 ? 2u : 0u) |
-                               (EnvInt("GXV_VGL_UNIHIST", 1) != 0 ? 4u : 0u);
+                               (EnvInt("GXV_VGL_UNIHIST", 0) != 0 ? 4u : 0u);
         const uint32_t uniHistMax = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_VGL_UNIHIST_MAX", 256), 64, 4096));
 #ifdef __VGX_VITA__
         if (vglSetUniHistCap) vglSetUniHistCap(uniHistMax);
@@ -22608,6 +22803,7 @@ void PlanFrame(const CmdBuf& buf, bool hrwRetainOrReplay = false) {
     const int ddModeL = directd::Mode();
     static const bool fcBreak = DiagnosticInt("GXV_FIRSTCLEAR_BREAK", 0) == 1;
     for (size_t i = 0; i < n; ++i) {
+        if (gxmeng::g_planPf) gxmeng::PlanAhead(buf, i); // (GXV_BE_PLANPF)
         const Cmd& c = buf.cmds[i];
         const size_t p0 = 2 * i, p1 = p0 + 1;
         if (zoneOn) zIn[i] = inPass ? 1 : 0;
@@ -23054,21 +23250,25 @@ bool LateDirect(const CmdBuf& buf, size_t begin, PassCmd& ps, float f) {
     };
     bool readsAlpha = false;
     if (r4r8Mono) {
-        for (const Cmd& c : buf.cmds) {
-            if (c.type == CMD_DRAW) {
-                const DrawRec& dr = buf.draws[c.arg];
-                for (int m = 0; m < 8; ++m) {
-                    if (!(dr.texMask & (1u << m)) || dr.tex[m].texId != t.texId) continue;
-                    const ShaderSource* fss = findSrc(true, dr.fsId);
-                    const uint32_t chan = fss ? fss->texChan : 0xFFFFFFFFu;
-                    if (((chan >> (4 * m)) & 8u) != 0) { readsAlpha = true; break; }
-                }
-                if (readsAlpha) break;
-            } else if (c.type == CMD_COPY_TEX) {
-                const CopyTexCmd& u = buf.copyTex[c.arg];
-                if (u.srcTex == t.texId && (u.depth || u.mat[0][3] != 0 || u.mat[1][3] != 0 || u.mat[2][3] != 0 || u.mat[3][3] != 0)) {
-                    readsAlpha = true;
-                    break;
+        if (gxmeng::g_ldMemo) {
+            readsAlpha = gxmeng::TexAlphaRead(buf, t.texId); // (GXV_LATEDIRECT_MEMO: cached per-frame sorted unique texId set)
+        } else {
+            for (const Cmd& c : buf.cmds) {
+                if (c.type == CMD_DRAW) {
+                    const DrawRec& dr = buf.draws[c.arg];
+                    for (int m = 0; m < 8; ++m) {
+                        if (!(dr.texMask & (1u << m)) || dr.tex[m].texId != t.texId) continue;
+                        const ShaderSource* fss = findSrc(true, dr.fsId);
+                        const uint32_t chan = fss ? fss->texChan : 0xFFFFFFFFu;
+                        if (((chan >> (4 * m)) & 8u) != 0) { readsAlpha = true; break; }
+                    }
+                    if (readsAlpha) break;
+                } else if (c.type == CMD_COPY_TEX) {
+                    const CopyTexCmd& u = buf.copyTex[c.arg];
+                    if (u.srcTex == t.texId && (u.depth || u.mat[0][3] != 0 || u.mat[1][3] != 0 || u.mat[2][3] != 0 || u.mat[3][3] != 0)) {
+                        readsAlpha = true;
+                        break;
+                    }
                 }
             }
         }
@@ -23123,7 +23323,7 @@ bool LateDirect(const CmdBuf& buf, size_t begin, PassCmd& ps, float f) {
                 const float* lv = buf.uni.data() + d.ublock[UB_LIGHT];
                 for (int k = 0; k < 4; ++k) {
                     static const char* const kLtTok[4] = {"u_lt[0]", "u_lt[1]", "u_lt[2]", "u_lt[3]"};
-                    if (vss->text.find(kLtTok[k]) == std::string::npos) continue;
+                    if (gxmeng::g_ldMemo ? !((gxmeng::TokMask(vss, false) >> k) & 1u) : vss->text.find(kLtTok[k]) == std::string::npos) continue;
                     const float* v = lv + k * 4;
                     if (v[0] != v[1] || v[0] != v[2] || (readsAlpha && v[0] != v[3])) return false;
                 }
@@ -23145,7 +23345,7 @@ bool LateDirect(const CmdBuf& buf, size_t begin, PassCmd& ps, float f) {
                     const float* tv = buf.uni.data() + d.ublock[UB_TEV];
                     for (int k = 0; k < 8; ++k) {
                         static const char* const kTevTok[8] = {"u_tev[0]", "u_tev[1]", "u_tev[2]", "u_tev[3]", "u_tev[4]", "u_tev[5]", "u_tev[6]", "u_tev[7]"};
-                        if (fss->text.find(kTevTok[k]) == std::string::npos) continue;
+                        if (gxmeng::g_ldMemo ? !((gxmeng::TokMask(fss, true) >> k) & 1u) : fss->text.find(kTevTok[k]) == std::string::npos) continue;
                         const float* v = tv + k * 4;
                         if (v[0] != v[1] || v[0] != v[2] || (readsAlpha && v[0] != v[3])) return false;
                     }
@@ -24851,6 +25051,7 @@ struct SortItem {
     uint32_t rsHash;
     uint32_t tex0;
     uint32_t vbuf;
+    uint32_t origIdx;
     Cmd cmd;
 };
 inline bool Enabled() {
@@ -24887,6 +25088,13 @@ inline bool KeyLess(const SortItem& a, const SortItem& b) {
     if (a.tex0 != b.tex0) return a.tex0 < b.tex0;
     return a.vbuf < b.vbuf;
 }
+inline bool KeyLessStable(const SortItem& a, const SortItem& b) {
+    if (a.vsFs != b.vsFs) return a.vsFs < b.vsFs;
+    if (a.rsHash != b.rsHash) return a.rsHash < b.rsHash;
+    if (a.tex0 != b.tex0) return a.tex0 < b.tex0;
+    if (a.vbuf != b.vbuf) return a.vbuf < b.vbuf;
+    return a.origIdx < b.origIdx;
+}
 void Begin(const CmdBuf& buf, Guard& guard) {
     if (!Enabled() || buf.cmds.size() < 2) return;
     static std::vector<SortItem> run;
@@ -24895,6 +25103,7 @@ void Begin(const CmdBuf& buf, Guard& guard) {
     const size_t n = buf.cmds.size();
     bool inPass = false;
     for (size_t i = 0; i < n; ++i) {
+        if (gxmeng::g_planPf) gxmeng::PlanAhead(buf, i); // (GXV_BE_PLANPF)
         const Cmd& c = buf.cmds[i];
         if (!inPass && c.type == CMD_DRAW && Eligible(buf, c.arg, atocOn, allowLequal)) {
             size_t j = i + 1;
@@ -24910,6 +25119,7 @@ void Begin(const CmdBuf& buf, Guard& guard) {
                         RsHash(dr.rs),
                         (dr.texMask & 1u) ? dr.tex[0].texId : 0u,
                         dr.vbuf,
+                        static_cast<uint32_t>(k),
                         dc,
                     };
                     if (k > 0 && KeyLess(run[k], run[k - 1])) sorted = false;
@@ -24919,7 +25129,8 @@ void Begin(const CmdBuf& buf, Guard& guard) {
                         guard.b = const_cast<CmdBuf*>(&buf);
                         g_opaOrigScratch = buf.cmds;
                     }
-                    std::stable_sort(run.begin(), run.end(), KeyLess);
+                    // RB-12: std::sort with original index tie-breaker avoids std::stable_sort temp buffer heap alloc.
+                    std::sort(run.begin(), run.end(), KeyLessStable);
                     for (size_t k = 0; k < j - i; ++k) guard.b->cmds[i + k] = run[k].cmd;
                 }
             }
@@ -27657,7 +27868,7 @@ bool EmuColorLoad(unsigned tex) {
 }
 #endif
 bool EfbLoadFrom(GLuint old) {
-    static const bool on = EnvInt("GXV_VGL_LOADFROM", 0) != 0;
+    static const bool on = EnvInt("GXV_VGL_LOADFROM", 1) != 0;
     if (!on || g_efbSamples > 1 || S.fbo != g_efbFbo) return false;
     ColorLoadHook hook = g_colorLoadHook;
 #if !defined(__VGX_VITA__)
@@ -33683,6 +33894,7 @@ static void ExecuteFrame(const CmdBuf& buf) {
     g_pxBuf = &buf; // (GXV_PX_DEADCLEAR looks ahead in it)
     ++g_serial;
     ++g_picSerial;
+    ++gxmeng::g_epoch; // (GXV_LATEDIRECT_MEMO per-execution key)
     g_efbFmt = vgx::EfbPixelFormatNow ? vgx::EfbPixelFormatNow() : -1;
     g_passMaskAlphaNext = false;
     // (GXV_STUTTER_LOG) this frame's costs, logged when it ends
@@ -33961,6 +34173,7 @@ static void ExecuteFrame(const CmdBuf& buf) {
             if (c.type == CMD_DRAW || c.type == CMD_PASS_BEGIN || c.type == CMD_COPY_TEX) continue;
         }
         if (bepld::g_on && c.type == CMD_DRAW) bepldx::Ahead(buf, commandIndex); // (GXV_BE_PLD)
+        if (gxmeng::g_upf && c.type == CMD_DRAW) gxmeng::Ahead(buf, commandIndex); // (GXV_BE_UPF)
         const double t0 = prof ? Now() : 0.0;
         const uint32_t swUnits = g_sw.total ? (c.type == CMD_SHADER ? 10u : (c.type == CMD_PROGRAM ? 2u : (c.type == CMD_VARIANT ? 1u : 0u))) : 0u;
         const double swT0 = swUnits ? NowMs() : 0.0;

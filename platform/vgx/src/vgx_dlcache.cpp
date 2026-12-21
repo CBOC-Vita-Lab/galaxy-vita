@@ -1999,17 +1999,20 @@ void Sweep(uint64_t frame, uint64_t age) {
     bool erasedAny = false;
     if (__builtin_expect(g_pwMode != 0, 0)) Pw312SweepMark(); // (GXV_PREWARM312)
     // (GXV_DL_KEEP_MIB: the due entries that stay: with a cap, the oldest are chosen to go when the due bytes are over it)
-    std::vector<const Entry*> stay;
+    static std::vector<const Entry*> stay;
+    stay.clear();
     const uint64_t cap = KeepCapBytes();
     uint64_t dueBytes = 0;
     if (cap) {
-        std::vector<std::pair<uint64_t, const Entry*>> due;
+        static std::vector<std::pair<uint64_t, const Entry*>> due;
+        static std::vector<dlkeep::Due> dueInfo;
+        due.clear();
+        dueInfo.clear();
         g_map.ForEach([&](const uint8_t*, ListInfo& li) {
             for (const Entry* e = li.head; e; e = e->next)
                 if (age - e->lastUse > kRetainFrames && !Pw312Held(*e)) { due.emplace_back(e->lastUse, e); dueBytes += KeepEntryBytes(*e); }
         });
         std::sort(due.begin(), due.end(), [](const std::pair<uint64_t, const Entry*>& a, const std::pair<uint64_t, const Entry*>& b) { return a.first < b.first; });
-        std::vector<dlkeep::Due> dueInfo;
         dueInfo.reserve(due.size());
         for (const auto& d : due) dueInfo.push_back(dlkeep::Due{d.first, KeepEntryBytes(*d.second)});
         const size_t goes = dlkeep::EvictCount(dueInfo.data(), dueInfo.size(), dueBytes, cap, static_cast<size_t>(kKeepEvictPerSweep));

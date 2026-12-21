@@ -431,7 +431,7 @@ bool mp_direct_parse_address(const char* text, uint32_t* ip, uint16_t* port) {
             pos++;
         }
     }
-    unsigned prt = MP_DIRECT_PORT;
+    unsigned prt = 41100u; // wire default (MP_DIRECT_DEFAULT_PORT) so bare-IP joins match across PC and Vita 3.x
     if (pos < n) {
         if (t[pos] != ':') return false;
         pos++;

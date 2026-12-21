@@ -96,6 +96,7 @@ inline bool Opaque(const std::vector<uint8_t>& lv) {
 // share of ITS texels reaches 128. Colours are the plain box average. A level whose texels are all alike cannot be corrected (all or none
 // pass): the scale then only moves them to 128 or leaves them.
 inline void Coverage(std::vector<std::vector<uint8_t>>& lv) {
+    if (lv.empty() || lv[0].size() < 4) return;
     auto share = [](const std::vector<uint8_t>& l) {
         size_t n = 0;
         for (size_t i = 3; i < l.size(); i += 4) n += l[i] >= 128;
@@ -116,7 +117,9 @@ inline void Coverage(std::vector<std::vector<uint8_t>>& lv) {
             const double err = std::fabs(static_cast<double>(acc) / static_cast<double>(n) - want);
             if (err < bestErr) { bestErr = err; t = a; }
         }
-        if (t <= 0) continue;
+        // Never scale alpha downward (t >= 128): scaling down crushes opaque 255 texels to < 255
+        // and breaks high-coverage alpha-tested textures (e.g. Rosalina's eyelids / eyes).
+        if (t <= 0 || t >= 128) continue;
         const double s = 128.0 / static_cast<double>(t);
         uint8_t lut[256];
         for (int a = 0; a < 256; ++a) {

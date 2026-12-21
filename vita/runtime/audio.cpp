@@ -26,6 +26,7 @@ extern "C" int port_vita_thread_core3(int part, int planned) __attribute__((weak
 extern "C" int port_vita_core3_available(void) __attribute__((weak));  // (the fourth core, proven once; vita/runtime/memory.cpp)
 extern "C" void port_thread_register(const char* name) __attribute__((weak));  // (the "cores-5s:" lines' thread names, vita/runtime/memory.cpp)
 extern "C" void port_vita_power_resume_tick(void) __attribute__((weak));
+extern "C" void port_vita_power_app_suspend(void) __attribute__((weak));
 
 namespace {
 const int kFrames = 512;
@@ -45,7 +46,7 @@ int ClockMask() { return port::cores::ClockMask(port::cores::ReadSwitches([](con
 std::atomic<int> sAudioPort{-1};
 SceUID thread = -1;
 PortVitaAudioDrain drainAudio;
-std::atomic<bool> running{false}, failed{false};
+std::atomic<bool> running{false}, failed{false}, sReopening{false};
 // Output threads are numbered; one that outlives its close (blocked in the driver, see port_vita_audio_close) stops by itself
 // when it is let go instead of draining into the next thread's port.
 std::atomic<unsigned> sThreadGeneration{0};
@@ -98,6 +99,9 @@ int powerThread(SceSize, void*) {
             if (port_log_summary) port_log_summary("power: %s callback (0x%08X)", kind, bits);
             else port_log("power: %s callback (0x%08X)", kind, bits);
         };
+        if (pf & SCE_POWER_CB_APP_SUSPEND) {
+            if (port_vita_power_app_suspend) port_vita_power_app_suspend();
+        }
         if (pf & suspended) logPow("suspend", pf);
         if (pf & slept) logPow("system resume", pf);
         else if (pf & SCE_POWER_CB_APP_RESUME) logPow("app resume", pf);
@@ -118,7 +122,14 @@ void startResumeWatcher() {}
 #endif
 
 bool reopenPort(unsigned myGeneration) {
-    if (const int old = sAudioPort.exchange(-1, std::memory_order_acq_rel); old >= 0) sceAudioOutReleasePort(old);
+    struct ReopenScope {
+        ReopenScope() { sReopening.store(true, std::memory_order_release); }
+        ~ReopenScope() { sReopening.store(false, std::memory_order_release); }
+    } reopenScope;
+    if (const int old = sAudioPort.exchange(-1, std::memory_order_acq_rel); old >= 0) {
+        sceAudioOutOutput(old, nullptr);  // drain live DMA before releasing the port
+        sceAudioOutReleasePort(old);
+    }
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (!running.load(std::memory_order_acquire) ||
             sThreadGeneration.load(std::memory_order_acquire) != myGeneration) {
@@ -174,6 +185,12 @@ int audioThread(SceSize, void*) {
     unsigned next = 0;
     unsigned heldGeneration = 0, silentOutputs = 0;
     unsigned lastResumeGen = sResumeGeneration.load(std::memory_order_acquire);
+#ifdef __vita__
+    uint64_t resumeCooldownUntilUs = 0;
+#endif
+    constexpr int kReopenFadeFrames = 384;  // ~8 ms linear fade-in at 48 kHz after port reopen
+    constexpr uint32_t kReopenFadeStepQ16 = (65536u + kReopenFadeFrames - 1u) / kReopenFadeFrames;
+    uint32_t reopenFadeQ16 = 65536u;
     const unsigned myGeneration = sThreadGeneration.load(std::memory_order_acquire);
     // GXV_AUDIO_BUFFERS=1: one buffer refilled in place, as before (for comparing by ear on the console).
     const char* nb = getenv("GXV_AUDIO_BUFFERS");
@@ -190,12 +207,19 @@ int audioThread(SceSize, void*) {
         if (curResume != lastResumeGen) {
             lastResumeGen = curResume;
 #ifdef __vita__
-            if (sceAudioOutGetRestSample(sAudioPort.load(std::memory_order_acquire)) < 0) {
+            const uint64_t nowUs = sceKernelGetProcessTimeWide();
+            if (nowUs >= resumeCooldownUntilUs &&
+                sceAudioOutGetRestSample(sAudioPort.load(std::memory_order_acquire)) < 0) {
                 if (!reopenPort(myGeneration)) {
                     failed.store(true, std::memory_order_release);
                     running.store(false, std::memory_order_release);
                     break;
                 }
+                // Re-read resume generation and apply a ~1 s cooldown so staggered SYSTEM_RESUME +
+                // AFTER_SYSTEM_RESUME callbacks do not double-reopen the newly opened port.
+                lastResumeGen = sResumeGeneration.load(std::memory_order_acquire);
+                resumeCooldownUntilUs = sceKernelGetProcessTimeWide() + 1000000ull;
+                reopenFadeQ16 = 0u;
             }
 #endif
         }
@@ -208,6 +232,16 @@ int audioThread(SceSize, void*) {
             meter.Wake();
             drainAudio(sOutput[next], kFrames);
             meter.Sleep();
+            if (reopenFadeQ16 < 65536u) {
+                int16_t* dst = sOutput[next];
+                for (int i = 0; i < kFrames && reopenFadeQ16 < 65536u; ++i) {
+                    const int32_t g = static_cast<int32_t>(reopenFadeQ16);
+                    dst[i * 2] = static_cast<int16_t>((static_cast<int32_t>(dst[i * 2]) * g) >> 16);
+                    dst[i * 2 + 1] = static_cast<int16_t>((static_cast<int32_t>(dst[i * 2 + 1]) * g) >> 16);
+                    reopenFadeQ16 += kReopenFadeStepQ16;
+                    if (reopenFadeQ16 > 65536u) reopenFadeQ16 = 65536u;
+                }
+            }
             next = (next + 1) % buffers;
         }
         int loud = 0;
@@ -238,6 +272,11 @@ int audioThread(SceSize, void*) {
             }
             outputErrors.fetch_add(1, std::memory_order_relaxed);
             if (reopenPort(myGeneration)) {
+                lastResumeGen = sResumeGeneration.load(std::memory_order_acquire);
+#ifdef __vita__
+                resumeCooldownUntilUs = sceKernelGetProcessTimeWide() + 1000000ull;
+#endif
+                reopenFadeQ16 = 0u;
                 r = sceAudioOutOutput(sAudioPort.load(std::memory_order_acquire), sSilence);
             }
             if (r < 0) {
@@ -263,6 +302,10 @@ extern "C" void port_resume_note(void) { sResumeGeneration.fetch_add(1, std::mem
 extern "C" int port_vita_audio_is_held(void) {
     const unsigned generation = sHold.Requested();
     return sHold.Acknowledged(generation) ? 1 : 0;
+}
+
+extern "C" int port_vita_audio_reopening(void) {
+    return sReopening.load(std::memory_order_acquire) ? 1 : 0;
 }
 
 extern "C" int port_vita_audio_hold(int hold, unsigned timeoutMs) {
