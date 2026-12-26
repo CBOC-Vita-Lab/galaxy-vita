@@ -21,6 +21,7 @@
 #include "port/pace25.h"
 #include "port/even26.h"
 #include "port/speed_guard.h"  // (speed30: GXV_SPEED_GUARD, the "speed:" census)
+#include "port/turn_cost.h"    // (GXV_TURN_COST_LOG: the "turn-cost:" line)
 #include "port/sim_clock.h"    // (sim312: GXV_SIM_EXACT, the "sim-exact:" census)
 #include "port/late_turn.h"    // (pace32: GXV_LATE_TURN)
 #include "port/lockstep.h"     // (fmt32: port_net_session_lockstep, the logic-changing features stand off in a multiplayer session)
@@ -70,6 +71,8 @@ extern "C" int port_handheld(void);
 extern "C" int port_frameskip_turn(int allowed);
 extern "C" uint32_t port_frameskip_count(void);
 extern "C" unsigned port_vgx_backend_pending(void) __attribute__((weak));  // vgx_galaxy.cpp
+extern "C" int port_vgx_turn_room(void) __attribute__((weak));               // vgx_galaxy.cpp (GXV_TURN_ELASTIC)
+extern "C" unsigned port_vgx_pending_pay(void) __attribute__((weak));        // vgx_galaxy.cpp (GXV_PENDING_PAY)
 extern "C" unsigned port_vgx_pending_allowance(void) __attribute__((weak));  // vgx_galaxy.cpp (pace25)
 extern "C" int port_vgx_pace_turn(int allowed) __attribute__((weak));  // -1: legacy cadence
 extern "C" int port_hrw_plain60(void) __attribute__((weak));   // (gov5; vgx_galaxy.cpp: 1 while mode 5's governor keeps the pairs off)
@@ -482,7 +485,22 @@ static void SlipWorkDone();  // (below, with port_frameskip_turn)
 static void SteadyWorkDone();
 static void Pace25WorkDone();
 
+// GXV_TURN_COST_LOG (default 1, log only; port/turn_cost.h): game thread only.
+static port::TurnCost sTurnCost;
+static bool TurnCostOn() {
+    static const bool on = PORT_LOGGING && vgx::EnvInt("GXV_TURN_COST_LOG", 1) != 0;
+    return on;
+}
+static void TurnCostBegin() {
+    if (!TurnCostOn()) return;
+    const int64_t now = port_host_time_ns();
+    sTurnCost.Begin(now);
+    char line[320];
+    if (sTurnCost.Report(now, line, sizeof line) && port_log_summary) port_log_summary("%s", line);
+}
+
 void port_perf_frame_work_done(void) {
+    if (TurnCostOn()) sTurnCost.Done(port_host_time_ns());
     sWorkUndrawn = sTurnSkipped.load(std::memory_order_relaxed) != 0 || sBookUndrawn.exchange(0, std::memory_order_relaxed) != 0;
     LateTurnWorkDone();  // (pace32)
     SlipWorkDone();  // GXV_SLIP: the turn's cost sample, taken before the retrace wait; nothing when off
@@ -1255,6 +1273,7 @@ static void LoadSplitSceneLine() {
 extern "C" int port_pb_budget_on(void);
 extern "C" float port_pb_lod_scale(void);
 extern "C" float port_pb_decor_dist(void);
+extern "C" float port_pb_plant_far_dist(void);
 extern "C" float port_pb_ptcl_factor(void);
 extern "C" float port_pb_shadow_clip(void);
 extern "C" float port_pb_anim_dist2(void);
@@ -1270,8 +1289,8 @@ extern "C" void port_scene_load_end(void) {
     LoadSplitSceneLine();
     if (port_io_play_begin) port_io_play_begin(sLsStage, StageKeyOf(sLsStage));  // (disc26) this stage's play window opens
     // (the Performance-mode visual budget, once per stage load: what is in force; 0 / 1.0 = that part is off)
-    port_log_summary("perf-budget: %s lod=%.2f decor=%.0f ptcl=%.2f shadow=%.0f anim=%.0f fur=%.0f", port_pb_budget_on() ? "ON" : "off",
-                     port_pb_lod_scale(), port_pb_decor_dist(), port_pb_ptcl_factor(), port_pb_shadow_clip(), sqrtf(port_pb_anim_dist2()),
+    port_log_summary("perf-budget: %s lod=%.2f decor=%.0f plantfar=%.0f ptcl=%.2f shadow=%.0f anim=%.0f fur=%.0f", port_pb_budget_on() ? "ON" : "off",
+                     port_pb_lod_scale(), port_pb_decor_dist(), port_pb_plant_far_dist(), port_pb_ptcl_factor(), port_pb_shadow_clip(), sqrtf(port_pb_anim_dist2()),
                      port_pb_fur_dist());
     // (popin25: the fly-over switches in force too)
     port_log_summary("popin25: GXV_POPIN_CENSUS=%d GXV_PB_DEMO=%d GXV_PB_DEMO_WIDEN=%.2f GXV_POPIN_LEAD=%.0f GXV_POPIN_LEAD_MAX=%.0f GXV_PB_DEMO_SPEED=%.0f GXV_PB_DEMO_FARCAM=%.0f",
@@ -1391,7 +1410,7 @@ extern "C" int port_anim_lod_free_on(void) {
 // while it is off; a value set in env.txt wins over the umbrella (0 = this part off, so each can be A/B'd alone). Gameplay is never
 // touched: no collision, no sensors, nothing near the player (the parts that cull test the PLAYER's distance too).
 //   GXV_PB_LOD         0.6   LodCtrl: the distances to the Middle / Low models times this (1 or 0 = as the game)
-//   GXV_PB_DECOR       5000  flower / bush groups (PlantGroup) farther than this from the camera are clipped like the game's own far clip (0 off)
+//   GXV_PB_DECOR       5000  flower / bush groups (PlantGroup) farther than this from the camera are clipped like the game's own far clip (0 off; with GXV_DECOR_KEEP=2, the default, they are thinned there, not clipped)
 //   GXV_PB_PTCL        0.5   emission-rate factor of particle emitters farther than GXV_PB_PTCL_DIST (2500) from the camera and 1500 from the player
 //   GXV_PB_SHADOW      2800  the shadows' far clip (camera depth) for every galaxy (the game has one only in the hub: 4000); never within 1200 of the player
 //   GXV_PB_ANIM        2000  far map objects / NPCs / decorations (no collision): joints computed every second turn beyond this distance
@@ -1478,7 +1497,13 @@ extern "C" void port_mpgate_note(int feature) {
                      port::mpgate::Name(feature), port::mpgate::Neutral(feature), port::mpgate::Why(feature));
 }
 extern "C" void port_mpgate_idle(void) { if (!port_net_session_lockstep()) sMpGateLog.Reset(); }   // (held, not active: a reconnect is the same session, its lines are not said again)
-extern "C" float port_pb_decor_dist(void) {
+// GXV_DECOR_KEEP (default 2): what the flower / bush groups do beyond the port's horizon below (GXV_PB_DECOR 40 m, 30 m at governor level 3; Quality's step 3f 70 m).
+//   0 clipped there (3.2.3)   1 full beds to the game's own far clip (far plane 10000 units)   2 cheap beds there (port/plantfar.h): fewer, larger members, one held pose
+static int PortDecorKeep() {
+    static const int keep = [] { const char* e = getenv("GXV_DECOR_KEEP"); return e && (*e == '0' || *e == '1') ? *e - '0' : 2; }();
+    return keep;
+}
+static float PortDecorHorizon() {
     if (port_net_session_lockstep()) {   // MP3 lodgate: no far-decor clip in a session (PB_DECOR, Quality 3f / 3j, GXV_FARFIELD tier 3 all read this): plant groups keep their sensors and payouts
         port_mpgate_note(port::mpgate::kDecor);
         return port::mpgate::DecorHorizon(0.0f, true);
@@ -1493,6 +1518,8 @@ extern "C" float port_pb_decor_dist(void) {
     if (w3j > 0.0f) { const float q = port::farfield::qfar::Sweep(port::farfield::qfar::kQDecor, w3j); if (d <= 0.0f || q < d) d = q; }
     return d;
 }
+extern "C" float port_pb_decor_dist(void) { return PortDecorKeep() == 0 ? PortDecorHorizon() : 0.0f; }          // the clip distance
+extern "C" float port_pb_plant_far_dist(void) { return PortDecorKeep() == 2 ? PortDecorHorizon() : 0.0f; }      // the cheap-bed distance
 extern "C" float port_pb_ptcl_factor(void) {
     if (port::lockstep::On()) return 1.0f;   // (fmt32: an emitter that makes fewer particles can end on another turn, and the logic may wait for its end)
     const float b = PORT_STAGE_KNOB(float, [] { const float v = PbLevelValue("GXV_PB_PTCL", 0, PbValue("GXV_PB_PTCL", 0.5f, 1.0f)); return (v > 0.0f && v < 1.0f) ? v : 1.0f; }());
@@ -3020,6 +3047,19 @@ static void SimClockBegin(int allowed) {
     }
 }
 
+// GXV_TURN_ELASTIC (Performance 1, code default 0): plain 60 with the exact late test (GXV_SIM_EXACT=1). A turn that owes ONE refresh used to be left out (one missed refresh each: every miss of the
+// Comet Observatory at 500 MHz, 3.2.3 tour). While the display has room (L 4 or more, the last pictures on time: frame_pace.h TurnRoom) it draws and takes no retrace wait instead, so the next turns under
+// 16.7 ms pay the refresh back with every picture shown in its own slot (the slot follows the turn's number, TurnClock, not its start). Two refreshes owed: the turn is left out as before. Not in the pairs' or the
+// even 30's rhythm, not in a session. The turns, their count and their order are the same; no latency is added (the pad is read later, the slot stays).
+static bool TurnElasticWanted() {
+    static const bool on = vgx::EnvInt("GXV_TURN_ELASTIC", 0) == 1;
+    return on;
+}
+static bool sTurnNoWait = false, sTurnNoWaitPrev = false;   // game thread: this turn draws and takes no retrace; the drawn turn before it did
+extern "C" int port_frameskip_nowait(void) { return sTurnNoWait ? 1 : 0; }
+// MainLoopFramework::exchangeXfb_triple: two drawn turns may begin within one refresh while a refresh is paid back (it must not wait for the retrace then).
+extern "C" int port_frameskip_two_in_one(void) { return sTurnNoWait || sTurnNoWaitPrev ? 1 : 0; }
+
 static int FrameskipDecide(int allowed) {
     if (PORT_RUNTIME_DIAGNOSTICS) sTurn.kind = allowed ? TurnKind::DrawSelected : TurnKind::RequiredDraw;
     // Testing (the harness has a virtual clock and never falls behind): PETARI_FORCE_SKIP=N leaves out N turns of every N+1.
@@ -3095,7 +3135,34 @@ static int FrameskipDecide(int allowed) {
     // the GPU at 15 ms and no late picture (night60 Beach Bowl, Good Egg). While every one of the last 32 pictures was on time at L (frame_pace.h PresentSync::HoldAllowance), L - 3 pictures
     // do not count as pending (limit L - 1). A late picture takes it away at once. Which pictures are drawn changes (pacing only: same game logic, same pixels). Every 5 s a "pace: pending hold" line.
     static const bool hold25 = vgx::EnvInt("GXV_PENDING_HOLD25", 0) != 0 || vgx::EnvInt("GXV_SPIKE_ABSORB", 0) != 0;   // (pace312: the spike credit rides the same allowance)
-    if (hold25 && pending && port_vgx_pending_allowance) {
+    // GXV_PENDING_PAY (frame_pace.h PresentSync::PayAllowance): plain 60 only (every turn may draw; not the pairs' or the even 30's rhythm, not a session). One late picture asks for one turn
+    // without a picture; the allowance stays meanwhile. payDue: an ask is open, this turn is judged by the old limit and closes it, whether it is left out or the back end is no longer behind.
+    const unsigned payWord = port_vgx_pending_pay && !port::lockstep::On() ? port_vgx_pending_pay() : 0u;
+    const bool plainRhythm = !(port_hrw_even30_noassist && port_hrw_even30_noassist() != 0) && (!pattern.Enabled() || (port_hrw_plain60 && port_hrw_plain60() != 0)) &&
+                             !Pace25Enabled() && !Even26Enabled() && !SteadyEnabled();
+    static unsigned paid = 0;
+    const bool payOn = (payWord >> 31) != 0 && plainRhythm && pipeDepth > 0;
+    const unsigned payAsks = (payWord >> 8) & 0x7FFFFFu;
+    const bool payDue = payOn && allowed && payAsks != paid;
+    if (payOn && !payDue) {
+        const unsigned a = payWord & 0x7Fu;
+        pending = pending > a ? pending - a : 0;
+    }
+    if (payDue || !payOn) paid = payAsks;   // (another rhythm: its own rules paid)
+    if (payOn && port_log_summary) {
+        static uint32_t asks = 0, left = 0;
+        static int64_t since = 0;
+        const int64_t now = port_host_time_ns();
+        if (!since) since = now;
+        if (payDue) { ++asks; if (pending >= static_cast<unsigned>(pipeDepth)) ++left; }
+        if (now - since >= 5000000000ll) {
+            if (asks) port_log_summary("pace: pending pay (GXV_PENDING_PAY=1): %.1f s: %u late pictures asked for a turn, %u turns left out for them (the back end was still behind)", (now - since) / 1e9,
+                                       static_cast<unsigned>(asks), static_cast<unsigned>(left));
+            asks = left = 0;
+            since = now;
+        }
+    }
+    if (hold25 && !payOn && pending && port_vgx_pending_allowance) {
         static uint32_t guard25 = 0, turns25 = 0, applied25 = 0, saved25 = 0, allowSum25 = 0;
         static int64_t since25 = 0;
         const unsigned av25 = port_vgx_pending_allowance(), a = av25 & 0xFFu;
@@ -3117,7 +3184,10 @@ static int FrameskipDecide(int allowed) {
         }
     }
     if (port::pace::GlobalSpeedGuard().Enabled()) rule.SetOwns(port::pace::GlobalSpeedGuard().Owns());   // (speed31: the guard repays while it is active: no late catch-up beside it)
-    if (SimExactActing()) rule.SetExact(sSimClock.Owed()); else rule.ClearExact();   // (sim312, GXV_SIM_EXACT=1: a late skip only for a refresh that was really lost)
+    if (SimExactActing()) rule.SetExact(sSimClock.Owed()); else rule.ClearExact();
+    const bool elastic = TurnElasticWanted() && plainRhythm && SimExactActing() && port_vgx_turn_room && port_vgx_turn_room() != 0;
+    rule.SetElastic(elastic ? 1 : 0);
+    port::pace::GlobalSpeedGuard().SetSlack(TurnElasticWanted() && plainRhythm && SimExactActing() ? port::pace::SpeedGuard::kPeriodNs : 0);   // (the refresh the elastic rule may owe is not the guard's to repay)   // (sim312, GXV_SIM_EXACT=1: a late skip only for a refresh that was really lost)
     port::pace::LegacySkip::Verdict v = rule.Turn(port_host_time_ns(), allowed != 0, pending);
     sSimLegacyBehind = rule.LegacyBehind();
     if (rule.DebtZeroed()) sSimClock.Forgive(v.forgiven ? port::pace::SimClock::kStall : port::pace::SimClock::kOwned);
@@ -3185,6 +3255,21 @@ static int FrameskipDecide(int allowed) {
             if (SteadyEnabled()) SteadyOnce().Decision(true, false);  // (the steady 30's rhythm: the next turn is offered again)
             v.behind = v.gpuBusy = false;
             if (RateWanted()) RateNoteGuardDrop();                    // (speed31: at 60 a picture the guard leaves out is a missed turn for the rate controller)
+        }
+    }
+    sTurnNoWait = v.code == 0 && rule.DrawNoWait();   // (GXV_TURN_ELASTIC)
+    if (TurnElasticWanted() && port_log_summary) {
+        static uint32_t kept = 0, late = 0;
+        static int64_t since = 0;
+        const int64_t now = port_host_time_ns();
+        if (!since) since = now;
+        if (sTurnNoWait) ++kept;
+        if (v.behind) ++late;
+        if (now - since >= 5000000000ll) {
+            if (kept || late) port_log_summary("pace: turn elastic (GXV_TURN_ELASTIC=1): %.1f s: %u turns drew a refresh late and took no wait, %u turns left out as late", (now - since) / 1e9,
+                                               static_cast<unsigned>(kept), static_cast<unsigned>(late));
+            kept = late = 0;
+            since = now;
         }
     }
     if (v.code != 0) {
@@ -3297,9 +3382,12 @@ static void TurnGapNote() {
 }
 int port_frameskip_turn(int allowed) {
     TurnGapNote();
+    TurnCostBegin();
     SpeedGuardTurnBegin(allowed);
     if (SlipMax()) port::pace::GlobalSlip().Begin(static_cast<uint64_t>(port_host_time_ns() / 1000), allowed != 0);
     SimClockBegin(allowed);   // (sim312: before the decision, which may read what is owed)
+    sTurnNoWaitPrev = sTurnNoWait;
+    sTurnNoWait = false;
     const int decision = FrameskipDecide(allowed);
     sSimClock.Decision(sSimLegacyBehind, decision == 2);
     port::pace::GlobalSpeedGuard().EndDecision(decision);
@@ -3307,6 +3395,7 @@ int port_frameskip_turn(int allowed) {
     vgx::workload::AnimDrawDecision(decision);
 #endif
     sSlipDrew = decision == 0;
+    if (TurnCostOn()) sTurnCost.Decision(decision == 0);
     if (port_vgx_present_turn) port_vgx_present_turn(decision == 0 ? 1 : 0);  // (every turn: its clock; a drawn one: its stamp)
     return decision;
 }
@@ -4253,6 +4342,16 @@ extern "C" int port_hotprof_reqscan_mode(void) {
 extern "C" int port_hotprof_ptclcull_mode(void) {
     return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_HOTPROF_PTCLCULL"); return e && *e == '1' ? 1 : e && *e == '2' ? 2 : 0; }());  // (GXV_HOT_KNOBS)
 }
+// GXV_PTCL_CULLCB (ptcl324; exact; JPAResource.cpp): GXV_HOTPROF_PTCLCULL and GXV_HOTPROF_TEVCOL's loop scope also for the emitters of a
+// MultiEmitter (their particle callback does nothing) and for particles with a texture of their own. 1 on (default), 0 as before.
+extern "C" int port_ptcl_cullcb_on(void) {
+    return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_PTCL_CULLCB"); return e && *e == '0' ? 0 : 1; }());  // (GXV_HOT_KNOBS)
+}
+// GXV_PTCL_IDLE (ptcl324; exact for the picture; JPAResource.cpp): an emitter that puts no quad into the picture (no particle alive, thinned whole by
+// distance, or every quad off screen) is not set up either. 1 on (default), 0 as before, 2 without the off-screen test, 3 verify ("ptcl-idle:" line).
+extern "C" int port_ptcl_idle_mode(void) {
+    return PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_PTCL_IDLE"); return e && *e >= '0' && *e <= '3' ? *e - '0' : 1; }());  // (GXV_HOT_KNOBS)
+}
 // GXV_PTCL_PRE (perf32, 20 Nov; exact; JPAResource.cpp, port/ptcl_cull.h QuadPreOutside): with GXV_HOTPROF_PTCLCULL, a particle quad far outside the
 // clip volume is answered from its centre instead of its four or eight vertices; the quads left out are the same. 0 off (default until a console
 // A/B), 1 on, 2 verify (the kernel decides; "ptcl-cull: pre:" counts a centre answer the kernel contradicts: must be 0).
@@ -4843,6 +4942,7 @@ extern "C" void port_gamegov_window(uint32_t pictures, uint32_t stalls, uint32_t
 // the back end). The fader of port/lockfade.h is also what the Performance governors' level goes through, so that THEIR changes are walked in too (owner 12 Nov 14:47: a step is invisible).
 // The turn feed (the wall time from a turn's begin to its work-done, drawn or not), the picture feed (autoq: GPU busy, front-end CPU) and the shown pictures' holds (the display callback) come
 // in through the extern "C" functions below; the log lines are drained by whichever feed runs next.
+extern "C" const char* port_release_string(void) __attribute__((weak));  // (vita/vgx-game/entry.cpp; not in the host tests)
 namespace {
 port::lockfade::Fader sLockFade;
 port::lockfade::Weight sBudRamp[7];            // q30-28: steps 3f / 3g, swept in over 4 s (0..1)
@@ -4859,9 +4959,9 @@ const char* LockFilePath() {
     const char* e = getenv("GXV_Q30_LOCK_FILE");
     return e && *e ? e : "ux0:data/smg/q30lock.txt";
 }
-#ifndef GXV_Q30_BUILD_STAMP
-#define GXV_Q30_BUILD_STAMP "3.2.3"
-#endif
+// (the release's own number, from the one place that has it: a second copy here is forgotten at the next release, and then the cuts an older build learned
+// live on. The fallback is for host tests, which link no entry.cpp.)
+static const char* LockBuildStamp() { return port_release_string ? port_release_string() : "host"; }
 void LockMemLoad() {
     if (sLockMemLoaded) return;
     sLockMemLoaded = true;
@@ -4871,17 +4971,17 @@ void LockMemLoad() {
     const size_t n = fread(buf, 1, sizeof buf, f);
     fclose(f);
     bool mismatch = false;
-    const int got = sLockMem.Parse(buf, n, GXV_Q30_BUILD_STAMP, &mismatch);
+    const int got = sLockMem.Parse(buf, n, LockBuildStamp(), &mismatch);
     if (mismatch) {
-        port_log_summary("q30lock: stale list at %s (not build=%s): reset for fresh measurements", LockFilePath(), GXV_Q30_BUILD_STAMP);
+        port_log_summary("q30lock: stale list at %s (not build=%s): reset for fresh measurements", LockFilePath(), LockBuildStamp());
     } else {
-        port_log_summary("q30lock: %d stages read from %s (build=%s)", got, LockFilePath(), GXV_Q30_BUILD_STAMP);
+        port_log_summary("q30lock: %d stages read from %s (build=%s)", got, LockFilePath(), LockBuildStamp());
     }
 }
 void LockMemSave() {
     if (!sLockMem.dirty) return;
     static char buf[8192];
-    const int n = sLockMem.Format(buf, sizeof buf, GXV_Q30_BUILD_STAMP);
+    const int n = sLockMem.Format(buf, sizeof buf, LockBuildStamp());
     if (CardAsyncOn()) {
         // hitch30: this runs on the thread that ends a picture (LockDrain, from port_q30lock_picture): create + remove + rename of the card file was
         // 0.4-0.6 s in play each time the ladder learned something. Queued now; the card-write thread does it. A full queue leaves the memory dirty:
@@ -5223,9 +5323,11 @@ extern "C" void port_q30lock_gpu_busy(uint32_t busyUs, uint32_t waitUs) {
     sQ30GpuN.fetch_add(1, std::memory_order_relaxed);
 }
 extern "C" int port_vgx_efb_samples(void) __attribute__((weak));
+extern "C" int port_autoq_gpu_lost(void) __attribute__((weak));  // vgx_autoq.cpp
 extern "C" void port_q30lock_picture(uint32_t gpuUs, int gpuKnown, uint32_t frontUs, int frontKnown, int play) {
     if (port::ab::Frozen()) return;   // (ab27: the Quality ladder stands still while GXV_AB measures)
     if (!sLockArmed.load(std::memory_order_relaxed)) return;
+    if (play && port_autoq_gpu_lost && port_autoq_gpu_lost()) return;   // (a GPU timer overflow: no step on the last known GPU times; a second or two)
     sLadder.SetMsaaActive(port_vgx_efb_samples && port_vgx_efb_samples() > 1);
     {
         const uint64_t now = port::q30lock::NowUs(), at = sQ30GpuAt.load(std::memory_order_relaxed);
@@ -6290,10 +6392,21 @@ extern "C" float port_pairpose_pdist2(void) {
         return d * d;
     }());
 }
+#include "port/pose_phase.h"
+// assist324, GXV_PAIR_CONFIRM (default 0 = as before until the console A/B; 1 = on; port/pose_phase.h PairConfirm): the pair cuts below and GXV_POSE_PHASE act only where the last pair held.
+static bool sPairConfirmed = true;   // (game thread, written at every turn's start; always true with the switch off)
+static void PairConfirmTurnBegin(int undrawn) {
+    static port::posephase::PairConfirm rule;
+    const bool on = PORT_HOT_KNOB(int, [] { const char* e = getenv("GXV_PAIR_CONFIRM"); return e && *e == '1' ? 1 : 0; }()) != 0;
+    const bool holds = rule.Begin(undrawn == 0);
+    sPairConfirmed = !on || holds;
+}
 namespace {
 struct PairCensus {
     bool prevUndrawn = false;
     uint32_t turns = 0, pairTurns = 0;
+    bool lastCut = false;                    // (assist324) the turn before was cut as the drawn turn of a pair
+    uint32_t declined = 0, stalePics = 0;    // (assist324) drawn turns after an undrawn one that were not cut; pictures drawn right after a cut turn
     uint32_t c[12] = {};  // 10 layouts whose calc-anim was left out; 0 poses left out, 1 posed after one left out, 2 near the player, 3 joint callback, 4 collision / camera, 5 another rule / family, 6 pair-set tag,
                           // 7 clip turns not judged, 8 clip actors not judged, 9 list or gate (demo, no player)
 } sPair;
@@ -6302,9 +6415,14 @@ void PairTurnBegin(int undrawn) {
     if ((pose == 0 && clip == 0 && lay == 0) || port::lockstep::On()) {
         port_pair_skip_turn = 0;
         sPair.prevUndrawn = undrawn != 0;
+        sPair.lastCut = false;
         return;
     }
-    port_pair_skip_turn = (!undrawn && sPair.prevUndrawn) ? 1 : 0;
+    if (!undrawn && sPair.lastCut) ++sPair.stalePics;
+    const bool first = !undrawn && sPair.prevUndrawn;
+    port_pair_skip_turn = first && sPairConfirmed ? 1 : 0;
+    if (first && !sPairConfirmed) ++sPair.declined;
+    sPair.lastCut = port_pair_skip_turn != 0;
     sPair.prevUndrawn = undrawn != 0;
     ++sPair.turns;
     if (port_pair_skip_turn) ++sPair.pairTurns;
@@ -6313,10 +6431,12 @@ void PairTurnBegin(int undrawn) {
         const uint32_t* c = sPair.c;
         port_log_summary("pairpose: GXV_PAIRPOSE=%d GXV_CLIP_PAIR=%d, %u turns, %u drawn turns of a pair; a pair: joint sets left out %.1f (posed in the undrawn turn %.1f); "
                          "posed as always: near the player %.1f, joint callback %.1f, collision / camera %.1f, another rule or family %.1f, pair-set tag %.1f, list / demo %.1f; "
-                         "clipping not judged in %u turns (%.1f actors a pair); GXV_PAIR_LAYOUT=%d: layouts not laid out %.1f a pair",
-                         pose, clip, sPair.turns, sPair.pairTurns, c[0] / n, c[1] / n, c[2] / n, c[3] / n, c[4] / n, c[5] / n, c[6] / n, c[9] / n, c[7], c[8] / n, lay, c[10] / n);
+                         "clipping not judged in %u turns (%.1f actors a pair); GXV_PAIR_LAYOUT=%d: layouts not laid out %.1f a pair; "
+                         "pictures drawn right after such a turn (one turn old) %u, drawn turns after a single undrawn one left whole %u (GXV_PAIR_CONFIRM)",
+                         pose, clip, sPair.turns, sPair.pairTurns, c[0] / n, c[1] / n, c[2] / n, c[3] / n, c[4] / n, c[5] / n, c[6] / n, c[9] / n, c[7], c[8] / n, lay, c[10] / n, sPair.stalePics, sPair.declined);
         sPair.turns = 0;
         sPair.pairTurns = 0;
+        sPair.declined = sPair.stalePics = 0;
         memset(sPair.c, 0, sizeof sPair.c);
     }
 }
@@ -6365,11 +6485,13 @@ void PosePhaseTurnBegin(int undrawn) {
         return;
     }
     const bool drawn = undrawn == 0;
-    const bool skip = sPpPhase.Begin(drawn);
+    const bool skip = sPpPhase.Begin(drawn) && sPairConfirmed;  // (assist324, GXV_PAIR_CONFIRM)
     port_pose_phase_skip = mode != 0 && skip ? 1 : 0;
     sPpDrawn = drawn;
     if (census == 0) return;
-    const bool brk = sPpPhase.Broken(drawn);
+    static bool lastSkip = false;
+    const bool brk = drawn && lastSkip;  // (sPpPhase.Broken, of the turns that were really cut)
+    lastSkip = skip;
     sPp.TurnBegin(drawn, skip, brk);
     {   // (q30cush31: the window figures for the "q30sep:" line, the display thread takes them: decisions a picture showed, those at pose age >= 1 (the plants' owed steps are apart), skip turns, broken pairs)
         uint64_t all = 0, old = 0;
@@ -6447,6 +6569,7 @@ static void MemEqTurn() {
 extern "C" void port_undrawn_turn_begin(int undrawn) {
     CpulodMemoTurn();
     MemEqTurn();
+    PairConfirmTurnBegin(undrawn);  // (assist324: before the two rules that read it)
     PairTurnBegin(undrawn);  // (cpu34g: GXV_PAIRPOSE / GXV_CLIP_PAIR, every turn of every path)
     PosePhaseTurnBegin(undrawn);  // (ratecut31: GXV_POSE_PHASE / _CENSUS, every turn of every path)
     if (port_bowl_pose_turn_begin) port_bowl_pose_turn_begin(undrawn == 0 ? 1 : 0);  // (bowl31: the same phase, the "bowl-pose:" line)

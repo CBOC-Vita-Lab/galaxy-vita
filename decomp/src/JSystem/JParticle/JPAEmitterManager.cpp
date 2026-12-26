@@ -92,6 +92,9 @@ void PortTexEnumSlice();    // (texwarm30, GXV_TEXWARM_KEY: decomp/src/Game/Syst
 void PortDlEnumSlice();     // (prewarm312, GXV_PREWARM312: decomp/src/Game/System/PortDlEnum.cpp; names the geometry lists of the stage's loaded models to the renderer)
 void PortStageEnumSlice();  // (precomp26, GXV_STAGE_ENUM: decomp/src/Game/System/PortStageEnum.cpp; the J3D materials of the stage's loaded models, as dry draws)
 #endif
+#ifdef TARGET_PC
+bool port_jpa_idle_draw_group(JPAEmitterWorkData* work, JPAResourceManager** mgrs, JSUList< JPABaseEmitter >& list);  // (GXV_PTCL_IDLE, JPAResource.cpp)
+#endif
 void JPAEmitterManager::draw(JPADrawInfo const* drawInfo, u8 group_id) {
     drawInfo->getCamMtx(pWd->mPosCamMtx);
     drawInfo->getPrjMtx(pWd->mPrjMtx);
@@ -116,6 +119,10 @@ void JPAEmitterManager::draw(JPADrawInfo const* drawInfo, u8 group_id) {
     GXSetNumChans(0);
 #ifdef TARGET_PC
     PortPrewarmGroup(this, group_id);  // (GXV_PREWARM: effects nobody has emitted yet, drawn once where the front end draws nothing; below)
+
+    if (port_jpa_idle_draw_group(pWd, pResMgrAry, pEmtrUseList[group_id])) {
+        return;  // (GXV_PTCL_IDLE: drawn, but for the emitters that put nothing into the picture)
+    }
 #endif
 
     for (JSULink< JPABaseEmitter >* pLink = pEmtrUseList[group_id].getFirst(); pLink != pEmtrUseList[group_id].getEnd(); pLink = pLink->getNext()) {

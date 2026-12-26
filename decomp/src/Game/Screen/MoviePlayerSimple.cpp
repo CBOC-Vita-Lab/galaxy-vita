@@ -107,6 +107,9 @@ void MoviePlayerSimple::startMovie(const char* pMovieName, bool a2) {
     mMovie->_18 = a2;
     mMovie->_24 = 0;
 
+#ifdef TARGET_PC
+    mPlayerWrapper->portRetryReset();
+#endif
     play(a2);
     appear();
     MR::requestMovementOn(this);
@@ -275,6 +278,9 @@ void MoviePlayerSimple::exeSimpleSuspend() {
 }
 
 void MoviePlayerSimple::control() {
+#ifdef TARGET_PC
+    mPlayerWrapper->portRetryRead();
+#endif
     mPlayerWrapper->updateNerve();
 }
 

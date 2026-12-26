@@ -1,3 +1,4 @@
+#include "port/plantfar.h"  // (GXV_DECOR_KEEP=2)
 #include "Game/LiveActor/LiveActor.hpp"
 #include "Game/AudioLib/AudAnmSoundObject.hpp"
 #include "Game/LiveActor/ActorAnimKeeper.hpp"
@@ -737,6 +738,16 @@ float MaxAbsScale(const TVec3f& s) {
     const float x = s.x < 0.0f ? -s.x : s.x, y = s.y < 0.0f ? -s.y : s.y, z = s.z < 0.0f ? -s.z : s.z;
     return x > y ? (x > z ? x : z) : (y > z ? y : z);
 }
+// (hold324) MR::calcModelBoundingRadius reads the joints through MR::getJointMtx, which marks the model as read by the logic for good (mPortBowl 1, and it stays
+// so for the rules that ask for it); bit 4 says that nobody else has read them, until somebody does (PortBowlPose.hpp). For GXV_POSE_HOLD.
+void PortTakeRadius(f32* r, const LiveActor* a) {
+    J3DModel* m = MR::getJ3DModel(a);
+    const bool unread = m != nullptr && ((m->mPortBowl & 1) == 0 || (m->mPortBowl & 4) != 0);
+    MR::calcModelBoundingRadius(r, a);
+    if (unread) {
+        m->mPortBowl |= 4;
+    }
+}
 bool AnimLodDefersFar(const LiveActor* pActor) {
     if (!port_on_frame_thread()) {
         return false;  // (an actor built on the loading thread is computed at once: perf.cpp, port_on_frame_thread)
@@ -953,7 +964,7 @@ bool CpCharPose(LiveActor* a, int n, float zoom) {
     }
     if (a->mLodRadius < 0.0f) {  // (taken once, from the joints a full computation made: as AnimLodTakeRadius)
         f32 r = 0.0f;
-        MR::calcModelBoundingRadius(&r, a);
+        PortTakeRadius(&r, a);
         const float s = MaxAbsScale(a->mScale);
         a->mLodRadius = (r > 0.0f && r < 100000.0f && s > 0.001f) ? r / s : 0.0f;
     }
@@ -1014,7 +1025,7 @@ int CpulodFamPose(LiveActor* a, int n, float zoom) {
     }
     if (a->mLodRadius < 0.0f) {  // (taken once, from the joints a full computation made: as CpCharPose)
         f32 r = 0.0f;
-        MR::calcModelBoundingRadius(&r, a);
+        PortTakeRadius(&r, a);
         const float s = MaxAbsScale(a->mScale);
         a->mLodRadius = (r > 0.0f && r < 100000.0f && s > 0.001f) ? r / s : 0.0f;
     }
@@ -1099,6 +1110,43 @@ bool port_cpulod_mat_skip(LiveActor* a, ModelManager* mm) {
     }
     PosePhaseNote(a, 4, 0);
     return false;
+}
+// GXV_DL_FAR (dlfar324, ModelManager.cpp): far from the camera and the player, and at most 24 pixels in radius on the 544-line picture. An unknown radius is measured once, from
+// the joints the model has (the read is the port's own: the model stays unread for the pose rules, mPortBowl).
+bool port_dl_far_small(LiveActor* a) {
+    if (a == nullptr || a->mPortNoCut || a->mCameraCtrl != nullptr || a->mFlFam == 1 || a->mFlFam == 2 || port::lockstep::On() || port_pb_demo_off() || MR::isExistMirrorCamera()) {
+        return false;
+    }
+    const TVec3f* player = port_safe_player_pos();
+    if (player == nullptr || !port_safe_cam_exists()) {
+        return false;
+    }
+    J3DModel* model = MR::getJ3DModel(a);
+    if (model == nullptr || model->mPortHrwTag != 0) {
+        return false;
+    }
+    const TVec3f cam = MR::getCamPos();
+    const TVec3f& p = a->mPosition;
+    const float cx = p.x - cam.x, cy = p.y - cam.y, cz = p.z - cam.z, px = p.x - player->x, py = p.y - player->y, pz = p.z - player->z;
+    const float c2 = cx * cx + cy * cy + cz * cz;
+    if (!(c2 > 3000.0f * 3000.0f) || !(px * px + py * py + pz * pz > 2000.0f * 2000.0f)) {
+        return false;
+    }
+    if (a->mLodRadius < 0.0f && a->mCrPosed != 0 && (model->mPortBowl & 2) == 0) {
+        const u8 bowl = model->mPortBowl;
+        f32 r = 0.0f;
+        MR::calcModelBoundingRadius(&r, a);
+        model->mPortBowl = bowl;
+        const float s = MaxAbsScale(a->mScale);
+        a->mLodRadius = (r > 0.0f && r < 100000.0f && s > 0.001f) ? r / s : 0.0f;
+    }
+    const float fovy = MR::getFovy();
+    if (!(a->mLodRadius > 0.0f) || !(fovy > 1.0f && fovy < 179.0f)) {
+        return false;
+    }
+    const float focal = 272.0f / std::tan(fovy * (3.14159265f / 360.0f));  // (the handheld zoom is in the camera's fovy)
+    const float r = a->mLodRadius * MaxAbsScale(a->mScale) * focal;
+    return r * r <= 24.0f * 24.0f * c2;
 }
 #include "Game/Animation/XanimeCore.hpp"  // (blendfix31: the core's left-out record, gPortBlendFix)
 namespace {
@@ -1344,7 +1392,7 @@ void AnimLodTakeRadius(LiveActor* pActor) {
         return;
     }
     f32 r = 0.0f;
-    MR::calcModelBoundingRadius(&r, pActor);
+    PortTakeRadius(&r, pActor);
     const float s = MaxAbsScale(pActor->mScale);
     pActor->mLodRadius = (r > 0.0f && r < 100000.0f && s > 0.001f) ? r / s : 0.0f;
 }
@@ -1436,7 +1484,7 @@ void PortFlushTakeRadius(LiveActor* a) {
         return;
     }
     f32 r = 0.0f;
-    MR::calcModelBoundingRadius(&r, a);
+    PortTakeRadius(&r, a);
     const float sc = MaxAbsScale(a->mScale);
     a->mLodRadius = (r > 0.0f && r < 100000.0f && sc > 0.001f) ? r / sc : 0.0f;
 }
@@ -1455,6 +1503,9 @@ bool port_flush_plant_cone(port::viewcone::Cone* cone) {
     return true;
 }
 bool port_flush_plant_off(const port::viewcone::Cone& cone, LiveActor* a) {
+    if ((a->mPortPlantFar & (port::plantfar::kDrop | port::plantfar::kPosed)) != 0) {
+        return true;  // (GXV_DECOR_KEEP=2: the flush will not pose it)
+    }
     const float r = PortFlushRadius(a);
     return r > 0.0f && port::viewcone::Outside(cone, a->mPosition.x, a->mPosition.y, a->mPosition.z, r);
 }
@@ -1474,6 +1525,146 @@ void OdFlushEnd();
 void OdDrop();
 bool OdRead(const J3DModel* model, int what);
 void OdMakeJoints(LiveActor* a, bool restore);
+}  // namespace
+// GXV_POSE_HOLD (hold324; port/pose_hold.h has the rule): a far model of the flush keeps its last pose for a picture or two while the measured error stays under
+// GXV_POSE_HOLD_PX hundredths of a pixel (50). 0 off, 1 on, 2 dry (poses everything; the line counts about what 1 would hold), "perf" (default): Performance only.
+// Only models the logic does not look at: no joint matrix handed out, no collision, camera, joint callback or visibility animation, not a protected actor, no
+// lockstep session. Its material list is made as before, except (port_pose_hold_materials) where no material animation runs. "pose-hold:" line every 600 pictures.
+#include "port/pose_hold.h"
+#include "Game/Animation/XanimeCore.hpp"
+void port_pose_hold_materials(LiveActor* a, ModelManager* mm, unsigned age, unsigned* left);  // (ModelManager.cpp)
+namespace {
+namespace ph = ::port::posehold;
+ph::Entry sHold[ph::kEntries];
+struct HoldCensus {
+    unsigned pictures, asked, notEligible, dlLeft, why[ph::kWhys];
+};
+HoldCensus sHoldCen;
+int HoldMode() {
+    const int m = PORT_HOT_KNOB(int, [] {
+        const char* e = getenv("GXV_POSE_HOLD");
+        return e == nullptr || *e == '\0' || *e == 'p' ? 3 : *e == '1' ? 1 : *e == '2' ? 2 : 0;
+    }());
+    return m != 3 ? m : port_perf_mode_60() != 0 ? 1 : 0;
+}
+float HoldLimitPx() {
+    return PORT_HOT_KNOB(float, [] {
+        const char* e = getenv("GXV_POSE_HOLD_PX");
+        const int v = e != nullptr && *e != '\0' ? atoi(e) : 50;
+        return static_cast< float >(v < 5 ? 5 : v > 200 ? 200 : v) * 0.01f;
+    }());
+}
+// What the owed computation (the one the flush is about to make) will use; false: a kind of pose this rule does not know.
+bool HoldInputs(const LiveActor* a, ph::Inputs* in) {
+    const ModelManager* mm = a->mModelManager;
+    memcpy(&in->word[0], &a->mPosition, 12);
+    memcpy(&in->word[3], &a->mRotation, 12);
+    memcpy(&in->word[6], &a->mScale, 12);
+    in->word[9] = in->word[10] = 0;
+    in->ratio = 0.0f;
+    const XanimePlayer* xp = mm->mXanimePlayer;
+    if (xp == nullptr) {
+        return true;
+    }
+    const XanimeCore* c = xp->mCore;
+    // (blendfix31's record of the left-out calcAnm: its inputs, word for word)
+    if (c == nullptr || c->mPortOwed == 0 || c->mPortShared != 0 || c->mPortOwedTracks == 0 || c->mPortOwedTracks != c->mTrackCount || c->mTransformList != nullptr ||
+        (c->_6 != 0 && c->_6 != 3) || c->_28 != 0 || c->mPortOwed1C != 1.0f || c->mPortOwed20 != 1.0f || c->mPortOwedTrack[0]._0 == nullptr) {
+        return false;
+    }
+    u32 h = c->mPortOwedTracks;
+    for (u32 t = 0; t < c->mPortOwedTracks; ++t) {
+        const XanimeTrack& k = c->mPortOwedTrack[t];
+        if (k._C != 0) {
+            return false;  // (a track with a frame of its own)
+        }
+        u32 w;
+        memcpy(&w, &k.mWeight, 4);
+        h = ph::Mix(ph::Mix(h, static_cast< u32 >(reinterpret_cast< uintptr_t >(k._0))), w);
+    }
+    in->word[9] = static_cast< u32 >(reinterpret_cast< uintptr_t >(c->mPortOwedTrack[0]._0));
+    in->word[10] = h;
+    in->ratio = c->mPortOwedRatio;
+    return true;
+}
+bool HoldEligible(const LiveActor* a) {
+    const ModelManager* mm = a->mModelManager;
+    if (mm == nullptr || a->mCrPosed == 0 || a->mPortNoCut || a->mFlFam != 0 || a->mAlodFamily != 0 || a->mCollisionParts != nullptr || a->mCameraCtrl != nullptr ||
+        mm->mBvaPlayer != nullptr) {
+        return false;
+    }
+    const J3DModel* m = mm->getJ3DModel();
+    if (m == nullptr || m->mMtxBuffer == nullptr || m->mPortHrwTag != 0 || m->mPortFade != 0) {
+        return false;
+    }
+    if (a->mLogicFreeJoints == 0 && (m->mPortBowl & 5) == 1) {
+        return false;  // (the logic was handed its joint matrices)
+    }
+    return !UndrawnLeanCallbacks(a);
+}
+// One entry of the flush: Ask, then either held (true: the caller makes its view pass only) or posed by the caller and measured by Done.
+struct HoldStep {
+    enum { kMaxJoints = 48 };
+    ph::Entry* e = nullptr;
+    ph::Inputs in;
+    const J3DModel* model = nullptr;
+    unsigned joints = 0;
+    float radius = 0.0f;
+    float base[12];
+    float before[kMaxJoints * 12];
+    bool Ask(LiveActor* a, int mode, float focal, unsigned* age) {
+        e = nullptr;
+        ++sHoldCen.asked;
+        // (its radius: not known yet, or not usable)
+        if (!(a->mLodRadius > 0.0f) || !HoldEligible(a) || !HoldInputs(a, &in)) {
+            ++sHoldCen.notEligible;
+            return false;
+        }
+        ph::Entry* const slot = ph::Find(sHold, a, gPortAlodTurn);
+        if (slot == nullptr) {
+            ++sHoldCen.notEligible;
+            return false;
+        }
+        ph::Entry& x = *slot;
+        if (a->mCrPosed != 2) {
+            ph::Forget(x, a);  // (2: its joints are the ones Done measured; calcAnim sets 1)
+        }
+        model = a->mModelManager->getJ3DModel();
+        radius = a->mLodRadius * MaxAbsScale(a->mScale);
+        const float px = ph::PxPerUnit(j3dSys.mViewMtx, a->mPosition.x, a->mPosition.y, a->mPosition.z, radius, focal);
+        const float limit = HoldLimitPx();
+        const ph::Why why = ph::Decide(x, a, model, in, gPortAlodTurn, a->mLogicFreeJoints != 0, px, limit);
+        ++sHoldCen.why[why];
+        *age = gPortAlodTurn - x.turn;
+        if (why == ph::kHold && mode == 1) {
+            return true;
+        }
+        joints = model->mModelData->mJointTree.mJointNum;
+        if (joints != 0 && joints <= kMaxJoints && px > 0.0f) {
+            e = &x;
+            memcpy(before, model->mMtxBuffer->mpAnmMtx, joints * sizeof(Mtx));
+            memcpy(base, model->mBaseTransformMtx, sizeof base);
+        }
+        return false;
+    }
+    void Done(LiveActor* a) {
+        if (e == nullptr) {
+            return;
+        }
+        a->mCrPosed = 2;
+        const float move = ph::MaxMove(&model->mMtxBuffer->mpAnmMtx[0][0][0], before, joints, radius);
+        ph::Made(*e, a, model, in, gPortAlodTurn, move, memcmp(base, model->mBaseTransformMtx, sizeof base) == 0);
+    }
+};
+__attribute__((noinline, cold)) void HoldCensusLine(int mode) {
+    HoldCensus& c = sHoldCen;
+    const float n = static_cast< float >(c.pictures);
+    port_log_summary("pose-hold: GXV_POSE_HOLD=%d (limit %.2f px), %u pictures; a picture: far poses asked %.1f, %s %.1f (material lists left out with them %.1f); posed: not a "
+                     "candidate %.1f, new %.1f, changed %.1f, age %.1f, base moved %.1f, frame jump %.1f, near %.1f, moves too much %.1f, its turn %.1f",
+                     mode, HoldLimitPx(), c.pictures, c.asked / n, mode == 1 ? "held" : "would hold", c.why[ph::kHold] / n, c.dlLeft / n, c.notEligible / n, c.why[ph::kNew] / n,
+                     c.why[ph::kChanged] / n, c.why[ph::kAge] / n, c.why[ph::kBase] / n, c.why[ph::kFrame] / n, c.why[ph::kNear] / n, c.why[ph::kFast] / n, c.why[ph::kDue] / n);
+    memset(&c, 0, sizeof c);
+}
 }  // namespace
 extern "C" void port_anim_flush_stale(int drop) {
     PortHostVector< LiveActor* > work;  // (taken out first: what runs below may list actors again)
@@ -1508,6 +1699,10 @@ extern "C" void port_anim_flush_stale(int drop) {
         if (thinOn) {
             port_detail_flush_begin();
         }
+        const int holdMode = port::lockstep::On() ? 0 : HoldMode();  // (hold324, GXV_POSE_HOLD)
+        const float holdFovy = MR::getFovy();
+        const float holdFocal = holdMode != 0 && holdFovy > 1.0f && holdFovy < 179.0f ? 272.0f / std::tan(holdFovy * (3.14159265f / 360.0f)) : 0.0f;
+        static HoldStep hold;  // (game thread only; 2.4 KiB off the stack)
         if (offOn || thinOn) {
             PortViewConeMake(&cone);
         }
@@ -1585,6 +1780,15 @@ extern "C" void port_anim_flush_stale(int drop) {
                     continue;
                 }
             }
+            if (__builtin_expect((a->mPortPlantFar & port::plantfar::kDrop) != 0, 0) && odMake == 0 && a->mModelManager != nullptr && a->mModelManager->mModel != nullptr) {
+                // (GXV_DECOR_KEEP=2) a member a far bed leaves out: not posed, not drawn
+                a->mModelManager->mModel->mPortCullPicture = J3DPortPicture() + 1;
+                a->mStaleXLatch = false;
+                if (!viewPending) {
+                    a->calcViewAndEntry();
+                }
+                continue;
+            }
             if (offOn && a->mModelManager != nullptr && a->mLogicFreeJoints != 0) {
                 bool leave = false;
                 {
@@ -1605,6 +1809,14 @@ extern "C" void port_anim_flush_stale(int drop) {
                     continue;
                 }
             }
+            if (__builtin_expect((a->mPortPlantFar & port::plantfar::kPosed) != 0, 0) && odMake == 0) {
+                // (GXV_DECOR_KEEP=2) a resting member of a far bed, posed at its final size: that pose is kept, only the view pass places it
+                a->mStaleXLatch = false;
+                if (!viewPending) {
+                    a->calcViewAndEntry();
+                }
+                continue;
+            }
             if (__builtin_expect(sbFarOn, 0) && a->mFlFam == 1 && a->mPbHalf == 0 && a->mCrSkip == 0xFF && port_starbatch_far_skip(a, J3DPortPicture(), 1) != 0) {
                 // (starbatch26, GXV_STARBATCH_FAR) a far, floating star bit keeps the pose of its last computation on this picture: the view pass places it
                 a->mStaleXLatch = false;
@@ -1613,6 +1825,20 @@ extern "C" void port_anim_flush_stale(int drop) {
                 }
                 ++nSbFar;
                 continue;
+            }
+            bool holdAsked = false;
+            if (holdMode != 0 && odMake == 0) {
+                // (GXV_POSE_HOLD) its last pose stands for this picture: the clock runs on, the view pass places it
+                unsigned age = 0;
+                holdAsked = true;
+                if (hold.Ask(a, holdMode, holdFocal, &age)) {
+                    a->mStaleXLatch = false;
+                    port_pose_hold_materials(a, a->mModelManager, age, &sHoldCen.dlLeft);
+                    if (!viewPending) {
+                        a->calcViewAndEntry();
+                    }
+                    continue;
+                }
             }
             const bool lpFlush = __builtin_expect(::port::LogicProfOn(2), 0);  // (update25, GXV_LOGIC_PROF=3 sampled turn: timed under its class)
             if (lpFlush) port_logic_prof_flush_begin(1, a, a->getName());
@@ -1631,6 +1857,15 @@ extern "C" void port_anim_flush_stale(int drop) {
             a->mStaleXLatch = false;
             a->calcAnim();          // (port_anim_lod_category() is -1 here: nothing defers)
             }
+            if (holdAsked) {
+                hold.Done(a);
+                if (a->mLodRadius < 0.0f && a->mCollisionParts == nullptr) {
+                    PortFlushTakeRadius(a);  // (once, from this full computation)
+                }
+            }
+            if (__builtin_expect((a->mPortPlantFar & port::plantfar::kHold) != 0, 0)) {
+                a->mPortPlantFar |= port::plantfar::kPosed;
+            }
             if ((offOn || thinOn) && a->mLodRadius < 0.0f && a->mLogicFreeJoints != 0) {
                 PortFlushTakeRadius(a);  // (gamepar: the radius GXV_FLUSH_OFFSCREEN tests, once, from this full computation)
             }
@@ -1643,6 +1878,9 @@ extern "C" void port_anim_flush_stale(int drop) {
         (void)nSbFar;
         if (nFarCull != 0) {
             port_cr_flush_count(nFarCull);
+        }
+        if (holdMode != 0 && ++sHoldCen.pictures >= 600) {
+            HoldCensusLine(holdMode);
         }
         port_turn_prof_count(PORT_TC_FLUSH_OFF, nOff);
         port_turn_prof_count(PORT_TC_FLUSH_DONE, nComputed);
@@ -3016,6 +3254,10 @@ void LiveActor::calcViewAndEntry() {
     }
 
 #ifdef TARGET_PC
+    if (__builtin_expect((mPortPlantFar & port::plantfar::kDrop) != 0, 0) && mModelManager->mModel != nullptr &&
+        mModelManager->mModel->mPortCullPicture == J3DPortPicture() + 1) {
+        return;  // (a bed's member that is not drawn in the picture this pass is for: nothing reads its view matrices)
+    }
     {
         J3DModel* fadeModel = mModelManager->mModel;  // (q30fin26, GXV_THINFADE: a far item shrinking away / growing back has its base scale written before the view pass reads it)
         if (__builtin_expect(fadeModel != nullptr && fadeModel->mPortFade != 0, 0)) {

@@ -40,6 +40,9 @@ public:
 #ifdef TARGET_PC
     s32 audioFramesInHand() const;  // (PETARI_MOVIE_INHAND; from Producdevity's fork, 4c7d7e4)
     s32 decodeAudioOnly(s32 audio);
+    void portRetryReset();     // (GXV_MOVIE_RETRY)
+    void portRetryRead();      // (GXV_MOVIE_RETRY)
+    bool portCheckReadSize();  // (GXV_MOVIE_RETRY)
 #endif
     bool tryDvdOpen(const char*);
     void setupParams();

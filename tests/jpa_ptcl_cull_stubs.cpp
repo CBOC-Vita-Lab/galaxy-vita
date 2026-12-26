@@ -21,12 +21,13 @@ struct Regs {
     float pos0[12], tex0[12];
     unsigned tev[4];
     const unsigned char* posArray;
+    const void* tex;  // (texture map 0)
 };
 struct C4 {
     uint8_t r, g, b, a;
 };
 Regs gRegs;
-unsigned long long gGxCalls[3];  // GXSetTevColor, GXLoadPosMtxImm + GXLoadTexMtxImm, GXCallDisplayList
+unsigned long long gGxCalls[4];  // GXSetTevColor, GXLoadPosMtxImm + GXLoadTexMtxImm, GXCallDisplayList, texture loads
 float gProj[7], gVp[6];
 unsigned gScis[4];
 void jpa_cull_record(const Regs* r, const unsigned char* list, unsigned nbytes);  // (tests/jpa_ptcl_cull.cpp)
@@ -117,6 +118,8 @@ public:
     void load(_GXTexMapID);
 };
 void JUTTexture::load(_GXTexMapID) {
+    ++gGxCalls[3];
+    gRegs.tex = this;
 }
 void JPALoadExTex(JPAEmitterWorkData*) {
 }

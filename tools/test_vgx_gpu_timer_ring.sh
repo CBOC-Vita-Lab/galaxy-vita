@@ -27,6 +27,14 @@ cases=${CASES:-"0 1 47 48 255 256 300 1024"}
 for n in $cases; do
     "$tmp/timer-ring" "$n" "${GUARD:-1}"
 done
+# Overflow and recovery in simulated time (the real watchers as coroutines): short sleeps that do not overflow, long ones that do.
+"${CC:-clang}" -std=gnu11 -O1 -g -fsanitize=undefined -fno-sanitize-recover=all \
+    -I"$tmp" "$root/tests/vgx_gpu_timer_recover.c" -o "$tmp/timer-recover"
+for load in cpu gpu; do
+    for who in fragment vertex; do
+        for pics in 0 70 90; do "$tmp/timer-recover" $load $who $pics; done
+    done
+done
 # Scene timers (GXV_GPU_SCENES), when the generator has them.
 if grep -q 'vglRtSetupScenes' "${VGX_TIMER_GENERATOR:-$root/tools/vitagl/gpu_timers.py}"; then
     "$tmp/timer-ring" scenes

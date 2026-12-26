@@ -26,6 +26,10 @@ public:
     const TimingInfo* getUsingTiming() const;
     const TimingInfo* getCurrentTiming() const;
     const TimingInfo* findFromName(const char* pName) const;
+#ifdef TARGET_PC
+    /// @brief (GXV_CAPTURE_FRESH) The scene goes: a capture timing only its camera cover could end is ended here.
+    void portSceneGone();
+#endif
 
 private:
     /* 0x0C */ const char* _C;

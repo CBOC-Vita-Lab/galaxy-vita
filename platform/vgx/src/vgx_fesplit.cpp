@@ -15,6 +15,7 @@
 // At the frame's end the player waits until the finishing thread has done everything, then takes its arenas.
 #include "vgx_arena.h"
 #include "vgx_fesplit.h"
+#include "vgx_recsig.h"
 #include "vgx_wake_plan.h"
 #include "vgx_fepar.h"
 #include "vgx_fixes.h"
@@ -53,6 +54,7 @@ extern uint64_t g_mtxPostUnsent;
 namespace split {
 
 bool g_on = false;
+static std::vector<uint32_t> g_sigOut; // (GXV_REC_SIG) the words of the records FinishFrame handed over (vgx_recsig.h)
 static std::vector<uint8_t> g_joinOut; // the join log of the frame FinishFrame finished (GXV_RIGIDMERGE_DLLEARN)
 
 namespace {
@@ -77,6 +79,11 @@ enum : uint32_t { OP_NEXT = 1, OP_SETFS, OP_SETVS, OP_PROJ, OP_MTX, OP_LIGHT, OP
                   OP_COPY,   // (GXV_SPLIT_COPY: a display-list cache entry's vertices into the arena, see Copy)
                   OP_CALL }; // (GXV_FE_PARALLEL: a function of the player's with words of its own, see Call: vgx_fepar.h)
 constexpr uint32_t kChunkWords = 1u << 14; // 64 KiB; the largest operation (a full matrix palette) is 626 words
+// GXV_SPLIT_CHUNK=<KiB> (read once; 4..64, default 64: as before): how much of a chunk is used. A chunk the finishing thread has read is the next one the player writes (TakeChunk
+// takes the last one given back), so with a small part used both threads work in the same few KiB of the shared cache; with all of it a picture's operations go through lines last
+// used half a picture ago. The operations and their order are the same. More chunks (64 KiB each all the same) when the finishing thread falls behind.
+// (a plain word, set before the first chunk is taken, not a VGX_KNOB: Begin is inlined into the hottest functions here, and a branch more would cost them their profile counts)
+uint32_t g_chunkWords = kChunkWords;
 struct Chunk {
     uint32_t w[kChunkWords];
     Chunk* next = nullptr;
@@ -253,6 +260,7 @@ inline bool RunTakes(const DrawJob& j) {
            j.depthMark == b.depthMark && j.playerMark == b.playerMark &&
            j.ab == 0 && b.ab == 0 && !((j.cover | b.cover) & 8u) && // (GXV_CLEARQ: a clear quad carries its colour in the job: never in a run)
             // (GXV_SHADOWFILL_BOUNDS: a job with bounds of its own is never in a run: its bounds are not a run's)
+           j.clearRgba == b.clearRgba && // (GXV_SHV_JOIN=2: a volume's place in the list of rectangles)
            j.vtxStart == last[1] + last[6] * j.stride && j.first == last[0] + last[6];
 }
 void FlushRun(); // (below: writes the run out; called by Begin for any other operation, and by Publish)
@@ -308,6 +316,8 @@ struct Finisher {
     RigidRun rig;                  // GXV_RIGIDMERGE
     std::vector<uint32_t> results; // per job: the record it made, or ~0 (merged)
     std::vector<uint8_t> joinLog;  // GXV_RIGIDMERGE_DLLEARN: per job, whether it joined the previous record
+    bool fsDst = false;            // GXV_REC_SIG: useFs's key writes the destination-alpha constant (false: no, or not known)
+    std::vector<uint32_t> sigs;    // GXV_REC_SIG: a word per record (vgx_recsig.h)
     uint32_t rowMismatches = 0;    // (GXV_SPLIT=2) the matrix rows the player computed differ from the builder's
     std::vector<std::unique_ptr<FsKey>> fsById; // (GXV_FECUT_KEYID) the keys sent with OP_SETFSK / OP_SETVSK, by id (kept for the
     std::vector<std::unique_ptr<VsKey>> vsById; // process's life; one allocation per id sent, a pointer per id below the highest)
@@ -318,6 +328,7 @@ struct Finisher {
         idx.clear();
         results.clear();
         joinLog.clear();
+        sigs.clear();
         for (int b = 0; b < UB_COUNT; ++b) { blockOff[b] = kNoBlock; blockLen[b] = 0; }
         lastDraw = -1;
         records = 0;
@@ -387,7 +398,7 @@ BlockCtx ShadowBlocks(bool stale) { return BlockCtx{&V->uni, V->blockOff, V->blo
 // ---- writing operations (player)
 inline uint32_t* Begin(uint32_t type, uint32_t words) {
     if (__builtin_expect(g_run.n != 0, 0) && type != OP_XFORM) FlushRun(); // (GXV_FXJOIN: the run before anything but a transform)
-    if (g_wrPos + 2 + words > kChunkWords) { // (room for an OP_NEXT is always kept)
+    if (g_wrPos + 2 + words > g_chunkWords) { // (room for an OP_NEXT is always kept)
         Chunk* nx = TakeChunk();
         g_wr->next = nx;
         g_wr->w[g_wrPos] = OP_NEXT;
@@ -561,6 +572,18 @@ void SendVs(uint16_t vsId, const VsKey& vs) {
     CopyWords(Begin(OP_SETVS, n), &vs, n);
     End(n);
 }
+// (GXV_REC_SIG) whether the key of shader id `fs` writes the destination-alpha constant: 0 not asked yet, 1 no, 2 yes (a registry id names one key for good).
+bool SigDstAlpha(uint16_t fs) {
+#if defined(VGX_CLONE_B)
+    (void)fs;
+    return false; // (GXV_FE_TWOCORE's second worker has no registry: not known, the word claims more)
+#else
+    static uint8_t known[kKeyIdMax];
+    if (fs >= kKeyIdMax || RecSigMode() == 0) return false;
+    if (!known[fs]) known[fs] = FsIdDstAlpha(fs) ? 2 : 1;
+    return known[fs] == 2;
+#endif
+}
 void SendState(const DrawStateRef& st) {
     if (g_sent.valid && g_sent.serial == st.serial && g_sent.vsId == st.vsId && g_sent.useFs == st.useFs && g_sent.texMask == st.texMask) return;
     g_sent.valid = true;
@@ -571,15 +594,36 @@ void SendState(const DrawStateRef& st) {
     constexpr uint32_t n = 3 + 11 + kTexWords;
     uint32_t* p = Begin(OP_STATE, n);
     p[0] = st.vsId | (static_cast<uint32_t>(st.useFs) << 16);
-    p[1] = st.texMask;
+    p[1] = st.texMask | (SigDstAlpha(st.useFs) ? 0x100u : 0u);
     p[2] = st.serial;
     CopyWords(p + 3, st.rs, 11);
     CopyWords(p + 14, st.tex, kTexWords);
     End(n);
 }
 
+// (a repeat names an earlier job: by now every draw that joined that job's record is in it; a job that joined another's record has nothing of its own)
+template <class Results>
+inline uint32_t FinishAny(FinishCtx& c, const DrawJob& j, const DrawStateRef& st, const Results& results) {
+    if (__builtin_expect(j.kind == JOB_REPEAT, 0)) {
+        const uint32_t src = j.first < results.size() ? results[j.first] : ~0u;
+        if (c.joinLog) c.joinLog->push_back(0);
+        return src == ~0u ? ~0u : FinishRepeat(c, src, st);
+    }
+    return j.kind == JOB_STATIC ? FinishStatic(c, j, st) : FinishDraw(c, j, st);
+}
 // ---- the finishing thread
 inline BlockCtx FinBlocks(bool stale) { return BlockCtx{&F->uni, F->blockOff, F->blockLen, stale, false, 0, &F->fogLin}; }
+// (GXV_REC_SIG) the words of the records made since the last call. A job makes one record or joins the last one, which keeps its textures, render state and TEV block
+// (the merge asks for the same words) and can only lose its cover marks, so a word is final when its record is made.
+inline void NoteSigs() {
+    if (F->sigs.size() == F->draws.size() || RecSigMode() == 0) return;
+    for (size_t i = F->sigs.size(); i < F->draws.size(); ++i) {
+        const DrawRec& d = F->draws[i];
+        const size_t tev = d.ublock[UB_TEV];
+        const bool zero = d.ublock[UB_TEV] != kNoBlock && tev + TEV_MISC + 3 <= F->uni.size() && F->uni[tev + TEV_MISC + 2] == 0.0f;
+        F->sigs.push_back(recsig::Of(d, F->fsDst && d.fsId == F->useFs, zero));
+    }
+}
 void Run(uint32_t type, const uint32_t* p) {
     State& s = F->gb;
     switch (type) {
@@ -652,6 +696,7 @@ void Run(uint32_t type, const uint32_t* p) {
                 s.bp[fixes::TexMode0Reg(m)] = p[62 + m];
                 s.bp[fixes::TexMode1Reg(m)] = p[70 + m];
             }
+        if (p[0] & 4u) CopyWords(&s.bp[0x30], p + (FixLodBias() ? 78 : 62), 16); // (GXV_FIX_SUSCALE: the coordinates' texel sizes)
         BlockCtx c = FinBlocks(stale);
         BuildTevC(c, s, *F->fsPtr, texW, texH, fold);
         break;
@@ -660,6 +705,7 @@ void Run(uint32_t type, const uint32_t* p) {
         F->vsId = static_cast<uint16_t>(p[0]);
         F->useFs = static_cast<uint16_t>(p[0] >> 16);
         F->texMask = static_cast<uint8_t>(p[1]);
+        F->fsDst = (p[1] & 0x100u) != 0;
         F->serial = p[2];
         CopyWords(&F->rs, p + 3, 11);
         CopyWords(F->tex, p + 14, kTexWords);
@@ -670,7 +716,8 @@ void Run(uint32_t type, const uint32_t* p) {
         FinishCtx c{&F->draws, &F->idx, nullptr, F->blockOff, &F->lastDraw, &F->lastRecSerial, &F->records, false, &F->uni, &F->rig, nullptr,
                     RigidMergeLearnMax() ? &F->joinLog : nullptr};
         const DrawStateRef st{F->vsId, F->useFs, F->texMask, F->serial, &F->rs, F->tex};
-        F->results.push_back(j.kind == JOB_STATIC ? FinishStatic(c, j, st) : FinishDraw(c, j, st));
+        F->results.push_back(FinishAny(c, j, st, F->results));
+        NoteSigs();
         break;
     }
     case OP_JOBS: {
@@ -686,6 +733,7 @@ void Run(uint32_t type, const uint32_t* p) {
             ApplySub(j, w);
             F->results.push_back(FinishDraw(c, j, st));
         }
+        NoteSigs();
         break;
     }
     case OP_XFORM: {
@@ -844,6 +892,7 @@ void Start() {
 #endif
     arena::ReserveSplit(F->draws, F->idx, F->uni, arena::Get()); // (they are swapped into the frame buffers: vgx_arena.h)
     if (Verify()) V = new Shadow();
+    g_chunkWords = static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_SPLIT_CHUNK", 64), 4, 64)) << 8; // (the second worker of GXV_FE_TWOCORE fills its chunks as before)
     g_firstChunk = g_wr = TakeChunk();
     g_wrPos = 0;
     g_rd.ch = g_firstChunk;
@@ -1023,6 +1072,7 @@ void Settle(uint32_t ticket) {
     Drain();
 }
 const std::vector<uint8_t>& FinishedJoinLog() { return g_joinOut; }
+uint32_t* FinishedSigs(size_t records) { return RecSigMode() != 0 && records != 0 && g_sigOut.size() == records ? g_sigOut.data() : nullptr; }
 void Counters(int64_t& finisherCpuUs, int64_t& playerWaitNs, uint32_t& frames) {
     finisherCpuUs = g_bCpuUs.load(std::memory_order_relaxed);
     playerWaitNs = g_waitNs.load(std::memory_order_relaxed);
@@ -1197,9 +1247,11 @@ void Light(uint16_t vsId, const VsKey& vs, bool stale) {
 
 void Tev(uint16_t fsId, const FsKey& fs, const uint16_t texW[8], const uint16_t texH[8], bool fold, bool stale) {
     SendFs(fsId, fs);
-    const uint32_t n = FixLodBias() ? 78u : 62u;
+    const uint32_t n0 = FixLodBias() ? 78u : 62u;
+    const bool su = fs.numIndStages != 0 && FixSuScale(); // (GXV_FIX_SUSCALE: 16 words more, only for a key with an indirect lookup)
+    const uint32_t n = n0 + (su ? 16u : 0u);
     uint32_t* p = Begin(OP_TEV, n);
-    p[0] = (fold ? 1u : 0u) | (stale ? 2u : 0u);
+    p[0] = (fold ? 1u : 0u) | (stale ? 2u : 0u) | (su ? 4u : 0u);
     for (int m = 0; m < 8; ++m) p[1 + m] = texW[m] | (static_cast<uint32_t>(texH[m]) << 16);
     CopyWords(p + 9, g.tevReg, 16);
     CopyWords(p + 25, g.tevKonst, 16);
@@ -1215,6 +1267,7 @@ void Tev(uint16_t fsId, const FsKey& fs, const uint16_t texW[8], const uint16_t 
             p[62 + m] = g.bp[fixes::TexMode0Reg(m)];
             p[70 + m] = g.bp[fixes::TexMode1Reg(m)];
         }
+    if (su) CopyWords(p + n0, &g.bp[0x30], 16);
     End(n);
     if (Verify()) {
         BlockCtx c = ShadowBlocks(stale);
@@ -1280,7 +1333,7 @@ uint32_t Job(const DrawJob& j, const DrawStateRef& st) {
         V->scan = Pending().cmds.size() + 1; // (the placeholder the caller pushes next)
         FinishCtx c{&V->draws, &V->idx, &V->cmds, V->blockOff, &V->lastDraw, &V->lastRecSerial, &V->records, false, &V->uni, &V->rig, &V->vtxLog,
                     RigidMergeLearnMax() ? &V->joinLog : nullptr};
-        V->results.push_back(j.kind == JOB_STATIC ? FinishStatic(c, j, st) : FinishDraw(c, j, st));
+        V->results.push_back(FinishAny(c, j, st, V->results));
     }
     if (FxJoinMode() == 1 && j.kind == JOB_DYNAMIC && j.idxCount <= 0xFFFFu) { // (a run's job keeps its index count in 16 bits)
         // (GXV_FXJOIN: into the run when its OP_STATE would be a no-op and it is the run's job but for its own fields; else a run of its own)
@@ -1427,6 +1480,7 @@ void FinishFrame(CmdBuf& buf) {
     std::swap(buf.idx, F->idx);
     std::swap(buf.uni, F->uni);
     g_joinOut.swap(F->joinLog);
+    g_sigOut.swap(F->sigs);
     stats::Cur().drawCalls += F->records;
     F->ResetFrame();
     fepar::FrameFinished(CurrentFrame()); // (GXV_FE_PARALLEL: the reader is held: what the operations counted is the player's to read)

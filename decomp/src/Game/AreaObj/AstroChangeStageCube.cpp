@@ -10,6 +10,7 @@
 #include "Game/Util/SoundUtil.hpp"
 #ifdef TARGET_PC
 #include "Game/MP/MpFlow.hpp"  // MP3: guests in a session do not change stages
+extern "C" void port_audio_load_hint(void);  // (platform/src/audio/ai_dsp.cpp)
 #endif
 
 namespace {
@@ -41,6 +42,10 @@ void AstroChangeStageCube::init(const JMapInfoIter& rIter) {
     }
 }
 
+#ifdef TARGET_PC
+extern "C" int port_test_dome_exit(void);  // (GameScene.cpp: PETARI_DOME_EXIT, test only, default unset)
+#endif
+
 bool AstroChangeStageCube::isInVolume(const TVec3f& rPos) const {
     if (MR::isPlayerInBind() || MR::isDemoActive()) {
         return false;
@@ -67,6 +72,13 @@ bool AstroChangeStageCube::isInVolume(const TVec3f& rPos) const {
         }
         break;
     }
+
+#ifdef TARGET_PC
+    // PETARI_DOME_EXIT: the dome's way out (object arg 0, 2 or 4) without walking there.
+    if (port_test_dome_exit() && (mObjArg0 == 0 || mObjArg0 == 2 || mObjArg0 == 4) && MR::isEqualStageName("AstroDome")) {
+        return true;
+    }
+#endif
 
     return AreaObj::isInVolume(rPos);
 }
@@ -108,6 +120,9 @@ void AstroChangeStageCube::movement() {
         }
 
         mWaitFrame = 0;
+#ifdef TARGET_PC
+        port_audio_load_hint();  // (#56: the jingle plays into the load: start filling the queue now, five turns before it)
+#endif
     } else if (mWaitFrame < ::cChangeStageWaitFrame) {
         mWaitFrame++;
     } else {

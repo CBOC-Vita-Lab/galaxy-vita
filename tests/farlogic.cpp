@@ -85,6 +85,11 @@ static void TestRules() {
     }
     CHECK(BaseLimit(kAmbient, RuleFor(1)) == 5000.0f && BaseLimit(kMob, RuleFor(1)) == 0.0f);  // level 1: safe families only, 5000
     CHECK(BaseLimit(kAmbient, RuleFor(2)) == 2500.0f && BaseLimit(kMob, RuleFor(2)) == 2500.0f);
+    for (int lv = 0; lv <= kMaxLevel; ++lv) {  // GXV_FARLOGIC_MOB=0 (default): walkers are never at half pace, everything else as before; 1 = 3.2.3
+        CHECK(LimitFor(kMob, RuleFor(lv), false) == 0.0f && !FarState(false, 1e12f, 1e12f, LimitFor(kMob, RuleFor(lv), false)));
+        CHECK(LimitFor(kAmbient, RuleFor(lv), false) == BaseLimit(kAmbient, RuleFor(lv)));
+        CHECK(LimitFor(kMob, RuleFor(lv), true) == BaseLimit(kMob, RuleFor(lv)));
+    }
     CHECK(BaseLimit(kAmbient, RuleFor(3)) == 2500.0f && RuleFor(3).pose && !RuleFor(2).pose && !RuleFor(1).pose);
     // a rule under the near floor is no rule
     Rule low{1500.0f, 1999.0f, false};

@@ -673,13 +673,19 @@ static TVec3f sPbPtclPlayer(0.0f, 0.0f, 0.0f);
 static uint32_t sCamCuts = 0;
 static TVec3f sCutPos(0.0f, 0.0f, 0.0f), sCutDir(0.0f, 0.0f, 1.0f);
 static bool sCutHave = false;
+// gpucut324 (GXV_INDCAP_CAMGATE=2, GXV_INDCAP_HALF_PRE): the stage camera is turning: its view moved more than GXV_INDCAP_TURN_DEG hundredths of a degree (35: about 4 pixels at
+// 960x544) in one of the last 8 turns. Read by the front end (a picture or two behind: hence the 8 turns).
+static int sCamTurning = 0;
 static void PortCameraCutTurn(int stage) {
     static bool configured = false;  // (game thread only: a plain flag, no guarded static)
-    static float dist2 = 1000.0f * 1000.0f, minDot = 0.819f;
+    static float dist2 = 1000.0f * 1000.0f, minDot = 0.819f, turn2 = 0.0f;
     if (!configured) {
         configured = true;
         const char* d = std::getenv("GXV_SEAMLESS_CUT_DIST");
         const char* a = std::getenv("GXV_SEAMLESS_CUT_DEG");
+        const char* t = std::getenv("GXV_INDCAP_TURN_DEG");
+        const float turnRad = (t && *t && std::atof(t) > 0.0 ? static_cast<float>(std::atof(t)) : 35.0f) * 0.01f * 3.14159265f / 180.0f;
+        turn2 = turnRad * turnRad;
         if (d && *d && std::atof(d) > 0.0) dist2 = static_cast<float>(std::atof(d) * std::atof(d));
         if (a && *a && std::atof(a) > 0.0 && std::atof(a) < 180.0) minDot = static_cast<float>(std::cos(std::atof(a) * 3.14159265358979 / 180.0));
     }
@@ -695,11 +701,16 @@ static void PortCameraCutTurn(int stage) {
         const float dot = dir.x * sCutDir.x + dir.y * sCutDir.y + dir.z * sCutDir.z;
         const float len = std::sqrt((dir.x * dir.x + dir.y * dir.y + dir.z * dir.z) * (sCutDir.x * sCutDir.x + sCutDir.y * sCutDir.y + sCutDir.z * sCutDir.z));
         if (dx * dx + dy * dy + dz * dz > dist2 || (len > 0.0f && dot < minDot * len)) __atomic_add_fetch(&sCamCuts, 1u, __ATOMIC_RELAXED);
+        const int was = __atomic_load_n(&sCamTurning, __ATOMIC_RELAXED);
+        const bool turns = len > 0.0f && 2.0f * (len - dot) > turn2 * len;  // (the angle squared for a small turn)
+        if (turns) __atomic_store_n(&sCamTurning, 8, __ATOMIC_RELAXED);
+        else if (was > 0) __atomic_store_n(&sCamTurning, was - 1, __ATOMIC_RELAXED);
     }
     sCutPos = pos;
     sCutDir = dir;
     sCutHave = true;
 }
+extern "C" int port_camera_turning(void) { return __atomic_load_n(&sCamTurning, __ATOMIC_RELAXED) > 0 ? 1 : 0; }
 extern "C" uint32_t port_camera_cut_count(void) { return __atomic_load_n(&sCamCuts, __ATOMIC_RELAXED); }
 extern "C" void port_pb_ptcl_turn(int stage) {
     PortCameraCutTurn(stage);

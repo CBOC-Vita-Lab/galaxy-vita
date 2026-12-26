@@ -16,7 +16,7 @@ env: {PETARI_GAME_CLOCK: 1, PETARI_SHOT_MS: 10000}
 processes:
   - name: host
     input: "@file2_observatory+30"
-    env: {SMG_MP_TEST_SAVE_FAIL: 2, SMG_MP_AUTO: host, SMG_MP_AUTO_SAVE: "mine:2", SMG_MP_AUTO_MODE: together, SMG_MP_AUTO_START: 2, SMG_MP_TEST_SAVE: 25, SMG_MP_AUTO_LEAVE: discard}
+    env: {GXV_SAVE_FAIL_GOON: 0, GXV_SAVE_RETRY: 0, SMG_MP_TEST_SAVE_FAIL: 2, SMG_MP_AUTO: host, SMG_MP_AUTO_SAVE: "mine:2", SMG_MP_AUTO_MODE: together, SMG_MP_AUTO_START: 2, SMG_MP_TEST_SAVE: 25, SMG_MP_AUTO_LEAVE: discard}
   - name: guest
     input: "@file2_observatory"
     env: {SMG_MP_AUTO: join, SMG_MP_AUTO_LEAVE: discard}

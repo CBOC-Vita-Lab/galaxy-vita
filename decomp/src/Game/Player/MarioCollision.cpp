@@ -954,12 +954,20 @@ const TVec3f& Mario::getWallNorm() const {
     return mFrontVec;
 }
 
+#ifdef TARGET_PC
+// (3.2.4) "No wall": the zero vector itself. The original returns a reference to a TVec3f(gZeroVec) temporary; the Wii read the dead
+// slot before anything wrote over it, clang drops the store and the caller reads whatever is on the stack.
+#define PORT_NO_WALL_NORM static_cast< const TVec3f& >(gZeroVec)
+#else
+#define PORT_NO_WALL_NORM TVec3f(gZeroVec)
+#endif
+
 const TVec3f& Mario::getSideWallNorm() const {
     if (mMovementStates._1A) {
         return *mSideWallTriangle->getNormal(0);
     }
 
-    return TVec3f(gZeroVec);
+    return PORT_NO_WALL_NORM;
 }
 
 const TVec3f& Mario::getFrontWallNorm() const {
@@ -967,7 +975,7 @@ const TVec3f& Mario::getFrontWallNorm() const {
         return *mFrontWallTriangle->getNormal(0);
     }
 
-    return TVec3f(gZeroVec);
+    return PORT_NO_WALL_NORM;
 }
 
 const TVec3f& Mario::getBackWallNorm() const {
@@ -975,7 +983,7 @@ const TVec3f& Mario::getBackWallNorm() const {
         return *mBackWallTriangle->getNormal(0);
     }
 
-    return TVec3f(gZeroVec);
+    return PORT_NO_WALL_NORM;
 }
 
 const TVec3f& Mario::getWallPos() const {

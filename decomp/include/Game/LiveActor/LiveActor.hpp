@@ -189,6 +189,7 @@ public:
     bool mPortNoCut = false;  // (dome31) never left out of a pose: every port pose / animation cut (pb_*, FARANIM, CHARPOSE, FAMPOSE, MATLOD, pair pose, ALOD pose, bowl, star-bit far, POSE_PHASE) skips it; the galaxy map's miniatures (their pose is what the pointer is aimed at)
     bool mStaleXLatch = false;  // (GXV_ANIM_LOD) the XanimePlayer's _88 as the last left-out calcAnim found it (LiveActor.cpp)
     LiveActor* mPortHrwHost = nullptr;  // (GXV_HRW, hrw28) the actor this one is a part of (PartsModel's host), else null: a unit of the half-rate world's set is a root and its parts
+    u8 mPortPlantFar = 0;     // (GXV_DECOR_KEEP=2) a plant member of a far bed: port::plantfar::kDrop / kHold / kPosed
     u16 mDetailIdx = 0xFFFF;  // (detail25, GXV_DETAIL_PLANT) a plant member's index in its group (0xFFFF: not one)
     u8 mDetailThin = 0;       // the thinning state applied (0 full, 1 every 2nd member, 2 every 4th)
     u8 mDetailTgt = 0;        // the state the distance asks for (hysteresis)
@@ -197,7 +198,7 @@ public:
     u8 mFarProt = 0;            // (far49, GXV_FAR_PROTECT) 0 not read yet, 1 no, 2 protected: mPortNoCut was set from the actor's own parts (LiveActor.cpp PortFarProtRead)
     u8 mCrSkip = 0xFF;          // (GXV_FARANIM, cliprange25) poses left out since the last one made (0xFF: not far / fresh)
     u8 mPbHalf = 0;             // (GXV_PB_ANIM, the Performance-mode visual budget) 0 none, 1: the next far calcAnim is left out, 2: it is made
-    u8 mCrPosed = 0;            // (GXV_FARDRAW_FLUSH, cpucuts25) 1: its joints were computed at least once (a model never posed is never left out of the flush)
+    u8 mCrPosed = 0;            // (GXV_FARDRAW_FLUSH, cpucuts25) 1: its joints were computed at least once, 2 (GXV_POSE_HOLD): and measured by the flush that made them (a model never posed is never left out of the flush)
     u8 mLogicFreeJoints = 0;    // (GXV_ANIM_LOD_FREE) 1: nothing but the picture reads this model's joints (set by the class; in the
                                 // padding before mLodRadius: the size is unchanged)
     u8 mPairSkip = 0;           // (GXV_PAIRPOSE, cpu34g) 1: the last calcAnim left the joints out as the drawn turn of a pair; the next one poses (in the same padding)

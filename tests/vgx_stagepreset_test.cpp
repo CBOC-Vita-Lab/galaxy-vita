@@ -152,7 +152,8 @@ void TestLite() {
     Resolve(*t, "AstroGalaxy", 1, a);
     for (const char* k : {"cpulod", "pb_lod", "pb_decor", "pb_ptcl", "pb_fur", "pb_shadow", "ptcl_thin", "ptcl_thin_d0", "ptcl_thin_d1", "piecethin_dist"})
         CHECKF(KvOf(a, k) == KvOf(b, k), "strong base key %s equals the hub row's own value", k);
-    Check(b.nkv == a.nkv && b.start == 6 && b.floorR == 6 && b.ceil == 6 && b.size == kSizeFixed && KvOf(b, "clip_skipempty") == 1.0f, "nothing but the drawn cuts differs from base: 960 fixed, clip skip");
+    Check(KvOf(a, "indcap_half") == 2.0f && KvOf(a, "indcap_camgate") == 2.0f, "gpucut324: the hub row also has the half-rate capture, gated by the turning camera");
+    Check(b.nkv + 2 == a.nkv && b.start == 6 && b.floorR == 6 && b.ceil == 6 && b.size == kSizeFixed && KvOf(b, "clip_skipempty") == 1.0f, "nothing but the drawn cuts differs from base: 960 fixed, clip skip");
     // Honeyhive 1 / 2 and Good Egg (the CPU-bound heavy views) take it through their classes; Beach Bowl's own keys are unchanged
     Resolve(*strong, "HoneyBeeKingdomGalaxy", 1, b);
     Check(!std::strcmp(b.cls, "cpu-gov") && KvOf(b, "pb_lod") == 0.3f && KvOf(b, "pb_fur") == 1500.0f && KvOf(b, "indcap_half") == 2.0f && KvOf(b, "clip_half") == 2.0f && b.cuts == 1, "Honeyhive 1: cpu-gov keeps its capture keys, takes the strong base");

@@ -1,5 +1,12 @@
 # Source Record
 
+## Version 3.2.4 (`galaxy-v3.2.4`)
+
+Version 3.2.3 plus the changes listed in [TECHNICAL.md](TECHNICAL.md) and [TESTER-SWITCHES.md](TESTER-SWITCHES.md). Rebuilt with `run_runtime_link_31.py`, `vdeps-324` and the unchanged 5,651-shader `8ab5b3ee` seed (no shader ABI changes).
+- **vitaGL (`vdeps-324`, [tools/vitagl/README.md](../tools/vitagl/README.md)):** the 3.2.3 recipe with the updated `tools/vitagl/gpu_timers.py` (a timer that overflows recovers) and `tools/vitagl/patches-post/0062-vp50-direct-tex-stale-own-units.patch`, built with `tools/vitagl/build-release.sh` (62/62 patches applied cleanly, 32/32 objects).
+- **PGO profile (`tools/pgo/smg.profdata.gz`):** recorded on 22 Dec 2026 from the 3.2.4 code (rc3) under qemu-arm (an emulator, not the console): 23 routes, 19,293 functions with counts.
+  - Shipped `vdeps-324/lib/libvitaGL.a` SHA-256: `200481513a39669804bf0fdc5dde9830eab6ee3ecdf9b7d1b6e46e3d01f5da81` (1,359,568 bytes, 32 objects).
+
 ## Version 3.2.3 (`galaxy-v3.2.3`)
 
 Version 3.2.2 plus: Issue #56 visual fixes (`platform/vgx/src/vgx_automip.h`, `vgx_texcache.cpp`, `decomp/src/Game/System/ResourceHolder.cpp`), upgraded `libvitaGL` (`vdeps-323`, `tools/vitagl/patches-post/0061-vp49-direct-tex-stale-mip-sync-dd-vram-dcache-oom.patch`), hardware-proven defaults (`GXV_PREWARM312=1`, `GXV_IO_PREFETCH_MB=3`, `GXV_VGL_LOADFROM=1`, `GXV_VGL_UNIHIST=0`, `GXV_GPU_TIMER_PRIO=0xA1`, `GXV_PASSHALF=0` in Quality), ARM NEON 16-bit indexed `DecodeAttr`, 3-stage BE prefetch, zero-alloc opaque/atlas sorts, native-LE `0x5D` particle XF encoding, `MTXDELTA` dirty bitmasks, Star Ball / camera / audio / VitaOS / Safe Mode (`59` keys) hardening, `q30lock` build-version stamping, `MP_DIRECT_PORT=24120` on Vita, release string `3.2.3`, and bubble version `03.23` (`vita/vgx-game/entry.cpp`, `CMakeLists.txt`). Rebuilt with `run_runtime_link_31.py`, `vdeps-323`, and the unchanged 5,651-shader `8ab5b3ee` seed (`0` shader ABI changes).

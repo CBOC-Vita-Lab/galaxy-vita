@@ -55,6 +55,29 @@ static bool movieHoldOn() {
         return !(e && *e && atoi(e) == 0);
     }());
 }
+// GXV_MOVIE_RETRY (default 1, 0 = as before): a read of the movie's file that failed. The original stops reading for good (mDvdError: on the Wii the
+// disc error screen takes over), so the frames in hand play out and then the last picture stays, silent, for ever; a failure before the first
+// picture is a black screen for ever. Now the read is asked for again: half a second after a failure (each has had the drive worker's own retries,
+// platform/src/dvd/dvd.cpp), and after kMovieReadTries failures in a row, or when the file is cut short or is no movie, the movie is given up:
+// MoviePlayingSequence then goes on as when the player skips it.
+static const int kMovieReadTries = 20;
+static const int kMovieRetryTurns = 30;
+static volatile int sMovieReadFails = 0;  // failures in a row (set in the read's callback)
+static volatile int sMovieRetryIn = 0;    // turns until the next try
+static volatile bool sMovieBad = false;   // the file cannot be played
+static bool movieRetryOn() {
+    return PORT_HOT_KNOB(bool, [] {
+        const char* e = getenv("GXV_MOVIE_RETRY");
+        return !(e && *e && atoi(e) == 0);
+    }());
+}
+static void movieReadFailed() {
+    sMovieReadFails = sMovieReadFails + 1;
+    sMovieRetryIn = kMovieRetryTurns;
+}
+extern "C" int port_movie_given_up(void) {
+    return movieRetryOn() && (sMovieBad || sMovieReadFails >= kMovieReadTries);
+}
 #endif
 #if defined(TARGET_PC) && PORT_RUNTIME_DIAGNOSTICS
 // "movie:" every 10 s while a movie plays: the frames not read in time and the blocks of sound the movie had nothing for. (The audio
@@ -568,6 +591,12 @@ void THPSimplePlayerWrapper::checkPrefetch() {
 void THPSimplePlayerWrapper::dvdCallBack(s32 result) {
     if (result == -1) {
         mDvdError = 1;
+#ifdef TARGET_PC
+        if (movieRetryOn()) {
+            mReadProgress = 0;  // (nothing is under way: portRetryRead asks again)
+            movieReadFailed();
+        }
+#endif
         return;
     } else if (result == -3) {
         return;
@@ -579,6 +608,13 @@ void THPSimplePlayerWrapper::dvdCallBack(s32 result) {
     mReadBuffer[mReadIndex].isValid = 1;
     mCurOffset += mReadSize;
     mReadSize = *(u32*)mReadBuffer[mReadIndex].ptr;
+#ifdef TARGET_PC
+    sMovieReadFails = 0;
+    if (movieRetryOn() && !portCheckReadSize()) {
+        mDvdError = 1;
+        return;
+    }
+#endif
     int index = mReadIndex;
     index = getNextBuffer(index);
     mReadIndex = index;
@@ -590,7 +626,68 @@ void THPSimplePlayerWrapper::dvdCallBack(s32 result) {
     }
 }
 
+#ifdef TARGET_PC
+// The size of the next frame (from the frame just read) when there is a next one: 0 past the end of a file cut short, and never more than a read buffer holds.
+bool THPSimplePlayerWrapper::portCheckReadSize() {
+    if (mTotalReadFrame <= mHeader.numFrames - 1 && ((u32)mReadSize == 0 || (u32)mReadSize > OSRoundUp32B(mHeader.bufSize))) {
+        sMovieBad = true;
+        return false;
+    }
+    return true;
+}
+
+// A movie begins (MoviePlayerSimple::startMovie): what the one before left does not count.
+void THPSimplePlayerWrapper::portRetryReset() {
+    sMovieReadFails = 0;
+    sMovieRetryIn = 0;
+    sMovieBad = false;
+}
+
+// Every turn of the movie player (GXV_MOVIE_RETRY): a failed read is asked for again.
+void THPSimplePlayerWrapper::portRetryRead() {
+    if (!movieRetryOn() || sMovieReadFails == 0 || sMovieBad || sMovieReadFails >= kMovieReadTries) {
+        return;
+    }
+    if (sMovieRetryIn > 0) {
+        if (sMovieRetryIn == kMovieRetryTurns) {
+            port_log_summary("movie: a read failed at %u (%d in a row): asked for again in %d turns (GXV_MOVIE_RETRY)", (unsigned)(mOpen ? mCurOffset : _C),
+                             (int)sMovieReadFails, kMovieRetryTurns);
+        }
+        sMovieRetryIn = sMovieRetryIn - 1;
+        return;
+    }
+    BOOL in = OSDisableInterrupts();
+    if (mOpen && mPreFetchState != 0) {
+        if (mDvdError && !mReadProgress) {
+            mDvdError = 0;
+            sMovieRetryIn = -1;  // (under way)
+            readFrameAsync();
+        }
+    } else if (sMovieRetryIn == 0) {
+        // (the header, the component list or a frame before the first picture: the same step again)
+        const Nerve* steps[] = {GET_NERVE(THPSimplePlayerWrapper, HostTypeReadHeader),    GET_NERVE(THPSimplePlayerWrapper, HostTypeReadFrameComp),
+                                GET_NERVE(THPSimplePlayerWrapper, HostTypeReadVideoComp), GET_NERVE(THPSimplePlayerWrapper, HostTypeReadAudioComp),
+                                GET_NERVE(THPSimplePlayerWrapper, HostTypeReadPreLoad)};
+        for (u32 i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            if (isNerve(steps[i])) {
+                sMovieRetryIn = -1;
+                setNerve(steps[i]);
+                break;
+            }
+        }
+    }
+    OSRestoreInterrupts(in);
+}
+#endif
+
 void THPSimplePlayerWrapper::readAsyncCallBack(s32 a1) {
+#ifdef TARGET_PC
+    if (a1 >= 0) {
+        sMovieReadFails = 0;
+    } else if (a1 == -1) {
+        movieReadFailed();
+    }
+#endif
     if (a1 < 0) {
         if (!isNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadHeader)) && !isNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadFrameComp)) &&
             !isNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadVideoComp)) &&
@@ -604,6 +701,11 @@ void THPSimplePlayerWrapper::readAsyncCallBack(s32 a1) {
 
     if (isNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadHeader))) {
         endReadHeader();
+#ifdef TARGET_PC
+        if (movieRetryOn() && sMovieBad) {
+            return;
+        }
+#endif
         setNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadFrameComp));
         return;
     }
@@ -611,7 +713,13 @@ void THPSimplePlayerWrapper::readAsyncCallBack(s32 a1) {
     if (isNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadFrameComp))) {
         _10 = 0;
         endReadFrameComp();
+#ifdef TARGET_PC
+        if (!checkComponentsInFrame(_10)) {
+            sMovieBad = true;  // (no picture and no sound listed: nothing would be read next)
+        }
+#else
         checkComponentsInFrame(_10);
+#endif
         return;
     }
 
@@ -637,6 +745,11 @@ void THPSimplePlayerWrapper::readAsyncCallBack(s32 a1) {
 
     if (isNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadPreLoad))) {
         endReadPreLoadOne();
+#ifdef TARGET_PC
+        if (movieRetryOn() && !portCheckReadSize()) {
+            return;
+        }
+#endif
         setNerve(GET_NERVE(THPSimplePlayerWrapper, HostTypeReadPreLoad));
     }
 }
@@ -727,6 +840,12 @@ void THPSimplePlayerWrapper::exeReadAudioComp() {
 
 void THPSimplePlayerWrapper::endReadHeader() {
     memcpy(&mHeader, WorkBuffer, sizeof(mHeader));
+#ifdef TARGET_PC
+    // (an empty or cut-off file reads as zeros. The magic and the version are not asked: a mismatch has never stopped a movie here)
+    if (mHeader.numFrames == 0 || mHeader.firstFrameSize == 0 || mHeader.firstFrameSize > OSRoundUp32B(mHeader.bufSize)) {
+        sMovieBad = true;
+    }
+#endif
     if (strcmp(mHeader.magic, "THP")) {
         DVDClose(&mFileInfo);
         return;

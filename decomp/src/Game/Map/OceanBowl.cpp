@@ -477,6 +477,16 @@ void OceanBowl::draw() const {
 
 #ifdef TARGET_PC
 #define OB_WET wet
+#include "port/ocean_live.h"
+// GXV_OCEAN_LIVE (port/ocean_live.h): the dry surface laid over the picture itself instead of a captured copy of it. Only with GXV_IND_FLAT (the
+// copy is then read without the ripple, at each pixel's own place: Performance).
+static inline bool PortOceanLiveOn() {
+    return PORT_HOT_KNOB(int, [] {
+               const char* e = getenv("GXV_OCEAN_LIVE");
+               const char* f = getenv("GXV_IND_FLAT");
+               return e != nullptr && *e == '1' && f != nullptr && *f != '0' && *f != 0 ? 1 : 0;
+           }()) != 0;
+}
 #else
 #define OB_WET MR::isCameraInWater()
 #endif
@@ -489,6 +499,7 @@ void OceanBowl::loadMaterial() const {
 // of its own) while the camera is dry, without a flag the rest of the game could read.
 void OceanBowl::loadMaterialForm(bool wet) const {
     port::ocean::PointsForDraw(*this);
+    const bool live = !wet && PortOceanLiveOn();
 #endif
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
@@ -539,12 +550,23 @@ void OceanBowl::loadMaterialForm(bool wet) const {
     GXLoadTexMtxImm(mat, GX_TEXMTX4, GX_MTX2x4);
     MR::loadTexProjectionMtx(39);
     mWaterTex->load(GX_TEXMAP0);
+#ifdef TARGET_PC
+    if (!live) {
+        JUTTexture screentex(MR::getScreenResTIMG(), 0);
+        screentex.load(GX_TEXMAP1);
+    }
+#else
     JUTTexture screentex(MR::getScreenResTIMG(), 0);
     screentex.load(GX_TEXMAP1);
+#endif
     mWaterIndirectTex->load(GX_TEXMAP2);
     mMaskTex->load(GX_TEXMAP3);
     MR::resetTextureCacheSize();
+#ifdef TARGET_PC
+    if (wet || live) {
+#else
     if (OB_WET) {
+#endif
         GXSetNumIndStages(0);
     } else {
         GXSetNumIndStages(1);
@@ -563,6 +585,10 @@ void OceanBowl::loadMaterialForm(bool wet) const {
 
     if (OB_WET) {
         GXSetNumTevStages(3);
+#ifdef TARGET_PC
+    } else if (live) {
+        GXSetNumTevStages(5);
+#endif
     } else {
         GXSetNumTevStages(4);
     }
@@ -588,6 +614,27 @@ void OceanBowl::loadMaterialForm(bool wet) const {
     GXSetTevAlphaIn(GX_TEVSTAGE2, GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO);
     GXSetTevAlphaOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_FALSE, GX_TEVPREV);
 
+#ifdef TARGET_PC
+    if (live) {
+        const port::oceanlive::Regs k = port::oceanlive::Make(::sOceanBowlTevReg1.r, ::sOceanBowlTevReg1.g, ::sOceanBowlTevReg1.b);
+        const GXColorS10 reg = {k.tint[0], k.tint[1], k.tint[2], k.cover};
+        GXSetTevColorS10(GX_TEVREG1, reg);
+        // the waves' colour plus the tint's constant part
+        GXSetTevDirect(GX_TEVSTAGE3);
+        GXSetTevOrder(GX_TEVSTAGE3, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR_NULL);
+        GXSetTevColorIn(GX_TEVSTAGE3, GX_CC_CPREV, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C1);
+        GXSetTevColorOp(GX_TEVSTAGE3, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+        GXSetTevAlphaIn(GX_TEVSTAGE3, GX_CA_APREV, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+        GXSetTevAlphaOp(GX_TEVSTAGE3, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+        // colour x alpha; alpha x how much of the scene behind the water takes away
+        GXSetTevDirect(GX_TEVSTAGE4);
+        GXSetTevOrder(GX_TEVSTAGE4, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR_NULL);
+        GXSetTevColorIn(GX_TEVSTAGE4, GX_CC_ZERO, GX_CC_CPREV, GX_CC_APREV, GX_CC_ZERO);
+        GXSetTevColorOp(GX_TEVSTAGE4, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+        GXSetTevAlphaIn(GX_TEVSTAGE4, GX_CA_ZERO, GX_CA_APREV, GX_CA_A1, GX_CA_ZERO);
+        GXSetTevAlphaOp(GX_TEVSTAGE4, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    } else
+#endif
     if (!OB_WET) {
         GXSetTevOrder(GX_TEVSTAGE3, GX_TEXCOORD3, GX_TEXMAP1, GX_COLOR_NULL);
         GXSetTevColorIn(GX_TEVSTAGE3, GX_CC_ZERO, GX_CC_TEXC, GX_CC_C1, GX_CC_CPREV);
@@ -596,6 +643,11 @@ void OceanBowl::loadMaterialForm(bool wet) const {
         GXSetTevAlphaOp(GX_TEVSTAGE3, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_FALSE, GX_TEVPREV);
     }
 
+#ifdef TARGET_PC
+    if (live) {
+        GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_NOOP);
+    } else
+#endif
     if (OB_WET) {
         GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_NOOP);
     } else {
@@ -615,7 +667,13 @@ void OceanBowl::loadMaterialForm(bool wet) const {
 // dive27 (GXV_REHEARSE, inside a warm-up scope behind the closed wipe): the wet form of the surface material and its first strip of the real draw (50 vertices: the same vertex count, so
 // the same CPU-transform / folding decision as the real strips), and the underwater-only bloom material and strip.
 void OceanBowl::rehearse() const {
-    loadMaterialForm(true);
+    rehearseForm(true);
+    if (PortOceanLiveOn()) {
+        rehearseForm(false);  // (GXV_OCEAN_LIVE: a program of its own too)
+    }
+}
+void OceanBowl::rehearseForm(bool wet) const {
+    loadMaterialForm(wet);
     GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 50);
     u16 even = 0;
     u16 odd = 1;

@@ -10,6 +10,11 @@ void CameraCover_FORCE_MATCH_SDATA2() {
     (void)180.0f;
 }
 
+#ifdef TARGET_PC
+extern "C" unsigned port_capture_screen_serial(void);  // (GXV_CAPTURE_FRESH: CaptureScreenDirector.cpp)
+extern "C" int port_capture_fresh_on(void);
+#endif
+
 namespace {
     const f32 sAngleThreshold = (JGeometry::TUtil< f32 >::PI() * 60.0f) / 180.0f;
 };  // namespace
@@ -19,6 +24,9 @@ CameraCover::CameraCover(const char* pName) : NameObj(pName) {
     _40 = 0;
     _41 = false;
     _44 = 1;
+#ifdef TARGET_PC
+    mPortCaptured = false;
+#endif
     mActor = new CaptureScreenActor(MR::DrawType_CaptureScreenCamera, "Camera");
     MR::connectToScene(this, MR::MovementType_CameraCover, MR::CalcAnimType_None, MR::DrawBufferType_None, MR::DrawType_CameraCover);
     MR::joinToNameObjGroup(this, "IgnorePauseNameObj");
@@ -29,8 +37,21 @@ CameraCover::CameraCover(const char* pName) : NameObj(pName) {
 void CameraCover::movement() {
     if (isCameraHopping()) {
         if (!_3C) {
+#ifdef TARGET_PC
+            const unsigned serial = port_capture_screen_serial();
+#endif
             MR::startToCaptureScreen("Camera");
             CategoryList::execute((MR::DrawType)0x2E);
+#ifdef TARGET_PC
+            mPortCaptured = port_capture_screen_serial() != serial;
+            if (!mPortCaptured && port_capture_fresh_on()) {
+                static unsigned logged = 0;
+                if (logged < 8) {
+                    ++logged;
+                    port_log_summary("capture: camera cover left out: its capture was refused, the texture holds an older picture (GXV_CAPTURE_FRESH)");
+                }
+            }
+#endif
             _3C = _44 + 1;
         }
     }
@@ -45,6 +66,11 @@ void CameraCover::movement() {
 }
 
 void CameraCover::draw() const {
+#ifdef TARGET_PC
+    if (!mPortCaptured && port_capture_fresh_on()) {
+        return;
+    }
+#endif
     if (_3C) {
         JUTTexture texture(MR::getScreenResTIMG(), 0);
 

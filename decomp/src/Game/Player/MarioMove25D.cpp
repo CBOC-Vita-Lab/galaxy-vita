@@ -96,6 +96,14 @@ void Mario::updateAxisFromMode(u8 mode) {
         return;
     }
 
+#ifdef TARGET_PC
+    // (3.2.4) Modes 4 and 5 (gravity along the pipe area's normal) set neither vector in the original: it stored what was left in two stack
+    // slots, clang stores leftover registers, and the stick's directions became those. The last good axes stay (none yet: calcMoveDir).
+    if (mode >= 4) {
+        return;
+    }
+#endif
+
     TVec3f side;
     TVec3f normal;
     if (mode < 4) {

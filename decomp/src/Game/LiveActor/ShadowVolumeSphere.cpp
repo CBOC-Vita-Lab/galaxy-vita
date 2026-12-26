@@ -8,6 +8,7 @@
 #include <cmath>
 extern "C" int port_boss_pshadow_on(void);        // (decomp/src/Game/Scene/GameScene.cpp, boss23)
 extern "C" void port_boss_pshadow_count(int disc);
+extern "C" void port_shadow_volume_flush(void);  // (ShadowVolumeDrawer.cpp, GXV_SHV_REPEAT)
 #endif
 
 namespace {
@@ -92,6 +93,7 @@ void ShadowVolumeSphere::draw() const {
         return;
     }
     port_boss_pshadow_count(1);
+    port_shadow_volume_flush();  // (the disc has a state of its own)
     portDrawDisc();
 }
 

@@ -10,6 +10,8 @@ namespace nw4r {
         namespace detail {
 #ifdef TARGET_PC
             int gPortWarmPass = 0;  // (common.h)
+            int gPortNullPanes = 0;
+            u32 gPortNullTested = 0, gPortNullFound = 0;
 
             // (pane lookups by name run every frame for the HUD and compare against most panes of a layout: the first
             // character settles most of them without a library call; the result is strncmp's)

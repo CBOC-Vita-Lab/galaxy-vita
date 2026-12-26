@@ -245,6 +245,17 @@ namespace nw4r {
         }
 
         void Window::DrawSelf(const DrawInfo& rInfo) {
+#ifdef TARGET_PC
+            if (detail::gPortNullPanes != 0 && mpMaterial != nullptr) {  // (GXV_HUD_NULL: the content and every frame part)
+                bool nothing = mpMaterial->PortDrawsNothing(mContent.vtxColors, mGlbAlpha);
+                for (int i = 0; nothing && i < mFrameNum; i++) {
+                    nothing = mFrames[i].pMaterial->PortDrawsNothing(nullptr, mGlbAlpha);
+                }
+                if (PortNullSkip(nothing)) {
+                    return;
+                }
+            }
+#endif
             LoadMtx(rInfo);
 
             const WindowFrameSize size = GetFrameSize(mFrameNum, mFrames);

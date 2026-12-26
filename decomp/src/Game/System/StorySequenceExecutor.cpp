@@ -1,4 +1,9 @@
 #include "Game/System/StorySequenceExecutor.hpp"
+#ifdef TARGET_PC
+#include <cstdlib>
+using std::atoi;
+using std::getenv;
+#endif
 #include "Game/Scene/SceneObjHolder.hpp"  // MP3 integ
 #include "Game/Demo/PrologueDirector.hpp"
 #include "Game/LiveActor/Nerve.hpp"
@@ -606,6 +611,17 @@ void StorySequenceExecutor::moveGalaxy(GalaxyMoveArgument* pMoveArgument, bool p
     switch (pMoveArgument->mMoveType) {
     case 0:
         decideNextEventForMoveGalaxy(pMoveArgument);
+#ifdef TARGET_PC
+        {   // PETARI_PROLOGUE (test only, default unset): the first direct entry into the castle garden scenario 1 plays the opening
+            // (picture book, Peach's letter, the walk into the festival), as a new file does. =2: the picture book is left out.
+            static bool sPlayed = false;
+            const char* e = getenv("PETARI_PROLOGUE");
+            if (!sPlayed && e != nullptr && atoi(e) > 0 && pMoveArgument->isEqualStageScenario("PeachCastleGardenGalaxy", 1)) {
+                sPlayed = true;
+                prepareDemoSequence(::cDemoPrologue);
+            }
+        }
+#endif
         break;
     case 1:
         if (pMoveArgument->isEqualStageScenario("PeachCastleGardenGalaxy", 1)) {

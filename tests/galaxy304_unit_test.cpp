@@ -259,6 +259,21 @@ static void testLaunchGuard() {
         if (std::strcmp(k, "GXV_CTRL_EXT") == 0) hasCtrlExt = true;
     }
     assert(hasArena && hasSmallcopy && hasStream && hasCrash && hasCtrlExt);
+    // every switch that 3.2.4 adds with a default that changes behaviour is turned off by safe mode, and no key is listed twice
+    for (const char* want : {"GXV_NPOT_MIRROR", "GXV_DD_SCANOUT", "GXV_AUDIO_LOADQ_MS", "GXV_CAPTURE_FRESH", "GXV_HRW_COPY_CARRY", "GXV_DECOR_KEEP", "GXV_FP_EYES",
+                             "GXV_BLOOM_GATE", "GXV_PTCL_SMALLFADE", "GXV_PLANT_MERGE", "GXV_INDCAP_DECAY", "GXV_INDCAP_HALF_PRE", "GXV_INDCAP_HALF_HUB",
+                             "GXV_CONSOLE_PROFILE", "GXV_PENDING_PAY", "GXV_TURN_ELASTIC", "GXV_EVEN60_TRIAL_MEAN", "GXV_WATERPLANT_BATCH", "GXV_FISH_POSE",
+                             "GXV_FIX_SUSCALE", "GXV_HUD_NULL", "GXV_PTCL_CULLCB", "GXV_PTCL_IDLE", "GXV_POSE_HOLD", "GXV_DL_SHARE", "GXV_DL_FAR",
+                             "GXV_SHV_REPEAT", "GXV_SHV_JOIN", "GXV_REC_SIG", "GXV_DRAIN33_REST", "GXV_EVEN30_FLOOR", "GXV_PLANT_PARK"}) {
+        int n = 0;
+        for (const char* k : kSafeDisableKeys) n += std::strcmp(k, want) == 0;
+        assert(n == 1);
+    }
+    for (const char* a : kSafeDisableKeys) {
+        int n = 0;
+        for (const char* b : kSafeDisableKeys) n += std::strcmp(a, b) == 0;
+        assert(n == 1);
+    }
 }
 
 static void testShaderSentinel() {

@@ -107,6 +107,8 @@ static void RegisterAll() {
     for (uint16_t i = 0; i < 64; ++i) {
         g_fsrc[i].id = i; g_fsrc[i].fragment = true; g_fsrc[i].keyHash = 0x2000 + i;
         g_fsrc[i].text = "precision mediump float; void main(){gl_FragColor=vec4(1.0);} // fs " + std::to_string(i);
+        if (i >= 40 && i <= 43) g_fsrc[i].text += "\nvoid cut(){ discard; }"; // (GXV_STANDIN_SHAPE: 40..43 cut a shape, 45..46 write the constant alpha 0)
+        if (i == 45 || i == 46) g_fsrc[i].text += "\n  fin.a = 0.0;\n";
         g_fsrc[i].nTev = 28;
         RegisterShader(&g_fsrc[i]);
     }
@@ -220,6 +222,26 @@ int main(int argc, char** argv) {
         Require(!Linked(2, 31), "still waiting inside the gap");
         for (int i = 0; i < 8; ++i) { Play(true); Execute(Frame(frame++, {{2, 31}}, {Effect})); }
         Require(Linked(2, 31), "linked when the gap is over");
+    }
+    // GXV_STANDIN_SHAPE: the look-alike has a `discard` when the draw's program has one, and the constant alpha 0 when it has that; else the draw waits unseen
+    if (mode && StandInMode()) {
+        const bool shape = !(std::getenv("GXV_STANDIN_SHAPE") && std::atoi(std::getenv("GXV_STANDIN_SHAPE")) == 0);
+        auto fsOf = [&](unsigned want) { // the fragment shader that stands in for (2, want) now, -1: none
+            DrawRec d; d.vsId = 2; d.fsId = static_cast<uint16_t>(want);
+            Program* sp = AlStandIn(d);
+            for (const auto& kv : g_programs) if (sp && &kv.second == sp) return static_cast<int>(kv.first & 0xFFFFu);
+            return -1;
+        };
+        Require(shape ? fsOf(40) == -1 : fsOf(40) >= 0, "a cut-out draw: no solid look-alike (GXV_STANDIN_SHAPE=0: there is one)");
+        Require(shape ? fsOf(45) == -1 : fsOf(45) >= 0, "an alpha-0 draw: no look-alike with another alpha (0: there is one)");
+        Require(fsOf(44) >= 0 && fsOf(44) < 40, "a plain draw has a plain look-alike");
+        Execute(Frame(frame++, {{2, 41}, {2, 46}}, {Hud, Hud}));
+        Require(Linked(2, 41) && Linked(2, 46), "a cut-out and an alpha-0 program are linked");
+        if (shape) {
+            Require(fsOf(40) == 41, "the cut-out draw's look-alike is the cut-out program");
+            Require(fsOf(45) == 46, "the alpha-0 draw's look-alike writes alpha 0");
+            Require(fsOf(44) != 41 && fsOf(44) != 46 && fsOf(44) >= 0, "the plain draw's look-alike is still a plain one");
+        } else Require(fsOf(44) == 41 || fsOf(44) == 46, "GXV_STANDIN_SHAPE=0: the last drawn one, whatever it cuts");
     }
     // the census line
     lines.clear();

@@ -2351,6 +2351,7 @@ extern "C" uint32_t __PortArrValid;  // (GXV_ARRAYSKIP, port/array_skip.h)
 #include "port/gx_dedup.h"            // (GXV_GX_DEDUP: a marker forgets the gate's shadow)
 // GXV_BGLAYER=1 (bglayer25): the view (3x4 world-to-eye, projection scales) a layer picture's markers refer to, by slot (game thread, before the markers' draws).
 extern "C" void port_vgx_bglayer_view(unsigned slot, const float* view12, float p00, float p11) { vgx::BgSetView(slot, view12, p00, p11); }
+extern "C" int port_vgx_shv_mode(void) { return PORT_HOT_KNOB(int, vgx::ShvMode()); } // (GXV_SHV_REPEAT, for ShadowVolumeDrawer.cpp)
 extern "C" void port_vgx_marker(uint32_t kind) {
     __PortArrValid = 0;  // (GXV_ARRAYSKIP: a marker's scope may put the front end's registers back; the array bases are written again after it)
     __PortGXDedupBump(PORT_GXDD_BUMP_ALL, PORT_GXDD_CAUSE_MARKER);  // (GXV_GX_DEDUP, port/gx_dedup.h: the same, for every register it knows)
@@ -2421,6 +2422,12 @@ extern "C" void port_vgx_marker(uint32_t kind) {
         if (!PORT_HOT_KNOB(bool, (vgx::BloomBracketMode() != 0 || vgx::TailFoldMode() == 3) && vgx::HrwMode() == 0)) return; // (GXV_TAILFOLD=3 needs the put-back's tag)
         __PortGXFifo_u8(0x61);
         __PortGXFifo_u32((0xFFu << 24) | (kind & 0xFFFFFFu));
+        return;
+    }
+    if ((kind & 0xFFu) == 47u) { // (PORT_GX_MARK_SHV + the sub-kind in bits 8-15: only with GXV_SHV_REPEAT, vgx_draw.cpp ShvMarker)
+        if (!PORT_HOT_KNOB(bool, vgx::ShvMode() != 0)) return;
+        __PortGXFifo_u8(0x61);
+        __PortGXFifo_u32((0xFFu << 24) | (kind & 0xFFFFu));
         return;
     }
     if ((kind & 0xFFu) == 41u) { // (PORT_GX_MARK_TILE_SAVE, gpu-beach: only with GXV_TILESAVE on, vgx_draw.cpp TileSaveMarker; the game does not write it while a 60 Assist pair is open)
@@ -2566,6 +2573,14 @@ extern "C" unsigned port_vgx_backend_pending(void) {
 static std::atomic<unsigned> sPendingAllow{0};
 extern "C" void port_vgx_pending_allowance_set(unsigned n) { sPendingAllow.store(n, std::memory_order_relaxed); }
 extern "C" unsigned port_vgx_pending_allowance(void) { return sPendingAllow.load(std::memory_order_relaxed); }
+// GXV_TURN_ELASTIC: 1 while a turn that starts a refresh later than usual still meets its slot (frame_pace.h PresentSync::TurnRoom).
+static std::atomic<int> sTurnRoom{0};
+extern "C" void port_vgx_turn_room_set(int on) { sTurnRoom.store(on, std::memory_order_relaxed); }
+extern "C" int port_vgx_turn_room(void) { return sTurnRoom.load(std::memory_order_relaxed); }
+// GXV_PENDING_PAY: the same, for the rule that pays a late picture with one turn (bit 31: the switch is on; bits 8-30 the turns asked for so far; low 7 bits the allowance).
+static std::atomic<unsigned> sPendingPay{0};
+extern "C" void port_vgx_pending_pay_set(unsigned n) { sPendingPay.store(n, std::memory_order_relaxed); }
+extern "C" unsigned port_vgx_pending_pay(void) { return sPendingPay.load(std::memory_order_relaxed); }
 extern "C" unsigned port_vgx_pace_divisor(void) {
     return PaceMode() ? sPaceDivisor.load(std::memory_order_relaxed) : 0;
 }
@@ -2932,6 +2947,8 @@ static port::hrwmp::Params MpParams() {
     p.dlGpuFitMs = static_cast<double>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_GPU_MS10", 185), 100, 220)) / 10.0;
     p.dlSpikeMs = static_cast<double>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_SPIKE_MS", 40), 25, 500));
     p.dlDropSecs = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_DROP_S", 4), 0, 10));
+    p.trialMeanFps = static_cast<double>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_TRIAL_MEAN", 54), 0, 60));   // (0 = the vote alone; read only with the deadline model)
+    p.trialRecover = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_TRIAL_RECOVER", 3), 0, 6));   // (read only with the deadline model and the mean rule)
     p.dlTrialExtra = static_cast<int>(std::clamp<long>(vgx::EnvInt("GXV_EVEN60_DEADLINE_TRIAL_EXTRA", 2), 0, 4));
     return p;
 }
@@ -3061,6 +3078,9 @@ static void Even60NoAssistSync(uint32_t key) {
     sEven60NoAssist30.store(sMpActive && sMp.Mode() == port::hrwmp::kEven30 ? 1 : 0, std::memory_order_relaxed);
     SyncIndcapPlainNoAssist();
 }
+// The even 30 of the pace policy, with 60 Assist in the settings or without it (display thread: GXV_EVEN30_FLOOR). Written on the game thread wherever the policy may have moved.
+static std::atomic<int> sEven30Now{0};
+extern "C" int port_hrw_even30(void) { return sEven30Now.load(std::memory_order_relaxed); }
 extern "C" int port_hrw_even30_noassist(void) { return sEven60NoAssist30.load(std::memory_order_relaxed); }
 // gov5: the thresholds (owner, 21 Nov: only a step down; at or near 60, fluctuating, stay on plain 60). Engage: the plain rate under 55 fps in 5 of the last 7 seconds of PLAY (pause, loads, menus are not play and
 // restart the window), after the settle (4 s) and after the GPU ladder had its chance (up to 12 s more, only while the stage is GPU-limited). Leave: in 4 of 5 seconds the game turn and front end are
@@ -3150,6 +3170,9 @@ extern "C" int port_hrw_capfix_pairing(void) {
     static const bool on = vgx::EnvInt("GXV_HRW_CAPFIX", 1) != 0;
     return on && HrwEff() != 0 && sHrwCapPair.Pairing(sHrwDrawNo, false, true) ? 1 : 0;
 }
+// GXV_HUD_NULL (LayoutManager.cpp): 1 when this drawn turn or the one before it opened a pair, whatever GXV_HRW_CAPFIX says: the pair's second picture takes the HUD from
+// the first one's draws and their rectangles, so the first must hold every layout draw (vgx_draw.cpp PixDrop has the same rule). Game thread only.
+extern "C" int port_hrw_pair_open(void) { return HrwEff() != 0 && sHrwCapPair.Pairing(sHrwDrawNo, false, true) ? 1 : 0; }
 // GXV_HRW_GOV5_EXACT (gov49, default 1; 0 = the old behaviour; vgx_hrw_capfix.h SolidPlain): with the governor driving mode 5 the Indirect (water) capture's half rate (vgx_draw.cpp, the stage preset's
 // indcap_half) may run only while plain 60 is PROVEN solid (GXV_HRW_GOV5_SOLID_S play seconds in a row, default 5, each at GXV_HRW_GOV5_SOLID_FPS or more, default 57, with the pairs off). While the pairs run
 // the capture is fresh (CAPFIX); at plain 60 on a borderline spot the half rate showed the water one picture late on every second picture, and the changeover flickered. Now both sides show exact water,
@@ -3178,6 +3201,7 @@ static bool PairLazyWaiting(const HrwGame& g) { return g.wantEngaged && !g.engag
 static void DdMirror(const HrwGame& g) { sDdHold.store(g.engaged || (g.wantEngaged && !PairLazyWaiting(g)) ? 1 : 0, std::memory_order_relaxed); }
 extern "C" void port_hrw_draw_begin(void) {
     const int m = HrwEff();
+    sEven30Now.store(sMpActive && sMp.Mode() == port::hrwmp::kEven30 ? 1 : 0, std::memory_order_relaxed);   // (GXV_EVEN30_FLOOR: every drawn turn)
     if (!m) {
         if (sMpActive || Even60NoAssistEligible(m)) Even60NoAssistSync(port_scene_key ? port_scene_key() : 0u);
         return;
@@ -4956,6 +4980,7 @@ extern "C" unsigned long long port_vgx_capture(const char*, int) { return 0; }
 extern "C" unsigned long long port_vgx_frames(void) { return 0; }
 extern "C" void port_vgx_debug_dump(void) {}
 extern "C" void port_vgx_marker(uint32_t) {}
+extern "C" int port_vgx_shv_mode(void) { return 0; }
 extern "C" void port_vgx_bglayer_view(unsigned, const float*, float, float) {}
 extern "C" uint64_t port_gx_recording_frame(void);
 extern "C" unsigned long long port_game_frames(void) { return port_gx_recording_frame(); }

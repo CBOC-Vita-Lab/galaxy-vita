@@ -13,6 +13,9 @@ public:
 
     void startErrorToWiiMenu(const char*);
     void startErrorToFreeze(const char*);
+#ifdef TARGET_PC
+    bool portStartErrorGoOn(s32);  // (GXV_SAVE_FAIL_GOON) false: not such an error, or the switch is off
+#endif
     void startRemoveFile();
     void startCheckEnableToCreate();
     bool tryLessBlockOrInode(u32);

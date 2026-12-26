@@ -80,7 +80,7 @@ struct DrawStateRef {
     const RenderState* rs;
     const TexBind* tex; // [8]
 };
-enum : uint8_t { JOB_DYNAMIC = 0, JOB_STATIC = 1 };
+enum : uint8_t { JOB_DYNAMIC = 0, JOB_STATIC = 1, JOB_REPEAT = 2 }; // (REPEAT, GXV_SHV_REPEAT: `first` is the number of an earlier job of the frame)
 struct DrawJob {
     uint8_t kind = JOB_DYNAMIC;
     uint8_t gxPrim = 0, prim = 0, cover = 0;
@@ -99,7 +99,8 @@ struct DrawJob {
     uint32_t vbuf = 0, vtxOffset = 0, idxOffset = 0, vtxFirst = 0;
     // dynamic, GXV_RIGIDMERGE: the vertex shader of the draw's key with the matrix palette (0xFFFF: the draw may not join a palette run), and
     // where its vertices are in memory (the arena at the moment: the finishing thread writes the palette slot into their w)
-    uint16_t vsTwin = 0xFFFF, padTwin = 0;
+    uint16_t vsTwin = 0xFFFF;
+    uint16_t padTwin = 0; // 1 (GXV_SHV_REPEAT): the draw starts a record of its own (vgx_draw.cpp kShvBatchMax)
     uint32_t vtxPtrLo = 0, vtxPtrHi = 0;
     // static, GXV_VTXPACK (vgx_draw.cpp VqScaleBlocks): the packed run's shifts (5 bits each: position, normal, tex0, tex1; 0: not
     // packed), how the draw's vertex shader reads them (4 bits per texgen, VqTexOf), its palette class (VsKey::perVtxPos) and the floats
@@ -145,6 +146,8 @@ struct FinishCtx {
 // Merges the primitive into the previous record or makes a new one. Returns the new record's index, or ~0u (merged).
 uint32_t FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& st);
 uint32_t FinishStatic(FinishCtx& c, const DrawJob& j, const DrawStateRef& st);
+// GXV_SHV_REPEAT: record `src` once more (the same geometry, shaders and blocks) with st's cull mode and blend.
+uint32_t FinishRepeat(FinishCtx& c, uint32_t src, const DrawStateRef& st);
 // The shader warm-up list's program / variant bookkeeping of a new record (NewDrawRec), for the split path,
 // where the player does it for every draw (a merged draw has its record's variant: no difference).
 void NoteVariant(const DrawStateRef& st, uint32_t layoutMask);

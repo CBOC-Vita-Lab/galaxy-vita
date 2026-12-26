@@ -1,0 +1,17 @@
+Patch 0062 (vp50): the direct draws' stale-texture mask (0061, RND-2) missed the non-identity program's own GL units.
+- custom_shaders.c, direct_sync_textures: a program whose samplers have gaps (GL units {0,2} read by GXM units {0,1}) cleared the dirty bits of its GL units, but only the GXM units it wrote were marked stale. A texture bound for it on GL unit 2 was then never set on GXM unit 2: the next identity program ({0,1,2}) drew with the texture that unit held before. Its own units are marked stale too.
+- Sequence: {0,1,2} with texture A on unit 2, {0,2} with B on unit 2, {0}, {0,1,2} with B still bound: the last draw read A. On a model of the GXM context (this file's own functions, sampler sets of the shipped shader pack) 7,636 of 2,000,000 random draws read a wrong texture with 0061, 24,103 without it, 0 with this patch.
+
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -2392,7 +2392,9 @@
+ 			vgl_direct_tex_stale &= ~p->texunit_mask;
+ 		} else {
+ 			const uint32_t stale_units = (p->max_frag_texunit_idx >= 32) ? ~0u : ((1u << p->max_frag_texunit_idx) - 1u);
+-			vgl_direct_tex_stale |= stale_units;
++			// (its own GL units too: their dirty bits are cleared below, but their textures went to other GXM units, so the units an
++			// identity program reads still hold what was there before)
++			vgl_direct_tex_stale |= stale_units | p->texunit_mask;
+ 		}
+ 		vgl_tex_unit_dirty &= ~p->texunit_mask;
+ 	}

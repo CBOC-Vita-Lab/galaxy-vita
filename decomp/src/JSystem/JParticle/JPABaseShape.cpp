@@ -286,7 +286,22 @@ void JPAGenCalcTexCrdMtxAnm(JPAEmitterWorkData* work) {
 
 #pragma push
 #pragma opt_common_subs off
+#ifdef TARGET_PC
+// GXV_PTCL_CULLCB (JPAResource.cpp): in an armed loop the particle's texture and texture matrix are kept until its quad is sent.
+extern unsigned char gPortPtclCullArmed;
+bool port_jpa_ptcl_owe_tex(JPAEmitterWorkData* work, int texIdx);
+bool port_jpa_ptcl_owe_tex_mtx(JPAEmitterWorkData* work, JPABaseParticle* ptcl);
+void port_jpa_load_tex_crd(JPAEmitterWorkData* work, JPABaseParticle* param_1);
+void JPALoadCalcTexCrdMtxAnm(JPAEmitterWorkData* work, JPABaseParticle* ptcl) {
+    if (gPortPtclCullArmed == 1 && port_jpa_ptcl_owe_tex_mtx(work, ptcl)) {
+        return;
+    }
+    port_jpa_load_tex_crd(work, ptcl);
+}
+void port_jpa_load_tex_crd(JPAEmitterWorkData* work, JPABaseParticle* param_1) {
+#else
 void JPALoadCalcTexCrdMtxAnm(JPAEmitterWorkData* work, JPABaseParticle* param_1) {
+#endif
     JPABaseShape* const shape = work->mpRes->getBsp();
     f32 dVar16 = param_1->mAge;
     f32 dVar15 = 0.5f * (1.0f + shape->getTilingS());
@@ -324,6 +339,11 @@ void JPALoadTexAnm(JPAEmitterWorkData* work) {
 }
 
 void JPALoadTexAnm(JPAEmitterWorkData* work, JPABaseParticle* ptcl) {
+#ifdef TARGET_PC
+    if (gPortPtclCullArmed == 1 && port_jpa_ptcl_owe_tex(work, work->mpRes->getTexIdx(ptcl->mTexAnmIdx))) {
+        return;  // (GXV_PTCL_CULLCB)
+    }
+#endif
     work->mpResMgr->load(work->mpRes->getTexIdx(ptcl->mTexAnmIdx), GX_TEXMAP0);
 }
 

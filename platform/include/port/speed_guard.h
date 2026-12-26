@@ -107,6 +107,8 @@ public:
         cycleLost_ = 0; cycleWall_ = 0; cycleExtras_ = 0; prevExtra_ = false; pressSince_ = 0; runNow_ = 0; ringN_ = 0; ringH_ = 0;
     }
     bool Enabled() const { return c_.on; }
+    // GXV_TURN_ELASTIC: game time the pacer means to pay back by itself, on top of the budget (0 = as before). Read at the next BeginTurn.
+    void SetSlack(int64_t ns) { slack_ = ns; }
     const Config& Cfg() const { return c_; }
 
     // The start of every turn (the game thread), before the pacing decision. allowed false: loading / scene change. quiet: the screen is covered (wipe) or a menu.
@@ -161,7 +163,7 @@ public:
         nowNs_ = nowNs;
         if (c_.escalate) {   // active: from the bucket over its budget until it is under a quarter of it
             if (!nowCounting_) { active_ = false; if (slipping_) EndSlip(false, true); }
-            else if (!active_ && bucket_ > c_.budgetNs) {
+            else if (!active_ && bucket_ > c_.budgetNs + slack_) {
                 // (pace32) the guard would start to drop pictures now: a small, measured loss is slipped instead while the allowance lasts
                 if (c_.slip && !slipping_ && slipAllowNs_ >= c_.slipMinNs && rateN_ >= 8 && rateSlow_ > 0 && rateSlow_ <= c_.slipBandPermille) {
                     slipping_ = true; slipOver_ = 0;
@@ -374,7 +376,7 @@ private:
     unsigned took_ = 0, cycleExtras_ = 0, runNow_ = 0, turnsIn_ = 0, lastK_ = 0;
     bool active_ = false, prevExtra_ = false;
     Config c_;
-    int64_t capNs_ = 120000000;
+    int64_t capNs_ = 120000000, slack_ = 0;
     int64_t last_ = 0, bucket_ = 0, graceUntil_ = 0;
     bool haveLast_ = false, prevCounting_ = false, nowCounting_ = false, extraNow_ = false;
     unsigned undrawn_ = 0;

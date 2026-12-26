@@ -14,7 +14,7 @@
 // LEVELS (port_farlogic_set / port_farlogic_level; GXV_FARLOGIC is the global default)
 //   0  off.
 //   1  "ambient" actors (pure decoration, and the star bit / coin / honeybee families) beyond 5000 units from the player AND the camera.
-//   2  ambient and "mob" actors (kotebug, karipon, petit piranha, rolling rock) beyond 2500.
+//   2  ambient actors beyond 2500; the "mob" actors (kotebug, karipon, petit piranha, rolling rock) too with GXV_FARLOGIC_MOB=1 (default 0: they keep their pace).
 //   3  level 2, and characters (the Enemy and Item calc-anim lists) beyond 2500 are posed every other turn (the far-animation lever,
 //      LiveActor.cpp PbAnimSkips), logic untouched.
 // Never touched at any level: the player, anything with collision of its own (platforms, planets, doors), plants (their own cuts), actors with
@@ -110,6 +110,9 @@ inline float BaseLimit(Class c, const Rule& r) {
     const float v = c == kAmbient ? r.ambient : c == kMob ? r.mob : 0.0f;
     return v >= kNearFloor ? v : 0.0f;  // (a limit under the floor is no limit)
 }
+// cuts324 (GXV_FARLOGIC_MOB, default 0): the walkers (kMob) keep the game's own pace at every level. At half pace an enemy 25 m away, about 50 pixels tall in the picture, walks in
+// slow motion at 30 steps a second and doubles its speed as the player comes near. 1 = as 3.2.3 (half pace beyond the rule's distance).
+inline float LimitFor(Class c, const Rule& r, bool mobHalfPace) { return c == kMob && !mobHalfPace ? 0.0f : BaseLimit(c, r); }
 inline int ClampLevel(int v) { return v < 0 ? 0 : v > kMaxLevel ? kMaxLevel : v; }
 // MP3: the level that is acted on. While a multiplayer session is active the far-logic level is 0: far actors run at half pace by their distance
 // from the LOCAL camera and player, which differs on every console, so the consoles' worlds would drift apart (a desync). The stored level is kept

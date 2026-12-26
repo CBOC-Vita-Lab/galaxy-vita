@@ -105,6 +105,23 @@ inline float EmitterHash01(uint32_t slot, uint32_t salt) {
     return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
 }
 inline bool EmitterKeep(uint32_t slot, float frac, uint32_t salt) { return EmitterHash01(slot, salt) < frac; }
+// GXV_PTCL_SMALLFADE (glowpop324; 0.15; 0 = as 3.2.2): mode 2's draw switched a whole glow on or off in ONE picture where the falling fraction meets the
+// emitter's hash, and with a street of lamps that is a glow popping every fraction of a second while Mario walks. The brightness (0..1) of a small emitter
+// instead: 0 where it is left out, then a ramp over `band` of the fraction (~470 units of the way at D0 1500, D1 4000, FMIN 0.2), then 1. An emitter under
+// FMIN is never left out and never dimmed, and all are whole at the full fraction; past D1 the same emitters are drawn as before, on the way a few more, dimmed.
+inline float EmitterFade(uint32_t slot, float frac, float fmin, uint32_t salt, float band) {
+    float h = EmitterHash01(slot, salt);
+    if (!(band > 0.0f)) return h < frac ? 1.0f : 0.0f;
+    if (h < fmin || frac >= 1.0f) return 1.0f;
+    if (band > 0.5f * (1.0f - fmin)) band = 0.5f * (1.0f - fmin);
+    h = fmin + (h - fmin) * (1.0f - band - fmin) / (1.0f - fmin);  // (so that the last ramp ends where the thinning begins)
+    const float over = frac - h;
+    return over <= 0.0f ? 0.0f : over >= band ? 1.0f : over / band;
+}
+inline float SmallFade() {
+    static const float b = SmallKeepEnvF("GXV_PTCL_SMALLFADE", 0.15f);
+    return b;
+}
 // GXV_PTCL_SMALLKEEP_LOG=1 (default 0): a "ptcl-small:" line every 8192 thinned-mode emitter draws, counting both rules whatever the mode. The
 // emission's counts are made on the particle workers (GXV_PAR_PTCL), so they are relaxed atomics; nothing is counted with the log off.
 inline bool SmallKeepLog() {

@@ -59,6 +59,7 @@ extern "C" int vgx_be_tex_totals(uint64_t* kib, double* ms) __attribute__((weak)
 
 #include "vgx_la88_gate.h"
 #include "vgx_greyla.h"
+#include "vgx_npotmirror.h" // (GXV_NPOT_MIRROR)
 
 namespace vgx {
 
@@ -212,7 +213,10 @@ struct Entry {
     uint32_t boundScene = 0; // (texage24) the scene destruction (count) at which it was last found bound
     bool amApplied = false;  // (automip25, GXV_AUTOMIP) the texture holds a chain the port made for it; amExtra bytes of `bytes` are its levels
     uint32_t amExtra = 0;
+    bool amOwn = false;      // (automip324) that chain is the port's own levels (a cut-out): the Vita stores such a texture linear, where the GPU cannot mirror
     uint32_t patchGen = 0;   // (settingsnative) g_texPatchGen when this entry was last uploaded or checked
+    bool npotPot = false;    // (GXV_NPOT_MIRROR) the back end holds this texture with its odd side resampled to a power of two: its mirror works
+    bool npotTried = false;  // (GXV_NPOT_MIRROR) asked for at an upload (npotPot says whether it could be done): not asked again for the same bytes
     bool everMirror = false; // (g30 Wave 7) once uploaded with mirrorWrap=true, guaranteed swizzled on Vita SGX543
 };
 struct CopyEntry {
@@ -346,6 +350,14 @@ uint64_t g_tlutHash[kTlutSlots] = {};
 uint32_t g_tlutSeen[kTlutSlots] = {};
 
 inline bool IsPow2(uint32_t v) { return v && !(v & (v - 1)); }
+// GXV_NPOT_MIRROR (vgx_npotmirror.h): `out` has the game's wrap modes. true: the mirror along the power-of-two side stays asked for (the caller
+// must see to it that the texture is a resampled one, Entry::npotPot, or drop the mirror); the odd side only clamps, as before.
+inline bool NpotMirrorWrap(const TexObj& o, TexBind& out) {
+    const bool on = VGX_KNOB(EnvInt("GXV_NPOT_MIRROR", 1) != 0) != 0;
+    if (!on || !npotmirror::Wanted(o.width, o.height, out.wrapS == WRAP_MIRROR, out.wrapT == WRAP_MIRROR)) return false;
+    (IsPow2(o.width) ? out.wrapT : out.wrapS) = WRAP_CLAMP;
+    return true;
+}
 
 // "Has this guest range been written since?" counter; ~0 = unknown (always
 // compare the bytes). vgx's own table (4 KiB granules, fed by the HLE layer in
@@ -716,6 +728,9 @@ bool TexAdopt(Entry& e, uint64_t contentHash, const Key& key) {
     e.mipmapped = best->mipmapped;
     e.uploads = best->uploads;
     e.everMirror = best->everMirror;
+    e.npotPot = best->npotPot;
+    e.npotTried = best->npotTried;
+    e.amOwn = best->amOwn;
     best->texId = 0;
     best->bytes = 0;
     best->hd = false;
@@ -724,6 +739,9 @@ bool TexAdopt(Entry& e, uint64_t contentHash, const Key& key) {
     best->checkedEpoch = ~0ull;
     best->uploads = 0;
     best->everMirror = false;
+    best->npotPot = false;
+    best->npotTried = false;
+    best->amOwn = false;
     two::Bump(VGX2_EP_TEX); // (GXV_FE_TWOCORE: the caller holds the lock)
     ++g_cacheEraseGen;      // (the binding memo points at entries: it asks again)
     g.texDirty = true;
@@ -784,6 +802,10 @@ void DestroyCopyTexture(const void* dest) {
 }
 
 namespace { void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload& up, uint8_t minF, bool hd, bool player); void AmFrameEnd(); } // (GXV_AUTOMIP, below)
+// GXV_AUTOMIP_MIRROR (automip324, default 0; 1 = as 3.2.3). A cut-out texture (leaves, petals, fences) gets the port's own levels (GXV_AUTOMIP_ALPHA), and a texture with levels of
+// the front end's is stored linear on the Vita (TexSwizzleUpload), whose GPU mirrors swizzled textures only: a cut-out drawn with a MIRROR wrap showed its last column or row
+// where the mirrored half belongs. Such a texture is left plain: one level, stored swizzled, its mirror right.
+namespace { bool AmMirrorChain() { return VGX_KNOB(EnvInt("GXV_AUTOMIP_MIRROR", 0) != 0) != 0; } }
 
 // ---- endwait26 (GXV_TEXWARM): textures first used in the first 15 s of a stage are recorded per stage and made behind the closed screen the next time the stage loads.
 // Mode 0 = off; 1 = record + replay in the closed frames; 2 = also replay in the first 3 s of the open screen (budgeted per picture). Nothing is deferred in play (the memo, the
@@ -1045,7 +1067,8 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         levels = 1;
         if (out.minFilter >= FILT_NEAR_MIP_NEAR) out.minFilter = (out.minFilter == FILT_NEAR_MIP_NEAR || out.minFilter == FILT_NEAR_MIP_LIN) ? FILT_NEAR : FILT_LINEAR;
     }
-    if (!IsPow2(o.width) || !IsPow2(o.height)) {
+    const bool npotMirror = NpotMirrorWrap(o, out); // (GXV_NPOT_MIRROR)
+    if (!npotMirror && (!IsPow2(o.width) || !IsPow2(o.height))) {
         // GLES2 / the Vita GPU: non-power-of-two textures only clamp.
         if (out.wrapS != WRAP_CLAMP || out.wrapT != WRAP_CLAMP) stats::Note("non-power-of-two texture with repeat/mirror wrap (clamped)");
         out.wrapS = out.wrapT = WRAP_CLAMP;
@@ -1137,8 +1160,11 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         o.width >= 8 && o.height >= 8 && static_cast<uint64_t>(o.width) * o.height <= 512u) {
         upload = true;
     }
+    if (npotMirror && !e.npotTried && !e.hd) upload = true; // (GXV_NPOT_MIRROR: uploaded before by a bind that did not mirror it, or by a warm-up)
+    if (wantMirror && e.amOwn && !AmMirrorChain()) upload = true; // (automip324: given its own chain by a bind that did not mirror it, or by a warm-up: again, plain)
     if (upload) {
         if (wantMirror) e.everMirror = true;
+        if (npotMirror) e.npotTried = true;
         if (e.uploads < 255) ++e.uploads;
         if (!TexFormatIsCI(fmt)) tw::Record(o, fmt, levels, size, e.contentHash); // (endwait26)
         else tw::NoteCI();                                                         // (texwarm30: the census counts them apart)
@@ -1395,7 +1421,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
                 }
             }
             const long tex16 = static_cast<long>(VGX_KNOB(EnvInt("GXV_TEX16", 0)));
-            if (tex16 && (tex16 >= 2 || !wantMips) && !up.preserveI4Mips && caps.tex16 && up.format == TF_RGBA8) {
+            if (tex16 && !e.npotTried && (tex16 >= 2 || !wantMips) && !up.preserveI4Mips && caps.tex16 && up.format == TF_RGBA8) {
                 const uint8_t f16 = Rgba16Format(up.levels, !up.genMips);
                 if (f16) {
                     for (std::vector<uint8_t>& lv : up.levels) PackRgba16(lv, f16);
@@ -1406,6 +1432,26 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
                         if (rHi[c] != 0 && rHi[c] != 255) ++rHi[c];
                     }
                 }
+            }
+        }
+        // (GXV_NPOT_MIRROR) once asked for, every later upload of the entry too: the ranges recorded above stay true (a mean of two texels lies between them)
+        e.npotPot = false;
+        if (e.npotTried && !hd && !tcMode && up.levels.size() == 1 && !up.genMips && (up.format == TF_RGBA8 || up.format == TF_LA88 || up.format == TF_I8)) {
+            const uint32_t bpp = up.format == TF_RGBA8 ? 4u : up.format == TF_LA88 ? 2u : 1u;
+            std::vector<uint8_t> pot;
+            uint32_t pw = 0, ph = 0;
+            npotmirror::Dump("in", up.levels[0], o.width, o.height, bpp);
+            npotmirror::Resample(up.levels[0], o.width, o.height, bpp, pot, pw, ph);
+            npotmirror::Dump("out", pot, pw, ph, bpp);
+            up.levels[0].swap(pot);
+            up.width = static_cast<uint16_t>(pw);
+            up.height = static_cast<uint16_t>(ph);
+            e.npotPot = true;
+            static uint32_t said = 0; // (front end thread, under the cache's lock)
+            if (port_log_summary && said < 16) {
+                ++said;
+                port_log_summary("npot-mirror: a %ux%u texture (GX format %u) mirrored along its power-of-two side is stored as %ux%u (GXV_NPOT_MIRROR=1)",
+                                 static_cast<unsigned>(o.width), static_cast<unsigned>(o.height), static_cast<unsigned>(fmt), pw, ph);
             }
         }
         if (wantRange && !hd && !dxt5 && dxt && up.format == TF_DXT1) { RangeDxt1(up.levels, rLo, rHi); rKnown = true; }
@@ -1470,6 +1516,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         stats::TexFormat(fmt, o.width, o.height, wantMips);
     }
     out.texId = e.texId;
+    if (npotMirror && !e.npotPot) out.wrapS = out.wrapT = WRAP_CLAMP; // (could not be resampled: as before)
     // A replacement is larger than the original by its scale and has a mip chain whose second
     // level is the original's size: sampled with mips, so that wherever the game draws the
     // texture at or below its original resolution (most of the time) no more texels are fetched
@@ -1727,7 +1774,7 @@ uint64_t AmLiveExtra() { // (the live applied textures; a freed or replaced one 
 void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload& up, uint8_t minF, bool hd, bool player) {
     if (automip::Mode() == 0) return; // (the cheap read first: no guard barrier per upload while the switch is off)
     const automip::Cfg& c = automip::Config();
-    e.amApplied = false; // (an upload by the ordinary path: whatever chain the texture had is gone)
+    e.amApplied = e.amOwn = false; // (an upload by the ordinary path: whatever chain the texture had is gone)
     AmInfo in;
     in.w = o.width; in.h = o.height; in.fmt = static_cast<uint8_t>(fmt); in.hash = e.contentHash;
     for (const auto& lv : up.levels) in.bytes += static_cast<uint32_t>(lv.size());
@@ -1753,7 +1800,7 @@ void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload
     else if (dxt && !(caps.dxt1 && caps.mipClamp)) r = kAmCaps; // (an RGBA8 texture always can: the back end's levels, or ours)
     else if (dxt && static_cast<uint64_t>(o.width) * o.height > c.dxtTexels) r = kAmTooBig;
     else if (dxt && !c.dxtPlay && PlayNow()) r = kAmInPlay; // (its levels are encoded on the CPU: not while the picture is live)
-    else if (rgba && !(opaque = automip::Opaque(up.levels[0])) && (!c.alpha || PixTexRangesOn())) r = kAmAlpha; // (pix23's alpha range would have to be re-proved)
+    else if (rgba && !(opaque = automip::Opaque(up.levels[0])) && (!c.alpha || PixTexRangesOn() || (up.mirrorWrap && !AmMirrorChain()))) r = kAmAlpha; // (pix23's alpha range would have to be re-proved; GXV_AUTOMIP_MIRROR)
     else if (auto bn = g_amBan.find(key); bn != g_amBan.end() && bn->second == e.contentHash) r = kAmBanned;
     uint32_t extraBytes = 0;
     if (c.mode == 1 && r == kAmCandidate) {
@@ -1801,6 +1848,7 @@ void AmUpload(const Key& key, Entry& e, const TexObj& o, uint32_t fmt, TexUpload
             // (rejected after decode, e.g. alpha texture under GXV_DXT1=2)
         } else if (AmLiveExtra() + extraBytes > c.budget) r = kAmBudget;
         else {
+            e.amOwn = rgba && !chain.empty();
             if (!chain.empty()) for (auto& lv : chain) up.levels.push_back(std::move(lv));
             else up.genMips = true;
             up.authored = static_cast<uint8_t>(up.levels.size());
@@ -2714,7 +2762,8 @@ extern "C" int vgx2_tex_peek(const void* slotP, uint64_t tlutHash, void* outBind
         levels = 1;
         if (out.minFilter >= FILT_NEAR_MIP_NEAR) out.minFilter = (out.minFilter == FILT_NEAR_MIP_NEAR || out.minFilter == FILT_NEAR_MIP_LIN) ? FILT_NEAR : FILT_LINEAR;
     }
-    if (!IsPow2(o.width) || !IsPow2(o.height)) {
+    const bool npotMirror = NpotMirrorWrap(o, out); // (GXV_NPOT_MIRROR, as the full path)
+    if (!npotMirror && (!IsPow2(o.width) || !IsPow2(o.height))) {
         out.wrapS = out.wrapT = WRAP_CLAMP;
     }
     Key key{o.data, static_cast<uint32_t>(o.width) | (static_cast<uint32_t>(o.height) << 16), fmt | (levels << 8), 0};
@@ -2736,6 +2785,11 @@ extern "C" int vgx2_tex_peek(const void* slotP, uint64_t tlutHash, void* outBind
     const uint64_t gen = Generation(o.data, e.size);
     std::atomic_thread_fence(std::memory_order_acquire);
     if (gen == ~0ull || gen != e.generation) return 0;
+    if (npotMirror && !e.npotPot) {
+        if (!e.npotTried && !e.hd) return 0; // (the full path uploads it again)
+        out.wrapS = out.wrapT = WRAP_CLAMP;
+    }
+    if (e.amOwn && (out.wrapS == WRAP_MIRROR || out.wrapT == WRAP_MIRROR) && !AmMirrorChain()) return 0; // (automip324: likewise)
     out.texId = e.texId;
     if (e.hd && out.minFilter < FILT_NEAR_MIP_NEAR) out.minFilter = out.minFilter == FILT_NEAR ? FILT_NEAR_MIP_NEAR : g_replaceMipFilter;
     *entry = &e;

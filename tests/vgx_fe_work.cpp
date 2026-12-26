@@ -881,7 +881,7 @@ void Build() {
         g_plantMat = NewList(MaterialList(m));
     }
     if (g_inst > 0) {
-        g_instGeo = NewList(Geometry(0, 10));
+        g_instGeo = NewList(Geometry(0, std::getenv("FEW_INSTGEO") ? static_cast<uint32_t>(std::atoi(std::getenv("FEW_INSTGEO"))) : 10u)); // (FEW_INSTGEO=60: large enough for a static buffer)
         Material m = NewMaterial();
         g_mats.push_back(m);
         g_instMat = NewList(MaterialList(m));
@@ -1474,10 +1474,12 @@ Bytes Frame() {
         }
     }
     CMark(f, 21, 0x400);
+    static const bool shBatch = std::getenv("FEW_SHBATCH") && std::atoi(std::getenv("FEW_SHBATCH")) == 1; // (as the game sends them with GXV_SHV_REPEAT=1)
     for (int c = 0; c < g_shStatic + g_shDyn; ++c) {
         // (ShadowVolumeDrawer::draw: loadModelDrawMtx, then twice drawShape under other cull / blend modes; a volume is a few units across, in front)
         const bool dyn = c >= g_shStatic;
         if (c == 0) f.Call(g_shMat.addr, g_shMat.size);
+        if (shBatch && c != 0) f.BP(0xFF, 47u | (3u << 8)); // (PORT_SHV_VOLUME)
         f.Call(dyn ? g_shFmt.addr : g_fmt[0].addr, dyn ? g_shFmt.size : g_fmt[0].size);
         std::vector<uint32_t> w;
         const float sc = ShRf(0.4f, 1.6f);
@@ -1485,14 +1487,15 @@ Bytes Frame() {
         w[3] = F2u(ShRf(-6, 6)); w[7] = F2u(ShRf(-4, 4)); w[11] = F2u(ShRf(-45, -7));
         f.XF(0, w);
         f.CP(0x30, 0);
-        f.BP(0x42, 0x000000u);                                   // (GXSetDstAlpha(FALSE, 0))
-        f.BP(0x40, 0x00000Du);                                   // (depth GEQUAL, no update)
+        if (!shBatch || c == 0) f.BP(0x42, 0x000000u);            // (GXSetDstAlpha(FALSE, 0))
+        if (!shBatch || c == 0) f.BP(0x40, 0x00000Du);                                   // (depth GEQUAL, no update)
         float pts[14][3]; // (ShadowVolumeBox's mPoints: 14 points, which its three primitives name 30 times)
         for (int i = 0; i < 14; ++i) for (int k = 0; k < 3; ++k) pts[i][k] = ShRf(-1, 1) * (k == 1 ? 3.0f : 1.0f);
         if (!dyn) { f.CP(0xA0, g_pos); f.CP(0xB0, 12); f.CP(0xA1, g_nrm); f.CP(0xB1, 12); f.CP(0xA4, g_uv); f.CP(0xB4, 8); }
-        for (int pass = 0; pass < 2; ++pass) {
-            f.Masked(0x00, 0x00C000u, (pass == 0 ? 2u : 1u) << 14);                                      // (GXSetCullMode: front, then back)
-            f.BP(0x41, pass == 0 ? (1u | (1u << 5) | (1u << 8) | (1u << 4)) : ((1u << 11) | (1u << 4))); // (blend ONE ONE; subtract; alpha update only)
+        for (int pass = 0; pass < (shBatch ? 1 : 2); ++pass) {
+            if (!shBatch || c == 0) f.Masked(0x00, 0x00C000u, (pass == 0 ? 2u : 1u) << 14);                                      // (GXSetCullMode: front, then back)
+            if (!shBatch || c == 0) f.BP(0x41, pass == 0 ? (1u | (1u << 5) | (1u << 8) | (1u << 4)) : ((1u << 11) | (1u << 4))); // (blend ONE ONE; subtract; alpha update only)
+            if (shBatch && c == 0) { f.BP(0xFF, 47u | (1u << 8)); f.BP(0xFF, 47u | (3u << 8)); }
             if (!dyn) {
                 f.U8(0x59);
                 f.U32(g_shHandle);
@@ -1509,6 +1512,8 @@ Bytes Frame() {
                 }
             }
         }
+        if (shBatch && c + 1 < g_shStatic + g_shDyn) continue;
+        if (shBatch) { f.Masked(0x00, 0x00C000u, 1u << 14); f.BP(0x41, (1u << 11) | (1u << 4)); f.BP(0xFF, 47u | (2u << 8)); }
         f.BP(0x41, 1u << 3 | 1u << 4);                           // (GXSetColorUpdate(1) again)
         f.BP(0x42, 0x000100u);                                   // (GXSetDstAlpha(TRUE, 0))
     }
@@ -1631,6 +1636,7 @@ namespace vgx { void TinyListCounters(uint64_t out[8]) __attribute__((weak)); } 
 namespace vgx { namespace split { void FxJoinCounters(uint64_t out[2]) __attribute__((weak)); } } // (GXV_FXJOIN; weak, as above)
 namespace vgx { void FxMergeCounters(uint64_t out[6]) __attribute__((weak)); } // (GXV_FXMERGE; weak, as above)
 namespace vgx { void RetainedCounters(uint64_t out[7]) __attribute__((weak)); } // (GXV_RETAINED; weak, as above)
+namespace vgx { void ShapeKeepCounters(uint64_t out[8]) __attribute__((weak)); } // (GXV_FE_KEEP; weak, as above)
 namespace vgx { void DlVariantCounters(uint64_t out[3]) __attribute__((weak)); } // (GXV_DL_VARIANTS; weak, as above)
 namespace vgx { void DlCacheBranchCounts(uint64_t out[7]); }
 namespace vgx { namespace fepar { void Counters(uint64_t out[8]) __attribute__((weak)); } } // (GXV_FE_PARALLEL; weak, as above)
@@ -2342,6 +2348,13 @@ int main(int argc, char** argv) {
         vgx::StateFastCounters(sf);
         std::fprintf(stderr, "fe-work fixture: statefast (GXV_FE_STATEFAST=2): %llu checked, %llu mismatching; %llu commands taken in %llu runs\n", static_cast<unsigned long long>(sf[0]),
                      static_cast<unsigned long long>(sf[1]), static_cast<unsigned long long>(sf[2]), static_cast<unsigned long long>(sf[3]));
+    }
+    if (&vgx::ShapeKeepCounters) {
+        uint64_t c[8];
+        vgx::ShapeKeepCounters(c);
+        std::fprintf(stderr, "fe-work fixture: kept shapes (GXV_FE_KEEP): %llu calls, %llu kept, %llu cards made, %llu ended, %llu refused, %llu no room; checked %llu, wrong %llu\n",
+                     static_cast<unsigned long long>(c[0]), static_cast<unsigned long long>(c[1]), static_cast<unsigned long long>(c[2]), static_cast<unsigned long long>(c[3]),
+                     static_cast<unsigned long long>(c[4]), static_cast<unsigned long long>(c[5]), static_cast<unsigned long long>(c[6]), static_cast<unsigned long long>(c[7]));
     }
     if (&vgx::RetainedCounters) {
         uint64_t rt[7] = {};

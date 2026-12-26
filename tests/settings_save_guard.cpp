@@ -91,6 +91,8 @@ static RunResult MenuAndRetire(Screen&, OpenMode) {
     return {intent, true};
 }
 static int sceAppMgrLoadExec(const char*, char* const*, void*) { ++restarts; return -1; }
+static void (*port_launch_guard_clear)(const char*) = nullptr;  // (3.2: weak in the game, absent here: the restart clears the Launch Guard count first)
+static void port_log_flush() {}
 #include "settings_save_runtime_actual.inc"
 
 using s32 = int32_t;

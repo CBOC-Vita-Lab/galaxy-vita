@@ -23,8 +23,13 @@ written it, never earlier: UNIFORM_PINGPONG and occlusion queries keep their mea
 racing with the watcher's write can leave the word one step behind for a moment; that only delays, never advances, the verdict.)
 Scenes the watcher cannot keep up with (more than 48 behind) are ended with query_fence as before and counted as untimed.
 With the opt-in ring guard, a full metadata ring is not overwritten: excess scenes use query_fence without a timer record.
-After any such drop, timer samples remain unavailable until restart rather than undercounting GPU work. Rendering does not wait
-for the watcher. The host configures this before starting the watcher through vglRtSetRingGuard.
+Rendering does not wait for the watcher. The host configures this before starting the watcher through vglRtSetRingGuard.
+Recovery from an overflow: every record carries the number of drops at its submission and whether scenes were dropped right before it.
+A record the watcher reaches with drops made since its submission was waiting while the watcher slept: its completion is stamped late.
+From the first such record (or the first one after a drop) the watcher is out of step; it is in step again once it really had to wait
+for a scene's word (it then runs along with the GPU) or has emptied the ring. A frame with a scene missing or stamped out of step is
+never handed out (vglRtLastGpuFrame keeps returning the last whole frame and its count does not move); the frames after it are.
+vglRtRingStats counts the overflows and the frames left out. vglRtReadScenes marks such scenes in `lost`.
 
 Per-scene vertex and fragment completion (GXV_GPU_SCENES in the back end; off until vglRtSetupScenes is called):
   vglRtSetupScenes(priority, affinity)   after vglRtSetup: every timed scene is also ended with a VERTEX notification of its own (a second
@@ -84,6 +89,9 @@ typedef struct {
 	uint8_t vtimed; // (scene timers) a vertex notification of its own
 	uint32_t seq, tag, begin_us;
 	volatile uint32_t vdone_us;
+	uint32_t drops; // rt_ring_drops at submission
+	uint8_t gap;    // scenes were dropped between the record before this one and this one
+	uint8_t stale, vstale; // stamped while the fragment / vertex watcher was out of step after an overflow
 } rt_scene_rec;
 static rt_scene_rec rt_ring[RT_SCENES];
 static volatile uint32_t rt_produced = 0; // scenes recorded
@@ -97,6 +105,9 @@ static volatile uint32_t rt_gpu_frame_head = 0;
 static volatile uint32_t rt_scenes_timed = 0, rt_scenes_untimed = 0, rt_scenes_late = 0;
 static GLboolean rt_ring_guard = GL_FALSE;
 static volatile uint32_t rt_ring_drops = 0;
+static uint8_t rt_gap_next = 0; // render thread: scenes were dropped since the last record
+static volatile uint32_t rt_overflows = 0; // render thread
+static volatile uint32_t rt_frames_lost = 0, rt_out_of_step = 0; // the fragment watcher's
 GLboolean vgl_rt_gpu_on = GL_FALSE;
 // scene timers (vglRtSetupScenes): the vertex watcher
 static volatile uint32_t rt_vconsumed = 0;
@@ -110,6 +121,11 @@ static inline uint32_t rt_now(void) { return sceKernelGetProcessTimeLow(); }
 
 void vglRtSetRingGuard(uint32_t enabled) { if (rt_thread < 0) rt_ring_guard = enabled != 0; }
 uint32_t vglRtRingDrops(void) { return rt_ring_drops; }
+void vglRtRingStats(uint32_t *overflows, uint32_t *frames_lost, uint32_t *out_of_step) {
+	*overflows = rt_overflows;
+	*frames_lost = rt_frames_lost;
+	*out_of_step = rt_out_of_step;
+}
 
 // gxm.c scene_end, query_fence.value already counting this scene: sceGxmEndScene with the scene's own fragment notification.
 // gxm.c scene_reset, right before a scene begins: the host's tag goes with it (scene timers)
@@ -128,7 +144,10 @@ void vgl_rt_end_scene(SceGxmContext *ctx) {
 		// A watcher can still hold the oldest record while blocked in NotificationWait.
 		// Replacing its fence can incorrectly certify future GPU work as complete.
 		sceGxmEndScene(ctx, NULL, &query_fence);
-		if (rt_ring_drops != UINT32_MAX) rt_ring_drops++;
+		if (!rt_gap_next)
+			rt_overflows++; // (a run of drops is one overflow)
+		rt_gap_next = 1;
+		rt_ring_drops++;
 		return;
 	}
 	rt_scene_rec *r = &rt_ring[seq % RT_SCENES];
@@ -139,6 +158,10 @@ void vgl_rt_end_scene(SceGxmContext *ctx) {
 	r->tag = rt_tag_cur;
 	r->begin_us = rt_begin_cur;
 	r->vdone_us = 0;
+	r->drops = rt_ring_drops;
+	r->gap = rt_gap_next;
+	r->stale = r->vstale = 0;
+	rt_gap_next = 0;
 	// (scene timers) the vertex notification, under the same rule as the fragment one
 	SceGxmNotification vn, *vnp = NULL;
 	r->vtimed = 0;
@@ -182,9 +205,11 @@ void vgl_rt_frame_end(void) {
 static int rt_watcher(SceSize args, void *argp) {
 	uint32_t cur = 0xFFFFFFFF, first_submit = 0, last_submit = 0, last_done = 0, prev_done = 0, busy = 0, scenes = 0, timed = 0;
 	GLboolean have_prev = GL_FALSE;
+	GLboolean lost = GL_FALSE; // the frame being summed has a scene missing or stamped out of step
 	for (;;) {
 		const uint32_t produced = rt_produced;
 		if (rt_consumed == produced) {
+			rt_out_of_step = 0; // (every scene submitted is done: in step again)
 			rt_watcher_idle = 1;
 			__sync_synchronize();
 			if (rt_consumed == rt_produced)
@@ -195,8 +220,13 @@ static int rt_watcher(SceSize args, void *argp) {
 		__sync_synchronize();
 		const uint32_t seq = rt_consumed;
 		rt_scene_rec *r = &rt_ring[seq % RT_SCENES];
+		GLboolean waited = GL_FALSE;
+		if (r->gap)
+			lost = GL_TRUE; // (the scenes dropped before this one may be the end of the frame before)
 		if (r->frame != cur) {
-			if (cur != 0xFFFFFFFF && scenes) {
+			if (lost && cur != 0xFFFFFFFF) {
+				rt_frames_lost += r->frame - cur; // (with the frames none of whose scenes were recorded)
+			} else if (cur != 0xFFFFFFFF && scenes) {
 				vglRtGpuFrame *f = &rt_gpu_frames[rt_gpu_frame_head % RT_FRAMES];
 				f->busy_us = busy;
 				f->span_us = timed ? last_done - first_submit : 0;
@@ -209,6 +239,7 @@ static int rt_watcher(SceSize args, void *argp) {
 			cur = r->frame;
 			first_submit = r->submit_us;
 			busy = scenes = timed = 0;
+			lost = r->gap;
 		}
 		scenes++;
 		last_submit = r->submit_us;
@@ -216,9 +247,10 @@ static int rt_watcher(SceSize args, void *argp) {
 			SceGxmNotification n;
 			n.address = &rt_slots[seq % RT_SLOTS];
 			n.value = seq + 1;
-			if (*n.address != n.value)
+			if (*n.address != n.value) {
 				sceGxmNotificationWait(&n);
-			else
+				waited = GL_TRUE;
+			} else
 				rt_scenes_late++;
 			const uint32_t done = rt_now();
 			r->done_us = done;
@@ -238,6 +270,16 @@ static int rt_watcher(SceSize args, void *argp) {
 			rt_scenes_timed++;
 		} else {
 			rt_scenes_untimed++;
+		}
+		// Overflow recovery (looked at after the wait: a watcher that slept through it comes back here). See gpu_timers.py.
+		const GLboolean behind = r->drops != rt_ring_drops;
+		if (r->gap || behind)
+			rt_out_of_step = 1;
+		if (rt_out_of_step) {
+			r->stale = 1;
+			lost = GL_TRUE;
+			if (waited && !behind)
+				rt_out_of_step = 0; // (this scene's time is right; the frame is still left out)
 		}
 		__sync_synchronize();
 		rt_consumed = seq + 1;
@@ -263,8 +305,10 @@ void vglRtSetup(uint32_t flags, int watcher_priority, int watcher_affinity) {
 
 // (scene timers) the vertex watcher: each scene's vertex completion, in order
 static int rt_vwatcher(SceSize args, void *argp) {
+	GLboolean out_of_step = GL_FALSE; // (as the fragment watcher's)
 	for (;;) {
 		if (rt_vconsumed == rt_produced) {
+			out_of_step = GL_FALSE;
 			rt_vwatcher_idle = 1;
 			__sync_synchronize();
 			if (rt_vconsumed == rt_produced)
@@ -275,13 +319,24 @@ static int rt_vwatcher(SceSize args, void *argp) {
 		__sync_synchronize();
 		const uint32_t seq = rt_vconsumed;
 		rt_scene_rec *r = &rt_ring[seq % RT_SCENES];
+		GLboolean waited = GL_FALSE;
 		if (r->vtimed) {
 			SceGxmNotification n;
 			n.address = &rt_vslots[seq % RT_SLOTS];
 			n.value = seq + 1;
-			if (*n.address != n.value)
+			if (*n.address != n.value) {
 				sceGxmNotificationWait(&n);
+				waited = GL_TRUE;
+			}
 			r->vdone_us = rt_now();
+		}
+		const GLboolean behind = r->drops != rt_ring_drops;
+		if (r->gap || behind)
+			out_of_step = GL_TRUE;
+		if (out_of_step) {
+			r->vstale = 1;
+			if (waited && !behind)
+				out_of_step = GL_FALSE;
 		}
 		__sync_synchronize();
 		rt_vconsumed = seq + 1;
@@ -337,7 +392,8 @@ uint32_t vglRtReadScenes(vglRtGpuScene *out, uint32_t max) {
 		s.fdone_us = r->done_us;
 		s.timed = r->timed;
 		s.vtimed = r->vtimed;
-		s.pad0 = s.pad1 = 0;
+		s.lost = (r->stale || r->gap ? 1 : 0) | (r->vstale ? 2 : 0);
+		s.pad1 = 0;
 		__sync_synchronize();
 		if (r->seq == rt_read)
 			out[n++] = s;
@@ -351,9 +407,7 @@ uint32_t vglRtLastGpuFrame(vglRtGpuFrame *out) {
 	if (!h)
 		return 0;
 	__sync_synchronize();
-	*out = rt_gpu_frames[(h - 1) % RT_FRAMES];
-	// Lost records make busy time incomplete, so never offer it as a valid sample.
-	if (rt_ring_guard && rt_ring_drops) out->timed = 0;
+	*out = rt_gpu_frames[(h - 1) % RT_FRAMES]; // (a frame with lost or late-stamped scenes never gets here: rt_watcher)
 	return h;
 }
 
@@ -443,6 +497,7 @@ edit('vitaGL.h', [
 void vglRtSetup(uint32_t flags, int watcher_priority, int watcher_affinity);
 void vglRtSetRingGuard(uint32_t enabled); // configure before vglRtSetup; default off
 uint32_t vglRtRingDrops(void); // dropped timing records; no rendering commands are dropped
+void vglRtRingStats(uint32_t *overflows, uint32_t *frames_lost, uint32_t *out_of_step); // ring overflows, frames left out of the timing for them, 1 while the watcher is catching up. A library with it recovers by itself
 typedef struct {
 	uint32_t busy_us, span_us, tail_us; // GPU busy time, first submission to last completion, last submission to last completion
 	uint16_t scenes, timed;
@@ -453,7 +508,9 @@ void vglRtGpuCounters(uint32_t *timed, uint32_t *untimed, uint32_t *late, uint32
 // scene timers (GXV_GPU_SCENES): a vertex notification per scene too, a second watcher, and the scenes one by one
 typedef struct {
 	uint32_t seq, frame, tag, begin_us, submit_us, vdone_us, fdone_us; // process time (us, low 32 bits)
-	uint8_t timed, vtimed, pad0, pad1;
+	uint8_t timed, vtimed;
+	uint8_t lost; // after a ring overflow: bit 0 scenes are missing before this one or its fragment time is late, bit 1 its vertex time is late
+	uint8_t pad1;
 } vglRtGpuScene;
 uint32_t vglRtSetupScenes(int watcher_priority, int watcher_affinity); // after vglRtSetup, on the thread that ends the scenes; 1: running
 void vglRtTagScene(uint32_t tag); // the host's tag for the scene that begins next (0: none)

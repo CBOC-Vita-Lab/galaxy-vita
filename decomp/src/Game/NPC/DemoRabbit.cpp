@@ -148,7 +148,18 @@ void DemoRabbit::updateStopVelocity() {
     MR::reboundVelocityFromCollision(this);
 
     TVec3f normal;
+#ifdef TARGET_PC
+    // (3.2.4) In the air the ray finds nothing and normal is never set (stack garbage in the original too): nothing to slide on then, so the
+    // velocity stays; the ground's own normal if it stands on one.
+    if (!MR::getFirstPolyNormalOnLineToMap(&normal, mPosition, mGravity * 10.0f, nullptr, nullptr)) {
+        if (!MR::isBindedGround(this)) {
+            return;
+        }
+        normal = *MR::getGroundNormal(this);
+    }
+#else
     MR::getFirstPolyNormalOnLineToMap(&normal, mPosition, mGravity * 10.0f, nullptr, nullptr);
+#endif
     MR::vecKillElement(mVelocity, normal, &normal);
     mVelocity.sub(normal);
 }

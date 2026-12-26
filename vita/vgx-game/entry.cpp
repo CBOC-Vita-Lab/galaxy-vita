@@ -19,6 +19,7 @@
 //                           route24: PETARI_SCRIPT_ANCHOR=play counts the script in game turns from the first turn of play in the stage
 //                           PETARI_STAGE / PETARI_FLOW / PETARI_SCRIPT_STAGE name (restarts with every new scene; GameScene.cpp, end of
 //                           file; PETARI_GAME_CLOCK is not needed); PETARI_SCRIPT_LOOP=<seconds> repeats the script with that period;
+//                           PETARI_SCRIPT_ANCHOR=scene is the same clock from the scene's first turn, demos included.
 //                           PETARI_SCRIPT_LOG=1 logs "script:" lines (the file's grammar and these rules: agents/route24/FORMAT.md).
 //   ux0:data/smg/shadercache  vitaGL's compiled-shader cache
 #include <bits/gthr.h>
@@ -67,6 +68,7 @@
 #include "port/settings_launch.h"  // (gfx26: ApplyQualitySetFromEnv)
 #include "port/sampler_vita.h"  // (sampler30: GXV_SAMPLER)
 #include "port/launch_guard.h"  // (3.0.4: boot-to-title launch guard)
+#include "port/console_profile.h"  // (GXV_CONSOLE_PROFILE: the set of a console with less CPU)
 
 #define SMG_DATA "ux0:data/smg"
 // (3.0.4) wait_wrap.cpp: two-strike SceShaccCg crash sentinel
@@ -322,7 +324,7 @@ void LoadInputScript(const char* path) {
     const char* an = std::getenv("PETARI_SCRIPT_ANCHOR_DRAWS");
     g_anchored = g_gameClock && an && std::atoi(an) > 0;
     const char* sa = std::getenv("PETARI_SCRIPT_ANCHOR");
-    g_scenePlay = sa && std::strcmp(sa, "play") == 0;
+    g_scenePlay = sa && (std::strcmp(sa, "play") == 0 || std::strcmp(sa, "scene") == 0);  // (scene: demos count too, GameScene.cpp)
     const char* lp = std::getenv("PETARI_SCRIPT_LOOP");
     g_loopMs = lp && std::atof(lp) > 0.0 ? static_cast<int>(std::atof(lp) * 1000.0 + 0.5) : 0;
     const char* sl = std::getenv("PETARI_SCRIPT_LOG");
@@ -531,6 +533,15 @@ static int ClockWatchThread(SceSize, void*) {
         const bool moved = !last || mhz > last + 15 || mhz + 15 < last;
         if (moved && (!last || (pending && (pending > mhz ? pending - mhz : mhz - pending) <= 15))) {
             port_log_summary("clocks: the ARM core measures %u MHz now (system reports %d)", mhz, scePowerGetArmClockFrequency());
+            if (!last) {   // the first reading, after start-up: every request and plug-in profile is in place
+                namespace cp = port::consoleprofile;
+                const bool core3 = port_vita_core3_available() != 0;
+                const cp::Class c = cp::Classify(mhz, core3);
+                const int n = cp::Apply(c, [](const char* k) -> const char* { return std::getenv(k); },
+                                        [](const char* k, const char* v) { setenv(k, v, 0); });
+                port_log_summary("console profile: %s%s (%u MHz, fourth core %s): %d default(s) of the reduced set written", cp::Name(c),
+                                 sceKernelGetModelForCDialog() == SCE_KERNEL_MODEL_VITATV ? ", PS TV" : "", mhz, core3 ? "yes" : "no", n);
+            }
             last = mhz; pending = 0;
         } else {
             pending = moved ? mhz : 0;
@@ -581,13 +592,27 @@ static void StartClockWatch() {
 // asked for and got is kept, so a plugin's profile (the CPU not asked for) and a refused request are left alone. Default 0: the
 // fork could not check a real sleep either; the clock watch's "clocks: the ARM core measures" lines show whether the clock drops.
 static std::atomic<int> sKeptArm{0}, sKeptBus{0}, sKeptGpu{0}, sKeptXbar{0};
+// The CPU's kept value is a FLOOR under a clock plugin's profile (444 while the profile gave more), not a request that the game made. The plugin sets its
+// profile again when the console wakes up, and a request of the game's that overlaps this can leave the core at 444 MHz for the whole run (GXV_CLOCK_DEFER
+// below: 5 of 5). So the floor is asked for only when the profile has had kProfileSettleUs after the last resume and the clock is still under it.
+static std::atomic<bool> sArmIsFloor{false};
+static constexpr uint64_t kProfileSettleUs = 6000000ull;
 static std::mutex& KeepClocksMutex() {
     static std::mutex* m = new std::mutex();
     return *m;
 }
 static void KeepClocks() {
     std::lock_guard<std::mutex> lk(KeepClocksMutex());
-    const int wantArm = sKeptArm.load(std::memory_order_relaxed), wantBus = sKeptBus.load(std::memory_order_relaxed);
+    static unsigned sSeenResume = 0;
+    static uint64_t sSeenResumeUs = 0;
+    const uint64_t nowUs = sceKernelGetProcessTimeWide();
+    if (const unsigned gen = port::ClockResumeGeneration(); gen != sSeenResume) {
+        sSeenResume = gen;
+        sSeenResumeUs = nowUs;
+    }
+    const bool settling = sSeenResumeUs != 0 && nowUs - sSeenResumeUs < kProfileSettleUs;
+    const int wantArm = sArmIsFloor.load(std::memory_order_relaxed) && settling ? 0 : sKeptArm.load(std::memory_order_relaxed);
+    const int wantBus = sKeptBus.load(std::memory_order_relaxed);
     const int wantGpu = sKeptGpu.load(std::memory_order_relaxed), wantXbar = sKeptXbar.load(std::memory_order_relaxed);
     const int arm = scePowerGetArmClockFrequency(), bus = scePowerGetBusClockFrequency(), gpu = scePowerGetGpuClockFrequency(),
               xbar = scePowerGetGpuXbarClockFrequency();
@@ -669,6 +694,7 @@ static int DeferredArmClockRequest(SceSize, void*) {
     } else {
         // PSVshellPlus profile active at boot: record a 444 MHz floor so KeepClocks() lifts
         // ARM back from 333 MHz after sleep without ever overriding a 500 MHz profile.
+        sArmIsFloor.store(true, std::memory_order_relaxed);
         sKeptArm.store(444, std::memory_order_relaxed);
     }
     port_log_summary("clocks: 1 s into the process the ARM core measures %u MHz (%s; arm_rc=0x%08X fallback_rc=0x%08X); now %u MHz", pre,
@@ -759,6 +785,7 @@ static void EnsurePsvshellProfile() {
 namespace {
 constexpr const char* kLaunchGuardFile = SMG_DATA "/launch_guard.txt";
 std::atomic<uint32_t> g_lgFrames{0};
+std::atomic<uint64_t> g_lgLastFrameUs{0};  // (process time of the last picture the game drew)
 std::atomic<bool> g_lgArmed{false};
 std::atomic<bool> g_lgCleared{false};
 }  // namespace
@@ -790,6 +817,10 @@ extern "C" void port_vita_power_app_suspend(void) {
     // Swiping the app closed cleanly from LiveArea after boot & splash finished is not an early crash.
     if (!g_bootDone.load(std::memory_order_acquire)) return;
     if (port_vgx_vita_splash_active && port_vgx_vita_splash_active()) return;
+    // The PS button is also how a player leaves a game that hangs in its first seconds, and that launch must count, or safe mode is never reached. So only a
+    // game that is running clears the guard: some pictures drawn, and the last one a moment ago. (A guard left set here is cleared by the 300th picture.)
+    const uint64_t last = g_lgLastFrameUs.load(std::memory_order_relaxed);
+    if (g_lgFrames.load(std::memory_order_relaxed) < 60 || last == 0 || sceKernelGetProcessTimeWide() - last > 2000000ull) return;
     LaunchGuardClear("suspend");
 }
 extern "C" void port_launch_guard_frame(void) {
@@ -799,6 +830,7 @@ extern "C" void port_launch_guard_frame(void) {
     // 300 of them, and a crash right after would then never reach safe mode. Count only pictures the game itself drew.
     if (port_vgx_vita_splash_active && port_vgx_vita_splash_active()) return;
     g_lgFrames.fetch_add(1, std::memory_order_relaxed);
+    g_lgLastFrameUs.store(sceKernelGetProcessTimeWide(), std::memory_order_relaxed);
 }
 
 static void LaunchGuardBegin() {
@@ -929,6 +961,7 @@ static void RequestBootClocksEarly() {
                 NoteArmClockGot(arm < 0 ? 444 : 500);  // (GXV_CLOCK_KEEP)
                 cpuReqMode = "immediate";
             } else {
+                sArmIsFloor.store(true, std::memory_order_relaxed);
                 sKeptArm.store(444, std::memory_order_relaxed);
                 cpuReqMode = "500-kept";
             }
@@ -957,8 +990,9 @@ extern "C" int port_fast_tls_delta(void) __attribute__((weak));           // (th
 extern "C" int port_fast_tls_emutls_on(void) __attribute__((weak));       // (3.0.4: __emutls_get_address fast path armed)
 // (3.2.1) The release the player installed, for the log banner only. The multiplayer build id (3.0.0), protocol and fingerprint are not touched.
 #ifndef GXV_RELEASE_STRING
-#define GXV_RELEASE_STRING "3.2.3"
+#define GXV_RELEASE_STRING "3.2.4"
 #endif
+extern "C" const char* port_release_string(void) { return GXV_RELEASE_STRING; }  // (platform/src/port/perf.cpp: the stamp of the remembered Quality cuts)
 
 // (3.2.1) A start-up crash (issue #53) leaves launch_guard.txt above 0: the run never reached 300 game pictures or a clean exit. port_log_file keeps
 // only ONE previous log (log.txt.prev), so two more launches by the player lose the crashed run's log. Copy it to log.crash.txt first (the one
@@ -1424,14 +1458,17 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     //  - (disc26, 12 Nov) the card in play. GXV_DVD_CHUNK_KIB=512: a long read (an archive of MiB) is done in pieces and a music-stream read goes in
     //    between (before, it queued behind the whole archive: 305 ms measured); GXV_DVD_RA_SLOTS=4: one read-ahead window per recently read file;
     //    GXV_IO_LINE=1: the "io:" line per stage (reads in play by class, who waited, the verdict; the regression check); GXV_IO_LEDGER_FILE: the
-    //    files a stage read while it PLAYED are appended there as prefetch-list lines (capped at 64 KiB); GXV_IO_PREFETCH_MB=0: 3 = the learned
-    //    prefetch (the list GXV_IO_PREFETCH_LIST is read ahead while the card is idle; needs RAM: off until a console run shows the heap has it).
+    //    files a stage read while it PLAYED are appended there as prefetch-list lines (capped at 64 KiB); GXV_IO_PREFETCH_MB (MiB; 0 = off, the default):
+    //    the learned prefetch (the list GXV_IO_PREFETCH_LIST is read ahead while the card is idle). GXV_IO_PREFETCH_KEEP=1 (0 = as 3.2.3): a file that a
+    //    request interrupts is gone on with, not begun again, and the list keeps each file once (platform/src/dvd/dvd.cpp, prefetch324).
     setenv("GXV_DVD_CHUNK_KIB", "512", 0);
     setenv("GXV_DVD_RA_SLOTS", "4", 0);
     setenv("GXV_IO_LINE", "1", 0);
     setenv("GXV_IO_LEDGER_FILE", "ux0:data/smg/ioplay.txt", 0);
     setenv("GXV_IO_PREFETCH_LIST", "ux0:data/smg/ioplay.txt", 0);
-    setenv("GXV_IO_PREFETCH_MB", "3", 0);
+    // Off since 3.2.4 (3.2.3 had 3): its buffers come from the C heap (13-15 MiB free between stages, largest free piece about 2.6 MiB on a stock
+    // console) and stay until suspend, and no console tour has shown a saving. GXV_IO_PREFETCH_MB=3 in env.txt turns it on.
+    setenv("GXV_IO_PREFETCH_MB", "0", 0);
     setenv("GXV_USERPACK", "0", 0);
     // packrefill25 (12 Nov): GXV_PACK_MISSLOG=0: 1 = one "pack-miss: <v|f>/<HH>/<HASH>.gxp stage=.. play=.. t=.. n=.." line per distinct shader text the packs did not answer (the
     //    key list a shader-pack refill tour collects; also with GXV_SHADERPACK=0) and a "pack: hits N misses M compiled-in-play K" line every 60 s. Counters only.
@@ -2137,6 +2174,9 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // the retained records on (the handles: GXV_RETAINED's game side). 0 = off until the console A/B; 2 = verify (every templated run is
     // also resolved the normal way and compared: "direct: MISMATCH" lines, and the "workload: direct J3D" line's mismatching count).
     setenv("GXV_DIRECT_J3D", "1", 0);
+    // GXV_FE_KEEP (vgx_fe_shapekeep.inc): a retained shape call that repeats unchanged is drawn from one card (7 to 8 cache lines instead of about 13). Exact on the host.
+    // 0 = off until a console run with 2 (every such call compared, "fe-keep: ... WRONG 0") is clean; then 1.
+    setenv("GXV_FE_KEEP", "0", 0);
     // mapobjcut (6 Nov, Honeyhive): GXV_MO_GRAVMEMO: a gravity query asked again at the same position while no gravity changed returns
     // the answer computed then (PlanetGravityManager.cpp; exact: every writer of a gravity's fields moves port_grav_gen). Console check:
     // GXV_MO_GRAVMEMO=2 must show "mismatches 0" in the "grav-memo:" lines.
@@ -2382,6 +2422,10 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     //  GXV_LOGIC_PROF=1 / 2 in env.txt: the "logic-prof:" lines (update and calc-anim by class and by system; 2 adds LiveActor::movement's
     //    phases). Diagnostic, unset = off.
     for (const char* name : {"GXV_AREA_GRID", "GXV_GRAV_GRID"}) setenv(name, "1", 0);
+    // shvbatch (22 Dec): GXV_SHV_REPEAT / GXV_SHV_JOIN (platform/vgx/src/vgx_draw.cpp "shadow volume batch"; on through port/mode_keys.h in both picture modes).
+    //   0 in env.txt: each volume's two passes sent by the game, as before; 1: the near faces made by the front end behind each volume; 2: behind all of them. GXV_SHV_JOIN_VERTS (160): the largest volume mesh that is joined.
+    //   GXV_SHV_JOIN=1: as first merged (40 volumes a pass at most, the game's sphere not among them); 2: all of them; 0 is the default: the join streams the volumes' vertices, which cost the render thread more than the draws it saved.
+    for (const char* name : {"GXV_SHV_REPEAT", "GXV_SHV_JOIN"}) setenv(name, "0", 0);
     // zoomclip23 (8 Nov): the handheld zoom (settings.ini "zoom", PETARI_ZOOM_FORCE) narrowed the field of view the game's object clipping
     //   judged with: actors a little outside the zoomed picture, but inside the original view, were frozen with their hit sensors off
     //   (coins, star bits, Launch / Pull Stars could not be touched or pointed at). GXV_ZOOM_LOGIC_VIEW: the clipping and every

@@ -84,7 +84,7 @@ struct MSys {
 #define J3D_MSYS g_sys
 constexpr u32 J3DSysFlag_PostTexMtx = 0x40000000;
 void J3DModelData::syncJ3DSysFlags() const { if (checkFlag(0x20)) g_sys.onFlag(0x40000000); else g_sys.offFlag(0x40000000); }
-extern "C" int port_dl_static_xanim_on(void) { return 0; }   // (tests31: off here: the cut then reads mModel as before)
+extern "C" int port_dl_static_xanim_on(void) { return std::getenv("PORT_DLS_SHARE") != nullptr ? 1 : 0; }  // (GXV_DL_SHARE acts only with it)   // (tests31: off here: the cut then reads mModel as before)
 struct DisplayListMaker {}; struct Player {};
 struct LiveActor { const char* getName() const { return "actor"; } };
 struct ModelManager {
@@ -162,7 +162,11 @@ static void Take(const Scene& s, Snap& o) {
     o.w.push_back(static_cast<u32>(reinterpret_cast<uintptr_t>(g_sys.tex) >> 4)); o.w.push_back(static_cast<u32>(reinterpret_cast<uintptr_t>(g_sys.pkt) >> 4));
 }
 // the flush as port_dl_flush_stale / PortDlRefreshOne do it for a list `order` (mode: 0 every model in full, 1 on, 2 verify)
+static const bool SHARE = std::getenv("PORT_DLS_SHARE") != nullptr;  // (dlshare324, GXV_DL_SHARE: the data's answer kept within a flush; 2: never dropped between flushes, must FAIL)
 static void Flush(Scene& s, const std::vector<unsigned>& order, int mode, unsigned* left, unsigned* verified, unsigned* bad, unsigned* why) {
+    static bool begun = false;
+    if (SHARE && (std::getenv("PORT_DLS_SHARE")[0] != '2' || !begun)) DlShareBegin(mode == 1);
+    if (SHARE && std::getenv("PORT_DLS_SHARE")[0] == '2') { sDlShareOn = mode == 1 && g_flagfix; begun = true; }
     for (unsigned k : order) {
         StaleDL e{s.actors[k], s.mms[k]};
         if (mode != 0 && DlStaticTry(e.model, e, mode, left, verified, bad, why)) continue;

@@ -19,3 +19,8 @@ if cmp -s "$out/dl_static_cut.inc" "$out/noid/dl_static_cut.inc"; then echo "noi
 $CXX -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I"$out/noid" "$root/tests/dl_static_why.cpp" -o "$out/noid/dl_static_why"
 if ASAN_OPTIONS=detect_leaks=0 "$out/noid/dl_static_why" "$rounds" > "$out/noid/out.txt" 2>&1; then echo "identity negative control did not fail"; tail -5 "$out/noid/out.txt"; exit 1; fi
 echo "identity negative control fails as it must: $(grep -m1 FAIL "$out/noid/out.txt")"
+
+# dlshare324: GXV_DL_SHARE (the answer of one model data kept for the rest of a flush): the same checks; an answer kept past its flush must FAIL
+PORT_DLS_SHARE=1 ASAN_OPTIONS=detect_leaks=0 "$out/dl_static_why" "$rounds"
+if PORT_DLS_SHARE=2 ASAN_OPTIONS=detect_leaks=0 "$out/dl_static_why" "$rounds" > "$out/negs.txt" 2>&1; then echo "share negative control did not fail"; tail -3 "$out/negs.txt"; exit 1; fi
+echo "share negative control fails as it must: $(grep -m1 FAIL "$out/negs.txt")"

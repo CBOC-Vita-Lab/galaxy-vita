@@ -50,6 +50,7 @@
 // kind were made (VGX_GL_COUNTERS below) plus what they cost on vitaGL as far
 // as that can be told from here (scenes, scissor updates, bytes copied into
 // the uniform ring).
+#include "vgx_npotmirror.h" // (GXV_NPOT_DUMP)
 #include "vgx_cmd.h"
 #include "vgx_blend_ledger.h"
 #include "vgx_uni_small.h"
@@ -142,6 +143,11 @@ extern "C" int port_boot_title_is_visible(void) __attribute__((weak));
 #include "vgx_hsrgeo.h"   // (GXV_HSR_ORDER_TIES=4, ties25: the geometry proofs; tests/vgx_hsrgeo_test.cpp)
 #include "vgx_hsrauto.h"  // (GXV_HSR_AUTO, geom26: the planner decided per stage; tests/vgx_hsrauto_test.cpp)
 #include "vgx_vramguard.h" // (vram30: GXV_VRAM_GUARD, the deferred free queue; tests/vgx_vramguard.cpp)
+#ifndef __VGX_VITA__
+#include <condition_variable>
+#include <thread>
+#endif
+#include "vgx_be_prep.h" // (GXV_BE_PREP: uniform images made on a helper core; tests/be_prep_test.cpp)
 #include "vgx_prepass.h" // (GXV_ALPHATEST_PREPASS, dread25)
 #include "vgx_silhocc_gl.h" // (across26: GXV_SILH_OCC, the silhouette gate's occlusion query; tests/vgx_silhocc_test.cpp)
 #include "vgx_scenes28.h" // (scenes28 / imp45: GXV_CORNERPASS's plan, PlanCorner; tests/vgx_scenes28_test.cpp)
@@ -165,6 +171,27 @@ extern "C" void vglFlushStreamArena(void) __attribute__((weak));
 // (GLboolean / GLuint / GLint spelled as the GL headers, which come later, define them)
 extern "C" unsigned char vglGetUniformShadow(unsigned int prog, int location, void** vptr, void** fptr, uint32_t* bytes) __attribute__((weak));
 extern "C" void vglUniformShadowWritten(unsigned int prog, uint32_t stages) __attribute__((weak));
+// GXV_BE_PREP (vgx_be_prep.inc, prepgl): vitaGL's uniform ring and the state of its default uniform buffers (gxm_utils.c, custom_shaders.c, gxm.c, misc.c)
+extern "C" {
+void* vglReserveUniformCircularPoolBuffer(uint32_t size) __attribute__((weak));
+void vglSetUniformData(uint8_t* dst, SceGxmParameterType t, int offset, uint32_t count, uint32_t components, const void* src, SceGxmParameterType srcType) __attribute__((weak));
+extern uint32_t vgl_unif_pool_gen __attribute__((weak));
+extern void* vgl_def_vert_buf __attribute__((weak));
+extern void* vgl_def_frag_buf __attribute__((weak));
+extern uint32_t vgl_def_vert_buf_size __attribute__((weak));
+extern uint32_t vgl_def_frag_buf_size __attribute__((weak));
+extern unsigned int cur_program __attribute__((weak));
+extern unsigned char dirty_shader_vert_unifs __attribute__((weak));
+extern unsigned char dirty_shader_frag_unifs __attribute__((weak));
+extern unsigned char needs_scene_reset __attribute__((weak));
+extern unsigned char dirty_framebuffer __attribute__((weak));
+extern unsigned char dirty_query __attribute__((weak));
+extern void* in_use_framebuffer __attribute__((weak));
+extern void* active_write_fb __attribute__((weak));
+extern uint32_t vgl_lc_pending __attribute__((weak));
+extern const void* gxm_sc_vunif_ptr __attribute__((weak));
+extern const void* gxm_sc_funif_ptr __attribute__((weak));
+}
 #endif
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -298,6 +325,10 @@ extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, form
 extern "C" int vglMakeDisplayTexture(GLuint name) __attribute__((weak));
 extern "C" int vglIsDisplayTexture(GLuint name) __attribute__((weak));
 extern "C" int vglSetNextFlip(GLuint name) __attribute__((weak));
+// (corner324, GXV_DD_SCANOUT; the Vita host) what the display queue's callback has shown: its entry count, and whether the screen may still read an address
+// whose flip was asked for at entry `since` (vgx_directdisplay.h ScanoutLog). Absent (desktop, tests): only the count of pictures.
+extern "C" uint32_t port_dd_scanout_seq(void) __attribute__((weak));
+extern "C" int port_dd_scanout_busy(uint32_t addr, uint32_t since) __attribute__((weak));
 extern "C" GLboolean vglSetTexAlphaOne(GLuint name, GLboolean on) __attribute__((weak)); // (vitaGL patch 0037, GXV_EFBSWAP2_A1: sampler format U8U8U8U8_ABGR <-> X8U8U8U8_1BGR)
 extern "C" void vglTexAnisoOff(GLboolean off) __attribute__((weak)); // (vitaGL patch 0044, Strikers 0057: GXV_VGL_ANISO_SCOPE per-texture AF toggle)
 extern "C" uint32_t vglGetDirectRefusals(void) __attribute__((weak));
@@ -602,6 +633,7 @@ struct Program {
     // (GXV_UNI_SHADOW) per uniform (US_*): where vitaGL keeps its values for each stage; ok = it is written there directly
     struct Shadow { float* v = nullptr; float* f = nullptr; bool ok = false; } sh[7];
     bool shadow = false; // (GXV_UNI_SHADOW) at least one of sh[] is ok
+    bool otherUniform = false; // (GXV_BE_PREP) the shaders read a uniform that no block of a draw record gives
     bool fsAlphaZero = false; // (hsr24, GXV_MASKFULL=3) the fragment shader of this very program writes the constant 0 to the alpha (its text: GXV_FS_ADEAD's `fin.a = 0.0;`)
     std::vector<float> lastTev; // last u_tev values uploaded via glUniform4fv (GXV_TEV_CACHE)
 #if defined(PORT_RUNTIME_DIAGNOSTICS) && PORT_RUNTIME_DIAGNOSTICS
@@ -1435,7 +1467,9 @@ void Configure() {
 // Off: one predictable branch per scene and per draw.
 struct VgxRtGpuScene { // = vglRtGpuScene (tools/vitagl/gpu_timers.py)
     uint32_t seq, frame, tag, begin_us, submit_us, vdone_us, fdone_us;
-    uint8_t timed, vtimed, pad0, pad1;
+    uint8_t timed, vtimed;
+    uint8_t lost; // (a timer ring overflow: bit 0 scenes missing before this one or a late fragment time, bit 1 a late vertex time; 0 from an older library)
+    uint8_t pad1;
 };
 extern "C" uint32_t vglRtSetupScenes(int priority, int affinity) __attribute__((weak));
 extern "C" void vglRtTagScene(uint32_t tag) __attribute__((weak));
@@ -1519,6 +1553,7 @@ dispwait::Estimator g_dwEst;
 uint32_t g_dwPicSpanUs = 0;                              // the picture's display scene spans (timed scenes of kind kDisp)
 uint64_t g_dwWindowSpanUs = 0, g_dwWindowWaitUs = 0, g_dwWindowPics = 0, g_dwWindowWaitPics = 0, g_dwWindowBigWaitPics = 0;
 void NoteConfigChange() { g_dispN = 0; g_dispHead = 0; g_dwEst.Reset(); } // (a change of size or step: the display scene's cost may have changed)
+bool g_picLost = false;        // (a timer ring overflow took scenes of this picture or stamped them late: its times go nowhere)
 uint32_t g_q30PicBusyUs = 0;   // (q30-28) the picture's scene spans (the same sum as "busy"), for the Quality ladder: busy without the display scene's wait
 uint32_t DispWaitPicture() {
     const uint32_t span = g_dwPicSpanUs;
@@ -1675,6 +1710,14 @@ inline void NoteDraw(const DrawRec& r, const ShaderSource* vs) {
 void EndPicture() {
     if (!g_frameOpen) return;
     g_frameOpen = false;
+    if (g_picLost) {
+        g_picLost = false;
+        g_dwPicSpanUs = g_q30PicBusyUs = g_picRawUs = g_picDispUs = 0;
+        g_p60Ta = g_p60Efb = g_p60Disp = g_p60Busy = 0;
+        g_p60Whole = true;
+        g_best = Best{};
+        return;
+    }
     ++g_gpuPictures;
     g_abPics.fetch_add(1, std::memory_order_relaxed);
     {   // (q30-28) the Quality ladder's GPU measure: the picture's busy time less the display scene's wait for its back buffer (a lower bound, vgx_dispwait.h): the ladder read "busy" with the wait in it
@@ -1698,13 +1741,16 @@ void EndPicture() {
     g_best = Best{};
 }
 void Take(const VgxRtGpuScene& s) {
+    const bool gap = (s.lost & 1u) != 0 || (g_havePrev && s.seq != g_prevSeq + 1); // (or this reader fell half the ring behind)
+    if (gap) g_picLost = true; // (what is missing may be the end of the picture before)
     if (s.frame != g_frame) { EndPicture(); g_frame = s.frame; g_frameOpen = true; }
+    g_picLost = g_picLost || gap;
     const Desc* d = s.tag && g_ring[s.tag % kRing].serial == s.tag ? &g_ring[s.tag % kRing] : nullptr;
     if (!d) ++g_untagged;
     const uint8_t kind = d ? d->kind : static_cast<uint8_t>(kDisp);
     // (clean: the scene before it, in the GPU's order, was read and had both completions - or it is the first record read; then this
     // scene's phases start at the later of its submission and that scene's completions, and its TA / 3D are its own)
-    const bool clean = !g_havePrev || (s.seq == g_prevSeq + 1 && g_prevFt && g_prevVt);
+    const bool clean = !s.lost && (!g_havePrev || (s.seq == g_prevSeq + 1 && g_prevFt && g_prevVt));
     if (s.timed) {
         // (from the last fragment completion seen, also across untimed scenes: their work lies in this span, counted once)
         const uint32_t start = g_haveF ? Later(g_lastF, s.submit_us) : s.submit_us;
@@ -1718,7 +1764,7 @@ void Take(const VgxRtGpuScene& s) {
         if (g_dwOn && d && d->kind == kDisp) g_dwPicSpanUs += span;
         if (g_p60) g_p60Busy += span;
     }
-    if (g_p60 && !(s.timed && s.vtimed)) g_p60Whole = false;
+    if (g_p60 && (!(s.timed && s.vtimed) || s.lost)) g_p60Whole = false;
     if (s.timed && s.vtimed) {
         const uint32_t ta0 = g_haveV ? Later(g_lastV, s.submit_us) : s.submit_us;
         const uint32_t ta = Since(s.vdone_us, ta0);
@@ -1931,7 +1977,7 @@ void Report(double nowMs) {
 void FrameBegin() {
     if (!g_on || g_started) return;
     static unsigned tries = 0;
-    const int timerPrio = static_cast<int>(std::clamp<long>(EnvInt("GXV_GPU_TIMER_PRIO", 0xA1), 0x40, 0xBF));
+    const int timerPrio = autoq::GpuTimerPriority();
     const int timerCore = static_cast<int>(std::clamp<long>(EnvInt("GXV_GPU_TIMER_CORE", 1), 1, 3));
     const int timerAff = 0x10000 << timerCore; // 1=core1 (0x20000), 2=core2 (0x40000), 3=core3 (0x80000)
     if (vglRtSetupScenes && vglRtTagScene && vgx_vglRtReadScenes) g_timers = vglRtSetupScenes(timerPrio, timerAff) != 0;
@@ -3837,7 +3883,11 @@ inline int Flight() { // pictures a flipped buffer is kept out of use (GXV_DIREC
 bool g_off = false;        // the machine is off for good (a buffer could not be made displayable, or a scene failed to begin): nothing of it costs anything any more
 bool g_offered = false;    // Offer was asked this picture (the host's present hook ran as far as it)
 inline bool IsActive() { return Mode() == 1 && Api() && !g_off && !g_makeFailed; }
-inline size_t SparesExtra() { return Mode() == 1 && Api() && !g_off && !g_makeFailed ? static_cast<size_t>(Flight()) : 0u; }
+inline bool ScanoutHold() { // GXV_DD_SCANOUT=0: a flipped buffer goes back by the count of pictures alone, as before 3.2.4 (the ones still on the screen are counted)
+    static const bool on = EnvInt("GXV_DD_SCANOUT", 1) != 0 && port_dd_scanout_seq && port_dd_scanout_busy;
+    return on;
+}
+inline size_t SparesExtra() { return Mode() == 1 && Api() && !g_off && !g_makeFailed ? (ScanoutHold() ? vgx::dd::kMaxHeld : static_cast<size_t>(Flight())) : 0u; }
 void Commit(); // (after the present hook, CopyDisp)
 void Settle(); // (ExecuteFrame, after PlanFrame)
 // One line in the basic log for each way a buffer can fail to become displayable (r2: the first console run only said "self-off"). At most 6 lines.
@@ -5063,10 +5113,16 @@ void AlStandAdd(uint16_t vsId, uint16_t fsId) {
 Program* AlStandIn(const DrawRec& r) {
     if ((AlMode() != 2 && StandInMode() == 0) || r.vsId >= g_vsSrc.size() || r.fsId >= g_fsSrc.size() || !g_fsSrc[r.fsId]) return nullptr;
     if (g_fsSrc[r.fsId]->scalarSampling) return nullptr;
+    // GXV_STANDIN_SHAPE=1 (default; 0 = as before 3.2.4; Melee HD): the look-alike cuts the same shape and treats the alpha the same way. One without the draw's
+    // `discard` paints an alpha-tested card (leaves, a fence) as a solid rectangle and writes depth for it, one with a `discard` the draw lacks leaves holes, and one that
+    // writes the constant alpha 0 (GXV_FS_ADEAD) under a blend makes the draw vanish or go opaque. Such a program is passed over; with no other the draw waits unseen.
+    static const bool shape = EnvInt("GXV_STANDIN_SHAPE", 1) != 0;
+    const bool wantDiscard = shape && FsHasDiscard(r.fsId), wantAlphaZero = shape && FsAlphaZeroId(r.fsId);
     std::vector<uint16_t> gone;
     const int fs = g_alStand.Pick(r.vsId, r.fsId, g_fsSrc[r.fsId]->texMask, g_fsSrc[r.fsId]->nTevCanon, [&](uint16_t f, uint64_t* last) {
         const auto it = g_programs.find((static_cast<uint32_t>(r.vsId) << 16) | f);
         if (it == g_programs.end() || !it->second.ok || !it->second.id) { gone.push_back(f); return false; }
+        if (shape && (FsHasDiscard(f) != wantDiscard || FsAlphaZeroId(f) != wantAlphaZero)) return false;
         *last = it->second.drawSerial;
         return true;
     });
@@ -5638,6 +5694,7 @@ __attribute__((noinline)) Program& GetProgramSlow(uint16_t vsId, uint16_t fsId, 
                 else if (!std::strcmp(name, "u_lt")) { p.lt = loc; p.nLt = lim(size, dLt); }
                 else if (!std::strcmp(name, "u_tev")) { p.tev = loc; p.nTev = lim(size, dTev); }
                 else if (!std::strncmp(name, "u_tex", 5)) G(glUniform1i(loc, name[5] - '0'));
+                else p.otherUniform = true;
             }
 #ifdef __VGX_VITA__
             // (GXV_UNI_SHADOW) where vitaGL keeps each block's values; a block whose upload would not fit what vitaGL says belongs
@@ -10871,6 +10928,7 @@ void KeepdPre(const CmdBuf& buf, const DrawRec& r) {
     }
     DrawBody(buf, p);
 }
+#include "vgx_be_prep.inc" // GXV_BE_PREP
 void DrawBody(const CmdBuf& buf, const DrawRec& r) {
 #if defined(GXV_DRAW_REJECT_COUNTERS) && GXV_DRAW_REJECT_COUNTERS
     if(r.idxCount) DrawRejectAdd(g_drawReject.nonempty);
@@ -10997,6 +11055,7 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
     if (__builtin_expect(keepd::g_watch, 0)) keepd::Watch(r.rs, S.fbo == g_efbFbo && !g_inPass); // (keepdepth31: the run-time check of the plan)
     if (g_gpuAttrib == 2 && S.fbo == g_efbFbo) SetViewport(S.vp[0], S.vp[1], 1, 1); // (TEST)
     DP(1);
+    if (!beprepx::Apply(buf, r, p)) { // (GXV_BE_PREP: else the draw's uniforms are set)
     // The first draw of a scene gives its uniform blocks again when it continues with the
     // program of the last draw before the render-target change: vitaGL would otherwise keep
     // using the buffers it handed to sceGxm in the previous scene (it re-reserves them only
@@ -11294,6 +11353,8 @@ void DrawBody(const CmdBuf& buf, const DrawRec& r) {
     p.uniformBuffer = &buf;
     if (g_uniDirtyV) { C.ringBytes += p.vsBytes; g_uniDirtyV = false; }
     if (g_uniDirtyF) { C.ringBytes += p.fsBytes; g_uniDirtyF = false; }
+    if (__builtin_expect(beprepx::g_check != nullptr, 0)) beprepx::Check(r, p);
+    } // (!beprepx::Apply)
     BEPROF_MARK(kDrawUni);
 
     DP(2);
@@ -11981,6 +12042,7 @@ bool TexSwizzleUpload(Tex& t, const TexUpload& up) {
     default: break;
     }
     const uint32_t bpp = kind == 0 ? 4u : (kind == 5 ? 1u : 2u);
+    if (up.width == 128 && up.height == 512 && up.levels.size() == 1) npotmirror::Dump("be", up.levels[0], up.width, up.height, bpp);
     bool ok = false;
     if (kind < 0) ++g_swzLinear[0];
     else if (up.levels.size() != 1 || up.preserveI4Mips || (kind == 5 && up.genMips)) ++g_swzLinear[1];
@@ -12008,6 +12070,15 @@ bool TexSwizzleUpload(Tex& t, const TexUpload& up) {
             t.anisoOff = false;
             t.wrapS = t.wrapT = t.minF = t.magF = 0xFF; // (as the linear path: the next bind sets the sampler again)
             t.gen = NextTexGen();
+        }
+    }
+    if (!ok && kind >= 0 && up.mirrorWrap) { // (GXV_NPOT_MIRROR's check: the GPU mirrors swizzled textures only, so such a texture shows its edge column where the mirror should be)
+        static uint32_t said = 0;
+        if (said < 16 && port_log_summary) {
+            ++said;
+            port_log_summary("mirror-linear: a mirrored %ux%u texture (upload format %u, %u levels%s) was NOT stored swizzled: its mirrored part will be wrong",
+                             static_cast<unsigned>(up.width), static_cast<unsigned>(up.height), static_cast<unsigned>(up.format), static_cast<unsigned>(up.levels.size()),
+                             up.genMips ? " + generated" : "");
         }
     }
     TexSwizzleLogMaybe();
@@ -17816,6 +17887,20 @@ void Pace60Line(double window) {
     prevPics = p.pictures;
     prevHeld = p.heldSteps;
 }
+// GXV_LIMITS_LOG (default 1; 0 off; log only): one "limits:" line beside "floor:" with every stage's mean over the SAME pictures and its share of the picture interval, so that
+// the thread that holds a window can be read off. A stage near 100 % is the limit. A long render-thread time beside a longer interval is not: that thread waits for its next picture.
+void LimitsLine(const autoq::FloorWindow& w) {
+    static const bool on = EnvInt("GXV_LIMITS_LOG", 1) != 0;
+    if (!on || w.pictures == 0 || w.spanUs == 0) return;
+    const double iv = static_cast<double>(w.spanUs) / 1000.0 / w.pictures;
+    auto mean = [](uint64_t us, uint32_t n) { return n ? static_cast<double>(us) / 1000.0 / n : 0.0; };
+    auto pct = [&](double ms) { return 100.0 * ms / iv; };
+    const double game = mean(w.gameSumUs, w.gamePics), span = mean(w.gameSpanSumUs, w.gamePics), fe = mean(w.frontSumUs, w.frontPics), be = mean(w.backendSumUs, w.backendPics),
+                 gpu = mean(w.gpuSumUs, w.gpuPics);
+    autoq::LogSummary("limits: %u pictures, one every %.1f ms: game thread %.1f a turn (drawn or not), %.1f a picture with every turn since the last (%.0f %%); front end %.1f (%.0f %%); render thread %.1f (%.0f %%); "
+                      "GPU %.1f (%.0f %%); measured on %u / %u / %u / %u pictures",
+                      w.pictures, iv, game, span, pct(span), fe, pct(fe), be, pct(be), gpu, pct(gpu), w.gamePics, w.frontPics, w.backendPics, w.gpuPics);
+}
 void FloorReport() {
     const uint64_t now = autoq::clock::NowUs();
     if (g_floorAt == 0) { g_floorAt = now; g_autoq->TakeFloor(); return; }
@@ -17826,6 +17911,7 @@ void FloorReport() {
     if (port_cpugov_window) port_cpugov_window(w.pictures, w.late, w.gpu, w.game, w.renderer, w.front, w.other, w.unknown, w.stalls, w.quiet); // (honey25: GXV_CPUGOV reads the window)
     if (port_fegov_window) port_fegov_window(w.pictures, w.frontPics, w.frontSumUs, w.stalls, w.quiet); // (fe26: GXV_FE_GOV reads the window)
     if (port_gamegov_window) port_gamegov_window(w.pictures, w.stalls, w.quiet); // (cpu2-26: GXV_GAME_GOV takes its own sums from the game thread's counters)
+    LimitsLine(w);
     Pace23Line(w, window);
     Pace60Line(window);
     char rungText[32];
@@ -21958,6 +22044,7 @@ void Ahead(const CmdBuf& buf, size_t ci) {
         }
     }
     if (nx[0] == ~0u) return;
+    if (beprepx::Ready(nx[0])) return; // (GXV_BE_PREP: its uniforms are in the ring already)
     const DrawRec& d = buf.draws[nx[0]];
     Program* p = ProgramFor(d);
     if (!p || !p->ok) return;
@@ -28605,10 +28692,34 @@ struct World {
     uint32_t BeginFailures() { return vglGetSceneBeginFailures ? vglGetSceneBeginFailures() : 0u; }
 };
 World g_world;
+// (GXV_DD_SCANOUT) the storage of the buffers flipped last and the callback's entry count when each was offered.
+struct ScanRec { unsigned id = 0; uint32_t addr = 0, since = 0; };
+ScanRec g_scan[vgx::dd::kMaxHeld + 4];
+void ScanNote(unsigned id) { // (before the swap that queues it)
+    if (!port_dd_scanout_seq) return;
+#ifdef __VGX_VITA__
+    BindTexForEdit(id);
+    const uint32_t addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(vglGetTexDataPointer(GL_TEXTURE_2D)));
+#else
+    const uint32_t addr = id;
+#endif
+    static unsigned at = 0;
+    ScanRec* r = nullptr;
+    for (ScanRec& e : g_scan) if (e.id == id) r = &e;
+    if (!r) r = &g_scan[at++ % (sizeof g_scan / sizeof g_scan[0])]; // (more records than buffers held: the oldest is long back)
+    *r = ScanRec{id, addr, port_dd_scanout_seq()};
+}
+bool ScanBusy(unsigned id) {
+    for (const ScanRec& e : g_scan)
+        if (e.id == id) return e.addr != 0 && port_dd_scanout_busy(e.addr, e.since) != 0;
+    return false;
+}
 vgx::dd::Machine<World>& M() {
     static vgx::dd::Machine<World> m(g_world, Flight());
     static const bool backoffSet = (m.backoffLen = static_cast<int>(std::clamp<long>(EnvInt("GXV_DIRECT_DISPLAY_BACKOFF", 120), 0, 100000)), true);
+    static const bool scanSet = (m.holdShown = ScanoutHold(), m.stillShown = port_dd_scanout_seq && port_dd_scanout_busy ? ScanBusy : nullptr, true);
     (void)backoffSet;
+    (void)scanSet;
     return m;
 }
 // (gpu34, GXV_HRW_HUD_SHOWN) is the colour buffer `id` one the display holds now (queued by a flip, not yet given back to the spares)? Such a buffer is whole and
@@ -33852,6 +33963,7 @@ struct TileCommands {
     ~TileCommands() { if (owner) owner->cmds.swap(g_tileCommands); }
 };
 static void ExecuteFrame(const CmdBuf& buf) {
+    beprepx::Scope prepScope(buf); // (GXV_BE_PREP: the helper starts on the buffer's uniforms now and is out of it before this function returns)
 #if VGX_COLDTRACE
     coldtrace::SpanScope executeTrace(coldtrace::g_recorder,coldtrace::SpanKind::Execute,buf.frame);
 #endif
@@ -36122,6 +36234,7 @@ unsigned DirectDisplayOffer(int x, int y, int w, int h, int dx0, int dx1, int sc
     vgx::dd::Reason why = vgx::dd::kHost;
     const bool disp = g_efbColor != 0 && vglIsDisplayTexture && vglIsDisplayTexture(g_efbColor) != 0;
     const unsigned r = m.Offer(in, g_efbColor, disp, &why);
+    if (r != 0) directd::ScanNote(r); // (GXV_DD_SCANOUT)
     m.census.dynDenied = directd::g_dynDenied; m.census.dynRefused = directd::g_dynRefused;
     m.census.dynReturned = directd::g_dynReturned;
     // (dd24) the drain the game thread waits for before it opens a pair: while held nothing is flipped and every buffer in flight has gone back (Offer ages them first)

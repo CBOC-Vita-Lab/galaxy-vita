@@ -40,12 +40,16 @@ struct VgxRtGpuFrame {
 void vglRtSetup(uint32_t flags, int watcher_priority, int watcher_affinity) __attribute__((weak));
 void vglRtSetRingGuard(uint32_t enabled) __attribute__((weak));
 uint32_t vglRtRingDrops(void) __attribute__((weak));
+// (a library with it leaves only the pictures an overflow spoilt out of the timing; one without it times nothing more after the first overflow)
+void vglRtRingStats(uint32_t* overflows, uint32_t* framesLost, uint32_t* outOfStep) __attribute__((weak));
 uint32_t vglRtLastGpuFrame(VgxRtGpuFrame* out) __attribute__((weak));
 uint32_t vglRtGpuFrameSize(void) __attribute__((weak)); // (a library that has it says how big its struct is: tools/vitagl/gpu_timers.py; vp30 and older do not)
 void vglRtGpuCounters(uint32_t* timed, uint32_t* untimed, uint32_t* late, uint32_t* pending) __attribute__((weak));
 }
 constexpr uint32_t kVglRtGpuTimers = 0x8; // VGL_RT_GPU_TIMERS
 #endif
+
+extern "C" int port_vita_core3_available(void) __attribute__((weak)); // vita/runtime/memory.cpp: the fourth core, proven once
 
 namespace vgx::autoq {
 
@@ -59,6 +63,11 @@ int TargetFps() {
     return fps;
 }
 bool TargetEnabled() { return TargetFps() != 0; }
+// (a host without the fourth core's proof, a test: as with four)
+int GpuTimerPriority() {
+    static const int prio = GpuTimerPriorityFor(EnvInt("GXV_GPU_TIMER_PRIO", 0), !port_vita_core3_available || port_vita_core3_available() != 0, TargetFps() == 60);
+    return prio;
+}
 bool Target30Enabled() { return TargetFps() == 30; }
 
 namespace {
@@ -66,6 +75,7 @@ namespace {
 // the publication 32-bit so this does not need a 64-bit atomic lock on ARMv7.
 std::atomic<uint32_t> g_gameSeq{0}, g_gameCpu{0}, g_gameTurns{0}, g_gameValid{0}, g_gameFaults{0};
 std::atomic<uint32_t> g_pictureWorkUs{0}, g_pictureFaults{0};
+std::atomic<uint32_t> g_gpuLost{0}; // the GPU timers lost pictures and have not delivered a whole one since (FrameTimes::gpuLost)
 int64_t g_gameCpuStart = 0;
 // The front end (the player thread: the GX stream's parse, the draws' building) at each picture it finished: its CPU time
 // (low 32 bits of microseconds; wrap is intentional) and the pictures counted. One writer, a sequence like the game's.
@@ -150,6 +160,9 @@ extern "C" int port_autoq_stages(uint32_t* gpuUs, uint32_t* pipeUs, int* lowerab
     *lowerable = g_stageLowerable.load(std::memory_order_relaxed) != 0;
     return 1;
 }
+
+// 1 while a GPU timer overflow leaves the GPU's time unknown: the Quality ladder (perf.cpp port_q30lock_picture) stands still, as Controller::Add does.
+extern "C" int port_autoq_gpu_lost(void) { return g_gpuLost.load(std::memory_order_relaxed) != 0; }
 
 // gov5: the game thread's governor of 60 Assist asks, once a second: is the GPU ladder still working on this stage (a step to try, or one on proof)? 1: it goes first. 0: nothing (more) from it.
 extern "C" int port_autoq_ladder_room(void) { return g_ladderRoom.load(std::memory_order_relaxed) != 0; }
@@ -1923,6 +1936,9 @@ int Controller::FloorCount(uint64_t interval, bool quiet, bool measured, bool gp
     ++w.pictures;
     w.spanUs += interval;
     if (frontKnown && front != 0) { ++w.frontPics; w.frontSumUs += front; } // (fe26: GXV_FE_GOV's measure, whether or not the picture was late)
+    if (gpuKnown) { ++w.gpuPics; w.gpuSumUs += gpu; }              // (GXV_LIMITS_LOG)
+    if (gameKnown) { ++w.gamePics; w.gameSumUs += game; w.gameSpanSumUs += gameSpanUs; }
+    if (backendKnown) { ++w.backendPics; w.backendSumUs += backend; }
     const bool paced30 = cadence && cfg_.targetFps == 60;
     if (paced30) ++w.cadence;
     const double budgetMs = paced30 ? 1000.0 / 30.0 : cfg_.budgetMs;
@@ -2394,6 +2410,27 @@ bool Controller::Add(const FrameTimes& in) {
         pendingBelow_ = false;
         p60OverT_ = 0;
         qgRoomT_ = 0;
+        return false;
+    }
+    if (f.gpuLost) {
+        // The GPU timers' ring overflowed and no whole picture has been timed since: neither "late for the GPU by elimination" nor the last
+        // known time is evidence. Size, steps and their blocks stay as they are, the windows start again after the recovery, and the
+        // pacing is told the GPU's time is not known (it kept reading the last one).
+        ResetWindow();
+        ResetHolds();
+        fastN_ = 0;
+        ovT_ = ovGpuSum_ = ovBackendSum_ = ovSpanSum_ = 0;
+        ovN_ = 0;
+        pendingUp_ = 0;
+        roomAt_ = 0;
+        roomT_ = 0;
+        minUp_ = 0;
+        pendingBelow_ = false;
+        p60OverT_ = 0;
+        qgRoomT_ = 0;
+        g_pictureWorkUs.store(0, std::memory_order_release);
+        g_stageGpuUs.store(0, std::memory_order_relaxed);
+        g_stagePipeUs.store(0, std::memory_order_relaxed);
         return false;
     }
     if (cfg_.calm && f.quiet) {
@@ -3386,6 +3423,7 @@ struct Entry {
     bool frontKnown = false;
     bool cadence30 = false;
     bool paced = false;
+    bool lost = false;
     bool honest = false, honestKnown = false; // GXV_PACE23: the scene timers' busy time stands in for `busy`
     uint32_t honestBusy = 0, honestRaw = 0, honestFrames = 1;
 };
@@ -3399,7 +3437,14 @@ SceUID g_sema = -1;
 volatile unsigned int* g_addr = nullptr;
 long g_pollUs = 500;
 bool g_timers = false;    // the GPU timers clock (vitaGL GPU_TIMERS) instead of the frame fence
-bool g_timerRingGuard = false, g_timerRingDropReported = false;
+bool g_timerRingGuard = false;
+// Ring overflows, on the back end's thread: the drops seen so far, whether timing is lost now, since which present and with how many frames
+// already left out, and the log lines written (an overflow and its recovery: kOverflowLogs pairs at most).
+uint32_t g_ringDropsSeen = 0, g_lostFrames0 = 0;
+bool g_ringLost = false;
+uint64_t g_ringLostAt = 0;
+unsigned g_ringOverflows = 0;
+constexpr unsigned kOverflowLogs = 4;
 uint32_t g_rtHead = 0;    // frames the GPU timers had finished at the last present
 uint32_t g_honestSeen = 0; // GXV_PACE23: HonestBusyPublish's count at the last present
 
@@ -3442,7 +3487,9 @@ uint64_t NowUs() { return sceKernelGetProcessTimeWide(); }
 // (0x50): it wakes for a few microseconds per poll.
 // GXV_AUTOQ_TIMERS=0: the frame fence clock even with a vitaGL that has GPU timers (default 1: the timers when there are).
 // The timers' watcher (vitaGL's thread "vgl_rt_gpu") runs on core GXV_GPU_TIMER_CORE (default 1 = 0x20000; 2 = 0x40000; 3 = 0x80000)
-// at priority GXV_GPU_TIMER_PRIO (default 0x8F); it blocks in sceGxmNotificationWait once per scene, no polling.
+// at priority GXV_GPU_TIMER_PRIO (default 0x8F); it blocks in sceGxmNotificationWait once per scene, no polling. It must stay above the back end
+// (0x90, the same core): it stamps a scene's end when it RUNS. Below it (0xA1, 3.2.3) it runs only when the back end blocks, so a scene's "GPU time"
+// was the back end's own time and automatic quality lowered the picture for it. Three cores in Performance have 0xA1 all the same: GpuTimerPriorityFor (vgx_autoq.h).
 bool Start() {
     const char* te = std::getenv("GXV_AUTOQ_TIMERS");
     const int core = static_cast<int>(std::clamp(EnvInt("GXV_GPU_TIMER_CORE", 1), 1L, 3L));
@@ -3454,12 +3501,12 @@ bool Start() {
         Log("[autoq] GPU timers not used: the library's vglRtGpuFrame is %u bytes, this build's copy %u (the fence clock stays)", static_cast<unsigned>(vglRtGpuFrameSize()),
             static_cast<unsigned>(sizeof(VgxRtGpuFrame)));
     if (vglRtSetup && vglRtLastGpuFrame && frameFits && !(te && *te == '0')) {
-        // GXV_GPU_TIMER_GUARD=1 prevents timer-ring overwrite and rejects timing after overflow; default off for A/B.
+        // GXV_GPU_TIMER_GUARD=1 prevents timer-ring overwrite and leaves the pictures an overflow spoilt out of the timing (docs/GPU-TIMER-RING-GUARD.md); default off for A/B.
         static const bool guard = EnvInt("GXV_GPU_TIMER_GUARD", 0) != 0;
         g_timerRingGuard = guard && vglRtSetRingGuard && vglRtRingDrops;
         if (g_timerRingGuard) vglRtSetRingGuard(1);
         if (guard) Log("[autoq] GPU timer ring guard: %s", g_timerRingGuard ? "on" : "unavailable in this driver");
-        const int prio = static_cast<int>(std::clamp(EnvInt("GXV_GPU_TIMER_PRIO", 0xA1), 0x40L, 0xBFL));
+        const int prio = GpuTimerPriority();
         vglRtSetup(kVglRtGpuTimers, prio, aff);
         g_timers = true;
         Log("[autoq] GPU clock: vitaGL's GPU timers (a notification per scene, watcher on core %d, prio 0x%X)", core, prio);
@@ -3533,11 +3580,22 @@ void FramePresented() {
         // after which no new frame was finished carries none (the controller averages busy over the frames that have one).
         VgxRtGpuFrame g{};
         const uint32_t n = vglRtLastGpuFrame(&g);
-        const bool dropped = g_timerRingGuard && vglRtRingDrops() != 0;
-        if (dropped && !g_timerRingDropReported) {
-            g_timerRingDropReported = true;
-            Log("[autoq] GPU timer ring overflow: GPU fence protected; incomplete GPU timings ignored until restart");
+        const bool recovers = vglRtRingStats != nullptr;
+        const uint32_t drops = g_timerRingGuard ? vglRtRingDrops() : 0u;
+        const bool newDrops = drops != g_ringDropsSeen;
+        g_ringDropsSeen = drops;
+        if (newDrops && !g_ringLost) {
+            g_ringLost = true;
+            g_ringLostAt = e.present;
+            if (recovers) {
+                uint32_t overflows = 0, outOfStep = 0;
+                vglRtRingStats(&overflows, &g_lostFrames0, &outOfStep);
+            }
+            if (++g_ringOverflows <= kOverflowLogs)
+                Log("[autoq] GPU timer ring overflow %u: GPU fence protected; %s", g_ringOverflows,
+                    recovers ? "quality held until a whole picture is timed again" : "incomplete GPU timings ignored until restart");
         }
+        const bool dropped = g_ringLost && !recovers;
         if (n != 0 && n != g_rtHead) {
             g_rtHead = n;
             // Target30 must not mistake dropped scene timings for GPU headroom.
@@ -3546,7 +3604,23 @@ void FramePresented() {
                 e.known = true;
                 e.busy = g.busy_us;
             }
+            // (the library hands out no picture an overflow touched: a new whole one, with no scene dropped since the last present, is timed right)
+            if (g_ringLost && recovers && !newDrops && g.scenes != 0 && g.timed == g.scenes) {
+                g_ringLost = false;
+                uint32_t overflows = 0, framesLost = 0, outOfStep = 0;
+                vglRtRingStats(&overflows, &framesLost, &outOfStep);
+                if (g_ringOverflows <= kOverflowLogs)
+                    Log("[autoq] GPU timer recovered from overflow %u after %.0f ms: %u pictures left out of the timing%s", g_ringOverflows,
+                        static_cast<double>(e.present - g_ringLostAt) / 1000.0, static_cast<unsigned>(framesLost - g_lostFrames0),
+                        g_ringOverflows == kOverflowLogs ? " (later overflows are not logged)" : "");
+            }
         }
+        e.lost = g_ringLost && recovers;
+        if (e.lost) {
+            e.known = e.honestKnown = false;
+            e.busy = 0;
+        }
+        g_gpuLost.store(e.lost ? 1u : 0u, std::memory_order_relaxed);
         e.done.store(e.present, std::memory_order_relaxed);
         g_head.store(h + 1, std::memory_order_release);
         return;
@@ -3587,6 +3661,7 @@ bool NextDone(FrameTimes& out) {
     out.paced = e.paced;
     out.timers = e.timers;
     out.busyKnown = e.known;
+    out.gpuLost = e.lost;
     out.gpuBusyUs = e.busy;
     out.gpuRawUs = 0;
     out.gpuFrames = 1;

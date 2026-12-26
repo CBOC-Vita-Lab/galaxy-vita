@@ -13,6 +13,6 @@ inline void PortBowlJointRead(const J3DModel* pModel) {
     if (__builtin_expect((m->mPortBowl & 2) != 0, 0)) {
         port_bowl_pose_read(m, 1);
     }
-    m->mPortBowl |= 1;
+    m->mPortBowl = static_cast< u8 >((m->mPortBowl & ~4) | 1);  // (4: only the port's own radius measurement read them so far, LiveActor.cpp PortTakeRadius)
 }
 #endif

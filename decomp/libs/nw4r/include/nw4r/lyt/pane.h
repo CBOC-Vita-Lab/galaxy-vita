@@ -8,6 +8,17 @@
 #include "nw4r/ut/RuntimeTypeInfo.h"
 #include <cstddef>
 
+#ifdef TARGET_PC
+namespace nw4r {
+    namespace lyt {
+        namespace detail {
+            extern int gPortNullPanes;  // (common.h, GXV_HUD_NULL)
+            extern u32 gPortNullTested, gPortNullFound;
+        };  // namespace detail
+    };  // namespace lyt
+};  // namespace nw4r
+#endif
+
 namespace nw4r {
     namespace ut {
         struct Rect;
@@ -140,6 +151,25 @@ namespace nw4r {
             // (scale x/y after the location adjust, rotate x/y/z, translate x/y/z), valid when mPortMtxKeyOk is 1.
             u32 mPortMtxKey[8];
             u8 mPortMtxKeyOk = 0;
+            // GXV_HUD_NULL (common.h gPortNullPanes): how often this pane was drawn though it drew nothing. The first two times it still is, so that
+            // the renderer meets its material and textures when the layout appears, as before, and not in the middle of its fade.
+            u8 mPortNullDrawn = 0;
+            // True: leave this draw out. `nothing`: the pane's own proof.
+            bool PortNullSkip(bool nothing) {
+                detail::gPortNullTested++;
+                if (!nothing) {
+                    return false;
+                }
+                detail::gPortNullFound++;
+                if (detail::gPortNullPanes != 1) {
+                    return false;
+                }
+                if (mPortNullDrawn < 2) {
+                    mPortNullDrawn++;
+                    return false;
+                }
+                return true;
+            }
 #endif
         };
     };  // namespace lyt

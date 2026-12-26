@@ -1,14 +1,12 @@
-Super Mario Galaxy for PS Vita — Version 3.2.2
+Super Mario Galaxy for PS Vita — Version 3.2.4
 ==============================================
 
 Thanks for playing Super Mario Galaxy natively on PlayStation Vita! Version
-3.2.2 fixes the cause of the Star Ball blue screen and frozen picture, and
-keeps Toads and lamp glows looking right in Performance mode. Version 3.2.1
-fixed the start-up crash on a Vita with an older kubridge plug-in. Version 3.2 upgrades the graphics library and renderer. On a stock 444 MHz / 3-core Vita,
-Comet Observatory goes from 45 to 52 fps, and every test stage misses fewer
-frames at 500 MHz. Quality mode holds 30 fps with 2x anti-aliasing, and 5,651
-shaders come precompiled. Multiplayer works over local Wi-Fi and online, using
-the same build id as 3.0-3.1.4 (3.0.0, protocol 5).
+3.2.4 brings back soft lamp glows, keeps the nearest far flower beds in view,
+mends the Bowser emblem and Mario's white eyes in first person, and no longer
+freezes when a save fails. Version 3.2.2 fixed the Star Ball blue screen and
+frozen picture. 5,651 shaders come precompiled. Multiplayer works over local
+Wi-Fi and online, with the same build id as 3.0-3.2.3 (3.0.0, protocol 5).
 
 What You Need
 -------------
@@ -35,7 +33,7 @@ Manual Install
 
 Updating from 2.x or any 3.x
 -----------------------------------
-Install the new 3.2 VPK right over your old one. Your saves, settings, and
+Install the new VPK right over your old one. Your saves, settings, and
 `hdtex.pack` stay intact. If LiveArea still shows the old look, run Refresh
 LiveArea in VitaShell.
 

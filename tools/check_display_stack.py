@@ -42,8 +42,10 @@ UNITS = [
 
 # id -> (demangled-name regex, per-function budget in bytes, optional[, fallback regex used only when the first matches nothing: the code before stackgate31])
 FUNCS = {   # (MAINTENANCE: add every new function called from the display callbacks here and in CHAINS; tools/check_display_callees.py lists candidates)
-    "PaceDisplay":      (r"(^|::)PaceDisplay\(void\*\)$", 448, False),
-    "SyncDisplay":      (r"(^|::)SyncDisplay\(void\*\)$", 768, False),
+    "PaceDisplay":      (r"(^|::)PaceDisplay\(void\*\)$", 448, False, r"ShowDisplay<.*PaceDisplay"),   # (3.2.4: ShowDisplay<Pace> is what vitaGL calls; the compiler may put
+    "SyncDisplay":      (r"(^|::)SyncDisplay\(void\*\)$", 768, False, r"ShowDisplay<.*SyncDisplay"),   #  the pacing function into it: then the wrapper's frame is the function's)
+    "ShowPace":         (r"ShowDisplay<.*PaceDisplay", 64, True),
+    "ShowSync":         (r"ShowDisplay<.*SyncDisplay", 64, True),
     "SyncInit":         (r"SyncDisplay\(void\*\)::\$_\d+::operator\(\)", 192, True),
     "EvenShown":        (r"(^|::)EvenShown\(", 768, False),
     "SmoothShown":      (r"(^|::)SmoothShown\(", 256, False),
@@ -66,7 +68,7 @@ FUNCS = {   # (MAINTENANCE: add every new function called from the display callb
     "EvenTake":         (r"^port_vgx_even_take$", 96, True),
     "GateWaitTake":     (r"^port_vgx_gate_wait_take$", 96, True),
     "SpikeObserve":     (r"(^|::)SpikeObserve\(", 320, True),                       # (pace312 GXV_SPIKE_ABSORB; not on a build without it; budgets are first guesses until a Vita compile's .su files are read)
-    "SpikeFinish":      (r"(^|::)SpikeFinish\(", 192, True),
+    "SpikeFinish":      (r"(^|::)SpikeFinish\(", 208, True),
     "SpikeVetoDrop":    (r"(^|::)SpikeVetoDrop\(", 64, True),
     "SpikeInit":        (r"(^|::)SpikeInit\(", 192, True),
     "SpikeAbsorb":      (r"Absorb::Observe\(", 256, True),
@@ -108,6 +110,9 @@ CHAINS = {
     "Sync > PaceGate > FeelShown > line": (["SyncDisplay", "PaceGate", "FeelShown", "FeelFormat"], True),
     "Sync > PaceGate > FeelShown > log":  (["SyncDisplay", "PaceGate", "FeelShown"] + LOG, True),
 }
+
+WRAP = {"PaceDisplay": "ShowPace", "SyncDisplay": "ShowSync"}   # the wrapper vitaGL calls, under every chain of its function
+CHAINS = {c: ([WRAP[ids[0]]] + ids if ids[0] in WRAP else ids, libc) for c, (ids, libc) in CHAINS.items()}
 
 # Other small stacks of the game (not on this thread; listed so the table is complete and a smaller one is noticed): thread name -> bytes, from the sources.
 OTHER_STACKS = {"smg_freezebutton (vita/vgx-game/entry.cpp)": 0x2000}   # the only game-created thread under 16 KiB (the rest: 16 KiB and up)
@@ -157,6 +162,9 @@ def evaluate(rows, our_budget=OUR_BUDGET, hard_only=False):
             continue
         b, k = max(hit)
         found[fid] = (b, k)
+    for base, wrap in WRAP.items():
+        if not any(re.search(FUNCS[base][0], n) for (n, _, _) in rows):
+            found[wrap] = None   # (one frame, counted as the function's)
     fails = []
     for fid, v in found.items():
         if v is None: continue

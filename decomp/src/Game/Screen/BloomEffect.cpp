@@ -15,6 +15,7 @@
 #include <JSystem/JUtility/JUTTexture.hpp>
 #ifdef TARGET_PC
 #include <cmath>
+#include <cstdlib>
 #include "port/compat.h"
 #include "revolution/gx/GXGet.h"
 #include "revolution/gx/GXTransform.h"
@@ -259,6 +260,40 @@ namespace {
         GXSetTevOp(GX_TEVSTAGE0, GX_MODULATE);
     }
 
+    // GXV_BLOOM_GATE (glow324, default 1; 0 = bloomFastThreshold above). Step 2 as the original orders it: the original tests the threshold on a QUARTER-size picture
+    // (tile 0, each texel a 4x4 box of screen pixels) and only then averages; bloomFastThreshold averages 8x8 pixels first and tests once, so the glow of a lamp or a
+    // far window about 8 pixels wide passes the test on one picture and fails on the next while the camera moves (all of its glow on, off, on: the flicker of #56).
+    // Its reads are also 1/320 of the picture off the centre, which at 960x544 (_28 = 480x272) is the centre of one texel column: the 2 middle columns of each 4 are never read.
+    // Here: four reads of _28, a quarter of an output pixel off its centre at 960x544 (each the exact 2x2 box = the original's quarter-size texel), each tested, their
+    // mean kept. The shader is portFoldGatedTaps' four-tap one (GXV_BLOOM_FOLD 1-3 use it): no new program.
+    int bloomGateMode() {
+        static const int sGate = [] {
+            const char* e = getenv("GXV_BLOOM_GATE");
+            const int v = e && *e ? atoi(e) != 0 : 1;
+            port_log_summary("bloom-gate: GXV_BLOOM_GATE=%d: the glow's threshold is tested %s", v,
+                             v ? "per 4x4 pixels, then averaged (as the original)" : "once per 8x8 pixels (3.2.3)");
+            return v;
+        }();
+        return sGate;
+    }
+    void bloomThresholdPass(JUTTexture* pHalf, u8 threshold, s32 tile) {
+        if (!bloomGateMode()) {
+            bloomFastThreshold(pHalf, threshold, tile);
+            return;
+        }
+        ImageEffectLocalUtil::FoldTap taps[4];
+        for (u32 j = 0; j < 4; j++) {
+            taps[j].du = (j & 1) ? 1.0f / 480.0f : -1.0f / 480.0f;
+            taps[j].dv = (j & 2) ? 1.0f / 272.0f : -1.0f / 272.0f;
+            taps[j].w = j == 0 ? 63 : 64;  // (the four add to 255)
+        }
+        const f32 width = static_cast< f32 >(MR::getFrameBufferWidth()) / 8, height = static_cast< f32 >(MR::getFrameBufferHeight()) / 8;
+        const f32 left = (tile % 8) * width, top = (tile / 8) * height;
+        ImageEffectLocalUtil::portFoldGatedTaps(pHalf, taps, 4, 0, threshold, false, sPortDry, left, top, left + width, top + height);
+        ImageEffectLocalUtil::portFoldEnd();
+        sChainDraws += sPortDry ? 0 : 1;
+    }
+
     // Step 5: EFB += (L1 + L2) x intensity, one draw (blend ONE + ONE, as the original's last draw).
     void bloomFastGlow(JUTTexture* pFine, JUTTexture* pCoarse, u8 intensity) {
         pFine->load(GX_TEXMAP0);
@@ -285,7 +320,7 @@ static void bloomPostDrawFast(const BloomEffect* b, GXRenderModeObj* pRenderObj)
     BLOOM_CAPTURE(b->_28, 1, 0, GX_TF_RGB565, true, 0);
     b->initDraw();
     GXSetCopyClear(Color8(0, 0, 0, 0xFF), 0xFFFFFF);
-    bloomFastThreshold(b->_28, b->_20, 20);
+    bloomThresholdPass(b->_28, b->_20, 20);
     BLOOM_CAPTURE(b->_34, 8, 20, GX_TF_RGB565, false, 0);
     b->blurTexture(b->_34, b->_48, 8, 21, 6, b->_18, 2, &::sL1RadAndOfs[0]._0);
     BLOOM_CAPTURE(b->_38, 8, 21, GX_TF_RGB565, false, 0);
@@ -565,7 +600,7 @@ static void bloomPostDrawFold(const BloomEffect* b, GXRenderModeObj* pRenderObj,
     GXSetCopyClear(Color8(0, 0, 0, 0xFF), 0xFFFFFF);
     JUTTexture* pGlow;
     if (level == 1) {
-        bloomFastThreshold(b->_28, b->_20, 20);
+        bloomThresholdPass(b->_28, b->_20, 20);
         BLOOM_CAPTURE(b->_34, 8, 20, GX_TF_RGB565, false, 0);
         bloomFoldBlurPass(b, dry);
         BLOOM_CAPTURE(b->_38, 8, 21, GX_TF_RGB565, false, 0);

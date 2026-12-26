@@ -146,12 +146,12 @@ void TestBloomFold3Weights() {
         CHECK(std::fabs(sx) < 1e-5f && std::fabs(sy) < 1e-5f);
     }
 
-    // 6. Default in mode_keys.h uses GXV_BLOOM_FOLD=3 in Performance and stays unset in Quality.
+    // 6. Default in mode_keys.h uses GXV_BLOOM_FOLD=4 in Performance and stays unset in Quality.
     bool foundBloom = false;
     for (int i = 0; i < port::modekeys::kRowCount; ++i) {
         if (std::strcmp(port::modekeys::kRows[i].key, "GXV_BLOOM_FOLD") == 0) {
             foundBloom = true;
-            CHECK(std::strcmp(port::modekeys::kRows[i].perf, "3") == 0);
+            CHECK(std::strcmp(port::modekeys::kRows[i].perf, "4") == 0);
             CHECK(port::modekeys::NoChange(port::modekeys::kRows[i].quality));
         }
     }

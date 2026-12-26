@@ -23,7 +23,11 @@ LavaGalaxyParts::LavaGalaxyParts(const char* pName) : LiveActor(pName), mLodCtrl
 void LavaGalaxyParts::initAfterPlacement() {
     if (mMtxSetter != nullptr) {
 
+#ifdef TARGET_PC
+        TVec3f groundVec(mPosition);  // (3.2.4) not set when no ground is found: no offset then, not stack garbage in the texture matrix
+#else
         TVec3f groundVec;
+#endif
         MR::calcMapGroundUpper(&groundVec, this);
 
         f32 yOffset = mPosition.distance(groundVec);

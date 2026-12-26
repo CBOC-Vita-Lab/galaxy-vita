@@ -4,6 +4,7 @@
 // beacons over 1 s, then advertises CLOSING(target) for 1 s (a room never closes into one that is closing; two rooms closing into
 // each other: the lower id stays), then REDIRECTs its guests there and goes itself. A started room is never merged.
 #include "mp_gather.h"
+#include "mp_config.h"
 #include "mp_core_sys.h"
 #include "mp_lan.h"
 
@@ -716,7 +717,9 @@ int MpGather::playingRooms(MpLocalRoom* out, int max, uint64_t t) {
         if (b.proto != MP_PROTO_VERSION || b.fingerprint != m_c->fingerprint()) continue;
         MpLocalRoom& o = out[k++];
         memset(&o, 0, sizeof o);
-        memcpy(o.host, b.name, sizeof o.host);
+        // (a room name comes from a stranger's beacon and nothing vouches for it: the same rules as every other name, word filter included)
+        mp_name_clean(b.name, strnlen(b.name, MP_NAME_BYTES), o.host);
+        mp_name_or_character(o.host, MP_LOOK_MARIO);
         o.mode = b.mode;
         o.players = b.players;
         o.maxPlayers = b.maxPlayers;

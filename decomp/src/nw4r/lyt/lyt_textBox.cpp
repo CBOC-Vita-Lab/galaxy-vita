@@ -179,6 +179,20 @@ namespace nw4r {
             }
 #endif
 
+#ifdef TARGET_PC
+            // (GXV_HUD_NULL: every glyph's corner alpha is the text colour's times the pane's, and the writer's TEV multiplies by it in each of
+            // its set-ups, blended by it. A text with a tag is always drawn: a tag can set another colour or draw a picture.)
+            if (detail::gPortNullPanes != 0) {
+                bool nothing = detail::MultipleAlpha(mTextColors[0], mGlbAlpha).a == 0 && detail::MultipleAlpha(mTextColors[1], mGlbAlpha).a == 0;
+                for (u16 i = 0; nothing && i < mTextLen; i++) {
+                    nothing = mTextBuf[i] >= L' ' || mTextBuf[i] == L'\n' || mTextBuf[i] == L'\t';
+                }
+                if (PortNullSkip(nothing)) {
+                    return;
+                }
+            }
+#endif
+
             ut::WideTextWriter writer;
 
             ut::Rect textRect = GetTextDrawRect(&writer);

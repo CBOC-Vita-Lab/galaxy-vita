@@ -46,7 +46,11 @@ int ClockMask() { return port::cores::ClockMask(port::cores::ReadSwitches([](con
 std::atomic<int> sAudioPort{-1};
 SceUID thread = -1;
 PortVitaAudioDrain drainAudio;
-std::atomic<bool> running{false}, failed{false}, sReopening{false};
+std::atomic<bool> running{false}, failed{false};
+// When the reopening under way began (process time, us; 0: none). The stall watchdog (platform/src/audio/aaudio_out.cpp) leaves a reopening alone, but
+// only for this long: one that hangs in the driver must be recovered like any other stalled output, not excused for the rest of the run.
+std::atomic<uint64_t> sReopenSinceUs{0};
+constexpr uint64_t kReopenMaxUs = 3000000;
 // Output threads are numbered; one that outlives its close (blocked in the driver, see port_vita_audio_close) stops by itself
 // when it is let go instead of draining into the next thread's port.
 std::atomic<unsigned> sThreadGeneration{0};
@@ -123,11 +127,15 @@ void startResumeWatcher() {}
 
 bool reopenPort(unsigned myGeneration) {
     struct ReopenScope {
-        ReopenScope() { sReopening.store(true, std::memory_order_release); }
-        ~ReopenScope() { sReopening.store(false, std::memory_order_release); }
+        ReopenScope() { sReopenSinceUs.store(sceKernelGetProcessTimeWide() | 1u, std::memory_order_release); }
+        ~ReopenScope() { sReopenSinceUs.store(0, std::memory_order_release); }
     } reopenScope;
     if (const int old = sAudioPort.exchange(-1, std::memory_order_acq_rel); old >= 0) {
-        sceAudioOutOutput(old, nullptr);  // drain live DMA before releasing the port
+#ifdef __vita__
+        // Let a port that still answers finish what it is playing before it goes. Not a dead one (both callers come here because the port has just failed):
+        // it has nothing to finish, and an output call on it may never return.
+        if (sceAudioOutGetRestSample(old) > 0) sceAudioOutOutput(old, nullptr);
+#endif
         sceAudioOutReleasePort(old);
     }
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -305,7 +313,8 @@ extern "C" int port_vita_audio_is_held(void) {
 }
 
 extern "C" int port_vita_audio_reopening(void) {
-    return sReopening.load(std::memory_order_acquire) ? 1 : 0;
+    const uint64_t since = sReopenSinceUs.load(std::memory_order_acquire);
+    return since != 0 && sceKernelGetProcessTimeWide() - since < kReopenMaxUs ? 1 : 0;
 }
 
 extern "C" int port_vita_audio_hold(int hold, unsigned timeoutMs) {

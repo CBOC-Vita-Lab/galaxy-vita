@@ -724,6 +724,7 @@ struct FrameTimes {
     bool paced = false;        // paced display callback: the late frame fence alone cannot measure GPU busy time
     bool timers = false;       // GPU timers clock: gpuBusyUs is used, gpuDoneUs is not
     bool busyKnown = false;    // ... a frame finished on the GPU since the previous present, and this is its busy time
+    bool gpuLost = false;      // ... the timers' ring overflowed and no whole picture was timed since: the controller holds its state
     uint32_t gpuBusyUs = 0;
     uint32_t gpuRawUs = 0;     // GXV_PACE23: the timers' own busy time when gpuBusyUs is the corrected one (0: the same, or not known)
     uint32_t gpuFrames = 1;    // GXV_PACE23: GPU frames finished since the last present that carried a busy time (their count)
@@ -770,6 +771,9 @@ struct FloorWindow {
     uint32_t p23GameSpan = 0, p23CpuPaced = 0; // (GXV_PACE23) late pictures blamed on the game's span CPU; late pictures the GPU's busy time reached the share on but did not hold
     uint32_t otherMulti = 0, otherGameSpan = 0;
     uint64_t otherGameSpanUs = 0, otherSpanUs = 0; // ... the CPU and the interval of those, for the log's mean share
+    // (GXV_LIMITS_LOG, census only, no decision reads these) every counted picture's stage times, late or not, and how many pictures brought each
+    uint64_t gpuSumUs = 0, gameSumUs = 0, gameSpanSumUs = 0, backendSumUs = 0;
+    uint32_t gpuPics = 0, gamePics = 0, backendPics = 0;
 };
 
 class Controller {
@@ -1344,6 +1348,15 @@ void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void LogSummary(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 // GXV_PACE23: the back end's scene timers' GPU busy time of a finished picture, the display scene's wait for its buffer taken out, and the
 // timers' raw busy time beside it. Enabled once the scene timers run; the GPU clock then reports these instead of its own figure.
+// The GPU timers' watcher thread's priority. An explicit GXV_GPU_TIMER_PRIO wins. Four cores: 0x8F, above the back end, whose core (1) it shares: it stamps a scene's
+// end when it runs. Three cores in Performance: 0xA1, below the back end and the par workers, as in 3.2.3: that core has the finishing thread and the workers too
+// (stock tours of 3.2.4 with 0x8F: Observatory 48.4-48.9 pictures a second at plain 60 against 50.3-51.7, the view jobs 2-3 times as long). Quality keeps 0x8F: its
+// ladder reads the GPU's time. Host: tools/test_vgx_autoq_clock.sh.
+constexpr int GpuTimerPriorityFor(long asked, bool fourthCore, bool performance) {
+    if (asked > 0) return asked < 0x40 ? 0x40 : asked > 0xBF ? 0xBF : static_cast<int>(asked);
+    return !fourthCore && performance ? 0xA1 : 0x8F;
+}
+int GpuTimerPriority(); // (this console, this mode; asked once)
 void HonestBusyEnable(bool on);
 bool HonestBusyEnabled();
 void HonestBusyPublish(uint32_t busyUs, uint32_t rawUs);

@@ -16,6 +16,9 @@ public:
     virtual void init(const JMapInfoIter& rIter);
     virtual void control();
     virtual void calcAndSetBaseMtx();
+#ifdef TARGET_PC
+    virtual void calcAnim();  // (GXV_FISH_POSE: port/fish_pose.h)
+#endif
 
     void exeWander();
     void exeApproach();
@@ -40,6 +43,10 @@ private:
     TVec3f mBasisFront;
     TVec3f mBasisUp;
     TPos3f mBasisMtx;
+    bool holdPose();
+    TVec3f mShownPos;        // where the joints' matrices stand
+    u8 mPoseAge = 0;         // turns since the joints were made
+    bool mPoseMade = false;
 #endif
 };
 

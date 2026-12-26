@@ -2136,6 +2136,33 @@ static void pfFreeBuf(u8* p, int uid) {
     free(p);
 }
 static bool pfWorkWaiting() { return pfCapBytes() > 0 && !sPfQueue.empty(); }  // (sQueueMutex held by the caller)
+// prefetch324, GXV_IO_PREFETCH_KEEP (default 1; 0: as 3.2.3). A file read ahead is read once:
+//  - a request that arrives keeps what is already read, and the next idle moment goes on from there. Before, every request threw the piece away and
+//    the file was begun again: with a music stream (a block every 157 ms) a listed file of ~1.3 MiB or more was never finished and the card never idle;
+//  - pieces of 64 KiB, not 256 KiB: a request waits for one piece at most;
+//  - a stage's list is that stage's (what an earlier stage still wanted is dropped), each file once, and no more than the cache holds together;
+//  - a stage's end appends only the files the list does not have yet. Before, every visit appended all of them, up to the 64 KiB cap, after which no new
+//    stage was learned; a list with many repeats is written once more without them.
+static bool pfKeepOn() {
+    static const bool on = vgx::EnvInt("GXV_IO_PREFETCH_KEEP", 1) != 0;
+    return on;
+}
+struct PfPart { u32 entry = ~0u; u8* buf = nullptr; int uid = -1; size_t size = 0, done = 0; };
+static PfPart sPfPart;  // worker thread only: the file the last request interrupted
+static void pfPartDrop() {
+    if (sPfPart.buf) pfFreeBuf(sPfPart.buf, sPfPart.uid);
+    sPfPart = PfPart{};
+}
+struct PfPair { uint32_t key; u32 entry; };  // (key: the stage's, or kPfAnyStage for a '*' line)
+static constexpr uint32_t kPfAnyStage = ~0u;
+static PfPair sPfList[1536];  // ioc::ledgerMutex; fixed storage: a stage's end runs on a game thread, whose allocations are the scene's
+static unsigned sPfListN;
+static bool pfNote(uint32_t key, u32 entry) {  // true: it was not there (ioc::ledgerMutex held)
+    for (unsigned i = 0; i < sPfListN; ++i)
+        if (sPfList[i].key == key && sPfList[i].entry == entry) return false;
+    if (sPfListN < sizeof sPfList / sizeof sPfList[0]) sPfList[sPfListN++] = {key, entry};
+    return true;
+}
 static int pfFind(u32 entry, u64 offset, size_t want) {
     if (!pfCapBytes()) return -1;
     const int i = sPf.Find(entry);
@@ -2148,12 +2175,67 @@ static void pfDropAll() {
         if (sPfData[i]) { pfFreeBuf(sPfData[i], sPfUid[i]); sPfData[i] = nullptr; sPfUid[i] = -1; }
         sPf.Drop(i);
     }
+    pfPartDrop();
 }
 static bool serveUrgent(int runningPrio, DVDCommandBlock* outer);
 // Read the list file's lines for the stage (key hex or "*"), queue the files (worker thread; a few lines of text).
+static void pfReadListOnce(const char* path) {  // (worker thread, at the first stage: the whole file, each pair once)
+    static bool done = false;
+    if (done) return;
+    done = true;
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    char line[300];
+    unsigned repeats = 0;
+    while (fgets(line, sizeof line, f)) {
+        char k[24], p[260];
+        if (sscanf(line, "%23s %259s", k, p) != 2) continue;
+        const s32 e = DVDConvertPathToEntrynum(p);
+        if (e < 0) continue;
+        std::lock_guard<std::mutex> lk(ioc::ledgerMutex);
+        if (!pfNote(k[0] == '*' ? kPfAnyStage : (uint32_t)strtoul(k, nullptr, 16), (u32)e)) ++repeats;
+    }
+    fclose(f);
+    const char* ledgerFile = getenv("GXV_IO_LEDGER_FILE");
+    if (repeats < 64 || !ledgerFile || strcmp(ledgerFile, path) != 0) return;  // (only the port's own list is written again)
+    std::lock_guard<std::mutex> lk(ioc::ledgerMutex);
+    if (FILE* w = fopen(path, "w")) {
+        for (unsigned i = 0; i < sPfListN; ++i) {
+            if (sPfList[i].key == kPfAnyStage) fprintf(w, "* /%s\n", relName(sPfList[i].entry).c_str());
+            else fprintf(w, "%08x /%s\n", sPfList[i].key, relName(sPfList[i].entry).c_str());
+        }
+        fclose(w);
+        port_log_summary("io: prefetch: %u repeated lines taken out of %s, %u left", repeats, path, sPfListN);
+    }
+}
+static void pfReadListKeep(const char* path) {
+    pfPartDrop();  // (an earlier stage's)
+    pfReadListOnce(path);
+    const uint32_t key = sPfStage.load(std::memory_order_relaxed);
+    u32 listed[64];
+    unsigned n = 0;
+    {
+        std::lock_guard<std::mutex> lk(ioc::ledgerMutex);
+        for (unsigned i = 0; i < sPfListN && n < sizeof listed / sizeof listed[0]; ++i)
+            if (sPfList[i].key == key || sPfList[i].key == kPfAnyStage) listed[n++] = sPfList[i].entry;
+    }
+    // (in the order the stage first read them, as many as the cache holds together: a file must not push out one read ahead just before it)
+    size_t bytes = 0;
+    unsigned queued = 0;
+    for (unsigned i = 0; i < n && queued < (unsigned)kPfItems; ++i) {
+        const s64 size = listed[i] < sFst.size() && !sFst[listed[i]].isDir ? entrySize(listed[i]) : -1;
+        if (size <= 0 || bytes + (size_t)size > pfCapBytes()) { ioc::pfSkipped.fetch_add(1, std::memory_order_relaxed); continue; }
+        bytes += (size_t)size;
+        ++queued;
+        std::lock_guard<std::mutex> lk(sQueueMutex);
+        sPfQueue.push_back(listed[i]);
+    }
+    if (n) port_log_summary("io: prefetch: stage %08x: %u files listed, %u to read ahead (%.1f MiB)", key, n, queued, bytes / 1048576.0);
+}
 static void pfReadList() {
     const char* path = getenv("GXV_IO_PREFETCH_LIST");
     if (!path || !*path) return;
+    if (pfKeepOn()) { pfReadListKeep(path); return; }
     FILE* f = fopen(path, "r");
     if (!f) return;
     const uint32_t key = sPfStage.load(std::memory_order_relaxed);
@@ -2172,8 +2254,8 @@ static void pfReadList() {
     fclose(f);
     if (queued) port_log_summary("io: prefetch: %u files listed for stage %08x in %s", queued, key, path);
 }
-// One piece of work for an idle drive: the next wanted file, read whole in pieces; abandoned (and asked for again later) the moment
-// a request arrives.
+// One piece of work for an idle drive: the next wanted file, read whole in pieces; left (and gone on with later) the moment a request
+// arrives.
 static void prefetchStep() {
     u32 entry;
     {
@@ -2188,17 +2270,32 @@ static void prefetchStep() {
     if (!cap || size <= 0 || (size_t)size > cap || sPf.Find(entry) >= 0) { ioc::pfSkipped.fetch_add(1, std::memory_order_relaxed); return; }
     const int fd = openEntry(entry);  // (this is also the open-ahead: the descriptor stays in the cache)
     if (fd < 0) return;
-    const PfBuf pb = pfAlloc((size_t)size);
+    const bool keep = pfKeepOn();
+    PfBuf pb;
+    size_t done = 0;
+    if (sPfPart.buf && sPfPart.entry == entry && sPfPart.size == (size_t)size) {  // (go on where the last request stopped it)
+        pb.p = sPfPart.buf;
+        pb.uid = sPfPart.uid;
+        done = sPfPart.done;
+        sPfPart = PfPart{};
+    } else {
+        pfPartDrop();
+        pb = pfAlloc((size_t)size);
+    }
     u8* const buf = pb.p;
     if (!buf) { ioc::pfSkipped.fetch_add(1, std::memory_order_relaxed); return; }
     const int64_t t0 = port_host_time_ns();
-    size_t done = 0;
     while (done < (size_t)size) {
         {
             std::lock_guard<std::mutex> lk(sQueueMutex);
-            if (!sPending.empty()) { sPfQueue.push_front(entry); pfFreeBuf(buf, pb.uid); return; }  // a request: the card is not idle
+            if (!sPending.empty()) {  // a request: the card is not idle
+                sPfQueue.push_front(entry);
+                if (keep) sPfPart = {entry, buf, pb.uid, (size_t)size, done};
+                else pfFreeBuf(buf, pb.uid);
+                return;
+            }
         }
-        const size_t n = port::iopol::NextPiece((size_t)size - done, 256 * 1024);
+        const size_t n = port::iopol::NextPiece((size_t)size - done, keep ? 64 * 1024 : 256 * 1024);
 #if defined(__vita__)
         const ssize_t got = sceIoPread(fd, buf + done, static_cast<SceSize>(n), static_cast<SceOff>(done));
 #else
@@ -2805,6 +2902,7 @@ extern "C" void port_io_play_begin(const char* stage, uint32_t key) {
         sPfStage.store(key, std::memory_order_relaxed);
         PortHostAllocScope scope;  // (heap36: the game thread, at the end of a stage's load (GXV_IO_PREFETCH_MB): a new deque node here came from the scene's heap)
         std::lock_guard<std::mutex> lk(sQueueMutex);
+        if (pfKeepOn()) sPfQueue.clear();  // (an earlier stage's files are of no use here)
         sPfQueue.push_back(~0u);
         sQueueCv.notify_one();
     }
@@ -2816,6 +2914,10 @@ extern "C" void port_io_play_end(void) {
     static const char* ledgerFile = getenv("GXV_IO_LEDGER_FILE");
     if (ledgerFile && *ledgerFile) {  // the files this stage read while it played, as lines of the prefetch list
         std::lock_guard<std::mutex> lk(ioc::ledgerMutex);
+        unsigned n = 0;
+        for (unsigned i = 0; i < ioc::ledgerN; ++i)
+            if (!pfKeepOn() || pfNote(ioc::stageKey, ioc::ledger[i])) ioc::ledger[n++] = ioc::ledger[i];  // (what the list has already is not said again)
+        ioc::ledgerN = n;
         if (ioc::ledgerN) {
             if (FILE* f = fopen(ledgerFile, "a")) {
                 if (ftell(f) < 65536)  // (capped: a list for one card's play, not a log)

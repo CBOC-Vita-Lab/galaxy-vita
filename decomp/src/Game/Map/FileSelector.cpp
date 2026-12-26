@@ -1025,10 +1025,20 @@ void FileSelector::exeWaitBind() {
     mPosition.set(*MR::getPlayerPos());
 }
 
+#ifdef TARGET_PC
+extern "C" int port_test_reload_file(void);  // (GameScene.cpp: PETARI_RELOAD, test only; 0 = off)
+extern "C" void port_test_reload_done(void);
+extern "C" void port_log_summary(const char* fmt, ...);
+#endif
+
 void FileSelector::exeTitle() {
     if (MR::isFirstStep(this)) {
         // MP3 entry: back from a multiplayer session started on the entry screen: that screen at once (no title)
-        if (!MpEntry::skipTitle()) mTitle->appear();
+        bool skipTitle = MpEntry::skipTitle();
+#ifdef TARGET_PC
+        skipTitle = skipTitle || port_test_reload_file() != 0;  // (PETARI_RELOAD: no hands to press A + B)
+#endif
+        if (!skipTitle) mTitle->appear();
         MR::deactivateDefaultGameLayout();
         MR::startStarPointerModeTitle(this);
         MR::resetCameraMan();
@@ -1039,6 +1049,15 @@ void FileSelector::exeTitle() {
     if (mTitle->isActive()) {
         return;
     }
+
+#ifdef TARGET_PC
+    if (port_test_reload_file() != 0) {  // (PETARI_RELOAD: straight to the file planets)
+        if (::getMiiFacePartsHolder()->isInitEnd()) {
+            setNerve(GET_NERVE(FileSelector, FileSelectorNrvTitleEnd));
+        }
+        return;
+    }
+#endif
 
     // MP3 entry: Single Player / Multiplayer before the heads (SMG_MP_MENU=0: STEP_SINGLE at once, as before)
     s32 mpFile = 0;
@@ -1135,6 +1154,24 @@ void FileSelector::exeFileSelectStart() {
 }
 
 void FileSelector::exeFileSelect() {
+#ifdef TARGET_PC
+    // PETARI_RELOAD: two seconds on the planets, then the chosen file as "Play This File" (FileConfirm's yes) goes on.
+    if (const int want = port_test_reload_file()) {
+        if (MR::isGreaterStep(this, 120)) {
+            port_test_reload_done();
+            for (int i = 0; i < mItems->getObjNum(); i++) {
+                FileSelectItem* pItem = static_cast< FileSelectItem* >(mItems->getActor(i));
+                if (pItem->_140 == want && pItem->isExist()) {
+                    _B4 = pItem;
+                    port_log_summary("test: PETARI_RELOAD: playing file %d", want);
+                    setNerve(GET_NERVE(FileSelector, FileSelectorNrvDemoStartWait));
+                    return;
+                }
+            }
+            port_log_summary("test: PETARI_RELOAD: there is no file %d in the save: staying on the file select", want);
+        }
+    }
+#endif
     if (MR::isFirstStep(this)) {
         MpEntry::flushChoice();   // MP3 entry: a remembered Single Player choice is written to mp.cfg now that the file list is up (a bool test when nothing waits)
         validateSelectAll();

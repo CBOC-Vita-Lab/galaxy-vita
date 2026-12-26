@@ -243,7 +243,11 @@ f32 CollisionParts::makeEqualScale(MtxPtr pMatrix) {
     }
 
     f32 uniformScale = 1.0f;
+#ifdef TARGET_PC
+    TVec3f invScale(1.0f, 1.0f, 1.0f);  // (3.2.4) parts of the third kind (neither flag) never set it: a non-uniform scale left garbage in the matrix
+#else
     TVec3f invScale;
+#endif
 
     if (_D0) {
         invScale.set< f32 >(uniformScale / scale.x, uniformScale / scale.y, uniformScale / scale.z);

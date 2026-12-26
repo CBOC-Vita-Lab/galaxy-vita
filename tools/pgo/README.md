@@ -48,9 +48,12 @@ Vita runtime flags, both instrumented; the rest of the platform layer is not):
 | `tour11.txt` (655 s) | LibraryRoom, PeachCastleGardenGalaxy, CubeBubbleExLv2Galaxy, KoopaJrShipLv1Galaxy, PeachCastleFinalGalaxy (bosses last) |
 | `tour12.txt`-`tour15.txt` (1150 s each) | the galaxies `tour7`-`tour11` did not reach in their time (slow intros, the dome): BreakDownPlanetGalaxy, CocoonExGalaxy, CubeBubbleExLv1Galaxy, DarkRoomGalaxy; OceanFloaterLandGalaxy, SkullSharkGalaxy, TriLegLv1Galaxy, FloaterOtaKingGalaxy; TamakoroExLv2Galaxy, TearDropGalaxy, TeresaMario2DGalaxy, TransformationExGalaxy; OceanPhantomCaveGalaxy, ReverseKingdomGalaxy, PeachCastleFinalGalaxy (a pad script of 1150 s whatever the list) |
 | `tour16.txt`-`tour19.txt` (420 s each) | one galaxy each, entered first: CocoonExGalaxy, CubeBubbleExLv1Galaxy, DarkRoomGalaxy, FloaterOtaKingGalaxy (a stage that never ends its play, BreakDownPlanetGalaxy in `tour12`, holds the rest of a route) |
+| `tour20.txt`, `tour21.txt` (335 s each) | HeavenlyBeachGalaxy:1 and AstroGalaxy:1 alone for 90 s, as `tour5`; since 3.2.4 the counts of these three routes are taken three times (`WEIGHTS`) |
 | `tourq.txt` (780 s) | Quality picture mode (`gen_vita_env.py --picture-mode 30`): AstroGalaxy, HoneyBeeKingdomGalaxy, HeavenlyBeachGalaxy, EggStarGalaxy, IceVolcanoGalaxy, KoopaBattleVs1Galaxy |
 
-(The current `smg.profdata.gz` was recorded on 13 Dec 2026 for the final 3.1.2 code from all 21 routes above, played in parallel under qemu-arm in the `codex-galaxy-arm-profile` container on an Apple-silicon Mac: every galaxy of `tools/pack24/tour_legs.txt` reached at least once in Performance, six of them again in Quality; 19,008 functions (16,936 in the first 3.1.2 profile of 12 Dec), no host paths. A stage that never ends its play holds the rest of a route, so the routes that stopped early were followed by shorter ones for what they missed.)
+(3.2.4's `smg.profdata.gz` was recorded on 22 Dec 2026 from the 3.2.4 code: 23 routes, 19,293 functions. The next note is about the one before it.)
+
+(3.1.2 to 3.2.3: the `smg.profdata.gz` was recorded on 13 Dec 2026 for the final 3.1.2 code from all 21 routes above, played in parallel under qemu-arm in the `codex-galaxy-arm-profile` container on an Apple-silicon Mac: every galaxy of `tools/pack24/tour_legs.txt` reached at least once in Performance, six of them again in Quality; 19,008 functions (16,936 in the first 3.1.2 profile of 12 Dec), no host paths. A stage that never ends its play holds the rest of a route, so the routes that stopped early were followed by shorter ones for what they missed.)
 
 Each tour stage is 45 s of gameplay with a wandering pad script (stick with turns, spin, jump, pointer sweeps and star-bit
 shots). The routes were merged with `--sparse`: a function that never ran has no record, so Clang treats it as unknown
@@ -64,6 +67,14 @@ of hot functions, and a function whose graph differs on the Vita loses its count
 driver is not profiled; renderer functions that exist only on the Vita (`__vita__` branches, the auto-quality sampler's
 Vita path) get no counts and are compiled normally.
 
+**The profile up to 3.2.3 was recorded with the 3.1.2 bundle off.** `gen_vita_env.py` read `entry.cpp` and the Settings start-up, but the bundle
+(`GXV_PERF312=1`) is set in `platform/include/port/perf312.h`, so none of its switches reached the harness: the profile holds 4.2 billion state commands for
+`StateRun<false, 0>` and no record of `StateRun<false, 1>`, the loop the console runs with `GXV_STATE_BURST=1`. The generator applies the bundle since 3.2.4;
+the profile has to be recorded again to use it. A second gap of the same kind: `GXV_PREWARM312` writes its members (`GXV_TEXWARM=1`, `GXV_DL_KEEP_MIB=6` ...)
+before entry.cpp's own "0" defaults, and the generator saw only the zeros. `tools/test_pgo_env.sh` compares the generated environment with the console's defaults
+in both modes, the 3.2.4 switches among them (extend it with every new one); `tools/pgo/verify_profile.py <profile>` fails a profile without counts for the
+console's hot loops (`StateRun<false, 1>`, `ProcessStreamT<false>`, `split::Mtx`, `split::BuildTevC`). `record_all.sh` runs both.
+
 ## Record a profile again
 
 A profile goes stale when the game code changes: a function whose control flow changed loses its counts (a
@@ -73,7 +84,9 @@ A profile goes stale when the game code changes: a function whose control flow c
    scripts take `qemu-arm` or, failing that, `qemu-arm-static`), `g++-arm-linux-gnueabihf`, `libc6-dev-armhf-cross`,
    `libstdc++-13-dev-armhf-cross` (the sysroot `/usr/arm-linux-gnueabihf`), plus clang 18 / llvm-profdata-18 and VITASDK. Since 3.0 the
    harness also takes the Vita SDK's `psp2/` headers for the back end (an overlay of links in the build directory, nothing else of the SDK).
-   `tools/pgo/record_all.sh <work-dir> <cooked-dir>` does steps 1 to 4 (`ROUTES="opening:140"` for one route).
+   `tools/pgo/record_all.sh <work-dir> <cooked-dir>` does steps 1 to 4 for all routes (`PAR=6` of them at once, `ROUTES="opening:140"` for one route), checks the
+   switches before and the profile after, and lists warnings. Take a new work directory (a new Docker volume) for a new source: ninja does not notice a changed
+   profile, route or switch.
 1. Profile runtime for armhf (the Ubuntu clang package ships only the x86 runtimes):
    `tools/pgo/build_profile_rt.sh <dir>` makes `<dir>/libclang_rt.profile-armhf.a` from the pinned LLVM 18.1.3 sources.
 2. Instrumented harness (the renderer is built the way the Vita builds it: the console's libstdc++ headers and GL header,
@@ -137,8 +150,7 @@ A profile goes stale when the game code changes: a function whose control flow c
 `tools/pgo/scan_units.py` compiles every unit of the console build (the compile commands of `<build>/vita-source` and the runtime stage's
 `build.ninja`, read only, nothing kept) with `-fprofile-use` and records the functions each defines and Clang's hash-mismatch
 warnings; `tools/pgo/stale_report.py` turns that and the text form of the profile into the share of the profile's weight that still
-matches (game and renderer units apart) and the list of the hottest functions that lost their counts. `tools/pgo/record_all.sh` is the
-whole recording in one script (not yet run).
+matches (game and renderer units apart) and the list of the hottest functions that lost their counts.
 
 ## Measure in the harness
 

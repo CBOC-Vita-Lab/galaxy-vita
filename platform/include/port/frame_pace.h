@@ -214,6 +214,11 @@ public:
     // make up by themselves with every picture drawn; the no-wait turn on top ran the game one turn ahead for good). Never called with the switch off: the rule is the legacy one.
     void SetExact(int owed) { exact_ = true; exactOwed_ = owed; }
     void ClearExact() { exact_ = false; }
+    // GXV_TURN_ELASTIC: with the exact test, this many lost refreshes are not yet a reason to leave a picture out (0 = as before). The caller lets such a drawn turn go on without its retrace
+    // wait (DrawNoWait), so the short turns after it pay the refresh back with every picture drawn. Set before every Turn.
+    void SetElastic(int refreshes) { elastic_ = refreshes > 0 ? refreshes : 0; }
+    // The last Turn answered 0 (a picture) with a refresh owed that the elastic rule kept: the turn takes no retrace.
+    bool DrawNoWait() const { return drawNoWait_; }
     bool LegacyBehind() const { return legacyBehind_; }   // (the half-refresh test's own answer for the last Turn: the census of what the exact test changes)
     bool DebtZeroed() const { return zeroed_; }            // (the last Turn dropped its debt: a forgiven stall, the slip, the speed guard's ownership)
     Verdict Turn(int64_t nowNs, bool allowed, unsigned pending) {
@@ -221,7 +226,7 @@ public:
         last_ = nowNs;
         runBefore_ = run_;
         cadenceStep_ = false;
-        legacyBehind_ = zeroed_ = false;
+        legacyBehind_ = zeroed_ = drawNoWait_ = false;
         if (dt > 15 * kPeriodNs || !allowed) {  // a load, a pause, a scene change: nothing to catch up with
             debt_ = 0;
             run_ = 0;
@@ -249,7 +254,7 @@ public:
         bool behind = debt_ >= kPeriodNs / 2 && run_ < maxRun_;
         legacyBehind_ = behind;
         zeroed_ = forgiven || engaged || owns_;
-        if (exact_) behind = !zeroed_ && exactOwed_ >= 1 && run_ < maxRun_;   // (sim312)
+        if (exact_) behind = !zeroed_ && exactOwed_ >= 1 + elastic_ && run_ < maxRun_;   // (sim312)
         bool gpuBusy = pipeDepth_ > 0 && pending >= static_cast<unsigned>(pipeDepth_) && run_ < maxPipeRun_;
         bool capped = false;
         if ((behind || gpuBusy) && run_ >= capRun_) {  // (GXV_SKIP_MAXSTEP: this turn draws; the debt is kept for the turns after it)
@@ -268,6 +273,7 @@ public:
             return v;
         }
         run_ = 0;
+        drawNoWait_ = exact_ && !zeroed_ && elastic_ > 0 && exactOwed_ >= 1;
         if (capped) { v.capped = true; return v; }  // (not left out by the slip's cadence either)
         if (engaged) {
             cadenceStep_ = true;
@@ -280,7 +286,8 @@ private:
     int runBefore_ = 0;
     bool cadenceStep_ = false, owns_ = false;
     bool exact_ = false, legacyBehind_ = false, zeroed_ = false;   // (sim312)
-    int exactOwed_ = 0;
+    int exactOwed_ = 0, elastic_ = 0;   // (GXV_TURN_ELASTIC)
+    bool drawNoWait_ = false;
     int maxRun_, pipeDepth_, maxPipeRun_;
     const Slip* slip_;
     int capRun_;  // skipped turns allowed in a row (GXV_SKIP_MAXSTEP - 1; very large when off)
@@ -591,6 +598,10 @@ private:
     bool started_ = false;
 };
 
+// GXV_PENDING_PAY on this console: with three cores only when GXV_PENDING_PAY_3CORES=1 asks for it (default 0: the rules of 3.2.3 there). The finishing thread and the par workers share the
+// back end's core then; stock tours of 3.2.4 had 89-113 late pictures in 5 s in the Observatory (3.2.3: 13-39) and 18-24 turns left out for them: 48.4-48.9 pictures a second against 50.3-51.7.
+constexpr bool PendingPayOn(long asked, long threeCores, bool fourthCore) { return asked == 1 && (fourthCore || threeCores == 1); }
+
 // The display side, one Target + Shown per picture (on the display queue's callback). Vblank numbers are the display's counter
 // (sceDisplayGetVcount); a stamp is its low 16 bits.
 class PresentSync {
@@ -606,6 +617,7 @@ public:
         // GPU had finished the picture earlier: the readiness is only known to be no later), late pictures that the largest latency would have
         // shown on time (the ones a lower latency adds), lowerings that failed (undone on probation), the lowest and highest latency held.
         uint64_t censored = 0, lateTighter = 0, probeFails = 0, calmReleases = 0;
+        uint64_t floored = 0;   // (GXV_EVEN30_FLOOR) pictures that waited because the one before had been up for one refresh
         unsigned latMin = 99, latMax = 0;
     };
     // GXV_LATENCY24: the latency rule that sees the display queue's backlog. Without it (on false) every decision below is the rule of
@@ -665,7 +677,7 @@ public:
         evHave_ = false;
         censored_ = prevHeld_ = false;
         known_ = knownOver_ = consec_ = probation_ = probeMiss_ = 0;
-        onTime_ = 0;
+        onTime_ = nearRun_ = 0;
     }
     void ConfigureLatency24(const Latency24& l) {
         l24_ = l;
@@ -692,7 +704,17 @@ public:
         const uint32_t t = earliest - natural + lat_;
         return static_cast<int32_t>(t - (lastShown_ + 1)) < 0 && static_cast<int32_t>(lastShown_ - earliest) >= 0;
     }
+    // (GXV_DRAIN33_REST) how many vblanks the chain is behind for that picture (0: Behind() is false).
+    unsigned BehindBy(uint32_t earliest, bool valid, uint16_t stamp) const {
+        if (!Behind(earliest, valid, stamp)) return 0;
+        return lastShown_ + 1u - (earliest - static_cast<uint16_t>(static_cast<uint16_t>(earliest) - stamp) + lat_);
+    }
     bool Dropped() const { return dropped_; }
+    // The fewest refreshes a picture is shown for (1, or 2 at an even 30: GXV_EVEN30_FLOOR). Given before Target.
+    // bounded: only for a picture that is two turns or more after the one before it (a picture of the 60 rhythm still on its way, or a turn that draws at the normal pace in a scene change, is not
+    // of the 30 rhythm), and only while the second refresh puts the picture at most ONE refresh past its own slot (its turn + L). Without the bound nothing gives the refreshes back at an even 30:
+    // one late picture, or the 60's pictures still in the queues at the step down to 30, left every later picture 1-5 refreshes later (tests/even30_floor_loop_test.cpp).
+    void SetFloor(unsigned vblanks, bool bounded = false) { floor_ = vblanks < 1 ? 1u : (vblanks > 2 ? 2u : vblanks); floorBounded_ = bounded; }
     // Between Target and Shown: this entry came straight after the previous callback returned (see Latency24).
     void NoteBacklog(bool censored) { censored_ = censored; }
     unsigned Latency() const { return lat_; }
@@ -722,6 +744,15 @@ public:
     // strikes are forgiven after 3600 pictures with the allowance on and none late. HoldAllowance(true): the guarded rule. GuardEngaged(): strikes so far (the "pace: pending hold" line).
     unsigned HoldAllowance(bool guarded = false) const { return align_ && lat_ > 3 && onTime_ >= 32u && (!guarded || sinceStrike_ >= guardNeed_) ? lat_ - 3 : 0; }
     unsigned GuardEngaged() const { return guardCount_; }
+    // GXV_PENDING_PAY: a late picture is paid for once. The allowance above goes to 0 at one late picture and needs 32 on time to come back; at L 5 the back end holds 3 pictures by design, so in
+    // between the old limit leaves out every third or fourth turn: one late picture cost about ten missed refreshes, and a GPU at 17.5 ms ran at 48 a second instead of 57. With it the allowance
+    // stays while the pictures are at most ONE vblank over their slot, and a late picture asks for ONE turn without a picture (PayCount goes up by one; the next ask waits kPayGap pictures, until the
+    // first turn's effect has come through). Two vblanks over, or a hitch: no allowance until 4 pictures were back within one: the old limit, for a back end that really is behind.
+    static constexpr unsigned kPayGap = 6;
+    uint32_t PayCount() const { return payN_; }
+    // GXV_TURN_ELASTIC: a game turn may start up to a refresh later than the rules allowed and its picture still meets its slot (L 4 or more, the last pictures on time).
+    bool TurnRoom() const { return align_ && lat_ > 3 && onTime_ >= 4u; }
+    unsigned PayAllowance() const { return align_ && lat_ > 3 && nearRun_ >= 4u ? lat_ - 3 : 0; }
     bool Aligned() const { return align_; }
     // earliest: the first vblank the picture can be on (counter + 1). valid / stamp: the picture's turn, if it has one.
     // Returns the vblank to show it on (earliest or later; never more than max_ + 1 later).
@@ -751,6 +782,16 @@ public:
                             dropped_ = true;
                         } else {
                             t = lastShown_ + 1;
+                        }
+                    }
+                    // GXV_EVEN30_FLOOR (SetFloor 2, at an even 30): a picture later than the largest latency was shown the moment it was ready, so a pipeline that makes 30 a second with
+                    // its pictures a few ms apart from the rhythm showed holds of 1, 2 and 3 refreshes. The one before keeps its two refreshes; the pictures behind it wait in the queue.
+                    if (floor_ > 1 && haveShown_ && !dropped_ &&
+                        !(floorBounded_ && ((havePrev_ && static_cast<int32_t>(curStamp_ - prevStamp_) < 2) || static_cast<int32_t>(lastShown_ + floor_ - (curStamp_ + lat_)) > 1))) {
+                        const uint32_t f = lastShown_ + floor_;
+                        if (static_cast<int32_t>(f - (static_cast<int32_t>(t - earliest) > 0 ? t : earliest)) > 0) {
+                            t = f;
+                            ++stats_.floored;
                         }
                     }
                     if (static_cast<int32_t>(t - earliest) > static_cast<int32_t>(max_ + 1)) t = earliest + max_ + 1;
@@ -792,6 +833,9 @@ public:
             } else if (late) armedRun_ = 0;
             else if (armed && ++armedRun_ >= 3600u && strikes_) { strikes_ = 0; guardNeed_ = 32u; }
         }
+        nearRun_ = curNatural_ <= lat_ + 1u ? (nearRun_ < 1000000u ? nearRun_ + 1u : nearRun_) : 0u;   // (GXV_PENDING_PAY, as the next line: before Adapt)
+        if (sincePay_ < 1000000u) ++sincePay_;
+        if (curNatural_ > lat_ && sincePay_ >= kPayGap) { ++payN_; sincePay_ = 0; }
         onTime_ = curNatural_ <= lat_ ? (onTime_ < 1000000u ? onTime_ + 1u : onTime_) : 0u;   // (pace25: before Adapt, which may move L)
         const int32_t lat = static_cast<int32_t>(shown - curStamp_);
         stats_.latSum += lat;
@@ -946,12 +990,16 @@ private:
     }
     Stats stats_;
     Latency24 l24_;
+    unsigned floor_ = 1;
+    bool floorBounded_ = false;
     bool align_ = false, cur_ = false, havePrev_ = false, haveShown_ = false, censored_ = false, curHeld_ = false, prevHeld_ = false;
     unsigned consec_ = 0, known_ = 0, knownOver_ = 0, probation_ = 0, probeMiss_ = 0, fails_ = 0, sinceRaise_ = 0, sinceDrop_ = 0;
     bool extDrop_ = false, extAllow_ = false, dropped_ = false, tight_ = false;   // (pace33)
     unsigned regretHold_ = 0;
     unsigned guardNeed_ = 32, strikes_ = 0, guardCount_ = 0, sinceStrike_ = 1000000u, armedRecent_ = 0, armedRun_ = 0;                        // (pace26) clean pictures the guarded allowance needs; strikes; guard engaged count
     unsigned onTime_ = 0;                                                         // (pace25) stamped pictures in a row that were ready by their slot at the L of the time
+    unsigned nearRun_ = 0, sincePay_ = 1000000u;                                  // GXV_PENDING_PAY
+    uint32_t payN_ = 0;
     unsigned calm_ = 0;                                                           // (PATCH10) clean pictures in a row
     unsigned sinceLower_ = 1000000u;                                              // (PATCH3) stamped pictures since L last came down
     uint32_t evPrevShown_ = 0, evPrevStamp_ = 0;

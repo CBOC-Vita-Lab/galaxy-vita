@@ -25,6 +25,7 @@ snprintf vsnprintf memcpy memset strlen memcmp strcmp getenv atol atoi
 min max abs fabs lround llround
 load store fetch_add exchange fetch_sub compare_exchange_strong
 clock_gettime sceKernelGetSystemTimeWide sceKernelGetSystemTimeLow sceKernelGetThreadId
+VblankCount64 BehindBy GuardEngaged HoldAllowance PayAllowance PayCount TurnRoom Nominal MarginUsNominal port_vgx_pending_allowance_set port_vgx_pending_pay_set port_vgx_turn_room_set
 vglSwapBuffers vglSetDisplayCallback sqrt fmax GXV_CB_LOG
 """.split())
 # Group 3 (fable31fix, 18 Nov): the other 52 callees of the seven functions, read against the .su files of the real Vita compile (check_display_stack.py --keep): header-only
@@ -35,7 +36,7 @@ Active Aligned Allow AllowDrop Behind Break Clear ClearStats Config Configure Co
 Latency Latency24On LatencyCensus LatencyLogOn Level MarginUs Next NoteBacklog NoteTight NowUs Pop PublishWindow QualityRung Reset SetExternalDrop SetSlack Shown Size Take Target Total
 WaitForSlot WaitLogOn WaitVblank fmax port_input_age_take port_pace_steady30_changes port_pace_steady30_engaged port_vgx_pace_divisor port_vgx_present_sync_mode
 port_vgx_queue_max_take sceDisplayGetVcount sceDisplayWaitVblankStart
-SpikeMode SpikeInit SpikeVetoDrop SpikeObserve SpikeFinish Observe NotePending HoldingExtra NoteDropVeto Allowance FormatLine SpikeRaise MaxLatency Armed Cfg port_vgx_backend_pending
+SpikeMode SpikeInit SpikeVetoDrop SpikeObserve SpikeFinish Observe NotePending HoldingExtra NoteDropVeto Allowance FormatLine SpikeRaise MaxLatency Armed Cfg port_vgx_backend_pending SetFloor port_hrw_even30
 FeelShown Pct
 """.split())
 

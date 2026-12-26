@@ -259,6 +259,12 @@ static void noteFrameState() {
     if (port_audio_irq_urgent) port_audio_irq_urgent(sFrame.done < sFrame.subFrames ? 1 : 0);
 }
 
+// GXV_AUDIO_LOADQ_MS (jingle, #56): the deeper device queue of a stage change (see aiClock). The game thread renews the hint every turn
+// while a scene is changing; it lapses by itself, so no path can leave the deep queue on in play.
+static std::atomic<int64_t> sLoadHintUntil{0};
+static std::atomic<bool> sDspFrameDone{true};  // every sub-frame of the last sync frame has been released
+extern "C" void port_audio_load_hint(void) { sLoadHintUntil.store(port_host_time_ns() + 500000000ll, std::memory_order_relaxed); }
+
 static void executePacket() {
     drainMix();  // (GXV_AUDIO_THREAD) the DSP does its commands in order: a sub-frame in flight is finished, its mail queued, first
     const std::vector<u32>& p = sPacket;
@@ -268,6 +274,7 @@ static void executePacket() {
     case 0x82:  // sync frame: `subFrames` sub-frames of 80 samples to render
         sFrame.subFrames = (w0 >> 16) & 0xFF;
         sFrame.done = 0;
+        sDspFrameDone.store(sFrame.subFrames == 0, std::memory_order_relaxed);
         sMixerLevel = (u16)(w0 & 0xFFFF);
         sFrame.outL = (s16*)(uintptr_t)(p.size() > 1 ? p[1] : 0);
         sFrame.outR = (s16*)(uintptr_t)(p.size() > 2 ? p[2] : 0);
@@ -301,6 +308,7 @@ static void executePacket() {
         // Other control words need no reply.
         break;
     }
+    sDspFrameDone.store(sFrame.done >= sFrame.subFrames, std::memory_order_relaxed);
     noteFrameState();  // (GXV_AUDIO_HOLD; before the guest CPU can go back to the game thread)
     port_irq_raise(PORT_IRQ_DSP);
 }
@@ -413,10 +421,11 @@ extern "C" int __attribute__((weak)) port_audio_take_speaker_stats(unsigned* und
 
 // Blocks JAudio had to fill with a held sample because the DSP frame for them was not finished (JASDriver::readDspBuffer):
 // a dropout the "replayed" count does not see, since the game did answer the AI interrupt in time.
-static std::atomic<u32> sDspHolds{0}, sDspHolds5{0};
+static std::atomic<u32> sDspHolds{0}, sDspHolds5{0}, sDspHoldsAll{0};  // (All: never cleared, the "audio-load:" line)
 extern "C" void port_audio_note_dsp_hold(void) {
     sDspHolds.fetch_add(1, std::memory_order_relaxed);
     sDspHolds5.fetch_add(1, std::memory_order_relaxed);  // (the 5 s line)
+    sDspHoldsAll.fetch_add(1, std::memory_order_relaxed);
 }
 
 // GXV_AUDIO_CPU1 set (0 or 1), or GXV_AUDIO_STATS=1 (platform/src/os/os_thread.cpp counts): every 5 s, where the game's audio thread ran
@@ -531,6 +540,24 @@ static void aiClock() {
             port_log("audio: device queue target %ld ms (PETARI_AUDIO_QUEUE_MS)", ms);
         }
     }
+    // GXV_AUDIO_LOADQ_MS=<ms> (default 200 on the console, 0 = off): while a scene is changing (port_audio_load_hint) the device queue may
+    // grow to this, so a game thread that takes no interrupts for up to <ms> - kLow still leaves no hole in the sound. kTarget - kLow alone
+    // is 22-39 ms; load turns of 100-220 ms are in console logs. Blocks above kTarget are asked for only when the DSP frame of the block
+    // before is rendered, at most two a block's duration. After the hint lapses the extra depth drains at half speed; in play it is zero.
+#if defined(__vita__)
+    int64_t kLoad = 200000000;
+#else
+    int64_t kLoad = 0;
+#endif
+    if (const char* q = getenv("GXV_AUDIO_LOADQ_MS"); q && *q) {
+        const long ms = strtol(q, nullptr, 10);
+        kLoad = (ms > 260 ? 260 : ms < 0 ? 0 : ms) * 1000000ll;  // (the ring holds 341 ms at 48 kHz)
+    }
+    int64_t loadExtra = 0, loadLast = port_host_time_ns(), lastSubmit = 0;
+    // (one "audio-load:" line per stage change, switch on or off)
+    int64_t loadFrom = 0, loadPeak = 0, loadFloor = INT64_MAX;
+    u32 loadLate = 0, loadHolds = 0;
+    int loadUnder = 0;
     int64_t next = port_host_time_ns();  // start of the next block (timer pacing)
     u32 answered = sDmaLatched.load();
     u32 blocks = 0, late = 0, lateRun = 0, lateRunMax = 0;
@@ -569,9 +596,36 @@ static void aiClock() {
         int64_t dur = frames ? (int64_t)frames * 1000000000ll / (rate ? rate : 32000) : 5000000;
         int64_t now = port_host_time_ns();
         int64_t queued = port_audio_queued_ns();  // < 0: no device
+        const bool loading = now < sLoadHintUntil.load(std::memory_order_relaxed);
+        if (loading && kLoad > kTarget) {
+            loadExtra = kLoad - kTarget;
+        } else if (loadExtra > 0) {
+            loadExtra -= (now - loadLast) / 2;
+            if (loadExtra < 0) loadExtra = 0;
+        }
+        loadLast = now;
+        if (loading) {
+            if (!loadFrom) {
+                loadFrom = now;
+                loadPeak = 0;
+                loadFloor = INT64_MAX;
+                loadLate = 0;
+                loadHolds = sDspHoldsAll.load(std::memory_order_relaxed);
+                loadUnder = port_audio_underruns();
+            }
+            if (queued > loadPeak) loadPeak = queued;
+            if (queued >= 0 && queued < loadFloor) loadFloor = queued;
+        } else if (loadFrom) {
+            if (port_log_summary) {
+                port_log_summary("audio-load: stage change %.1f s, GXV_AUDIO_LOADQ_MS=%d: queued %.0f-%.0f ms, %u late blocks (silence), %u DSP late, %d device underruns",
+                                 (now - loadFrom) / 1e9, static_cast<int>(kLoad / 1000000), loadFloor == INT64_MAX ? 0.0 : loadFloor / 1e6, loadPeak / 1e6,
+                                 loadLate, sDspHoldsAll.load(std::memory_order_relaxed) - loadHolds, port_audio_underruns() - loadUnder);
+            }
+            loadFrom = 0;
+        }
         if (queued >= 0) {
-            if (queued > kTarget) {
-                int64_t wait = queued - kTarget;
+            if (queued > kTarget + loadExtra) {
+                int64_t wait = queued - kTarget - loadExtra;
                 port_host_sleep_ns(wait < 4000000 ? wait : 4000000);
                 continue;
             }
@@ -599,11 +653,18 @@ static void aiClock() {
             }
             late++;
             late5++;
+            if (loadFrom) loadLate++;
             lateBlock = true;
             if (++lateRun > lateRunMax) lateRunMax = lateRun;
         } else {
             lateRun = 0;
+            // (GXV_AUDIO_LOADQ_MS) filling above the normal depth: never ahead of the DSP
+            if (queued > kTarget && (!sDspFrameDone.load(std::memory_order_relaxed) || now - lastSubmit < dur / 2)) {
+                port_host_sleep_ns(500000);
+                continue;
+            }
         }
+        lastSubmit = now;
         answered = sDmaLatched.load();
         u32 addr = sDmaAddr.load();
         frames = sDmaLen.load() / 4;

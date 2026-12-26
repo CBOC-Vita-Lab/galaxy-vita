@@ -79,6 +79,14 @@ static void TestPrecedence() {
     Expand(0, [](const char*) { return false; }, [&](const char*, float) { ++emitted; });
     CHECK(emitted == 0, "level 0 expands to nothing");
 }
+static void TestPieceNear() {
+    for (float d : {3500.0f, 4500.0f, 6000.0f}) {
+        CHECK(PieceNear(d, 8000.0f, false) == 8000.0f, "Performance: never nearer than the floor");
+        CHECK(PieceNear(d, 8000.0f, true) == d, "Quality keeps its own distance");
+        CHECK(PieceNear(d, 0.0f, false) == d, "0 = as before");
+    }
+    CHECK(PieceNear(9000.0f, 8000.0f, false) == 9000.0f, "a farther rule stays");
+}
 static void TestSkipCadence() {
     for (int n = 2; n <= 4; ++n) {
         int maxRun = 0, run = 0, made = 0, total = 6000;
@@ -168,7 +176,7 @@ static void TestPbStricter() {
     }
 }
 int main() {
-    TestTable(); TestPrecedence(); TestSkipCadence(); TestMoveGuard(); TestPieceThin(); TestDistance(); TestPbStricter();
+    TestTable(); TestPrecedence(); TestPieceNear(); TestSkipCadence(); TestMoveGuard(); TestPieceThin(); TestDistance(); TestPbStricter();
     std::printf(fails ? "cpulod: %d FAILED\n" : "cpulod: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

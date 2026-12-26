@@ -11,10 +11,12 @@
 #include "vgx_hrw_capfix.h" // (GXV_HRW_CAPFIX)
 #include "vgx_indcap_vis.h" // (GXV_INDCAP_VIS)
 #include "vgx_indcap_readers.h"
+#include "vgx_fresh_copy.h" // (GXV_HRW_COPY_CARRY)
 #include "vgx_indcap_peek.h" // (GXV_INDCAP_PEEK: the front end only writes the marker; the render thread decides)
 #include "vgx_state.h"
 #include "vgx_arena.h"
 #include "vgx_fesplit.h"
+#include "vgx_recsig.h"
 #include "vgx_static_template.h"
 #include "vgx_water.h"
 #include "vgx_texproof.h"
@@ -822,6 +824,16 @@ uint8_t SwapTable(int t) {
 
 uint64_t g_tevDualKeys = 0; // (GXV_TEVIN_PREWRAP: fragment keys built with a wrapped-copy row; tests)
 // fs24: GXV_FS_HALF_FOG draws (a block made for a kFogHalfBit key; wide: |bs| > 4096, FogHalfLanes) and GXV_FS_NOCOLOR draws / variants made ("fogfs24:" line)
+// GXV_FOG_NIL=2 (default 0: nothing; count only, no picture changes): the TEV blocks made with a fog, and the ones whose fog is 0 over the whole depth range, on the "fogfs24:" line.
+// Melee HD leaves such a fog out of the shader (Green Greens). Whether Galaxy has one is not known; a shader without the fog text may not be in the pack.
+std::atomic<uint64_t> g_fogNilAsked{0}, g_fogNilFound{0};
+int FogNilMode() { return VGX_KNOB(static_cast<int>(EnvInt("GXV_FOG_NIL", 0))); }
+// type: 2 linear, 4 exp, 5 exp2 (6 and 7 are not 0 where the factor is). The factor grows with the depth for a >= 0 and is made from a, b, c as in the shader.
+bool FogNilOver(int type, bool ortho, float a, float b, float c, float zn, float zf) {
+    if (type != 2 && type != 4 && type != 5) return false;
+    for (const float z : {zn, zf}) if (!((ortho ? a * z : a / std::max(b - z, 0.000001f)) - c <= 0.0f)) return false; // (a NaN is not nil)
+    return true;
+}
 std::atomic<uint64_t> g_fogHalfDraws{0}, g_fogHalfWide{0}, g_noColorDraws{0}, g_noColorMade{0};
 uint64_t g_tevInCanonKeys = 0; // (GXV_TEVIN_CANON: key builds left unmarked although a register was out of range; tests)
 // GXV_IND_FLAT (vgx_indflat.h; stage key ind_flat): 0 (default) off; 1 simple warps of blended draws read the plain coordinate; 2 all draws.
@@ -1650,6 +1662,35 @@ __attribute__((noinline)) FogVtxCoef FogLinearCached(split::BlockCtx& ctx,
 // (reads of the registers: TEV colour / konst registers, BP 0x06-0x0E, 0x25-0x26, 0x42, 0xEE-0xF4; of the key: fog,
 // numIndStages (the split sends exactly these: vgx_fesplit.cpp, Tev))
 uint64_t TevInPrewrapKeys() { return g_tevDualKeys; } // (tests)
+// GXV_FIX_SUSCALE: "texscale:" in the basic log, once per indirect map / coordinate size (at most 16 lines): the lookup was corrected, or (base) the
+// coordinate has the indirect map's size and the colour texture read with it has another: that one is not corrected, the line says it exists.
+static __attribute__((noinline)) void SuScaleNote(const FsKey& fs, const uint32_t* bp, const uint16_t texW[8], const uint16_t texH[8], int i, bool fixed) {
+    static std::atomic<uint32_t> seen[16];
+    const unsigned c = fs.ind[i].texCoord & 7u, im = fs.ind[i].texMap & 7u;
+    const unsigned w = (bp[0x30 + 2 * c] & 0xFFFFu) + 1u, h = (bp[0x31 + 2 * c] & 0xFFFFu) + 1u;
+    unsigned bw = w, bh = h;
+    if (!fixed) {
+        if (w != texW[im] || h != texH[im]) return;
+        bool found = false;
+        for (int s = 0; s < fs.numStages && !found; ++s) {
+            const unsigned m = fs.stage[s].texMap & 7u;
+            if (fs.stage[s].texEnable && fs.stage[s].texCoord == c && texW[m] && (texW[m] != w || texH[m] != h)) { bw = texW[m]; bh = texH[m]; found = true; }
+        }
+        if (!found) return;
+    }
+    const uint32_t id = (bw * 73856093u ^ bh * 19349663u ^ texW[im] * 83492791u ^ texH[im] * 2654435761u ^ (fixed ? 1u : 0u)) | 1u;
+    for (auto& e : seen) {
+        uint32_t v = e.load(std::memory_order_relaxed);
+        if (v == id) return;
+        if (v == 0 && e.compare_exchange_strong(v, id, std::memory_order_relaxed)) {
+            if (port_log_summary)
+                port_log_summary("texscale: %s: coordinate %u is %ux%u texels, colour texture %ux%u, indirect map %ux%u (GXV_FIX_SUSCALE)",
+                                 fixed ? "indirect lookup corrected" : "base NOT corrected", c, w, h, bw, bh, static_cast<unsigned>(texW[im]), static_cast<unsigned>(texH[im]));
+            return;
+        }
+        if (v == id) return;
+    }
+}
 void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint16_t texW[8], const uint16_t texH[8], bool fold) {
     float tb[128]; // (28 rows, and the four of GXV_TEVIN_PREWRAP's wrapped copies)
     const uint32_t tevLen = static_cast<uint32_t>(FsTevCount(fs)) * 4;
@@ -1696,6 +1737,12 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
         if (fs.fog & 8) { tb[TEV_FOG + 0] = a; tb[TEV_FOG + 1] = 0; }
         else { tb[TEV_FOG + 0] = a * sh; tb[TEV_FOG + 1] = bm * sh / 16777216.0f; }
         tb[TEV_FOG + 2] = FogFloat(g.bp[0xF1]);
+        if (__builtin_expect(FogNilMode() == 2, 0)) {
+            const float sz = u2f(g.xfReg[0x1C]), oz = u2f(g.xfReg[0x1F]);
+            g_fogNilAsked.fetch_add(1, std::memory_order_relaxed);
+            if (FogNilOver(fs.fog & 7, (fs.fog & 8) != 0, tb[TEV_FOG + 0], tb[TEV_FOG + 1], tb[TEV_FOG + 2], std::max((oz - sz) / 16777215.0f, 0.0f), std::min(oz / 16777215.0f, 1.0f)))
+                g_fogNilFound.fetch_add(1, std::memory_order_relaxed);
+        }
         if (fs.fog & kFogVtxBit) {
             // GXV_FOGVTX: the fragment shader gets c1 (x) and c0 (w) of clamp(c1 * v_fog + c0): FogVtxCoeffs. The depth range is
             // the one BuildRenderState gives glDepthRange; the projection's parameters travel with the projection block (split:
@@ -1742,6 +1789,12 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
             float* o = &tb[TEV_INDSCALE + i * 4];
             o[0] = Pow2Exp(-static_cast<int>(bits(r, 0, 4)));
             o[1] = Pow2Exp(-static_cast<int>(bits(r, 4, 4)));
+            if (FixSuScale()) { // (the coordinate's own texel size, BP 0x30 + 2c: vgx_fixes.h IndSuScale)
+                float su[2];
+                const bool fixed = fixes::IndSuScale(fs, g.bp, texW, texH, i, su);
+                if (fixed) { o[0] *= su[0]; o[1] *= su[1]; }
+                SuScaleNote(fs, g.bp, texW, texH, i, fixed);
+            }
         }
         // Texture sizes per texmap: indirect offsets are in texels.
         for (int m = 0; m < 8; ++m) {
@@ -1767,7 +1820,9 @@ void split::BuildTevC(BlockCtx& bc, const State& g, const FsKey& fs, const uint1
 // draws that differ only in their model-view matrix (grass blades, crowd
 // sprites, particles: hundreds per frame in this game) share one uniform set
 // and merge into a single draw call. GXV_SOFTXFORM=<max verts>, 0 = off.
+static uint32_t g_softRaise = 0; // (GXV_SHV_JOIN: the limit while a volume mesh is drawn, ShvEmitMesh)
 uint32_t SoftXformLimit() {
+    if (__builtin_expect(g_softRaise != 0, 0)) return g_softRaise;
     const uint32_t n = static_cast<uint32_t>(VGX_KNOB(static_cast<uint32_t>(EnvInt("GXV_SOFTXFORM", 128))));
     return n;
 }
@@ -2732,7 +2787,7 @@ inline bool PixDrop(uint32_t idxCount, uint8_t zero) {
 inline bool PixDrop(uint32_t idxCount) { return PixDrop(idxCount, cur.pixZero); }
 // fs24: the "fogfs24:" line every 10 s while GXV_FS_HALF_FOG or GXV_FS_NOCOLOR is on (totals since the start; the front end's draws, not pictures).
 void FogFs24Log() {
-    if (!FsHalfFogMode() && !FsNoColorMode()) return;
+    if (!FsHalfFogMode() && !FsNoColorMode() && FogNilMode() != 2) return;
     static auto last = FeClock::Picture();
     const auto now = FeClock::Picture();
     if (now - last < std::chrono::seconds(10)) return;
@@ -2742,13 +2797,18 @@ void FogFs24Log() {
         if (k.fog & kFogVtxBit) ++nFogKeys;
         if (k.fog & kFogHalfBit) ++nHalfFog;
     }
-    char line[440];
+    char line[540];
     std::snprintf(line, sizeof line,
                   "fogfs24: GXV_FS_HALF_FOG=%d: %llu draws with half-exact fog lanes (%llu with |bs| > 4096: must be 0), %u of %u vertex-fog fragment keys marked for half; "
                   "GXV_FS_NOCOLOR=%d: %llu draws with the colorDead variant, %llu variants made",
                   FsHalfFogMode() ? 1 : 0, static_cast<unsigned long long>(g_fogHalfDraws.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_fogHalfWide.load(std::memory_order_relaxed)), nHalfFog, nFogKeys, FsNoColorMode() ? 1 : 0,
                   static_cast<unsigned long long>(g_noColorDraws.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_noColorMade.load(std::memory_order_relaxed)));
+    if (FogNilMode() == 2) {
+        const size_t at = std::strlen(line);
+        std::snprintf(line + at, sizeof line - at, "; GXV_FOG_NIL=2: %llu of %llu fogged blocks add nothing", static_cast<unsigned long long>(g_fogNilFound.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_fogNilAsked.load(std::memory_order_relaxed)));
+    }
     if (port_log_summary) port_log_summary("%s", line);
     else std::fprintf(stderr, "[vgx] %s\n", line);
 }
@@ -3738,6 +3798,96 @@ static uint32_t FoldRegs(uint32_t layoutMask, uint32_t count) {
 // Internal job tag, not a GX opcode. A set bit at i ends a strip at
 // vertex i. Restarting winding there avoids any connector triangles.
 constexpr uint8_t kColdStripJob = 2;
+// ================================================================ shadow volume batch (GXV_SHV_REPEAT, GXV_SHV_JOIN)
+// The game draws each shadow volume twice (ShadowVolumeDrawer::draw): its far faces add 4 to the EFB's alpha, its near faces take 4 away. The two passes differ
+// in cull mode and blend, so no volume's draw could join another's: 2 records, 2 GL draws and two rounds of state for every shadow in the picture.
+// GXV_SHV_REPEAT=1: the game sends every volume's far faces first, then the near faces' state and PORT_SHV_REPEAT: the front end makes the records since
+// PORT_SHV_BEGIN once more with that cull mode and blend (FinishRepeat: the same vertices, indices, shaders and blocks). The near faces cost no stream, no list
+// call and no vertices. The additions come before the subtractions: the sum at a pixel is the same while it does not pass 255. A pixel gets an addition from every
+// volume whose far face is behind what is drawn there, also from those that lie behind it whole, so a busy view can pass it (Honeyhive: 211 volumes in a pass):
+// ShvAccount keeps the additions over each cell of a grid and, before one could pass 255, closes the part so far (its near faces are made at once).
+// GXV_SHV_JOIN=1 (with it): a volume mesh of at most GXV_SHV_JOIN_VERTS (160) joined vertices goes into the frame's arena and through the CPU transform, as every
+// draw of up to GXV_SOFTXFORM vertices does: consecutive volumes then have the same blocks and are one record. The same shader programs (the key does not know
+// who transforms).
+//   1: vertices joined when all their bytes are equal; only the first kShvBatchMax draws of a pass may join a record: a joined record has one rectangle for the
+//      stencil pass's overlap grid (SsTileAdd), so the count it finds can be too high by the joined draws: 40 leaves 23 of the 63 for the overlaps of the rest.
+//   2: vertices joined by position alone while no shader reads anything else (ShvPosOnly: no lit or vertex-coloured channel, no texgen; the game's sphere has
+//      62 positions but 264 different position / normal pairs, its cylinder 80 and 112: only the cylinder was under the limit), and every draw of the pass may
+//      join: each keeps its own rectangle for the overlap grid (g_shvRect, DrawRec::clearRgba).
+constexpr uint8_t kShvMeshJob = 3; // (internal job tag, as kColdStripJob: the indices are mesh j.idxOffset's)
+constexpr uint32_t kShvMeshMax = 16, kShvBatchMax = 40, kShvRecordMax = 200; // (the last: DrawRec::joined counts to 255)
+static std::unique_ptr<const ShvMesh> g_shvMesh[kShvMeshMax]; // (written by the player before the first job that names it; never changed after)
+static uint32_t g_shvMeshes = 0;
+static uint32_t g_shvDraw = 0; // (ShvEmitMesh: mesh id + 1 of the draw EmitDraw is making)
+static bool g_shvOpen = false; // (between the pass's two markers)
+static uint32_t g_shvJobs = 0; // (the dynamic draws of the open pass)
+static std::vector<EfbRect> g_shvRect; // (GXV_SHV_JOIN=2: the pixel bounds of the picture's dynamic volume draws, in their order; w 0: not known. Player only.)
+constexpr uint32_t kShvVolumeDraws = 4; // (the most draws of one volume in the game is 3)
+constexpr int kShvCell = 32, kShvGX = 20, kShvGY = 17; // (640 x 528 and what is beyond it in the last cells)
+static uint8_t g_shvGrid[kShvGX * kShvGY]; // (additions over each cell since the last near faces, but for the whole-picture ones)
+static uint8_t g_shvVol = 0; // (0: the pass has no PORT_SHV_VOLUME marker, 1: the next draw is a volume's first, 2: inside a volume)
+static uint32_t g_shvWhole = 0, g_shvTop = 0; // (draws whose bounds are not known; the grid's highest cell)
+static uint32_t g_shvJoined = 0, g_shvCulled = 0; // (of them, volume meshes; meshes outside the view)
+// (GXV_SHV_REPEAT) the open pass: the command its first draw is, and the programs its draws have, whose variant with the near faces' blend the warm-up list gets.
+static size_t g_shvCmd = 0;
+static uint64_t g_shvFrame = 0;
+static struct { uint16_t vs, fs; uint32_t layout; } g_shvProg[8];
+static uint32_t g_shvProgs = 0;
+static struct { uint64_t passes = 0, records = 0, joined = 0, noMesh = 0, lost = 0, culled = 0, parts = 0; } g_shvCtr;
+static void ShvNoteProgram(uint16_t vs, uint16_t fs, uint32_t layout) {
+    for (uint32_t i = 0; i < g_shvProgs; ++i)
+        if (g_shvProg[i].vs == vs && g_shvProg[i].fs == fs && g_shvProg[i].layout == layout) return;
+    if (g_shvProgs < 8) { g_shvProg[g_shvProgs].vs = vs; g_shvProg[g_shvProgs].fs = fs; g_shvProg[g_shvProgs++].layout = layout; }
+}
+bool g_shvJoin = false;
+int ShvMode() {
+    const int m = static_cast<int>(VGX_KNOB([] () -> int {
+        // (not with the paths that take the player's draws elsewhere, or read the draw's stream themselves)
+        for (const char* off : {"GXV_FE_TWOCORE", "GXV_J3DNATIVE", "GXV_DRAWPIPE", "GXV_PIPE25", "GXV_OCCLCULL"})
+            if (EnvInt(off, 0) != 0) return 0;
+        if (EnvInt("GXV_SHV_REPEAT", 0) <= 0) return 0;
+        return EnvInt("GXV_SHV_JOIN", 0) > 0 && EnvInt("GXV_NOMERGE", 0) == 0 && RigidMergeLearnMax() == 0 ? (EnvInt("GXV_SHV_JOIN", 0) >= 2 ? 3 : 2) : 1;
+    }()));
+    return m;
+}
+// GXV_SHV_REPEAT=1 without the join (the default): a volume's near faces are made right behind its far faces (at the next PORT_SHV_VOLUME, or the pass's end), so the
+// back end gets the very commands of the game's own order, near faces with the far faces' uniforms still in place; only the stream, the list calls and the front
+// end's second look at every volume are saved. 2: all far faces, then all near faces, as the join (GXV_SHV_JOIN) needs it.
+static bool ShvPaired() {
+    return VGX_KNOB(ShvMode() == 1 && EnvInt("GXV_SHV_REPEAT", 0) == 1) != 0;
+}
+uint32_t ShvMeshLimit() {
+    const uint32_t n = static_cast<uint32_t>(VGX_KNOB(static_cast<uint32_t>(std::clamp<long>(EnvInt("GXV_SHV_JOIN_VERTS", 160), 8, 512))));
+    return n;
+}
+// The registers of the moment: does the vertex shader read a vertex's position only? (BuildVsKey: no texgen; no channel lit or coloured by the vertex.)
+bool ShvPosOnly() {
+    if (ShvMode() < 3 || (g.xfReg[0x3F] & 15u) != 0 || (g.bp[0x00] & 15u) != 0) return false;
+    const uint32_t chans = g.xfReg[0x09] & 3u;
+    for (uint32_t i = 0; i < 4; ++i)
+        if ((i & 1u) < chans && (g.xfReg[0x0E + i] & 3u) != 0) return false; // (bit 0: material from the vertex, bit 1: lit)
+    return true;
+}
+uint32_t ShvMeshAdd(ShvMesh&& m) {
+    for (uint32_t i = 0; i < g_shvMeshes; ++i)
+        if (g_shvMesh[i]->posOnly == m.posOnly && g_shvMesh[i]->layoutMask == m.layoutMask && g_shvMesh[i]->verts == m.verts && g_shvMesh[i]->idx == m.idx) return i + 1;
+    if (g_shvMeshes >= kShvMeshMax) return 0;
+    float mn[3] = {3e38f, 3e38f, 3e38f}, mx[3] = {-3e38f, -3e38f, -3e38f};
+    for (uint32_t i = 0; i < m.count; ++i) {
+        float p[3];
+        std::memcpy(p, m.verts.data() + static_cast<size_t>(i) * m.stride, 12);
+        for (int k = 0; k < 3; ++k) {
+            if (!std::isfinite(p[k])) return 0;
+            mn[k] = std::min(mn[k], p[k]);
+            mx[k] = std::max(mx[k], p[k]);
+        }
+    }
+    for (int c = 0; c < 8; ++c)
+        for (int k = 0; k < 3; ++k) m.corner[c][k] = (c >> k) & 1 ? mx[k] : mn[k];
+    g_shvMesh[g_shvMeshes] = std::make_unique<const ShvMesh>(std::move(m));
+    return ++g_shvMeshes;
+}
+
 // (fe312: a joined run of cold strips: its strip-by-strip index loop out of line, so FinishDraw keeps one inlined PrimIndices)
 __attribute__((noinline)) static void ColdStripIndices(uint32_t ends, uint32_t base, uint16_t* out);
 static inline uint32_t PrimIndexCount(uint8_t gxPrim, uint32_t count) {
@@ -4816,7 +4966,7 @@ uint32_t split::FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& s
     uint32_t base = abs ? j.first : 0; // what the new primitive's 0-based indices are offset by
     const int last = *c.lastDraw;
     // (GXV_HUD_NATIVE: a 2D draw never joins a 3D record or the other way round; the flag is 0 for every draw with the switch off)
-    bool noMerge = VGX_KNOB(EnvInt("GXV_NOMERGE", 0) != 0) != 0 ||
+    bool noMerge = VGX_KNOB(EnvInt("GXV_NOMERGE", 0) != 0) != 0 || j.padTwin != 0 ||
                    (last >= 0 && last == static_cast<int>(draws.size()) - 1 && (draws[last].hud != ((j.cover >> 2) & 1u) || draws[last].owner != j.owner ||
                                                                                  draws[last].depthMark != j.depthMark || draws[last].playerMark != j.playerMark));
 #if PORT_RUNTIME_DIAGNOSTICS
@@ -4935,12 +5085,31 @@ uint32_t split::FinishDraw(FinishCtx& c, const DrawJob& j, const DrawStateRef& s
     if (j.gxPrim == kColdStripJob) {
         ColdStripIndices(j.idxOffset, base, idx.data() + io);
         rec->joined = static_cast<uint8_t>(std::min(255, int(rec->joined) + __builtin_popcount(j.idxOffset) - 1));
+    } else if (__builtin_expect(j.gxPrim == kShvMeshJob, 0)) {
+        const std::vector<uint16_t>& in = g_shvMesh[j.idxOffset]->idx;
+        uint16_t* const out = idx.data() + io;
+        for (size_t i = 0; i < in.size(); ++i) out[i] = static_cast<uint16_t>(base + in[i]);
     } else {
         PrimIndices(j.gxPrim, j.count, base, idx.data() + io);
     }
     rec->vtxCount += j.count;
     rec->idxCount += j.idxCount;
     return made;
+}
+
+uint32_t split::FinishRepeat(FinishCtx& c, uint32_t src, const DrawStateRef& st) {
+    DrawRec r = (*c.draws)[src]; // (a copy: the list may move)
+    r.rs.cull = st.rs->cull;
+    r.rs.blend = st.rs->blend;
+    r.rs.blendSrc = st.rs->blendSrc;
+    r.rs.blendDst = st.rs->blendDst;
+    r.rs.blendEq = st.rs->blendEq;
+    c.draws->push_back(r);
+    DrawStateRef own = st;
+    own.vsId = r.vsId;
+    own.useFs = r.fsId;
+    RegisterDraw(c, own, r.layoutMask);
+    return static_cast<uint32_t>(c.draws->size() - 1);
 }
 
 // ---- packed static runs: the matrices (GXV_VTXPACK; the runs themselves: vgx_dlcache.cpp "packed static runs")
@@ -5232,6 +5401,7 @@ void EnumNote(uint16_t vsId, uint16_t fsId, uint32_t layoutMask, uint32_t blendK
 }
 void WarmNote(uint16_t vsId, uint16_t fsId, uint32_t layoutMask, uint32_t blendKey) {
     if (__builtin_expect(g_enumDry, 0)) { EnumNote(vsId, fsId, layoutMask, blendKey); return; } // (precomp26)
+    if (__builtin_expect(g_shvOpen, 0)) ShvNoteProgram(vsId, fsId, layoutMask); // (GXV_SHV_REPEAT)
     ++g_pw.derived;
     const uint32_t stage = port_scene_key ? port_scene_key() : 0;
     if (stage != g_pw.stageKey) { g_pw.stageKey = stage; g_pwSent.clear(); }
@@ -5266,9 +5436,73 @@ void PrewarmCounters(uint64_t out[7]) {
     out[0] = g_pw.scopes; out[1] = g_pw.draws; out[2] = g_pw.derived; out[3] = g_pw.queued; out[4] = g_pw.alt; out[5] = g_pw.leaked; out[6] = g_pw.unmatched;
 }
 
+// (GXV_SHV_REPEAT) the draws since g_shvCmd once more, with `rs`'s cull mode and blend; a new part of the pass begins behind them.
+static void ShvClosePart(const RenderState& rs) {
+    const split::DrawStateRef st{cur.vsId, cur.useFs, 0, ~0u, &rs, cur.tex}; // (no draw's serial: the next draw compares its state in full)
+    const size_t end = g_buf.cmds.size();
+    for (size_t i = g_shvCmd; i < end; ++i) {
+        const Cmd c = g_buf.cmds[i];
+        if (c.type != CMD_DRAW) continue;
+        ++g_jobSeq;
+        ++g_shvCtr.records;
+        if (split::g_on) {
+            split::DrawJob j;
+            j.kind = split::JOB_REPEAT;
+            j.first = c.arg;
+            g_buf.cmds.push_back(Cmd{CMD_DRAW, split::Job(j, st)});
+            g_lastDraw = 0;
+        } else {
+            split::FinishCtx fc = MainFinishCtx();
+            split::FinishRepeat(fc, c.arg, st);
+        }
+    }
+    ++g_shvCtr.parts;
+    g_shvCmd = g_buf.cmds.size();
+    std::memset(g_shvGrid, 0, sizeof g_shvGrid);
+    g_shvWhole = g_shvTop = 0;
+}
+// (the near faces' render state from the far faces': ShadowVolumeDrawer draws those CULL_FRONT with blend ONE ONE, these CULL_BACK and subtracting)
+static RenderState ShvNear() {
+    RenderState rs = cur.rs;
+    rs.cull = rs.cull == CULL_FRONT ? CULL_BACK : CULL_FRONT;
+    rs.blend = 1; rs.blendEq = BE_REVSUB; rs.blendSrc = BF_ONE; rs.blendDst = BF_ONE;
+    return rs;
+}
+// (GXV_SHV_REPEAT) draw `j` of the open pass, before it is recorded: closes the part when its addition could take a pixel past 255.
+__attribute__((noinline)) static void ShvAccount(const split::DrawJob& j) {
+    if (g_shvFrame != CurrentFrame() || g_shvCmd > g_buf.cmds.size()) return; // (ShvMarker counts it)
+    const uint32_t a = static_cast<uint32_t>(std::clamp<int>(g.tevReg[1][3], 1, 255)); // (the volumes' constant alpha: register 0's; 4 in the game)
+    const uint32_t most = std::min(63u, 255u / a);
+    const bool known = j.ab && j.abW > 0 && j.abH > 0;
+    int x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+    if (known) {
+        x0 = std::clamp(j.abX / kShvCell, 0, kShvGX - 1); x1 = std::clamp((j.abX + j.abW - 1) / kShvCell, 0, kShvGX - 1);
+        y0 = std::clamp(j.abY / kShvCell, 0, kShvGY - 1); y1 = std::clamp((j.abY + j.abH - 1) / kShvCell, 0, kShvGY - 1);
+    }
+    uint32_t top = known ? 0u : g_shvTop;
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) top = std::max<uint32_t>(top, g_shvGrid[y * kShvGX + x]);
+    // (a volume of several draws - the game's box and line: three - is a closed body only as a whole: cut between its draws, a near face would be taken away where its far face
+    // is not added yet, stop at 0, and the far face added later would stay as a shadow. So at a volume's first draw only, with room for its other draws anywhere.)
+    const bool full = g_shvVol == 0 ? top + g_shvWhole + 1 > most : g_shvVol == 1 && g_shvTop + g_shvWhole + kShvVolumeDraws > most;
+    if (g_shvVol == 1) g_shvVol = 2;
+    if (full && g_shvCmd < g_buf.cmds.size()) {
+        ShvClosePart(ShvNear());
+        top = 0;
+    }
+    if (!known) { ++g_shvWhole; return; }
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) ++g_shvGrid[y * kShvGX + x];
+    g_shvTop = std::max(g_shvTop, top + 1);
+}
+
 // The record part of a draw: here, or (front-end split) a placeholder command and a job for the finishing thread.
 static inline void FinishOrSend(const split::DrawJob& j, const split::DrawStateRef* over = nullptr) {
     const split::DrawStateRef st = over ? *over : CurStateRef();
+    if (__builtin_expect(g_shvOpen, 0)) {
+        ShvNoteProgram(st.vsId, st.useFs, j.layoutMask);
+        if (!g_warmScope && !(g_shvVol != 0 && ShvPaired())) ShvAccount(j); // (paired: one volume's additions at a time)
+    }
     if (__builtin_expect(g_warmScope, 0)) {
         // (prewarm24: a draw that came here by a way EmitDraw / EmitStaticDraw do not take inside the scope - a templated J3D run -: its
         // variant, and it is not drawn; a dynamic draw's vertices stay in the arena unused)
@@ -5322,6 +5556,72 @@ static inline void FinishOrSend(const split::DrawJob& j, const split::DrawStateR
     split::FinishCtx c = MainFinishCtx();
     if (j.kind == split::JOB_STATIC) split::FinishStatic(c, j, st);
     else split::FinishDraw(c, j, st);
+}
+
+void ShvNoMesh() { ++g_shvCtr.noMesh; }
+namespace { bool ShvMeshOutside(const ShvMesh& m); }
+void ShvMarker(uint32_t sub) {
+    if (ShvMode() == 0) return;
+    if (sub == 1) {
+        g_shvOpen = true;
+        g_shvCmd = g_buf.cmds.size();
+        if (g_shvFrame != CurrentFrame()) g_shvRect.clear();
+        g_shvFrame = CurrentFrame();
+        std::memset(g_shvGrid, 0, sizeof g_shvGrid);
+        g_shvWhole = g_shvTop = 0;
+        g_shvVol = 0;
+        g_shvJobs = g_shvJoined = g_shvCulled = g_shvProgs = 0;
+        g_shvJoin = ShvMode() >= 2 && !g_warmScope;
+        return;
+    }
+    if (!g_shvOpen) return;
+    if (sub == 3) {
+        if (g_shvVol != 0 && ShvPaired() && !g_warmScope && g_shvFrame == CurrentFrame() && g_shvCmd < g_buf.cmds.size()) ShvClosePart(ShvNear());
+        g_shvVol = 1;
+        return;
+    }
+    g_shvOpen = g_shvJoin = false;
+    RenderState rs;
+    BuildRenderState(rs);
+    split::DrawStateRef st{cur.vsId, cur.useFs, 0, ~0u, &rs, cur.tex}; // (no draw's serial: the next draw compares its state in full)
+    for (uint32_t i = 0; i < g_shvProgs; ++i) {
+        if (__builtin_expect(g_warmScope, 0)) { WarmNote(g_shvProg[i].vs, g_shvProg[i].fs, g_shvProg[i].layout, BlendKey(rs)); continue; }
+        if (!split::g_on) break; // (RegisterDraw notes it)
+        split::DrawStateRef p = st;
+        p.vsId = g_shvProg[i].vs;
+        p.useFs = g_shvProg[i].fs;
+        split::NoteVariant(p, g_shvProg[i].layout);
+    }
+    if (g_warmScope) return;
+    if (g_shvFrame != CurrentFrame() || g_shvCmd > g_buf.cmds.size()) { ++g_shvCtr.lost; return; } // (the picture was handed over inside the pass: never expected)
+    ShvClosePart(rs);
+    g_shvCtr.joined += g_shvJoined;
+    g_shvCtr.culled += g_shvCulled;
+    if (++g_shvCtr.passes % 600 == 0) {
+        if (port_log_summary)
+            port_log_summary("shv-batch: GXV_SHV_REPEAT=1 GXV_SHV_JOIN=%d, 600 passes; a pass: draws repeated %.1f, volumes joined %.1f, meshes outside the view %.1f, lists without a mesh %.1f, parts %.2f; meshes %u, passes lost %llu (must be 0)",
+                             std::max(ShvMode() - 1, 0), g_shvCtr.records / 600.0, g_shvCtr.joined / 600.0, g_shvCtr.culled / 600.0, g_shvCtr.noMesh / 600.0, g_shvCtr.parts / 600.0, g_shvMeshes,
+                             static_cast<unsigned long long>(g_shvCtr.lost));
+        g_shvCtr.records = g_shvCtr.joined = g_shvCtr.noMesh = g_shvCtr.culled = g_shvCtr.parts = 0;
+    }
+}
+bool ShvEmitMesh(uint32_t id) {
+    if (ShvMode() == 2 && g_shvJobs >= kShvBatchMax) { g_shvJoin = false; return false; }
+    const ShvMesh& m = *g_shvMesh[id - 1];
+    if (fepar::Pending() || (m.posOnly && !ShvPosOnly())) return false;
+    if (g_shvJobs != 0 && cur.valid && ShvMeshOutside(m)) { ++g_shvCulled; return true; } // (EmitDraw's own test, before the vertices are copied)
+    uint8_t* const out = BeginVertices(m.layoutMask, m.count);
+    if (!out) return false;
+    std::memcpy(out, m.verts.data(), m.verts.size());
+    SetPendingPosMtxMax(0);
+    const uint32_t jobs = g_shvJobs; // (EmitDraw leaves a volume wholly outside the view out)
+    g_shvDraw = id;
+    g_softRaise = m.count > SoftXformLimit() ? m.count : 0;
+    EmitDraw(0x90, m.layoutMask, m.count, 0xFFFFFFFFu, nullptr, 0);
+    g_softRaise = 0;
+    g_shvDraw = 0;
+    ++(g_shvJobs != jobs ? g_shvJoined : g_shvCulled);
+    return true;
 }
 
 // ================================================================ GX lines and points as quads (GXV_FIX_LINES)
@@ -6796,6 +7096,13 @@ bool DynDrawOutside(const uint8_t* v, uint32_t count, uint32_t stride) {
     }
     return DynDrawOutsideOld(v, count, stride);
 }
+// (GXV_DYNCULL of a volume mesh by its box; `cur` is the state of the pass's last draw: a skinned one's matrices are not this mesh's, EmitDraw tests that one)
+bool ShvMeshOutside(const ShvMesh& m) {
+    const uint32_t dmin = DynCullMin();
+    if (!dmin || m.count < dmin) return false;
+    dj::SyncKeys();
+    return cur.vs.perVtxPos == 0 && DynDrawOutside(reinterpret_cast<const uint8_t*>(m.corner), 8, 16);
+}
 bool DynDrawOutsideOld(const uint8_t* v, uint32_t count, uint32_t stride) {
     const bool perVtx = cur.vs.perVtxPos != 0;
     uint32_t maxRow = 61;
@@ -7233,6 +7540,7 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
 
     uint8_t prim = PrimKind(gxPrim);
     uint32_t idxCount = stripEnds ? 3u * (count - 2u * __builtin_popcount(stripEnds)) : PrimIndexCount(gxPrim, count);
+    if (__builtin_expect(g_shvDraw != 0, 0)) idxCount = static_cast<uint32_t>(g_shvMesh[g_shvDraw - 1]->idx.size()); // (GXV_SHV_JOIN)
     if (idxCount == 0) { drop(); return true; }
 
     uint32_t vcdMtxMask = 0;
@@ -7261,7 +7569,8 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
             ++g_cc.dynLater;
         } else {
             ++g_cc.dynTested;
-            if (DynDrawOutside(g_buf.vtx.data() + g_pendingVtxStart, count, L.stride)) {
+            if (g_shvDraw ? DynDrawOutside(reinterpret_cast<const uint8_t*>(g_shvMesh[g_shvDraw - 1]->corner), 8, 16)
+                          : DynDrawOutside(g_buf.vtx.data() + g_pendingVtxStart, count, L.stride)) {
                 ++g_cc.dynCulled;
                 g_cc.dynIdx += idxCount;
                 drop();
@@ -7307,7 +7616,8 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
         workload::FeScope feN(fe, workload::FeNote);
         if (later() && SfBoundsWanted() && SfAlphaOther()) place(); // (SfDynamicBounds reads them)
         sfb.prim = prim;
-        SfDynamicBounds(sfb, g_buf.vtx.data() + g_pendingVtxStart, count, L.stride);
+        if (__builtin_expect(g_shvDraw != 0, 0)) SfDynamicBounds(sfb, reinterpret_cast<const uint8_t*>(g_shvMesh[g_shvDraw - 1]->corner), 8, 16);
+        else SfDynamicBounds(sfb, g_buf.vtx.data() + g_pendingVtxStart, count, L.stride);
     }
     if (ChaOn() && !warm) {
         workload::FeScope feN(fe, workload::FeNote);
@@ -7476,6 +7786,20 @@ bool EmitDraw(uint8_t gxPrim, uint32_t layoutMask, uint32_t count, uint32_t fold
         const uintptr_t vp = reinterpret_cast<uintptr_t>(g_buf.vtx.data() + g_pendingVtxStart);
         j.vtxPtrLo = static_cast<uint32_t>(vp);
         j.vtxPtrHi = static_cast<uint32_t>(static_cast<uint64_t>(vp) >> 32);
+    }
+    if (__builtin_expect(g_shvOpen, 0)) {
+        if (ShvMode() < 3) j.padTwin = ShvMode() == 2 && g_shvJobs >= kShvBatchMax; // (only the join needs the limit: without it a box volume's three draws are one record, as before)
+        else if (!(cover & 8u)) {
+            j.padTwin = g_shvJobs % kShvRecordMax == 0; // (a record of its own: the rectangles of a record are its first draw's and the `joined` after it)
+            g_shvRect.push_back(j.ab && j.abW > 0 && j.abH > 0 ? EfbRect{j.abX, j.abY, j.abW, j.abH} : EfbRect{});
+            j.clearRgba = static_cast<uint32_t>(g_shvRect.size());
+        }
+        ++g_shvJobs;
+    }
+    if (__builtin_expect(g_shvDraw != 0, 0)) { // (GXV_SHV_JOIN: a mesh's own indices; never a palette run: that would be another shader program)
+        j.gxPrim = kShvMeshJob;
+        j.idxOffset = g_shvDraw - 1;
+        j.vsTwin = 0xFFFF;
     }
     }
     { workload::FeScope feS(fe, workload::FeSend); FinishOrSend(j, lpDraw ? &lpState : nullptr); }
@@ -8326,6 +8650,36 @@ void QueueCopyDisp(bool clear) {
 // GPU every copy is a render-target round trip, so those are marked to be
 // skipped. (A copy that is still unused at the end of the frame is kept: the
 // next frame may sample it.) GXV_DEADCOPY=0 turns this off.
+// GXV_REC_SIG (vgx_recsig.h): the picture's words, one per record of g_buf.draws, while FrontPresent's passes run; null: the passes read every record.
+static uint32_t* g_recSig = nullptr;
+namespace { int SfAlphaKind(const DrawRec& d); }
+bool FsIdDstAlpha(uint16_t fsId) { return fsId < g_fsReg.keys.size() && g_fsReg.keys[fsId].dstAlpha; }
+// Whether record `rec` may sample a texture of the classes `bits` (recsig::Bit) / may write alpha. false is certain.
+static inline bool SigMay(uint32_t rec, uint32_t bits) { return !g_recSig || (g_recSig[rec] & bits) != 0; }
+// A pass gave record `d` another texture.
+static inline void SigRebound(const DrawRec& d, uint32_t texId) {
+    if (g_recSig) g_recSig[&d - g_buf.draws.data()] |= recsig::Bit(texId);
+}
+static void RecSigBegin() {
+    g_recSig = split::g_on ? split::FinishedSigs(g_buf.draws.size()) : nullptr;
+    if (!g_recSig || RecSigMode() != 2) return;
+    static uint64_t pictures = 0, records = 0, bad = 0, plain = 0;
+    for (size_t i = 0; i < g_buf.draws.size(); ++i) {
+        const DrawRec& d = g_buf.draws[i];
+        const uint32_t s = g_recSig[i], kind = static_cast<uint32_t>(SfAlphaKind(d));
+        uint32_t tex = 0;
+        for (int m = 0; m < 8; ++m)
+            if (d.texMask & (1u << m)) tex |= recsig::Bit(d.tex[m].texId);
+        const bool lies = (tex & ~s) != 0 || (kind != 0 && !(s & recsig::kAlpha)) || ((kind == 2 || (kind == 1 && (d.cover || d.coverCull))) && !(s & recsig::kOther));
+        bad += lies ? 1 : 0;
+        plain += (s & recsig::kOther) ? 0 : 1;
+    }
+    records += g_buf.draws.size();
+    if (++pictures % 600 == 0 || pictures == 20) {
+        if (port_log_summary) port_log_summary("recsig: GXV_REC_SIG=2: %llu pictures, %llu records checked, %llu bad; %llu answered without the record", (unsigned long long)pictures, (unsigned long long)records, (unsigned long long)bad, (unsigned long long)plain);
+        else std::fprintf(stderr, "[vgx] recsig: %llu pictures, %llu records checked, %llu bad; %llu answered without the record\n", (unsigned long long)pictures, (unsigned long long)records, (unsigned long long)bad, (unsigned long long)plain);
+    }
+}
 static void MarkDeadCopies() {
     const bool on = VGX_KNOB(EnvInt("GXV_DEADCOPY", 1) != 0) != 0;
     if (!on || g_buf.copyTex.size() < 2) return;
@@ -8340,10 +8694,16 @@ static void MarkDeadCopies() {
         for (int i = 0; i < n; ++i) if (live[i].texId == id) return i;
         return -1;
     };
-    auto drop = [&](int i) { --inClass[live[i].texId & 255u]; live[i] = live[--n]; };
+    uint32_t liveBits = 0; // (GXV_REC_SIG: the classes of the live entries)
+    auto drop = [&](int i) {
+        --inClass[live[i].texId & 255u];
+        live[i] = live[--n];
+        liveBits = 0;
+        for (int k = 0; k < n; ++k) liveBits |= recsig::Bit(live[k].texId);
+    };
     for (const Cmd& c : g_buf.cmds) {
         if (c.type == CMD_DRAW) {
-            if (!n) continue;
+            if (!n || !SigMay(c.arg, liveBits)) continue;
             const DrawRec& d = g_buf.draws[c.arg];
             for (int m = 0; m < 8; ++m)
                 if (d.texMask & (1u << m)) {
@@ -8360,6 +8720,7 @@ static void MarkDeadCopies() {
             } else if (n < 64) {
                 live[n++] = Live{id, c.arg};
                 ++inClass[id & 255u];
+                liveBits |= recsig::Bit(id);
             }
         } else if (c.type == CMD_TEX_FREE) {
             const int i = find(c.arg);
@@ -8404,6 +8765,9 @@ int IndCapHalfRate() {
     }()));
     return m;
 }
+// GXV_INDCAP_HELDHALF (beach, default 0; for GXV_OCEAN_LIVE, whose stage may keep an unread copy every picture under the PREDICT / STAGE rules below, where a
+// read one was made every 2nd): 1 = the half rate covers those copies too. Acts only while GXV_INDCAP_HALFRATE does.
+bool IndCapHeldHalf() { return VGX_KNOB(EnvInt("GXV_INDCAP_HELDHALF", EnvInt("GXV_OCEAN_LIVE", 0)) != 0 ? 1 : 0) != 0; }
 // GXV_SCENES25_DRY=<mask> (scenes25, default 0; class E under GXV_INDCAP_SKIP's rules): captures with NO reader in their picture are left out
 // by the Indirect capture's rule (MarkTransientCopies: no later draw or atlas copy samples the texture before it is written again; PREDICT /
 // STAGE / WARMUP keep the capture where an earlier picture's reader was seen; "stale reads 0" must hold), for the classes of capture the mask
@@ -8511,6 +8875,12 @@ bool IcHrwPairing() { // (once or more a picture, after the game's pair marker: 
     const bool pairing = g_icPair.Pairing(g_frame, g_buf.hrwId != 0, HrwCapFixOn());
     return pairing || (HrwCapFixOn() && port_hrw_indcap_exact && port_hrw_indcap_exact() != 0);   // (gov49 GXV_HRW_GOV5_EXACT)
 }
+// GXV_INDCAP_CAMGATE=2 (gpucut324): as 1, and the half rate also stops while the camera turns (a refraction one picture late then sits several pixels off on every second picture).
+// The hub's rows ask for it (vgx_stagepreset.h; a row wins over env.txt), but only GXV_INDCAP_HALF_HUB=1 turns their half rate on: off by default, as Mario's run alone moves
+// the refracted scene several pixels a picture, which the test of the camera's turn does not see.
+extern "C" int port_camera_turning(void) __attribute__((weak)); // (decomp LodCtrl.cpp)
+bool IcCamTurns() { return port_camera_turning && port_camera_turning() != 0; }
+bool IcTurnGate() { return PORT_STAGE_KNOB(int32_t, port::stageknob::Int("GXV_INDCAP_CAMGATE", 0) >= 2 ? 1 : 0) != 0 && (IcCamTurns() || VGX_KNOB(EnvInt("GXV_INDCAP_HALF_HUB", 0) == 0 ? 1 : 0) != 0); }
 uint64_t g_icCutHeld = 0; // (GXV_INDCAP_CAMGATE: halved pictures refused at / just after a camera cut, all pictures)
 struct IcStale { uint32_t texId; uint64_t frame; }; // (frame: the picture that left the capture out)
 std::vector<IcStale> g_icStale; // textures whose last write was a left-out (=2: would-be left out) capture
@@ -8663,6 +9033,37 @@ void IndCapRunCounters(uint64_t out[4]) {
     out[2] = g_icTotal.earlyKept + g_icCtr.earlyKept;
     out[3] = g_icEarly.size();
 }
+// GXV_INDCAP_DECAY=<pictures> (gpucut324; 0 off; Performance row 120): the STAGE latch above ends again. One reader of an earlier picture's capture (an opening camera's
+// crystal) used to keep every capture of the stage for good, though nothing read them: the console tours of 3.2.3 made 600 of 600 captures without a reader for minutes at
+// Good Egg, 80-100 % of them in the heavy parts of Honeyhive and Beach Bowl. Now, when no draw has read an earlier picture's capture for that many pictures (never fewer than
+// GXV_INDCAP_PREDICT), an unread capture is left out again, except that every GXV_INDCAP_DECAY_REFRESH-th (8) picture still makes it.
+// NOT exact: when such a reader comes into view after a pause, its FIRST picture refracts a capture up to 8 pictures old instead of 1; from its second picture on it is as before
+// (its first picture holds the captures again). The latch stays for good in a stage whose reader sampled the texture in a picture that makes no capture of its own (a frozen
+// screen, which could show for longer than one picture), and nothing is left out while a 60 Assist pair is open.
+long IcDecay() { return static_cast<long>(VGX_KNOB(static_cast<int32_t>(std::clamp<long>(EnvInt("GXV_INDCAP_DECAY", 0), 0, 1000000)))); }
+long IcDecayRefresh() { return static_cast<long>(VGX_KNOB(static_cast<int32_t>(std::clamp<long>(EnvInt("GXV_INDCAP_DECAY_REFRESH", 8), 1, 600)))); }
+// GXV_INDCAP_HALF_PRE=1 (gpucut324; needs GXV_INDCAP_HALFRATE): the half rate also for a capture with no reader in its own picture (it is made for the next picture's early
+// readers): made every other picture, so such a reader refracts a capture 1 or 2 pictures old. The same limits as the half rate (camera cut, 60 Assist, the shed gate), and never while the camera turns.
+bool IcHalfPre() { return VGX_KNOB(EnvInt("GXV_INDCAP_HALF_PRE", 0) != 0 ? 1 : 0) != 0; }
+uint64_t g_icPreFrame = 0;          // the last picture with a reader of an earlier picture's capture (or the stage's first picture)
+std::vector<uint32_t> g_icFixed;    // stages (tags) whose latch never ends (see above)
+uint64_t g_icDecayLeft = 0, g_icDecayRefreshed = 0, g_icHalfPre = 0; // (run totals: the "indcap-latch:" line, tests)
+bool IcDecayed(uint32_t stage) {
+    const long d = IcDecay();
+    return d > 0 && g_frame > g_icPreFrame + static_cast<uint64_t>(std::max(d, IcPredict())) && std::find(g_icFixed.begin(), g_icFixed.end(), stage) == g_icFixed.end();
+}
+void IcDecayLog() {
+    static uint64_t next = 600, said = 0;
+    if (g_frame < next) return;
+    next = g_frame + 600;
+    const uint64_t sum = g_icDecayLeft + g_icDecayRefreshed + g_icHalfPre;
+    if (sum == said || !port_log_summary) return;
+    said = sum;
+    port_log_summary("indcap-latch: GXV_INDCAP_DECAY=%ld GXV_INDCAP_HALF_PRE=%d, run totals: unread captures left out after the latch ended %llu (still made every %ld pictures: %llu), "
+                     "left out by the half rate for the next picture's readers %llu; stale first pictures %llu", IcDecay(), IcHalfPre() ? 1 : 0, static_cast<unsigned long long>(g_icDecayLeft),
+                     IcDecayRefresh(), static_cast<unsigned long long>(g_icDecayRefreshed), static_cast<unsigned long long>(g_icHalfPre), static_cast<unsigned long long>(g_icTotal.stale + g_icCtr.stale));
+}
+void IndCapDecayCounters(uint64_t out[3]) { out[0] = g_icDecayLeft; out[1] = g_icDecayRefreshed; out[2] = g_icHalfPre; }
 static void MarkTransientCopies() {
     const int mode = IndCapSkipMode();
     if (!mode) return;
@@ -8677,7 +9078,7 @@ static void MarkTransientCopies() {
         }
     }
     const uint32_t stage = g_transientStage; // (the stage tag of this picture's marker, or the last one seen)
-    if (stage != g_icStageCur) { g_icStageCur = stage; g_icClean = 0; }
+    if (stage != g_icStageCur) { g_icStageCur = stage; g_icClean = 0; g_icPreFrame = g_frame; }
     if (stage != g_dcStage) { g_dcStage = stage; g_dcLastRd = g_frame; g_dcStale.clear(); } // (DECAY_CENSUS: a new stage starts its own window)
     const long dcN = DecayCensusN();
     const uint64_t pre0 = g_icCtr.pre;
@@ -8706,8 +9107,8 @@ static void MarkTransientCopies() {
             }
             return false;
         };
-        uint32_t ids = 0;
-        for (const uint32_t id : g_icTargets) ids |= 1u << (id & 31u);
+        uint32_t ids = 0, classes = 0;
+        for (const uint32_t id : g_icTargets) { ids |= 1u << (id & 31u); classes |= recsig::Bit(id); }
         auto target = [&](uint32_t id) -> int {
             if (!(ids & (1u << (id & 31u)))) return -1;
             for (size_t t = 0; t < g_icTargets.size(); ++t)
@@ -8717,6 +9118,7 @@ static void MarkTransientCopies() {
         for (size_t i = 0; i < n && open; ++i) {
             const Cmd& x = g_buf.cmds[i];
             if (x.type == CMD_DRAW) {
+                if (!SigMay(x.arg, classes)) continue;
                 const DrawRec& d = g_buf.draws[x.arg];
                 for (unsigned mask = d.texMask; mask; mask &= mask - 1) {
                     const int m = __builtin_ctz(mask);
@@ -8768,6 +9170,14 @@ static void MarkTransientCopies() {
     }
     // (stale textures not read in this picture stay listed; ones written by something other than a marked copy left the list above)
     if (g_icCtr.pre == pre0) ++g_icClean;
+    else {
+        g_icPreFrame = g_frame;
+        if (IcDecay() > 0 && std::find(g_icFixed.begin(), g_icFixed.end(), stage) == g_icFixed.end()) { // (GXV_INDCAP_DECAY: does this picture capture for itself?)
+            bool own = false;
+            for (const CopyTexCmd& c : g_buf.copyTex) own = own || c.transient;
+            if (!own && g_icFixed.size() < 256) g_icFixed.push_back(stage);
+        }
+    }
     const bool warm = g_icClean > static_cast<uint64_t>(IcWarmup()); // (this picture counted: WARMUP pictures before it were clean)
     // (2) this picture's marked captures
     for (size_t i = 0; i < n; ++i) {
@@ -8776,7 +9186,7 @@ static void MarkTransientCopies() {
         if (!c.transient || c.skip) continue;
         ++g_icCtr.marked;
         if (c.fromPass || c.passMore || c.srcTex || c.dstTexW || c.depth || c.texId == 0) { ++g_icCtr.kept; continue; } // (not the plain capture)
-        const size_t firstReader = indcapvis::NextReader(g_buf, i + 1, c.texId);
+        const size_t firstReader = indcapvis::NextReader(g_buf, i + 1, c.texId, g_recSig);
         const bool read = firstReader != n;
         if (read && IndCapVis()) {
             vgx::indcapvis::Facts f;
@@ -8788,7 +9198,7 @@ static void MarkTransientCopies() {
             f.cut = IcCamCut();
             f.shape = c.clear.enable || c.dry;
             f.prevcap = port::getenv25::PrevCapOn();
-            const auto v = indcapvis::ClassifyReaders(g_buf, firstReader, c.texId, f);
+            const auto v = indcapvis::ClassifyReaders(g_buf, firstReader, c.texId, f, g_recSig);
             ++g_ivSeen;
             if (v == vgx::indcapvis::V_DRY) {
                 ++g_ivDry;
@@ -8813,7 +9223,7 @@ static void MarkTransientCopies() {
             // (GXV_INDCAP_HALFRATE: made for real by the previous picture -> left out now, its readers take that one)
             size_t k = 0;
             while (k < g_icMade.size() && g_icMade[k].texId != c.texId) ++k;
-            if (!c.dry && IndCapHalfRate() && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame && !c.clear.enable && !IcCamCut()) {
+            if (!c.dry && IndCapHalfRate() && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame && !c.clear.enable && !IcCamCut() && !IcTurnGate()) {
                 if (!hrwcapfix::Skip(true, hrwPair)) {
                     ++g_icCtr.hrwFresh; // (GXV_HRW_CAPFIX: made for real, the old capture would be a pair or more old)
                 } else {
@@ -8842,17 +9252,53 @@ static void MarkTransientCopies() {
             }
         }
         if (mode == 3) continue; // (the half rate alone: an unread capture is made as before)
-        if (IcHeld(c.texId) || IcEarlyStage(stage) || !warm) { // (GXV_INDCAP_PREDICT / _STAGE / _WARMUP)
+        const bool latched = IcEarlyStage(stage);
+        const bool pairNow = g_buf.hrwId != 0 || g_icPair.Pairing(g_frame, false, HrwCapFixOn());
+        const bool decayed = latched && !IcHeld(c.texId) && warm && !pairNow && IcDecayed(stage); // (GXV_INDCAP_DECAY: only the latch holds it, and nothing has read one for long)
+        if (IcHeld(c.texId) || (latched && !decayed) || !warm) { // (GXV_INDCAP_PREDICT / _STAGE / _WARMUP)
+            if (IcHalfPre() && IndCapHalfRate()) { // (GXV_INDCAP_HALF_PRE)
+                size_t k = 0;
+                while (k < g_icMade.size() && g_icMade[k].texId != c.texId) ++k;
+                const bool had = k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame;
+                if (mode != 2 && had && !c.dry && !c.clear.enable && !pairNow && !hrwPair && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && !IcCamCut() && !IcCamTurns()) {
+                    ++g_icHalfPre;
+                    c.skip = true;
+                    continue;
+                }
+                if (k == g_icMade.size()) {
+                    if (g_icMade.size() >= 16) g_icMade.erase(g_icMade.begin());
+                    g_icMade.push_back(IcMade{c.texId, g_frame});
+                } else {
+                    g_icMade[k].frame = g_frame;
+                }
+            }
             ++g_icCtr.held;
             if (!warm) ++g_icCtr.warmKept;
             else if (!IcHeld(c.texId)) ++g_icCtr.earlyKept;
+            // (GXV_INDCAP_HELDHALF, beach: a copy kept only for a possible reader of the next picture, at the half rate of the copies that have one: such a reader
+            // sees the scene of two pictures back instead of one, on every 2nd picture)
+            if (!c.dry && IndCapHeldHalf() && IndCapHalfRate() && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && !c.clear.enable && !IcCamCut()) {
+                size_t k = 0;
+                while (k < g_icMade.size() && g_icMade[k].texId != c.texId) ++k;
+                if (k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame && hrwcapfix::Skip(true, hrwPair)) {
+                    ++g_icCtr.half;
+                    c.skip = true;
+                } else if (k < g_icMade.size()) {
+                    g_icMade[k].frame = g_frame;
+                } else {
+                    if (g_icMade.size() >= 16) g_icMade.erase(g_icMade.begin());
+                    g_icMade.push_back(IcMade{c.texId, g_frame});
+                }
+            }
             continue;
         }
-        if (const long refresh = IcRefresh(); refresh > 0 && g_frame >= IcLastReal(c.texId) + static_cast<uint64_t>(refresh)) { // (GXV_INDCAP_REFRESH: bounds the age of a first-sight stale read)
+        if (const long refresh = decayed && IcRefresh() == 0 ? IcDecayRefresh() : IcRefresh(); refresh > 0 && g_frame >= IcLastReal(c.texId) + static_cast<uint64_t>(refresh)) { // (GXV_INDCAP_REFRESH: bounds the age of a first-sight stale read)
             ++g_icCtr.refreshed;
+            if (decayed) ++g_icDecayRefreshed;
             continue;
         }
         ++g_icCtr.left;
+        if (decayed) ++g_icDecayLeft;
         if (mode == 1) c.skip = true;
         const int k = staleAt(c.texId);
         if (k >= 0) g_icStale[k].frame = g_frame;
@@ -8868,6 +9314,7 @@ static void MarkTransientCopies() {
     }
     if (IndCapVis()) IvLog();
     IcLog(mode);
+    if (IcDecay() > 0 || IcHalfPre()) IcDecayLog();
 }
 
 // ---- GXV_PREVCAP (prevcap25): mid-picture EFB captures answered by the PREVIOUS picture, with no capture
@@ -9116,6 +9563,7 @@ static void PrevCapPass() {
             for (int m = 0; m < 8; ++m) {
                 if (!(d.texMask & (1u << m)) || d.tex[m].texId != c.texId) continue;
                 d.tex[m].texId = g_pcTexId;
+                SigRebound(d, g_pcTexId);
                 ++(leave ? g_pcCtr.readers : g_pcCtr.pre);
             }
         }
@@ -9205,7 +9653,7 @@ static void MarkSwapCopies() {
             if (same) valid |= 1u << r;
         }
         if (valid == 0xFu) continue; // (no conversion: GXV_EFBSWAP's own case)
-        c.swapOk = indcapvis::CanHandOver(g_buf, i + 1, c.texId, valid, g_fsReg.sources);
+        c.swapOk = indcapvis::CanHandOver(g_buf, i + 1, c.texId, valid, g_fsReg.sources, g_recSig);
         // GXV_EFBSWAP2_PREDICT=1 (default; only with GXV_EFBSWAP2): the readers of the texture's PREVIOUS picture earlier in this
         // frame (from the frame's start, or the last write into it, up to this copy) are what the next frame will most likely do
         // with this copy's picture. If they read a channel the conversion changes, a swap now would be undone next frame by
@@ -9217,7 +9665,7 @@ static void MarkSwapCopies() {
             for (size_t j = i; j-- > 0 && (before & ~valid) == 0;) {
                 const Cmd& x = g_buf.cmds[j];
                 if (x.type == CMD_DRAW) {
-                    before |= indcapvis::Channels(g_buf.draws[x.arg], c.texId, g_fsReg.sources);
+                    if (SigMay(x.arg, recsig::Bit(c.texId))) before |= indcapvis::Channels(g_buf.draws[x.arg], c.texId, g_fsReg.sources);
                 } else if (x.type == CMD_COPY_TEX) {
                     const CopyTexCmd& y = g_buf.copyTex[x.arg];
                     if (y.srcTex == c.texId) before |= 0xFu;
@@ -9820,7 +10268,7 @@ void IsolatePasses() {
                     for (int col = 0; col < 4; ++col)
                         if (t.mat[r][col] != (r == col ? 1.0f : 0.0f)) direct = false;
                 for (size_t j = runFirst; j < i && direct; ++j) {
-                    if (cmds[j].type != CMD_DRAW) continue;
+                    if (cmds[j].type != CMD_DRAW || !SigMay(cmds[j].arg, recsig::Bit(t.texId))) continue;
                     const DrawRec& d = g_buf.draws[cmds[j].arg];
                     for (int m = 0; m < 8; ++m)
                         if ((d.texMask & (1u << m)) && d.tex[m].texId == t.texId) direct = false;
@@ -10423,6 +10871,8 @@ void ShadowFillPass() {
         bool keep = true;
         switch (c.type) {
         case CMD_DRAW: {
+            // (GXV_REC_SIG: no alpha written, or the constant 0 by a draw that covers nothing and is no certified fill, and no capture to look for: nothing below acts)
+            if (!SigMay(c.arg, recsig::kOther) && !(cuts && !g_sfCaps.empty()) && !(cornerMode && SsZeroFill(c.arg))) break;
             DrawRec& d = g_buf.draws[c.arg];
             // (d) the read of a capture
             if (cuts && d.texMask && !g_sfCaps.empty()) {
@@ -11339,7 +11789,23 @@ SsCul g_ssCul[kSsCulMax];
 int g_ssCulN = 0;
 // ss24: one back-face volume record into the tile grid: its pixel bounds (the alpha bounds when the front end worked them out, else the scissor; both are supersets of the pixels it
 // can write; an empty or missing scissor = the whole EFB) cut to the EFB, every tile they touch gets the record's weight (1 + the draws merged into it: each of them is a volume).
+void SsTileAddOne(const DrawRec& d, int efbW, int efbH, uint16_t* tb, bool& boxless, bool& joined);
 void SsTileAdd(const DrawRec& d, int efbW, int efbH, uint16_t* tb, bool& boxless, bool& joined) {
+    if (d.joined && d.clearRgba && !d.clearQ && !d.vbuf && static_cast<size_t>(d.clearRgba) + d.joined <= g_shvRect.size()) {
+        // (GXV_SHV_JOIN=2: a record of the volume batch: each of its draws by its own bounds, as if it had not been joined)
+        DrawRec one = d;
+        one.joined = 0;
+        for (uint32_t k = 0; k <= d.joined; ++k) {
+            const EfbRect& r = g_shvRect[d.clearRgba - 1 + k];
+            one.ab = r.w > 0;
+            one.abX = r.x; one.abY = r.y; one.abW = r.w; one.abH = r.h;
+            SsTileAddOne(one, efbW, efbH, tb, boxless, joined);
+        }
+        return;
+    }
+    SsTileAddOne(d, efbW, efbH, tb, boxless, joined);
+}
+void SsTileAddOne(const DrawRec& d, int efbW, int efbH, uint16_t* tb, bool& boxless, bool& joined) {
     const int W = efbW > 0 ? efbW : 640, H = efbH > 0 ? efbH : 528;
     int x0 = 0, y0 = 0, x1 = W, y1 = H;
     if (d.exW > 0 && d.exH > 0) { x0 = d.exX; y0 = d.exY; x1 = d.exX + d.exW; y1 = d.exY + d.exH; }
@@ -11498,9 +11964,12 @@ void ShadowStencilPass(size_t windowEnd) {
         return -1;
     };
     // (1) the check: a capture texture an earlier picture left out, read before this picture writes it
+    uint32_t staleBits = 0; // (GXV_REC_SIG: the classes of the textures looked for; the list only shrinks in this walk)
+    for (const uint32_t id : g_ssStale) staleBits |= recsig::Bit(id);
     for (size_t i = 0; i < n && !g_ssStale.empty(); ++i) {
         const Cmd& x = cmds[i];
         if (x.type == CMD_DRAW) {
+            if (!SigMay(x.arg, staleBits)) continue;
             const DrawRec& d = g_buf.draws[x.arg];
             for (int m = 0; m < 8; ++m) {
                 if (!(d.texMask & (1u << m))) continue;
@@ -11578,7 +12047,7 @@ void ShadowStencilPass(size_t windowEnd) {
     };
     const int passPf = PassPfMode();
     for (size_t i = 0; i < std::min(n, windowEnd); ++i) {
-        if (passPf) PassPfHint(cmds, i + kPassPfAhead, passPf);
+        if (passPf && !g_recSig) PassPfHint(cmds, i + kPassPfAhead, passPf);
         const Cmd c = cmds[i];
         switch (c.type) {
         case CMD_SET_TARGET:
@@ -11590,6 +12059,7 @@ void ShadowStencilPass(size_t windowEnd) {
             endWin(SS_BREAK);
             break;
         case CMD_DRAW: {
+            if (!SigMay(c.arg, in && layers ? recsig::kAlpha : recsig::kOther)) break; // (GXV_REC_SIG: kind 0; before the first layer kind 1 without a cover, too)
             DrawRec& d = g_buf.draws[c.arg];
             if (d.idxCount == 0) break;
             const int kind = SfAlphaKind(d);
@@ -11709,6 +12179,7 @@ void ShadowStencilPass(size_t windowEnd) {
                 if (q == j) continue;
                 const Cmd& x = cmds[q];
                 if (x.type == CMD_DRAW) {
+                    if (!SigMay(x.arg, recsig::Bit(t.texId))) continue;
                     const DrawRec& e = g_buf.draws[x.arg];
                     for (int m = 0; m < 8 && !other; ++m) other = (e.texMask & (1u << m)) && e.tex[m].texId == t.texId;
                 } else if (x.type == CMD_COPY_TEX) {
@@ -11949,7 +12420,7 @@ void SilhGatePass(size_t windowEnd) {
     drop.clear();
     const int passPf = PassPfMode();
     for (size_t i = 0; i < std::min(n, windowEnd); ++i) {
-        if (passPf) PassPfHint(cmds, i + kPassPfAhead, passPf);
+        if (passPf && !g_recSig) PassPfHint(cmds, i + kPassPfAhead, passPf);
         const Cmd c = cmds[i];
         switch (c.type) {
         case CMD_SET_TARGET:
@@ -11961,6 +12432,7 @@ void SilhGatePass(size_t windowEnd) {
             in = false;
             break;
         case CMD_DRAW: {
+            if (!SigMay(c.arg, recsig::kOther)) break; // (GXV_REC_SIG: SfAlphaKind 0, or 1 without a cover)
             const DrawRec& d = g_buf.draws[c.arg];
             if (d.idxCount == 0) break;
             const int kind = SfAlphaKind(d);
@@ -12005,6 +12477,7 @@ void SilhGatePass(size_t windowEnd) {
                 if (q == j) continue;
                 const Cmd& x = cmds[q];
                 if (x.type == CMD_DRAW) {
+                    if (!SigMay(x.arg, recsig::Bit(t.texId))) continue;
                     const DrawRec& e = g_buf.draws[x.arg];
                     for (int m = 0; m < 8 && !other; ++m) other = (e.texMask & (1u << m)) && e.tex[m].texId == t.texId;
                 } else if (x.type == CMD_COPY_TEX) {
@@ -12381,6 +12854,7 @@ bool AtlasRedirect(DrawRec& d, int m, AtlasLoc loc, bool commit) {
         }
     }
     d.tex[m].texId = pg.tex;
+    SigRebound(d, pg.tex);
     return true;
 }
 
@@ -13561,6 +14035,7 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
         g_buf.crowdTags = g_crowdTagCount;
         g_buf.crowdInvalid = g_crowdInvalid;
     }
+    RecSigBegin(); // (GXV_REC_SIG: the passes' word per record)
     BloomBracketPass(); // (GXV_BLOOM_BRACKET: a dead bloom bracket's capture, fill and put-back, before every other pass looks at the picture)
     // Only mode 1 mutates; either planner can shorten the command list but
     // neither can append commands. Use the exhaustive walk in census modes.
@@ -13588,6 +14063,7 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
     MarkSwapCopies(); // (GXV_EFBSWAP2: after the passes, which make copies fromPass)
     SilhFusePass(); // (GXV_SILH_FUSE: after the swaps are marked: it fuses a swapped capture with the fill that follows it)
     CapReadLog(); // (GXV_CAPREAD, water23: diagnostic log of the screen captures' readers; reads only)
+    g_recSig = nullptr; // (the words are the split's again from the next FinishFrame on)
     VerifyPasses();
     CountScenes();
     CornerNextPicture();
@@ -13698,6 +14174,18 @@ void FrontFresh(uint32_t id16) {
     g_buf.presentAllowed = true;
     g.texDirty = true;
     g.texSlotDirty = 0xFF;
+    static const bool carryOn = EnvInt("GXV_HRW_COPY_CARRY", 1) != 0;
+    static std::vector<CopyTexCmd> carry; // (capacity kept; empty but for a camera hop inside a pair)
+    carry.clear();
+    if (carryOn && !g_buf.copyTex.empty()) { // (before the sink: it takes the buffer's resources and the copies are not executed there)
+        const freshcopy::Result r = freshcopy::Collect(g_buf, carry);
+        static unsigned logged = 0;
+        if (logged < 8 && port_log_summary) {
+            ++logged;
+            port_log_summary("capture: pair %u: %u EFB copy(ies) made before the partial draw moved to the next picture (they were lost, and their reader showed an old picture), %u left out (GXV_HRW_COPY_CARRY)",
+                             static_cast<unsigned>(id16 & 0xFFFFu), r.carried, r.dropped);
+        }
+    }
     if (g_frameSink) g_frameSink(g_buf);
     g_buf.clear();
     g_uniEpoch.fetch_add(1, std::memory_order_relaxed);
@@ -13709,6 +14197,7 @@ void FrontFresh(uint32_t id16) {
 #if !defined(VGX_CLONE_B)
     if (vgx2_mode) two::PictureEnd();
 #endif
+    if (!carry.empty()) freshcopy::Put(g_buf, carry); // (GXV_HRW_COPY_CARRY: first in the next picture)
     ListFlush();
 }
 

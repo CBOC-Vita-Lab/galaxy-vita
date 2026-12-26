@@ -247,7 +247,13 @@ void RingBeam::setRadius(f32 radius) {
         MR::extractMtxYDir(_8c->getBaseMtx(), &Ydir);
         Ydir.scale(1000.0f);
 
+#ifdef TARGET_PC
+        if (!MR::getFirstPolyOnLineToMap(&temp2, &triangle, _c0, _b4 * 500.0f)) {
+            return;  // (3.2.4) no ground under the beam's edge: temp2 is not set (garbage in the original); the shadow stays where it was
+        }
+#else
         MR::getFirstPolyOnLineToMap(&temp2, &triangle, _c0, _b4 * 500.0f);
+#endif
 
         temp2 -= _b4 * 10.0f;
         MR::calcPerpendicFootToLine(&temp6, temp2, _8c->mPosition + Ydir, _8c->mPosition - Ydir);

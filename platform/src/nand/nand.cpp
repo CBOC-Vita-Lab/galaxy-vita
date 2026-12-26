@@ -8,6 +8,7 @@ extern "C" void port_gpu_memory_written(void* addr, uint32_t size);
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -406,6 +407,51 @@ static s32 errnoToNand(int e) {
     }
 }
 
+// ---- GXV_SAVE_RETRY (default 1, 0 = as before): a write of GameData.bin that failed is made again, whole, for up to kSaveRetryNs.
+// A card can take seconds to come back after sleep or the Home menu (dvd.cpp waits up to 20 s for it in a read); a save under way then, or asked for in
+// those seconds, failed at its first call, and the game's answer to an I/O error is its error screen and an endless loop: everything since the last save
+// was lost. Not for a full card (time does not help). Every step is idempotent: NANDCreate / NANDOpen repair what the attempt before left. The game shows its
+// "Saving" window meanwhile, and the waits are host jobs, so sound and picture go on.
+static constexpr int64_t kSaveRetryNs = 20000000000ll;
+static bool saveRetryOn() {
+    static const bool on = [] { const char* e = getenv("GXV_SAVE_RETRY"); return !(e && *e && atoi(e) == 0); }();
+    return on;
+}
+static int64_t saveClockNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000ll + ts.tv_nsec;
+}
+extern "C" int port_nand_write_again(const char* path, s32 result, int attempt) {   // (NANDManagerThread::run, after each attempt) 1: write it again
+    static int64_t since = 0;
+    const char* base = path ? strrchr(path, '/') : nullptr;
+    if (!saveRetryOn() || !path || strcmp(base ? base + 1 : path, "GameData.bin") != 0) return 0;
+    if (result >= 0) {
+        if (attempt > 0 && port_log_summary) port_log_summary("nand: the save was written at try %d, %.1f s after the first failure (GXV_SAVE_RETRY)", attempt + 1, (saveClockNs() - since) / 1e9);
+        return 0;
+    }
+    const int64_t now = saveClockNs();
+    if (attempt == 0) {
+        since = now;
+        if (port_log_summary) port_log_summary("nand: the save could not be written (result %d)%s", static_cast<int>(result),
+                                               result == NAND_RESULT_MAXBLOCKS ? ": the memory card is full" : ": trying again for up to 20 s (GXV_SAVE_RETRY)");
+    }
+    if (result == NAND_RESULT_MAXBLOCKS || now - since >= kSaveRetryNs) return 0;
+    const int ms = attempt < 3 ? 250 << attempt : 2000;
+    for (int left = ms; left > 0; left -= 250) {   // (short jobs: another file call can go in between)
+        auto nap = [left] { usleep(static_cast<useconds_t>(left < 250 ? left : 250) * 1000u); };
+        hostJob("save retry wait", nap);
+    }
+    return 1;
+}
+extern "C" int port_nand_banner_optional(s32 result) {   // (SaveDataHandler::exeSaveProcessingBanner) 1: the save counts as good without its banner
+    if (!saveRetryOn()) return 0;
+    static bool said = false;
+    if (!said && port_log_summary) port_log_summary("nand: the save is written; its Wii-menu banner is not (result %d): left out (GXV_SAVE_RETRY)", static_cast<int>(result));
+    said = true;
+    return 1;
+}
+
 extern "C" {
 
 s32 NANDInit(void) { return NAND_RESULT_OK; }
@@ -682,6 +728,10 @@ s32 NANDWrite(NANDFileInfo* info, const void* buf, u32 length) {
     auto job = [&] {
         n = write(info->fileDescriptor, buf, length);
         err = errno;
+        if (n >= 0 && static_cast<u32>(n) < length) {  // (the card ran full inside the write: the console's NAND answers an error, never a part)
+            n = -1;
+            err = ENOSPC;
+        }
     };
     hostJob("NANDWrite", job);
     return noteNandProgress(n < 0 ? errnoToNand(err) : (s32)n);

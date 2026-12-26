@@ -83,6 +83,8 @@ extern "C" void port_drawpipe_join_before_material(void);  // (fx66: SceneFuncti
 extern LiveActor* gPortCalcAnimOwner;          // (LiveActor.cpp: the actor whose model calcAnim is running, else null)
 void port_live_actor_snapshot();
 bool port_live_actor_valid(const LiveActor*);
+class LiveActor;
+bool port_dl_far_small(LiveActor* a);  // (LiveActor.cpp)
 namespace {
 // Only the models of live actors are listed (by their actor), and a listed one is used only if its actor is still one of the
 // scene's (a model freed inside a scene, the file select's for one, crashed the first version of this list on 3 Nov).
@@ -356,8 +358,92 @@ __attribute__((noinline, cold)) bool DlStaticVerify(ModelManager* mm, const Stal
     }
     return true;
 }
+// GXV_DL_SHARE (dlshare324; exact; 1 by default, only with GXV_DL_STATIC=1). What the repeat test asks of a model beyond its own manager (do the materials qualify, do
+// the shapes carry their words, what do the plain texture matrices hold) is asked of its model DATA, which a bed of flowers or a row of map parts shares: 100 and
+// more of a busy picture's ~150 left-out models ask what the entry before them asked. The answer of one data is kept for the rest of the same flush. Nothing but a
+// refresh of a model of that data writes its materials inside a flush, and a refresh drops the data's answer (DlStaticDone, SbDlRefresh). The next flush starts empty.
+struct DlShared {
+    const J3DModelData* data;
+    u32 serial;
+    u8 qualifies, hasTex, agree;
+    u64 tm;
+};
+enum { kDlShare = 128 };  // (a power of two)
+DlShared sDlShare[kDlShare];
+u32 sDlShareSerial = 0;
+bool sDlShareOn = false;
+unsigned sDlShareAsked = 0, sDlShareHits = 0;
+inline DlShared& DlShareSlot(const J3DModelData* data) {
+    u32 h = static_cast< u32 >(reinterpret_cast< uintptr_t >(data) >> 4) * 0x9E3779B1u;
+    h = (h ^ (h >> 15)) * 0x85EBCA6Bu;
+    return sDlShare[h >> 25];
+}
+void DlShareBegin(bool on) {
+    ++sDlShareSerial;
+    sDlShareOn = on && port_dl_static_flagfix_on() != 0 && port_dl_static_xanim_on() != 0;  // (the rules that ask the data and the model itself)
+}
+inline void DlShareForget(J3DModel* model) {
+    if (sDlShareOn && model != nullptr && model->getModelData() != nullptr) {
+        DlShared& s = DlShareSlot(model->getModelData());
+        if (s.data == model->getModelData()) {
+            s.data = nullptr;
+        }
+    }
+}
+// (the manager has no maker and no material animation player, and the model has data: DlStaticQualifies then reads the data alone)
+const DlShared& DlShareAsk(ModelManager* mm, J3DModel* model) {
+    const J3DModelData* data = model->getModelData();
+    DlShared& s = DlShareSlot(data);
+    ++sDlShareAsked;
+    if (s.data == data && s.serial == sDlShareSerial) {
+        ++sDlShareHits;
+        return s;
+    }
+    bool hasTex = false;
+    s.data = data;
+    s.serial = sDlShareSerial;
+    s.qualifies = DlStaticQualifies(mm, model, &hasTex) ? 1 : 0;
+    s.hasTex = hasTex ? 1 : 0;
+    s.agree = s.qualifies != 0 && DlStaticWordsAgree(model) ? 1 : 0;
+    s.tm = s.agree != 0 && hasTex ? DlStaticTmHash(model, DlStaticFlagOf(model)) : 0ull;
+    return s;
+}
+// 1 left out, 0 to be computed, -1 not a case of it (the tests below decide). The tests, their order and their counts are DlStaticTry's.
+inline int DlShareTry(ModelManager* mm, J3DModel* model, unsigned* left, unsigned* why9) {
+    if (model == nullptr || mm->mDisplayListMaker != nullptr || mm->mBtkPlayer != nullptr || mm->mBrkPlayer != nullptr || mm->mBtpPlayer != nullptr ||
+        mm->mBpkPlayer != nullptr || model->getModelData() == nullptr) {
+        return -1;
+    }
+    const DlShared& s = DlShareAsk(mm, model);
+    if (s.qualifies == 0) {
+        return -1;
+    }
+    if (mm->mDlStatic != DlStaticFlagOf(model)) {
+        ++why9[kWhyFirst];
+        return 0;
+    }
+    if (s.agree == 0) {
+        ++why9[kWhyWords];
+        return 0;
+    }
+    if ((s.tm ^ DlStaticIdent(model)) != mm->mDlTmHash) {
+        ++why9[s.hasTex != 0 ? kWhyTmChanged : kWhyFirst];
+        return 0;
+    }
+    DlStaticSysState(model);
+    ++*left;
+    ++why9[kWhyLeftOut];
+    if (s.hasTex != 0) ++why9[kWhyLeftOutTm];
+    return 1;
+}
 bool DlStaticTry(ModelManager* mm, const StaleDL& e, int mode, unsigned* left, unsigned* verified, unsigned* bad, unsigned* why9) {
     J3DModel* model = DlStaticModelOf(mm);
+    if (sDlShareOn && mode == 1) {
+        const int shared = DlShareTry(mm, model, left, why9);
+        if (shared >= 0) {
+            return shared != 0;
+        }
+    }
     bool hasTex = false;
     if (!DlStaticQualifies(mm, model, &hasTex)) {
         mm->mDlStatic = 0;
@@ -398,6 +484,7 @@ bool DlStaticTry(ModelManager* mm, const StaleDL& e, int mode, unsigned* left, u
 // After a full computation: a model that qualifies has now computed its materials in full.
 void DlStaticDone(ModelManager* mm) {
     J3DModel* model = DlStaticModelOf(mm);
+    DlShareForget(model);
     bool hasTex = false;
     mm->mDlStatic = DlStaticQualifies(mm, model, &hasTex) ? (port_dl_static_flagfix_on() ? DlStaticFlagOf(model) : (J3D_MSYS.checkFlag(0x40000000) ? 2 : 1)) : 0;
     mm->mDlTmHash = mm->mDlStatic != 0 ? ((hasTex ? DlStaticTmHash(model, mm->mDlStatic) : 0ull) ^ DlStaticIdent(model)) : 0;
@@ -517,6 +604,7 @@ __attribute__((noinline, cold)) void SbDlRefresh(ModelManager* mm, const LiveAct
         }
     }
     mm->updateDL(true);
+    DlShareForget(model);
     ++sSbDl[2];
     mm->mDlStatic = 9;
     mm->mDlTmHash = SbDlKey(model, o);
@@ -712,6 +800,82 @@ __attribute__((noinline, cold)) void CalmMade(const StaleDL& e, unsigned stored0
         ++e.model->mCalmRun;
     }
 }
+}  // namespace
+// GXV_DL_FAR (dlfar324; 0, off, by default until a console has shown the gain; "perf": Performance only, 1: every mode; a MINOR CHANGE). A material list the flush would compute in full (a running colour or
+// texture animation, a control, a reflection that follows the camera) is made for every second picture when the model is far from the camera and the player and small in
+// the picture (LiveActor.cpp port_dl_far_small: beyond 30 m, at most 24 pixels in radius). The model's place, pose and size are made for every picture as before; what is
+// one picture (17 ms) late, every second picture, is the colour or the texture scroll on something under 48 lines tall. The other models take the other pictures. A list left
+// out is owed: it is listed again and made for the next picture, whatever has changed. Not the player, star bits, coins, protected actors, or a model whose shapes the fur
+// draw re-pointed. "dl-far:" line every 600 flushes (with GXV_DL_SHARE's share).
+extern "C" int port_perf_mode_60(void);
+namespace {
+u32 sDlFarFlush = 0;
+bool sDlFarOn = false;
+unsigned sDlFarMade = 0, sDlFarLeft = 0;
+inline int DlFarKnob() {
+    return PORT_HOT_KNOB(int, [] {
+        const char* e = getenv("GXV_DL_FAR");
+        return e == nullptr || *e == '\0' || *e == '0' ? 0 : *e == 'p' ? 2 : 1;
+    }());
+}
+inline bool DlShareKnob() {
+    return PORT_HOT_KNOB(bool, [] {
+        const char* e = getenv("GXV_DL_SHARE");
+        return !(e != nullptr && *e == '0');
+    }());
+}
+bool DlFarLeavesOut(const StaleDL& e) {
+    ModelManager* mm = e.model;
+    if (mm->mDlFarHeld != 0) {
+        mm->mDlFarHeld = 0;  // (never two in a row)
+        ++sDlFarMade;
+        return false;
+    }
+    J3DModel* model = mm->getJ3DModel();
+    const u32 seed = static_cast< u32 >(reinterpret_cast< uintptr_t >(mm) >> 4) * 0x9E3779B1u >> 31;
+    if (((sDlFarFlush ^ seed) & 1u) != 0u || mm->mCpDlMade == 0 || model == nullptr || model->getModelData() == nullptr || !port_dl_far_small(e.owner)) {
+        ++sDlFarMade;
+        return false;
+    }
+    const J3DModelData* data = model->getModelData();
+    for (u16 i = 0; i < data->getMaterialNum(); i++) {
+        J3DMaterial* m = data->getMaterialNodePointer(i);
+        if (m == nullptr || m->getShape() == nullptr) {
+            ++sDlFarMade;
+            return false;
+        }
+    }
+    if (!DlStaticWordsAgree(model)) {
+        ++sDlFarMade;
+        return false;
+    }
+    mm->mDlFarHeld = 1;
+    ++sDlFarLeft;
+    sStaleDL.push_back(e);     // (owed; the flush took its work list out before its loop, so this is the next one's)
+    DlStaticSysState(model);   // (what calcMaterial leaves in j3dSys)
+    return true;
+}
+void DlCutsBegin(bool drop, int staticMode) {
+    ++sDlFarFlush;
+    DlShareBegin(!drop && staticMode == 1 && DlShareKnob());
+    const int k = DlFarKnob();
+    sDlFarOn = !drop && (k == 1 || (k == 2 && port_perf_mode_60() != 0)) && port_dl_lazy_on() == 2;
+}
+__attribute__((noinline, cold)) void DlCutsLine() {
+    port_log_summary("dl-far: 600 flushes, a flush: lists computed %.1f, left to the next picture %.1f (GXV_DL_FAR); repeat tests of a model data %.1f, answered by the entry before %.1f "
+                     "(GXV_DL_SHARE)",
+                     sDlFarMade / 600.0, sDlFarLeft / 600.0, sDlShareAsked / 600.0, sDlShareHits / 600.0);
+    sDlFarMade = sDlFarLeft = sDlShareAsked = sDlShareHits = 0;
+}
+void DlCutsEnd() {
+    DlShareBegin(false);
+    sDlFarOn = false;
+    if (sDlFarFlush % 600u == 0u) {
+        DlCutsLine();
+    }
+}
+}  // namespace
+namespace {
 // (GXV_DL_LAZY_KEY: a stale entry whose manager now points at another model; the count and the first few log lines, out of line and cold)
 __attribute__((noinline, cold)) void PortDlRetargetNote(const StaleDL& e) {
         ++sDlRetargeted;
@@ -744,6 +908,8 @@ __attribute__((noinline)) void PortDlRefreshOne(const StaleDL& e, int staticMode
             }
         } else if (staticMode != 0 && DlStaticTry(e.model, e, staticMode, &c.leftOut, &c.verified, &c.bad, c.why)) {
             // (left out, or computed and compared)
+        } else if (sDlFarOn && DlFarLeavesOut(e)) {
+            calmOwed = true;  // (GXV_DL_FAR: owed to the next picture)
         } else {
             // (GXV_MATCALM, above; its bookkeeping is out of line: with the switch at 0 only the three tests below are made)
             const int calmN = gPortParDlRun ? 0 : port_matcalm_n();
@@ -908,6 +1074,7 @@ extern "C" void port_dl_flush_stale(int drop) {
     const size_t count = work.size();
     port::flushpf::Ring ring;
     const Pf2Ops pf2Ops{work};
+    DlCutsBegin(drop != 0, staticMode);  // (GXV_DL_SHARE, GXV_DL_FAR: in this serial flush only)
     if (pf2) {
         memset(&ring, 0, sizeof ring);
         for (long k = -10; k < 0; ++k) {  // (the steps before entry 0: they start the stages of the first entries)
@@ -944,6 +1111,7 @@ extern "C" void port_dl_flush_stale(int drop) {
         }
         PortDlRefreshOne(e, staticMode, lazyKey, c);
     }
+    DlCutsEnd();
     PortDlFlushEpilogue(drop != 0, staticMode, c);
     work.clear();
     if (sStaleDL.empty() && sStaleDL.capacity() < work.capacity()) {
@@ -1448,6 +1616,32 @@ bool port_dl_defer(LiveActor* owner, ModelManager* model) {
     }
     PortDlNoteTarget(model);  // (GXV_DL_LAZY_KEY)
     return true;
+}
+// GXV_POSE_HOLD (LiveActor.cpp port_anim_flush_stale): the material list of a model whose pose is held for this picture. It is listed for the flush as calcAnim lists
+// it, except when no material animation of the model runs, it was refreshed at most two turns ago and the shapes still carry the materials' matrix words (the fur draw
+// changes them): then the refresh would write the same bytes again, or (a reflection that follows the camera, a colour the logic sets) bytes at most two turns newer.
+void port_pose_hold_materials(LiveActor* a, ModelManager* mm, unsigned age, unsigned* left) {
+    if (port_dl_lazy_on() != 2) {
+        mm->updateDL(true);
+        return;
+    }
+    J3DModel* model = mm->getJ3DModel();
+    if (!mm->mStaleDL && mm->mCpDlMade != 0 && age <= 2 && !CalmPlayerRuns(mm) && model->getModelData() != nullptr) {
+        J3DModelData* data = model->getModelData();
+        bool shapes = true;
+        for (u16 i = 0; shapes && i < data->getMaterialNum(); i++) {
+            shapes = data->getMaterialNodePointer(i)->getShape() != nullptr;
+        }
+        if (shapes && DlStaticWordsAgree(model)) {
+            ++*left;
+            return;
+        }
+    }
+    if (!mm->mStaleDL) {
+        mm->mStaleDL = true;
+        sStaleDL.push_back(StaleDL{a, mm});
+    }
+    PortDlNoteTarget(mm);
 }
 extern "C" unsigned port_dl_stale_count(void) { return static_cast< unsigned >(sStaleDL.size()); }
 

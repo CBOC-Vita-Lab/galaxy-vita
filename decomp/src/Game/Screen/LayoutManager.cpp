@@ -35,6 +35,47 @@
 static void PortLayoutRegister(LayoutManager* pManager);
 static unsigned PortLayoutCensusBegin(const LayoutManager* pManager);
 static void PortLayoutCensusEnd(unsigned id);
+#include "nw4r/lyt/common.h"
+#include "port/diagnostics.h"  // (PORT_LOGGING: without it the "hud-null:" line is not compiled)
+#include "port/hot_knob.h"
+// GXV_HUD_NULL (3.2.4; default 1; exact): the layouts' panes that are faded out completely (visible, but with an alpha of 0 in every corner) are not
+// drawn. The console's "pix23:" line showed 13 to 15 such draws in every picture of play (8 in Freezeflame): the game set each one up in full, and the
+// front end took it in, resolved its state and only then left it out (GXV_PIX_ZERO=3). The proof is in nw4r Material::PortDrawsNothing.
+// Not while 60 Assist opens pairs, not inside a warm-up, not while a constant alpha is written. 0: every pane drawn. 2: drawn, only counted.
+// Log, every 4096 layout draws: "hud-null: ...".
+extern "C" int port_hrw_pair_open(void) __attribute__((weak));
+extern "C" int port_gx_dst_alpha_on(void);
+static int PortHudNullMode() {
+    return PORT_HOT_KNOB(int, [] {
+        const char* e = getenv("GXV_HUD_NULL");
+        return e != nullptr && *e != '\0' ? atoi(e) : 1;
+    }());
+}
+namespace {
+    struct PortHudNullScope {
+        PortHudNullScope() {
+            const int mode = PortHudNullMode();
+            if (mode == 0 || nw4r::lyt::detail::gPortWarmPass != 0 || port_gx_dst_alpha_on() != 0 ||
+                (port_hrw_pair_open != nullptr && port_hrw_pair_open() != 0)) {
+                return;
+            }
+            nw4r::lyt::detail::gPortNullPanes = mode == 2 ? 2 : 1;
+        }
+        ~PortHudNullScope() {
+            if (nw4r::lyt::detail::gPortNullPanes == 0) {
+                return;
+            }
+            nw4r::lyt::detail::gPortNullPanes = 0;
+#if PORT_LOGGING
+            static u32 sDraws = 0;
+            if ((++sDraws & 4095u) == 0) {
+                port_log_summary("hud-null: GXV_HUD_NULL=%d: %u layout draws, %u visible panes met, %u of them faded out (since the start)",
+                                 PortHudNullMode(), sDraws, nw4r::lyt::detail::gPortNullTested, nw4r::lyt::detail::gPortNullFound);
+            }
+#endif
+        }
+    };
+}  // namespace
 #endif
 
 namespace {
@@ -224,6 +265,7 @@ void LayoutManager::draw() const {
 
     MR::setupDrawForNW4RLayout(1.0f, true);
 #ifdef TARGET_PC
+    const PortHudNullScope hudNull;
     const unsigned censusId = PortLayoutCensusBegin(this);  // (GXV_LAYOUTWARM_LOG: 0 and nothing else without it)
     mLayout->Draw(mDrawInfo);
     if (censusId != 0) {

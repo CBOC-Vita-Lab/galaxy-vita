@@ -70,6 +70,44 @@ static bool hasStreamError(const JASAramStream* self) {
     }
     return false;
 }
+// (GXV_STREAM_RECOVER) A block read that fails on a playing stream uses up its load request. The error pauses the voice, a paused
+// voice consumes no ring blocks, so no further request is ever made and the music stayed silent until the next track. The lost
+// requests are counted here and channelProc asks for them again.
+struct LostLoads {
+    std::atomic<const JASAramStream*> stream;
+    std::atomic<u32> count;
+    u32 wait;  // sub-frames since the last retry (audio thread only)
+};
+static LostLoads sLostLoads[4] = {};
+static const u32 kRetrySubFrames = 200;  // about 0.5 s between retries while the reads keep failing
+static LostLoads* findLostLoads(const JASAramStream* self) {
+    for (auto& l : sLostLoads) {
+        if (l.stream.load(std::memory_order_acquire) == self) return &l;
+    }
+    return nullptr;
+}
+static void noteLostLoad(const JASAramStream* self) {
+    if (!streamRecoverOn()) return;
+    LostLoads* l = findLostLoads(self);
+    if (!l) {
+        for (auto& slot : sLostLoads) {
+            const JASAramStream* none = nullptr;
+            if (slot.stream.compare_exchange_strong(none, self, std::memory_order_acq_rel)) {
+                l = &slot;
+                if (port_log_summary) port_log_summary("audio: stream block read failed; music paused, retrying");
+                break;
+            }
+        }
+    }
+    if (l) l->count.fetch_add(1, std::memory_order_acq_rel);
+}
+static void forgetLostLoads(const JASAramStream* self) {
+    if (LostLoads* l = findLostLoads(self)) {
+        l->count.store(0, std::memory_order_relaxed);
+        l->wait = 0;
+        l->stream.store(nullptr, std::memory_order_release);
+    }
+}
 #endif
 
 void JASAramStream::initSystem(u32 block_size, u32 channel_max) {
@@ -85,6 +123,7 @@ void JASAramStream::initSystem(u32 block_size, u32 channel_max) {
         UNK_BOOL_B = false;
 #ifdef TARGET_PC
         for (auto& slot : sFailedStreams) slot.store(nullptr, std::memory_order_release);
+        for (auto& l : sLostLoads) forgetLostLoads(l.stream.load(std::memory_order_acquire));
 #endif
     }
 }
@@ -135,6 +174,7 @@ JASAramStream::JASAramStream() : _0B8(), _0C4(), _0C8(), _114() {
 void JASAramStream::init(u32 param_0, u32 param_1, StreamCallback i_callback, void* i_callbackData) {
 #ifdef TARGET_PC
     clearStreamError(this);
+    forgetLostLoads(this);
 #endif
     _148 = param_0;
     _14C = param_1;
@@ -267,6 +307,7 @@ void JASAramStream::finishTask(void* i_this) {
     JASAramStream* _this = (JASAramStream*)i_this;
 #ifdef TARGET_PC
     clearStreamError(_this);
+    forgetLostLoads(_this);
 #endif
     if (!JASDriver::rejectCallback(channelProcCallback, _this)) {
     }
@@ -403,6 +444,7 @@ bool JASAramStream::load() {
     if (DVDReadPrio(&mDvdFileInfo, sReadBuffer, size, offset, 1) < 0) {
 #ifdef TARGET_PC
         setStreamError(this);
+        if (_0AC) noteLostLoad(this);
 #else
         UNK_BOOL_B = true;
 #endif
@@ -752,6 +794,23 @@ s32 JASAramStream::channelProc() {
         _0AE |= 8;
     } else if (streamRecoverOn()) {
         _0AE &= ~8;
+    }
+    // One request at a time: at once when another read has succeeded meanwhile, every kRetrySubFrames while reads still fail.
+    if (streamRecoverOn() && _114 == 0 && _118 == 0) {
+        LostLoads* lost = findLostLoads(this);
+        if (lost && lost->count.load(std::memory_order_acquire) != 0 && (!hasStreamError(this) || ++lost->wait >= kRetrySubFrames)) {
+            lost->wait = 0;
+            lost->count.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                JASCriticalSection cs;
+                _118++;
+            }
+            if (!sLoadThread->sendCmdMsg(loadToAramTask, this)) {
+                lost->count.fetch_add(1, std::memory_order_acq_rel);
+                JASCriticalSection cs;
+                _118--;
+            }
+        }
     }
 #else
     if (UNK_BOOL_B) {

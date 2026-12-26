@@ -91,6 +91,7 @@ struct DirectBackend {
     NpNet::Udp* udp;
     uint32_t vip;
     NpNet::Addr target;            // guests: the typed address; host: none (a host never broadcasts on this link)
+    NpNet::Addr alt;               // guests, address typed without a port: the other default port, until one of the two answers
     NpNet::StunClient* stun;       // answers to our binding requests arrive on the session socket
     uint32_t stray;                // datagrams that were neither ours nor STUN (VLink drops them; counted for the log)
 };
@@ -114,7 +115,10 @@ int BSend(void* ctx, const VLink::PeerAddr* to, bool broadcast, const void* data
     if (!d.udp || !d.udp->IsOpen()) return -1;
     if (broadcast || !to) {
         if (d.target.IsZero()) return int(len);   // nobody to broadcast to on the internet
-        return d.udp->SendTo(d.target, data, len);
+        const int sent = d.udp->SendTo(d.target, data, len);
+        if (d.alt.IsZero()) return sent;
+        const int other = d.udp->SendTo(d.alt, data, len);
+        return sent > 0 ? sent : other;
     }
     const NpNet::Addr a = GetPeer(to);
     if (a.ip == 0 || a.port == 0) return -1;
@@ -136,6 +140,10 @@ int BRecv(void* ctx, VLink::PeerAddr* from, void* buffer, size_t capacity) {
         if (n < 4 || p[0] != 'S' || p[1] != 'M' || p[2] != 'G') {   // not a Galaxy link frame ("SMGK" / "SMGF"): the internet's noise
             ++d.stray;
             continue;
+        }
+        if (!d.alt.IsZero() && a.ip == d.target.ip && (a.port == d.target.port || a.port == d.alt.port)) {
+            d.target = a;   // the port that answered is the host's
+            d.alt = NpNet::Addr();
         }
         PutPeer(from, a);
         return n;
@@ -235,6 +243,7 @@ private:
         x ^= x >> 15;
         m_be.vip = 0x0A000000u | (x & 0x00FFFFFEu) | 1u;
         if (!m_p.host) m_be.target = NpNet::Addr(m_p.directIp, m_p.directPort);
+        if (!m_p.host && m_p.directAltPort) m_be.alt = NpNet::Addr(m_p.directIp, m_p.directAltPort);
         m_link = new VLink::Link();
         m_link->SetBackend(&m_be.b);
         m_link->SetFingerprint(MP_LINK_FINGERPRINT);
@@ -256,6 +265,7 @@ private:
         } else {
             const uint32_t t = m_p.directIp;
             mp_log("direct: joining %u.%u.%u.%u:%u", t >> 24, (t >> 16) & 255, (t >> 8) & 255, t & 255, (unsigned)m_p.directPort);
+            if (m_p.directAltPort) mp_log("direct: no port typed: asking UDP port %u as well", (unsigned)m_p.directAltPort);
         }
         return MP_CONNECTOR_READY;
     }
@@ -394,7 +404,7 @@ uint32_t mp_direct_local_ip(void) { return 0; }
 extern "C" const int mp_conn_direct_anchor = 1;
 
 // "203.0.113.7", "203.0.113.7:41101", "203.0.113.7 41101" (blanks around are ignored). Unicast IPv4 only.
-bool mp_direct_parse_address(const char* text, uint32_t* ip, uint16_t* port) {
+bool mp_direct_parse_address(const char* text, uint32_t* ip, uint16_t* port, bool* bare) {
     if (!text) return false;
     char t[40];
     size_t n = 0;
@@ -432,6 +442,7 @@ bool mp_direct_parse_address(const char* text, uint32_t* ip, uint16_t* port) {
         }
     }
     unsigned prt = 41100u; // wire default (MP_DIRECT_DEFAULT_PORT) so bare-IP joins match across PC and Vita 3.x
+    const bool bareIp = pos >= n;
     if (pos < n) {
         if (t[pos] != ':') return false;
         pos++;
@@ -449,5 +460,6 @@ bool mp_direct_parse_address(const char* text, uint32_t* ip, uint16_t* port) {
     if (p[0] == 0 || p[0] >= 224 || a == 0xFFFFFFFFu) return false;   // "this network", multicast, broadcast, reserved
     if (ip) *ip = a;
     if (port) *port = (uint16_t)prt;
+    if (bare) *bare = bareIp;
     return true;
 }

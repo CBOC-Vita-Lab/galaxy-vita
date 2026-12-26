@@ -376,6 +376,9 @@ inline uint32_t Mix(uint32_t x) {
     return x;
 }
 inline bool PieceKept(uint32_t seed, int n) { return n < 2 || (Mix(seed) % static_cast<uint32_t>(n)) == 0; }
+// cuts324 (GXV_PIECETHIN_NEAR, default 8000; 0 = as 3.2.3): in Performance no star bit is left out nearer than this. The rows' 3500 / 4500 took every second one while it was still 10 to 13
+// pixels wide (a bit of radius 35 on the 544 lines), so a row of star bits had gaps that filled as the player walked in; at 80 m it is under 6 pixels. Quality's own 6000 is not changed.
+inline float PieceNear(float dist, float nearest, bool quality) { return !quality && dist < nearest ? nearest : dist; }
 // The hysteresis of the distance test: entering the far state needs 6 % more than staying in it.
 inline float HystDist(float dist, bool was, float hyst) { return was ? dist : dist * (1.0f + hyst); }
 

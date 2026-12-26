@@ -41,6 +41,7 @@
 #include <JSystem/JKernel/JKRSolidHeap.hpp>
 #include <JSystem/JUtility/JUTNameTab.hpp>
 #include <JSystem/JUtility/JUTTexture.hpp>
+#include <cstdlib>
 #include <cstring>
 extern "C" void port_log_summary(const char* fmt, ...);
 #include <revolution/gd/GDBase.h>
@@ -646,6 +647,58 @@ void MarioActor::calcViewAndEntry() {
     }
 }
 
+#ifdef TARGET_PC
+// eyes324 (GXV_FP_EYES, default 1; 0 = the original draw): the see-through player of the first-person transition. updateAlphaDL puts ONE list over every
+// material (one TEV stage: colour = TEXMAP0, alpha = the fade; alpha test ALWAYS). "EyeLid_v" lies over the eyeball and its open pictures are cut out by
+// the alpha test alone, so under that list the whole lid is painted and covers the eyeball with the colour of its cut-out texels: blank white eyes. The
+// game's own reflection pass has the same kind of list and leaves "EyeLid_v" out (drawReflectModel); the same is done here while the lid's picture is
+// one with an opening (0 open, 1 half). A closed lid (2, 3) has no opening and is still painted. No new state: one draw less, the others as before.
+static J3DShapePacket* PortFpHideLid(J3DModelX* model, u32 body, u32 lidPicture) {
+    static const bool on = [] {
+        const char* e = getenv("GXV_FP_EYES");
+        return e == nullptr || *e != '0';
+    }();
+    if (!on || body == 1) {  // (body 1, the bone form, has no EyeLid_v: as in drawReflectModel)
+        return nullptr;
+    }
+    // (swapTexture chooses the lid's picture on the bodies 0, 2 and 5 only)
+    if ((body == 0 || body == 2 || body == 5) && lidPicture >= 2) {
+        return nullptr;
+    }
+    const u16 lid = MR::getMaterialNo(model, "EyeLid_v");
+    if (lid >= model->getModelData()->getMaterialNum()) {
+        return nullptr;
+    }
+    J3DShapePacket* packet = model->getMatPacket(lid)->getShapePacket();
+    if (packet == nullptr || (packet->mFlags & 0x10)) {
+        return nullptr;
+    }
+    static u32 sSaidBodies = 0;  // (one line a body: what the list leaves of the face's eye materials)
+    if (!(sSaidBodies & (1u << body))) {
+        sSaidBodies |= 1u << body;
+        J3DModelData* data = model->getModelData();
+        for (u16 i = 0; i < data->getMaterialNum(); i++) {
+            const char* name = data->getMaterialName()->getName(i);
+            if (name == nullptr || strstr(name, "ye") == nullptr) {
+                continue;
+            }
+            J3DTevBlock* tev = data->getMaterialNodePointer(i)->getTevBlock();
+            const u16 tex = tev->getTexNo(0);
+            const char* texName = tex < data->getTexture()->getNum() ? data->getTextureName()->getName(tex) : nullptr;
+            port_log_summary("fp-eyes: body %u material %u %s: %u TEV stages, TEXMAP0 %s%s", (unsigned)body, (unsigned)i, name,
+                             (unsigned)tev->getTevStageNum(), texName != nullptr ? texName : "-", i == lid ? ", left out of the fade" : "");
+        }
+    }
+    packet->mFlags |= 0x10;
+    return packet;
+}
+static void PortFpShowLid(J3DShapePacket* packet) {
+    if (packet != nullptr) {
+        packet->mFlags &= ~0x10;
+    }
+}
+#endif
+
 void MarioActor::drawMarioModel() const {
     if (isAllHidden()) {
         return;
@@ -712,7 +765,13 @@ void MarioActor::drawMarioModel() const {
         }
 
         model->setDrawView(0);
+#ifdef TARGET_PC
+        J3DShapePacket* const fpLid = mMario->isStatusActive(MarioStatus_FpView) ? PortFpHideLid(model, mCurrModel, _B6A) : nullptr;
+#endif
         model->directDraw(nullptr);
+#ifdef TARGET_PC
+        PortFpShowLid(fpLid);
+#endif
         model->mFlags.clear();
     }
 
@@ -1079,7 +1138,13 @@ void MarioActor::drawIndirectModel() const {
 
         MR::showJoint(model, "Face0");
         model->setDrawView(0);
+#ifdef TARGET_PC
+        J3DShapePacket* const fpLid = mMario->isStatusActive(MarioStatus_FpView) ? PortFpHideLid(model, mCurrModel, _B6A) : nullptr;
+#endif
         model->directDraw(nullptr);
+#ifdef TARGET_PC
+        PortFpShowLid(fpLid);
+#endif
         model->mFlags.clear();
     }
 

@@ -31,6 +31,13 @@ int vglFramebufferDepthTexture(unsigned) { return 0; }
 extern "C" {
 void sceGxmFinish(void*) {}
 int sceGxmMidSceneFlush(void*, unsigned, void*, const void*) { return 0; }
+// (GXV_BE_PREP, vgx_be_prep.inc: it asks for vitaGL's weak gxm_context first, so none of these runs here)
+unsigned sceGxmProgramParameterGetType(const void*) { return 0; }
+unsigned sceGxmProgramParameterGetComponentCount(const void*) { return 0; }
+unsigned sceGxmProgramParameterGetArraySize(const void*) { return 0; }
+unsigned sceGxmProgramParameterGetResourceIndex(const void*) { return 0; }
+int sceGxmSetVertexDefaultUniformBuffer(void*, const void*) { return -1; }
+int sceGxmSetFragmentDefaultUniformBuffer(void*, const void*) { return -1; }
 }
 
 // (the console host's: platform/vgx/vita/vgx_host_vita.cpp; the mask guard is off)

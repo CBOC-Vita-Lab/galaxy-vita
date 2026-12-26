@@ -103,6 +103,26 @@ int main() {
         CHECK(both > 3000 * 0.12 && both < 3000 * 0.16, "both kept %d of 3000: not about 0.35 x 0.4 (dependent hashes)", both);
         CHECK(unnested == 0, "%d emitters not nested in the fraction", unnested);
         CHECK(!EmitterKeep(em[7], 0.0f, kSaltDraw) && EmitterKeep(em[7], 1.0f, kSaltDraw), "0 keeps none, 1 keeps all");
+        // GXV_PTCL_SMALLFADE: no emitter's brightness steps as the camera moves (15 units a picture), the far set is the one EmitterKeep gives, all whole near
+        {
+            float worst = 0;
+            int farFade = 0, farKeep = 0, dim = 0;
+            for (uint32_t id : em) {
+                float p = 1.0f;
+                for (float d = 1000; d <= 5000; d += 15.0f) {
+                    const float v = EmitterFade(id, KeepFraction(d * d, o), o.fmin, kSaltDraw, 0.15f);
+                    CHECK(v <= p + 1e-6f, "slot %u grew brighter while the camera moved away (%f)", id, d);
+                    if (p - v > worst) worst = p - v;
+                    p = v;
+                }
+                if (p > 0.0f) { ++farFade; if (p < 1.0f) ++dim; }
+                farKeep += EmitterKeep(id, 0.2f, kSaltDraw);
+                CHECK(EmitterFade(id, 1.0f, 0.2f, kSaltDraw, 0.15f) == 1.0f, "slot %u is not whole at the full fraction", id);
+                CHECK(EmitterFade(id, 0.4f, 0.2f, kSaltDraw, 0.0f) == (EmitterKeep(id, 0.4f, kSaltDraw) ? 1.0f : 0.0f), "band 0 is the old rule");
+            }
+            CHECK(worst < 0.05f, "largest brightness step of a glow in one picture: %f", worst);
+            CHECK(farFade == farKeep && dim == 0, "past D1: %d drawn (%d dimmed), before %d", farFade, dim, farKeep);
+        }
     }
     if (fails) { printf("ptcl_thin: FAILED (%d)\n", fails); return 1; }
     printf("ptcl_thin: PASS\n");

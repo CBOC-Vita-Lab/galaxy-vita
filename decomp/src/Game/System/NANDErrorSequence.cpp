@@ -8,6 +8,15 @@
 #include "Game/Util/LayoutUtil.hpp"
 #include "Game/Util/NerveUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
+#ifdef TARGET_PC
+#include <cstdlib>
+extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+// GXV_SAVE_FAIL_GOON (default 1, 0 = the original): a save that failed. The original shows its message and then stops the console (an endless loop,
+// exeErrorToFreeze) or leaves for the Wii menu, which here ends the game: all since the last save is lost, though it is still in memory. Now the message waits for
+// a button and the game goes on: back to the question "Save?" where there was one, else as "continue without saving" does (SaveDataHandleSequence).
+// Only for a failed WRITE: an error at the start-up's read keeps the original's stop (platform/src/nand/nand.cpp counts on a second start there).
+static bool sErrorGoOn = false;
+#endif
 
 namespace {
     NEW_NERVE(NANDErrorSequenceIdle, NANDErrorSequence, Idle);
@@ -39,6 +48,22 @@ void NANDErrorSequence::startErrorToWiiMenu(const char* pSystemMessageId) {
 
     setNerve(GET_NERVE_ANON(NANDErrorSequenceError));
 }
+
+#ifdef TARGET_PC
+bool NANDErrorSequence::portStartErrorGoOn(s32 code) {
+    static const bool on = [] { const char* e = getenv("GXV_SAVE_FAIL_GOON"); return !(e && *e && atoi(e) == 0); }();
+    NANDResultCode resultCode(code);
+    if (!on || resultCode.isSuccess() || resultCode.isSaveDataCorrupted()) {
+        return false;
+    }
+    if (port_log_summary) {
+        port_log_summary("nand: a save failed (result %d): the message is shown and the game goes on (GXV_SAVE_FAIL_GOON)", (int)code);
+    }
+    startErrorToWiiMenu(resultCode.isMaxBlocks() ? "NAND_05" : resultCode.isMaxFiles() ? "NAND_06" : "NAND_11_2");
+    sErrorGoOn = true;
+    return true;
+}
+#endif
 
 void NANDErrorSequence::startErrorToFreeze(const char* pSystemMessageId) {
     appear();
@@ -127,6 +152,11 @@ bool NANDErrorSequence::isPermitToReset() const {
 }
 
 void NANDErrorSequence::prepareReset() {
+#ifdef TARGET_PC
+    if (sErrorGoOn) {
+        return;
+    }
+#endif
     if (isNerve(GET_NERVE_ANON(NANDErrorSequenceError)) || isNerve(GET_NERVE_ANON(NANDErrorSequenceErrorToFreeze))) {
         GameSystemFunction::setResetOperationReturnToMenu();
     }
@@ -161,10 +191,19 @@ void NANDErrorSequence::exeIdle() {
 void NANDErrorSequence::exeError() {
     if (MR::isFirstStep(this)) {
         mSysInfoWindow->appear(mSystemMessageId, SysInfoWindow::Type_Key, SysInfoWindow::TextPos_Center, SysInfoWindow::MessageType_System);
+#ifdef TARGET_PC
+        if (!sErrorGoOn)
+#endif
         GameSystemFunction::setResetOperationReturnToMenu();
     }
 
     if (MR::isDead(mSysInfoWindow)) {
+#ifdef TARGET_PC
+        if (sErrorGoOn) {
+            kill();
+            return;
+        }
+#endif
         GameSystemFunction::requestGoWiiMenu(false);
     }
 }
@@ -326,6 +365,9 @@ void NANDErrorSequence::resetParam() {
     _15 = false;
     mAnswer = 0;
     mResult = 0;
+#ifdef TARGET_PC
+    sErrorGoOn = false;
+#endif
 }
 
 bool NANDErrorSequence::tryConfirm(const char* pSystemMessageId, bool* pIsSelectedYes) {

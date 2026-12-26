@@ -83,6 +83,7 @@ constexpr const char* kCrashPath = "ux0:data/smg/crash.txt";
 constexpr const char* kCrashPrevPath = "ux0:data/smg/crash.prev.txt";
 constexpr size_t kMinPthreadStackBytes = 128u * 1024u;
 constexpr SceUInt kStdioLockTimeoutUs = 3000000u;
+constexpr uint64_t kStdioLockLimitUs = 60000000u;  // (longer than a memory card takes to come back after sleep: dvd.cpp waits 25 s for it)
 
 alignas(8) SceKernelLwMutexWork sSfpMutex{};
 int sSfpGate = 0;   // 0 = uninit, 1 = initializing, 2 = ready, 3 = failed
@@ -114,6 +115,14 @@ bool SfpLockReady() noexcept {
     return __atomic_load_n(&sSfpGate, __ATOMIC_ACQUIRE) == 2;
 }
 
+// fopen and fclose hold this lock through the card's own work (fd_guard.cpp), and a card that comes back after sleep can take longer than 3 s. Giving up then
+// put two threads in newlib's FILE table at once: the crash the lock is there for. So 3 s is the limit only while a crash is being written down (the thread that
+// holds the lock may be the one that crashed); otherwise a thread waits, up to kStdioLockLimitUs.
+bool SfpMayGiveUp(uint64_t start) noexcept {
+    const uint64_t waited = sceKernelGetProcessTimeWide() - start;
+    return waited >= (__atomic_load_n(&sCrashEntered, __ATOMIC_ACQUIRE) != 0 ? static_cast<uint64_t>(kStdioLockTimeoutUs) : kStdioLockLimitUs);
+}
+
 void SfpLock() noexcept {
     const int me = sceKernelGetThreadId();
     if (__atomic_load_n(&sSfpOwner, __ATOMIC_ACQUIRE) == me) {
@@ -122,19 +131,20 @@ void SfpLock() noexcept {
     }
     // Always claim the single atomic owner CAS word so a failed kernel lock
     // still serializes against successful waiters instead of entering newlib unlocked.
-    // Share one 3 s deadline across both the LwMutex wait and the CAS spin so crash logging can never deadlock.
-    const uint64_t deadline = sceKernelGetProcessTimeWide() + static_cast<uint64_t>(kStdioLockTimeoutUs);
+    // Share one limit (SfpMayGiveUp) across both the LwMutex wait and the CAS spin so crash logging can never deadlock.
+    const uint64_t start = sceKernelGetProcessTimeWide();
     bool locked = false;
     if (SfpLockReady()) {
-        const uint64_t now = sceKernelGetProcessTimeWide();
-        if (now < deadline) {
-            SceUInt timeout = static_cast<SceUInt>(deadline - now);
-            locked = (sceKernelLockLwMutex(&sSfpMutex, 1, &timeout) >= 0);
-        }
+        int rc = 0;
+        do {
+            SceUInt timeout = kStdioLockTimeoutUs / 4;  // (short waits: a crash that begins meanwhile ends the wait at its own limit)
+            rc = sceKernelLockLwMutex(&sSfpMutex, 1, &timeout);
+        } while (rc == static_cast<int>(0x80028005u) /* SCE_KERNEL_ERROR_WAIT_TIMEOUT */ && !SfpMayGiveUp(start));
+        locked = rc >= 0;
     }
     int none = 0;
     while (!__atomic_compare_exchange_n(&sSfpOwner, &none, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        if (sceKernelGetProcessTimeWide() >= deadline) {
+        if (SfpMayGiveUp(start)) {
             if (locked) sceKernelUnlockLwMutex(&sSfpMutex, 1);
             return;
         }

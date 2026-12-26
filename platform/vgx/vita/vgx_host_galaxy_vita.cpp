@@ -73,6 +73,7 @@
 #include "port/drain33.h"  // (pace33: GXV_DRAIN33)
 #include "port/spike_absorb.h"  // (pace312: GXV_SPIKE_ABSORB)
 #include "port/even26.h"
+#include "port/shots.h"  // (harness: GXV_SHOTS)
 #include "port/feel_meter.h"  // (feel312: GXV_FEEL_LOG, the "feel:" line)
 #include "port/q30cushion.h"  // (q30cush31: GXV_Q30_CUSHION, the "q30sep:" line)
 #include "vgx_state.h"
@@ -117,11 +118,15 @@ extern "C" int port_perf_mode_60(void) __attribute__((weak)); // (platform/src/p
 extern "C" unsigned port_vgx_pace_divisor(void);
 extern "C" void port_stage_warm_progress(unsigned* queued, unsigned* left, unsigned* links, double* ms) __attribute__((weak)); // (vgx_backend_gl.cpp, pace24)
 extern "C" int port_pace_steady30_engaged(void) __attribute__((weak));     // (perf.cpp: the steady 30)
+extern "C" int port_hrw_even30(void) __attribute__((weak));                // (vgx_galaxy.cpp: the pace policy's even 30 is on, with or without 60 Assist)
 extern "C" void port_q30lock_shown(unsigned hold) __attribute__((weak));  // (perf.cpp: the Quality lock ladder, port/q30lock.h: the vblanks a shown picture was held)
 extern "C" int port_pose_phase_window_take(unsigned* seenAll, unsigned* seenOld, unsigned* skipTurns, unsigned* broken, unsigned* turns, int* mode) __attribute__((weak));  // (perf.cpp: the pose-phase census since the last call; q30cush31)
 extern "C" int port_pace_even_info(char* out, unsigned cap) __attribute__((weak));  // (perf.cpp: which rule chose the pictures; the "even:" line)
 extern "C" int port_vgx_even_take(uint32_t* steps, uint32_t* vcount) __attribute__((weak));  // (vgx_galaxy.cpp: the fixed 30's turns a picture, in order)
 extern "C" uint32_t port_pace_steady30_changes(void) __attribute__((weak)); // (perf.cpp: how often it changed; GXV_PACE24's "smooth:" line)
+extern "C" void port_vgx_turn_room_set(int on);         // vgx_galaxy.cpp (GXV_TURN_ELASTIC)
+extern "C" void port_vgx_pending_pay_set(unsigned n);  // vgx_galaxy.cpp (GXV_PENDING_PAY)
+extern "C" int port_vita_core3_available(void) __attribute__((weak));  // vita/runtime/memory.cpp: the fourth core, proven once
 extern "C" void port_vgx_pending_allowance_set(unsigned n);  // vgx_galaxy.cpp (pace25: PresentSync::HoldAllowance for the game thread's skip rule)
 extern "C" unsigned port_vgx_backend_pending(void);  // vgx_galaxy.cpp (pace312: the back end's queue at a flip, for the GXV_SPIKE_ABSORB line)
 extern "C" int port_vgx_present_sync_mode(void);  // vgx_galaxy.cpp: GXV_PRESENT_SYNC, 0 when off or when GXV_PACE owns the display callback
@@ -155,6 +160,7 @@ extern "C" uint32_t vglGetDisplayFailure(uint32_t* out) __attribute__((weak)); /
 #include "vgx_core3_probe_vita.h"
 extern "C" unsigned long long port_game_frames(void); // vgx_galaxy.cpp: frames the game has finished
 extern "C" int port_boot_title_is_visible(void); // perf.cpp: the title screen has appeared (decomp/.../TitleSequenceProduct.cpp)
+extern "C" unsigned long long port_script_scene_turn(void) __attribute__((weak)); // (harness: GXV_SHOTS' play clock; decomp GameScene.cpp)
 extern "C" int port_boot_play_has_begun(void);  // perf.cpp: PETARI_BOOT went straight into a stage and play began (no title on that path)
 extern "C" void vglSetAnisotropicFilter(uint32_t sceFilter) __attribute__((weak)); // vitaGL with ANISO_SWITCH (GXV_ANISO)
 // vitaGL vp34 patches (0040, 0041, 0043): all weak so older libvitaGL.a archives link and run unchanged.
@@ -739,6 +745,19 @@ unsigned RemoveSelfTestCacheFiles() {
 bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h);
 void PaceDisplay(void*);
 void SyncDisplay(void*);
+bool g_pendingPay = false;   // GXV_PENDING_PAY on this console (frame_pace.h PendingPayOn): asked where the callback is set, not on the callback's 4 KiB stack
+// (corner324, GXV_DD_SCANOUT; vgx_directdisplay.h ScanoutLog) what vitaGL's display callback hands to the screen, for the back end's flipped buffers. Written on the
+// display queue's thread only; the pacing callbacks leave the vblank they chose and the last vblank they waited for here.
+vgx::dd::ScanoutLog g_scanout;
+uint32_t g_cbShown = 0;      // (0: the pacing chose none, e.g. behind the loading screen)
+uint64_t g_cbVblankUs = 0;
+template <void (*Pace)(void*)> void ShowDisplay(void* fb) { // (vitaGL calls sceDisplaySetFrameBuf(NEXTFRAME) with `fb` as soon as this returns)
+    g_cbShown = 0;
+    if constexpr (Pace != nullptr) Pace(fb);
+    const uint64_t now = NowUs();
+    g_scanout.Note(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fb)),
+                   vgx::dd::LatchVblank(static_cast<uint32_t>(VblankCount64()), g_cbShown, g_cbVblankUs ? now - g_cbVblankUs : UINT64_MAX));
+}
 
 // =============================================================================================
 // bootscr26: every full-screen picture the PORT makes (the boot screen, the branded in-play progress picture, the back end's plain bar, the startup dialog's yield) asks
@@ -2890,13 +2909,14 @@ bool StartGl(char* error, size_t errorSize) {
     // The game paces itself to its own 60 Hz retrace clock; a second wait for vertical blank in
     // the swap would make the two beat against each other.
     vglWaitVblankStart(GL_FALSE);
-    if (port_vgx_pace_divisor()) vglSetDisplayCallback(PaceDisplay);
+    if (port_vgx_pace_divisor()) vglSetDisplayCallback(ShowDisplay<PaceDisplay>);
     else if (port_vgx_present_sync_mode()) {
         g_syncOn = true;
-        vglSetDisplayCallback(SyncDisplay);
+        g_pendingPay = port::pace::PendingPayOn(vgx::EnvInt("GXV_PENDING_PAY", 0), vgx::EnvInt("GXV_PENDING_PAY_3CORES", 0), !port_vita_core3_available || port_vita_core3_available() != 0);
+        vglSetDisplayCallback(ShowDisplay<SyncDisplay>);
         port_log("[vgx-vita] GXV_PRESENT_SYNC=%d: %s", port_vgx_present_sync_mode(),
                  port_vgx_present_sync_mode() == 2 ? "pictures held to the vblank of their game turn (adaptive latency)" : "picture timing measured only");
-    }
+    } else vglSetDisplayCallback(ShowDisplay<nullptr>);
 
     // vglInitWithCustomSizes returns GL_TRUE only when the display could not take the requested
     // size and vitaGL fell back to a smaller one (source/vgl.c: `return res_fallback`): GL_FALSE
@@ -3403,7 +3423,7 @@ void PaceDisplay(void*) {
     static uint64_t lastWaitUs = 0;   // (q30cush31: the time the last vblank wait returned = that vblank's start, to a wake-up's latency)
     struct VitaDisplay {
         uint32_t Count() const { return static_cast<uint32_t>(VblankCount64()); }
-        int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); lastWaitUs = NowUs(); return r; }
+        int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); lastWaitUs = g_cbVblankUs = NowUs(); return r; }
     } display;
     const uint64_t readyUs = NowUs();   // (q30cush31: the moment the picture is ready: this callback runs after its GPU fence)
     uint32_t shown = display.Count() + 1;
@@ -3464,6 +3484,7 @@ void PaceDisplay(void*) {
     shown = slot.shown;
     if (slot.waits) { port_vgx_pace_waited(NowUs() - before); anchorIdx = slot.shown - 1u; anchorUs = lastWaitUs; anchorOk = true; }
     slots.Shown(shown);
+    g_cbShown = shown;
     SmoothShown(shown, true);
     PaceGate(shown, interval, false);
     {   // (pace26: the fixed 30's turns a picture advanced and its turn's vblank come from the game thread's ring; none: not known)
@@ -3753,6 +3774,7 @@ bool Drain33On() {
         v = c.confirmPics; EnvLong("GXV_DRAIN33_CONFIRM", v, 1, 600); c.confirmPics = static_cast<unsigned>(v);
         v = c.gapUs / 1000; EnvLong("GXV_DRAIN33_GAP_MS", v, 100, 60000); c.gapUs = static_cast<uint32_t>(v) * 1000u;
         v = c.stillWaitUs / 1000; EnvLong("GXV_DRAIN33_STILL_MS", v, 0, 60000); c.stillWaitUs = static_cast<uint32_t>(v) * 1000u;
+        v = 0; EnvLong("GXV_DRAIN33_REST", v, 0, 100000); c.restPics = static_cast<unsigned>(v);
         g_drain33.Configure(c);
         if (c.on) g_drain33StartLine.store(1, std::memory_order_release);   // (PATCH2: no log from here: the first caller is the display queue's callback)
         return c.on;
@@ -3867,16 +3889,22 @@ void SyncDisplay(void*) {
     static uint64_t vblankAtUs = 0;   // (pace33: when a vblank last began, as this callback's own waits saw it)
     struct VitaDisplay {
         uint32_t Count() const { return static_cast<uint32_t>(VblankCount64()); }
-        int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); vblankAtUs = NowUs(); return r; }
+        int WaitVblank() const { const int r = sceDisplayWaitVblankStart(); vblankAtUs = g_cbVblankUs = NowUs(); return r; }
     } display;
     const uint32_t earliest = display.Count() + 1;
     fifRetire.second = have && (stamp & 0xC0000000u) == 0xC0000000u;
     const bool drain33 = Drain33On() && sync.Latency24On();
     if (drain33) {   // (pace33 GXV_DRAIN33: may this picture take the vblank of the one before it? The standing queue gets one picture shorter)
         const bool quiet = (port_screen_quiet && port_screen_quiet() != 0) || (port_scene_loading_active && port_scene_loading_active());
-        bool allowDrop = g_drain33.Allow(entryUs, sync.Behind(earliest, have && (stamp & 0x80000000u) != 0, static_cast<uint16_t>(stamp & 0xFFFFu)), port_hrw_still ? port_hrw_still() : -1, quiet);
+        const unsigned behindBy = sync.BehindBy(earliest, have && (stamp & 0x80000000u) != 0, static_cast<uint16_t>(stamp & 0xFFFFu));
+        bool allowDrop = g_drain33.Allow(entryUs, behindBy != 0, port_hrw_still ? port_hrw_still() : -1, quiet, behindBy);
         if (allowDrop && SpikeMode() == 1 && SpikeVetoDrop(entryUs)) allowDrop = false;   // (pace312: the guard keeps its extra refresh)
         sync.AllowDrop(allowDrop);
+    }
+    {   // GXV_EVEN30_FLOOR (default 1): at an even 30 a picture gets its second refresh where that costs the next one at most one refresh (frame_pace.h SetFloor); 2 = always (rc5: the delay adds up)
+        static const long floor30 = vgx::EnvInt("GXV_EVEN30_FLOOR", 1);
+        const bool even30 = floor30 != 0 && ((port_hrw_even30 && port_hrw_even30() != 0) || (port_pace_steady30_engaged && port_pace_steady30_engaged() != 0));
+        sync.SetFloor(even30 ? 2u : 1u, floor30 != 2);
     }
     const uint32_t target = sync.Target(earliest, have && (stamp & 0x80000000u) != 0, static_cast<uint16_t>(stamp & 0xFFFFu));
     if (drain33 && sync.Dropped()) g_drain33.Dropped(entryUs);
@@ -3902,10 +3930,17 @@ void SyncDisplay(void*) {
         waitUs += NowUs() - before;
     }
     sync.Shown(shown, waited);
+    g_cbShown = shown;
     {   // (pace26: GXV_PENDING_HOLD25=2 = the guarded allowance; low byte the allowance, the rest the guard engaged count)
         static const bool guarded25 = [] { long v = 0; EnvLong("GXV_PENDING_HOLD25", v, 0, 9); return v == 2; }();
         static const bool hold25 = vgx::EnvInt("GXV_PENDING_HOLD25", 0) != 0;
         const unsigned credit = spike ? SpikeFinish(sync, NowUs()) : 0u;   // (pace312: GXV_SPIKE_ABSORB's credit on top of the hold25 allowance, which only counts when hold25 is on)
+        port_vgx_turn_room_set(sync.TurnRoom() ? 1 : 0);   // (a scalar store; perf.cpp reads it only with GXV_TURN_ELASTIC=1)
+        const bool pay = g_pendingPay;   // (frame_pace.h PresentSync: a late picture is paid for with one turn; low 7 bits the allowance, bits 8-30 the asks so far)
+        if (pay) {
+            const unsigned own = sync.PayAllowance();
+            port_vgx_pending_pay_set(0x80000000u | ((sync.PayCount() & 0x7FFFFFu) << 8) | ((own > credit ? own : credit) & 0x7Fu));
+        }
         port_vgx_pending_allowance_set((((hold25 ? sync.HoldAllowance(guarded25) : 0u) + credit) & 0xFFu) | (sync.GuardEngaged() << 8));
     }
     // (pace25: a scalar store; perf.cpp reads it only with GXV_PENDING_HOLD25=1)
@@ -3957,7 +3992,7 @@ void SyncDisplay(void*) {
         port_log_summary_cb("present: %s, %.1f s, %llu pictures (%llu of game turns); latency %u vblanks (+%llu -%llu); ready after 0/1/2/3/4/5/6/7+ vblanks "
                          "%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu; late %llu (%llu beyond the largest); held 0/1/2/3/4+ vblanks %llu/%llu/%llu/%llu/%llu; "
                          "game steps 1/2/3/4+ turns %llu/%llu/%llu/%llu; held-vs-step off by 0/1/2/3+ %llu/%llu/%llu/%llu, judder %.2f vblanks a picture "
-                         "(%.1f ms); shown-minus-turn %.2f +- %.2f vblanks; waits %llu (%.1f ms avg); resyncs %llu",
+                         "(%.1f ms); shown-minus-turn %.2f +- %.2f vblanks; waits %llu (%.1f ms avg); resyncs %llu; kept for a second refresh %llu",
                          sync.Aligned() ? "aligned" : "measured", (now - windowAt) / 1e6, static_cast<unsigned long long>(st.pictures),
                          static_cast<unsigned long long>(st.stamped), sync.Latency(), static_cast<unsigned long long>(st.raises),
                          static_cast<unsigned long long>(st.lowers), static_cast<unsigned long long>(st.natural[0]), static_cast<unsigned long long>(st.natural[1]),
@@ -3969,7 +4004,7 @@ void SyncDisplay(void*) {
                          static_cast<unsigned long long>(st.step[3]), static_cast<unsigned long long>(st.step[4]), static_cast<unsigned long long>(st.err[0]),
                          static_cast<unsigned long long>(st.err[1]), static_cast<unsigned long long>(st.err[2]), static_cast<unsigned long long>(st.err[3]),
                          st.errSum / pairs, st.errSum / pairs * 16.683, latMean, latSd, static_cast<unsigned long long>(st.waits),
-                         st.waits ? waitUs / 1000.0 / st.waits : 0.0, static_cast<unsigned long long>(resyncs));
+                         st.waits ? waitUs / 1000.0 / st.waits : 0.0, static_cast<unsigned long long>(resyncs), static_cast<unsigned long long>(st.floored));
     }
     sync.ClearStats();
     windowAt = now;
@@ -4085,6 +4120,100 @@ void DirectDisplayProbe(uint64_t presented) {
     }
 }
 
+// GXV_SHOTS (test only, default unset; port/shots.h): the picture the player gets, read back just before the swap and written
+// as ux0:data/smg/shot_<s>s[_scene<n>][_b<i>].ppm (P6, top row first). GXV_SHOTS=<s>,<s>..., GXV_SHOTS_CLOCK=play|wall,
+// GXV_SHOTS_BURST=<n>. The read waits for the GPU and the files are written on the render thread: a picture with a shot is
+// slow, and a flicker that depends on timing may not show in a burst. Unset: one cached test a present.
+namespace shotdump {
+struct Held {
+    uint8_t* rgb;
+    int w, h, timeMs, index, scene, clockMs;
+    unsigned long long present;
+    bool direct;
+};
+port::shots::Plan plan;
+Held held[port::shots::kMaxBurst];
+int heldCount = 0;
+bool wall = false;
+
+bool On() {
+    static const bool on = [] {
+        const char* e = std::getenv("GXV_SHOTS");
+        if (!e || !*e) return false;
+        const char* b = std::getenv("GXV_SHOTS_BURST");
+        const char* c = std::getenv("GXV_SHOTS_CLOCK");
+        wall = c && std::strcmp(c, "wall") == 0;
+        const bool ok = plan.Parse(e, b ? std::atoi(b) : 1);
+        const char* a = std::getenv("PETARI_SCRIPT_ANCHOR");
+        GXV_BASIC_LOG("shots: GXV_SHOTS: %u times, burst %d, clock %s%s", static_cast<unsigned>(plan.times.size()), plan.burst, wall ? "wall" : "play",
+                      !wall && !(a && *a) ? " (WARNING: PETARI_SCRIPT_ANCHOR is not set, so there is no play clock: no shots will be taken)" : "");
+        return ok;
+    }();
+    return on;
+}
+
+void Write() {
+    for (int k = 0; k < heldCount; ++k) {
+        Held& s = held[k];
+        char path[160], scene[24] = "", burst[8] = "";
+        if (s.scene > 1) std::snprintf(scene, sizeof scene, "_scene%d", s.scene);
+        if (plan.burst > 1) std::snprintf(burst, sizeof burst, "_b%02d", s.index);
+        std::snprintf(path, sizeof path, "ux0:data/smg/shot_%gs%s%s.ppm", s.timeMs / 1000.0, scene, burst);
+        bool ok = false;
+        if (FILE* f = std::fopen(path, "wb")) {
+            std::fprintf(f, "P6\n%d %d\n255\n", s.w, s.h);
+            ok = std::fwrite(s.rgb, static_cast<size_t>(s.w) * 3, static_cast<size_t>(s.h), f) == static_cast<size_t>(s.h);
+            ok = std::fclose(f) == 0 && ok;
+        }
+        GXV_BASIC_LOG("shots: %s %s (%dx%d, clock %d ms, present %llu%s)", ok ? "wrote" : "FAILED to write", path, s.w, s.h, s.clockMs,
+                      s.present, s.direct ? ", direct display" : "");
+        std::free(s.rgb);
+    }
+    heldCount = 0;
+}
+
+// Once a presented game picture: is this one to be taken?
+bool Due(int& index, int& timeMs, int& clockMs) {
+    if (wall) {
+        static uint64_t first = 0;
+        const uint64_t now = NowUs();
+        if (!first) first = now;
+        clockMs = static_cast<int>((now - first) / 1000u);
+    } else {
+        const unsigned long long turn = port_script_scene_turn ? port_script_scene_turn() : 0ull;
+        clockMs = turn ? static_cast<int>((turn - 1) * 1000ull / 60ull) : -1;
+    }
+    const bool due = plan.Due(clockMs, &index, &timeMs);
+    if (!due && heldCount && plan.left == 0) Write();  // (a burst cut short by the end of its scene)
+    return due;
+}
+
+// The picture from framebuffer object `fbo`: 0 the display's back buffer (GL rows: bottom first), else the EFB that is about
+// to be flipped to the screen as it is (its first row in memory is the top of the picture).
+void Take(unsigned fbo, int w, int h, int index, int timeMs, int clockMs, uint64_t present) {
+    const size_t px = static_cast<size_t>(w) * h;
+    uint8_t* rgba = static_cast<uint8_t*>(std::malloc(px * 4));
+    uint8_t* rgb = static_cast<uint8_t*>(std::malloc(px * 3));
+    if (!rgba || !rgb || heldCount >= port::shots::kMaxBurst) {
+        std::free(rgba);
+        std::free(rgb);
+        GXV_BASIC_LOG("shots: no memory for the picture at %g s (burst %d, %d held): skipped", timeMs / 1000.0, index, heldCount);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFinish();
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* src = rgba + static_cast<size_t>(fbo ? row : h - 1 - row) * w * 4;
+            uint8_t* dst = rgb + static_cast<size_t>(row) * w * 3;
+            for (int i = 0; i < w; ++i, src += 4, dst += 3) dst[0] = src[0], dst[1] = src[1], dst[2] = src[2];
+        }
+        std::free(rgba);
+        held[heldCount++] = {rgb, w, h, timeMs, index, plan.scene, clockMs, present, fbo != 0};
+    }
+    if (plan.left == 0) Write();
+}
+} // namespace shotdump
+
 bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
     const int phase = vgx::backend::PresentPhase(); // (GXV_HUD_NATIVE: 0 the whole present, 1 the picture only, 2 the swap only; vgx_cmd.h)
     splash::NoteGamePresent(); // (bootscr26: whichever half of the present this is, the boot screen is asked whether it is over; no path is the only one that ends it)
@@ -4191,6 +4320,8 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
         g_presentSlotEpoch.fetch_add(1, std::memory_order_release);
     }
     int dx0 = 0, dx1 = 0;
+    int shotIndex = 0, shotMs = 0, shotClockMs = 0;
+    bool shotDue = shotdump::On() && shotdump::Due(shotIndex, shotMs, shotClockMs); // (harness: GXV_SHOTS)
     // GXV_DIRECT_DISPLAY=1: the picture is the EFB's own colour buffer when the present would be a plain copy of the whole of it (the back end decides:
     // vgx_directdisplay.h); the buffer is queued by the swap below and the display scene is not made. Anything else: the present as before.
     bool directFlip = false, directOffered = false;
@@ -4203,6 +4334,10 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
         const auto display = vgxvita::GetDisplayRect(g_stretch.load(std::memory_order_relaxed));
         const unsigned id = vgx::backend::DirectDisplayOffer(x, y, w, h, display.x * kScreenW / 960, (display.x + display.width) * kScreenW / 960, kScreenW, kScreenH, true);
         directOffered = id != 0;
+        if (shotDue && directOffered) { // (the EFB is what the flip shows: read before the flip is asked for)
+            shotdump::Take(efb, w, h, shotIndex, shotMs, shotClockMs, g_presented);
+            shotDue = false;
+        }
         directFlip = directOffered && vglSetNextFlip != nullptr && vglSetNextFlip(id) != 0;
         if (directOffered && !directFlip) { // (r2: say why vitaGL refused the flip, three times at most)
             static int refusedLogged = 0;
@@ -4225,6 +4360,7 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
         }
     }
     if (phase != 2 && !directFlip) PresentPicture(efb, x, y, w, h, dx0, dx1); // (phase 2, GXV_HUD_NATIVE: it was drawn at the start of the 2D tail)
+    if (shotDue) shotdump::Take(0, kScreenW, kScreenH, shotIndex, shotMs, shotClockMs, g_presented); // (the finished back buffer, HUD included)
     const uint64_t swapStart = WaitLogOn() ? NowUs() : 0;
     NoteSwap(g_presentStamp);  // (GXV_PRESENT_SYNC: the display callback holds the picture to its turn's slot)
     g_presentStamp = 0;        // (a second display copy in the same job is shown when ready)
@@ -4284,6 +4420,10 @@ bool PresentDisplayCopy(unsigned efb, int x, int y, int w, int h) {
 }
 
 } // namespace
+
+// (corner324, GXV_DD_SCANOUT) asked by the back end on the render thread (vgx_backend_gl.cpp, namespace directd)
+extern "C" uint32_t port_dd_scanout_seq(void) { return g_scanout.Seq(); }
+extern "C" int port_dd_scanout_busy(uint32_t addr, uint32_t since) { return g_scanout.Busy(addr, since, static_cast<uint32_t>(VblankCount64())) ? 1 : 0; }
 
 // ---------------------------------------------------------------- what vgx_galaxy.cpp calls
 extern "C" void port_vgx_vita_reset_present_slots(void) {
@@ -5304,7 +5444,30 @@ extern "C" void vgxvita_prepareShaderCacheWrite_v1(const char* path, int flags, 
 // cache-lookup shape (SCE_O_RDONLY, mode 0777) has failed with `failed`: when `path` is a cache file name under vitaGL's cache folder,
 // the same name under the package's seed is opened (read-only, mode 0, so this open does not come back here). Returns that handle,
 // or `failed` unchanged.
+// GXV_ASYNC_PACKED=1 (default; 0 = as 3.2.3; Melee HD's lesson "shader work thrown away"): the compile worker asks vitaGL's cache with a plain open of the card's file, which does not know a shader
+// that only the package's pack or seed holds. So the common half of a pair (nearly always the vertex shader) was compiled again and written to the card, and until the job was over every other
+// program with that shader counted as "being written": its draws waited, Mario's / the HUD's / the map's on the render thread (AsyncSettle).
+static bool AsyncPackedOn() { static const bool on = vgx::EnvInt("GXV_ASYNC_PACKED", 1) != 0; return on; }
+// Whether the package holds a usable copy of a cache file. Any thread: the pack and the seed's index do not change once they are open (this opens neither).
+static bool PackageHolds(const char* path) {
+#if defined(GXV_SHADER_CACHE_PACK) && GXV_SHADER_CACHE_PACK
+    if (g_compactRejected.load(std::memory_order_acquire)) return false;
+    const void* bytes = nullptr;
+    size_t size = 0;
+    if (g_shaderPackDone.load(std::memory_order_acquire) && (!g_shaderPackFromSeed || g_seedFallbackOn.load(std::memory_order_acquire)) && g_shaderPack.Find(path, &bytes, &size)) return true;
+    return g_compactOpened.load(std::memory_order_acquire) && g_compact.Index(path) >= 0;
+#else
+    (void)path;
+    return false;
+#endif
+}
+extern "C" volatile int vgxvita_asyncWorkerTid;
 extern "C" SceUID vgxvita_openShaderCacheFallback_v1(const char* path, SceUID failed) {
+    // (GXV_ASYNC_PACKED) the worker's only opens of this shape are async_cache_has (patch 0020), which closes what it gets unread: any file says "there"
+    if (vgxvita_asyncWorkerTid >= 0 && sceKernelGetThreadId() == vgxvita_asyncWorkerTid && AsyncPackedOn() && PackageHolds(path)) {
+        const SceUID any = sceIoOpen("app0:sce_sys/param.sfo", SCE_O_RDONLY, 0);
+        return any >= 0 ? any : failed;
+    }
     if (!g_seedFallbackOn.load(std::memory_order_acquire)) return failed;
 #if defined(GXV_SHADER_CACHE_PACK) && GXV_SHADER_CACHE_PACK
     // A compact release seed (v3/seed.c182) has zero loose .gxp files under app0:shadercache/<key>/v3/[vf]/:
@@ -5485,9 +5648,14 @@ static bool AsyncHeapRoom() {
 extern "C" int vgxvita_asyncShaderCompile_v1(const char* vs, const char* fs, int fsHalf, int* compiled) {
     if (!vglCompileShaderPairToCache) return -1;
     if (!AsyncHeapRoom()) return -2;
-    // (hitch33) in flight until the call has returned: see g_asyncInflight
-    g_asyncInflight[0].store(vs ? AsyncFold(XXH3_64bits(vs, std::strlen(vs))) : 0u, std::memory_order_release);
-    g_asyncInflight[1].store(fs ? AsyncFold(XXH3_64bits(fs, std::strlen(fs))) : 0u, std::memory_order_release);
+    // (hitch33) in flight until the call has returned: see g_asyncInflight. (GXV_ASYNC_PACKED: not a text whose file is there already: this job does not write it)
+    const char* const text[2] = {vs, fs};
+    for (int i = 0; i < 2; ++i) {
+        const uint64_t hash = text[i] ? XXH3_64bits(text[i], std::strlen(text[i])) : 0u;
+        char path[320];
+        const bool there = text[i] && AsyncPackedOn() && vgx::bootwatch::ShaderCachePath(path, sizeof(path), vgl_shader_cache_path, i == 1, hash) && (PackageHolds(path) || Exists(path));
+        g_asyncInflight[i].store(text[i] && !there ? AsyncFold(hash) : 0u, std::memory_order_release);
+    }
     const int rc = vglCompileShaderPairToCache(vs, fs, fsHalf ? GL_TRUE : GL_FALSE, compiled);
     g_asyncCacheWriteGen.fetch_add(1, std::memory_order_release);
     g_asyncInflight[0].store(0u, std::memory_order_release);
@@ -5622,6 +5790,79 @@ extern "C" __attribute__((format(printf, 1, 2))) int msc_vgl_printf(const char* 
     if (count > 400) port_log("[vitaGL] (message %u) %s", count, text);
     else port_log("[vitaGL] %s", text);
     return static_cast<int>(length);
+}
+
+// ---- GXV_BE_PREP (platform/vgx/src/vgx_be_prep.inc): the helper thread that makes a picture's uniform images.
+// Only on a proven fourth core (port_vita_core3_available: 0 with three cores, GXV_CORE3=0, GXV_STOCK_SIM=1 and in Safe Mode): on three cores every core has a
+// stage of the pipeline, and the back end is told "no helper". Made at the first picture that asks for it, asleep until it is woken.
+// Priority GXV_BE_PREP_PRIO (default 0xA0): below every other thread of ours on that core (audio 0x40 / 0x50, the par workers 0x9D, the finishing thread
+// 0x8F), so none of them waits for it; what it is late with the back end does itself. The fourth core's yield rule (port/core3_budget.h) applies to it.
+#include "port/core3_budget.h"
+#include "port/vita_fpu.h"
+extern "C" int port_vita_core3_available(void) __attribute__((weak));
+namespace {
+constexpr int kPrepCore3 = 0x80000;
+SceUID g_prepSema = -1, g_prepTid = -1;
+void (*g_prepWork)(void) = nullptr;
+std::atomic<int> g_prepState{0}; // 0 not tried, 1 starting, 2 on core 3, -1 none
+bool g_prepMoved = false;        // (render thread) it was taken off core 3 to get out of a draw
+port::core3::Worker* g_prepMeter = nullptr; // (the helper thread's own)
+int PrepMain(SceSize, void*) {
+    gxv_vita_fpu_thread_init();
+    const bool on3 = sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId()) == kPrepCore3;
+    if (port_log_summary) port_log_summary(on3 ? "be-prep: helper thread on the fourth core, priority 0x%X" : "be-prep: the helper thread was not given the fourth core (priority 0x%X): the back end works alone",
+                                           static_cast<unsigned>(sceKernelGetThreadCurrentPriority()));
+    if (on3) {
+        const int slot = port::core3::RegisterThread("vgx-beprep");
+        port::core3::MarkOnCore3(slot, true);
+        port::core3::Worker meter(slot, true);
+        g_prepMeter = &meter;
+        g_prepState.store(2, std::memory_order_release);
+        while (sceKernelWaitSema(g_prepSema, 1, nullptr) >= 0) {
+            meter.Wake();
+            g_prepWork();
+            meter.Sleep();
+        }
+        port::core3::MarkOnCore3(slot, false);
+    }
+    g_prepState.store(-1, std::memory_order_release);
+    return sceKernelExitDeleteThread(0);
+}
+} // namespace
+// Render thread, once a picture. 1: a helper is there to be woken; 0: not (yet).
+extern "C" int vgx_be_prep_helper(void (*work)(void)) {
+    const int s = g_prepState.load(std::memory_order_acquire);
+    if (s < 0 || s == 1) return 0;
+    if (!port_vita_core3_available || !port_vita_core3_available()) return 0; // (also after a resume that lost the core)
+    if (s == 2) {
+        if (g_prepMoved) {
+            if (sceKernelChangeThreadCpuAffinityMask(g_prepTid, kPrepCore3) < 0) { g_prepState.store(-1, std::memory_order_relaxed); return 0; }
+            g_prepMoved = false;
+        }
+        return 1;
+    }
+    g_prepWork = work;
+    g_prepState.store(1, std::memory_order_release);
+    const long prio = vgx::EnvInt("GXV_BE_PREP_PRIO", 0xA0);
+    g_prepSema = sceKernelCreateSema("vgx-beprep", 0, 0, 8, nullptr);
+    if (g_prepSema >= 0) g_prepTid = sceKernelCreateThread("vgx-beprep", PrepMain, prio >= 0x40 && prio <= 0xBF ? static_cast<int>(prio) : 0xA0, 128 * 1024, 0, kPrepCore3, nullptr);
+    if (g_prepTid < 0 || sceKernelStartThread(g_prepTid, 0, nullptr) < 0) {
+        if (port_log_summary) port_log_summary("be-prep: the helper thread did not start (0x%08X): the back end works alone", static_cast<unsigned>(g_prepTid));
+        if (g_prepTid >= 0) sceKernelDeleteThread(g_prepTid);
+        g_prepState.store(-1, std::memory_order_release);
+    }
+    return 0;
+}
+extern "C" void vgx_be_prep_wake(void) { sceKernelSignalSema(g_prepSema, 1); }
+extern "C" void vgx_be_prep_tick(void) { if (g_prepMeter) g_prepMeter->Checkpoint(); } // (helper thread, between two draws)
+// The back end waits for the helper to leave a command buffer (it is inside one draw, microseconds, or in a 0.1 ms nap): spin first; then it is held up by a
+// thread above it (or its core is gone): it finishes its draw on the back end's core, which this thread lets go of. 0 when it has not come back for 100 ms.
+extern "C" int vgx_be_prep_turn(uint32_t k) {
+    if (k < 2000) { __asm__ volatile("yield"); return 1; }
+    if (k == 2000 && sceKernelChangeThreadCpuAffinityMask(g_prepTid, kCoreRender) >= 0) g_prepMoved = true;
+    if (k >= 2000 + 1000) return 0;
+    sceKernelDelayThread(100);
+    return 1;
 }
 
 #endif // __vita__

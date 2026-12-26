@@ -26,7 +26,9 @@ namespace ImageEffectLocalUtil {
     // of the real pictures is left alone (they answer "full chain, nothing remembered").
     bool portRehearsing();
     void portRehearseSet(bool on);
-    bool portBloomReuse(const void* pOwner);  // true: this picture adds the glow of the previous one (no captures, no passes)
+    // true: this picture adds the glow of the previous one (no captures, no passes). canMove: the caller adds it with portBloomTurnShift's move (GXV_BLOOM_TURN).
+    bool portBloomReuse(const void* pOwner, bool canMove = false);
+    void portBloomTurnShift(f32* pDu, f32* pDv);  // (0, 0 but for a picture GXV_BLOOM_TURN lets reuse its glow)
     bool portBloomReusingNow();               // the last answer of this picture (false when nothing asked)
     void portBloomTexturesTouched();          // another image effect wrote the shared textures: the next bloom makes its glow
     u32 portPictureSerial();                  // the picture being drawn (portPictureTick's count)
@@ -77,7 +79,7 @@ namespace ImageEffectLocalUtil {
     void portFoldGatedTaps(JUTTexture* pTex, const FoldTap* pTaps, u32 count, s32 maskFilter, u8 threshold, bool blend, bool dry, f32 left, f32 top, f32 right,
                            f32 bottom);
     void portFoldGatedBox(JUTTexture* pTex, const FoldTap& rTap, u8 threshold, bool blend, bool dry, f32 left, f32 top, f32 right, f32 bottom);
-    void portFoldGlow(JUTTexture* pTex, u8 intensity, bool scale2, bool dry);
+    void portFoldGlow(JUTTexture* pTex, u8 intensity, bool scale2, bool dry, f32 du = 0.0f, f32 dv = 0.0f);  // (du, dv: added to the texture coordinates)
     void portFoldEnd();
 #endif
 };  // namespace ImageEffectLocalUtil

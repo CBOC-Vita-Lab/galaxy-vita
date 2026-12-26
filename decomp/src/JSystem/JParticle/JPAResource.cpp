@@ -79,7 +79,7 @@ static inline void PortLookRunC(JPAResource* pRes, JPAEmitterWorkData* work, JPA
 // particle of the loop that set colours without being drawn at the loop's end. So at every quad that is drawn, and after the loop,
 // the TEV colour registers hold what they held before; a quad left out costs the stream nothing at all. (About 42 % of all the BP
 // commands of the profiled run were particles' TEV colours: 15.5 M GXSetTevColor calls of four commands each.)
-//   Armed only for a loop whose particle functions are the ones GXV_FXMERGE knows (PortFxListOk below: the quad functions, the colour
+//   Armed only for a loop whose particle functions are the ones GXV_FXMERGE knows (PortFxListKind below: the quad functions, the colour
 // functions, the texture-coordinate matrix; no particle callback): they make no GX call but those named here.
 // Relied on, and true in this tree: no JPAEmitterCallBack overrides draw() (it runs between setPTev's GXSetArray and the loop).
 // The GX library's own "a BP register was sent since the last primitive" flag can differ after a loop (it decides whether an all-zero
@@ -102,6 +102,7 @@ extern "C" void port_popin_ptcl_note(int what, unsigned n) __attribute__((weak))
 extern "C" int port_popin_census_on(void) __attribute__((weak));
 namespace {
 float sPtclThinKeep = 1.0f;  // (this emitter's kept fraction; 1 = all)
+float sPtclThinFade = 1.0f;  // (GXV_PTCL_SMALLFADE: this emitter's brightness; below 1 only for a small one near the distance that leaves it out)
 bool sPtclThinDry = false;
 bool sPtclThinCensus = false;      // (popin31: GXV_POPIN_CENSUS, read once an emitter)
 unsigned sPtclThinCensusSkips = 0; // (... particles left out since the last report)
@@ -153,10 +154,14 @@ inline void PortSmallKeepNote(JPABaseEmitter* emtr, int mode, float d2, const po
 // set up for one emitter's draw: its kept fraction from its distance to the camera (work->mPosCamMtx is the camera matrix of this draw)
 inline void PortThinBegin(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
     sPtclThinKeep = 1.0f;
+    sPtclThinFade = 1.0f;
     if (!port_ptcl_thin_min) return;
     const float fmin = port_ptcl_thin_min();
     if (fmin <= 0.0f) return;
-    if (work->mPrjMtx[3][3] != 0.0f) return;  // (orthographic: 2D effects, never thinned)
+    // (orthographic: 2D effects, never thinned. C_MTXLightOrtho's last row is 0 0 0 1, C_MTXLightPerspective's 0 0 -1 0. ptcl324: this read [3][3], one
+    // row past the 3x4 matrix: work->mVolumeAngleMax, an integer the serial particle calc sets to 1; as a float it is a denormal, so perspective
+    // groups were thinned or not by the thread's flush-to-zero mode and by whether a serial calc had run in the scene)
+    if (work->mPrjMtx[2][3] != 0.0f) return;
     port::ptclthin::Cfg c = {fmin, port_ptcl_thin_d0(), port_ptcl_thin_d1()};
     float cam[3];
     port::ptclthin::CamPos(reinterpret_cast< const float (*)[4] >(&work->mPosCamMtx[0][0]), cam);
@@ -177,7 +182,9 @@ inline void PortThinBegin(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
             if (small) {
                 if (smallMode == 2) {
                     // (2: whole or none, by a stable hash of the emitter against the same fraction: the same share on average, no blinking)
-                    sPtclThinKeep = port::ptclthin::EmitterKeep(PortEmitterSlot(emtr), sPtclThinKeep, port::ptclthin::kSaltDraw) ? 1.0f : 0.0f;
+                    // (GXV_PTCL_SMALLFADE: dimmed on the way there)
+                    sPtclThinFade = port::ptclthin::EmitterFade(PortEmitterSlot(emtr), sPtclThinKeep, c.fmin, port::ptclthin::kSaltDraw, port::ptclthin::SmallFade());
+                    sPtclThinKeep = sPtclThinFade > 0.0f ? 1.0f : 0.0f;
                 } else {
                     // (5: whole out to GXV_PTCL_SMALLKEEP_FAR x D1, then its own ramp; 1, 3: whole at any distance)
                     const float k = smallMode == 5 ? port::ptclthin::SmallKeepFraction(d2, c, port::ptclthin::SmallKeepFar()) : 1.0f;
@@ -188,6 +195,7 @@ inline void PortThinBegin(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
     }
     if (sPtclThinKeep < 1.0f && port_pb_ptcl_floor_d2 && d2 < port_pb_ptcl_floor_d2()) {
         sPtclThinKeep = 1.0f;  // (popin31: GXV_PB_MINPX: not under the floor here; popin31b: GXV_PB_MINPX_PARTICLE)
+        sPtclThinFade = 1.0f;
         if (port_popin_census_on && port_popin_ptcl_note && port_popin_census_on() != 0) port_popin_ptcl_note(3, 1);  // (popin31b: the census's price line)
     }
     sPtclThinCensus = port_popin_census_on && port_popin_ptcl_note && port_popin_census_on() != 0;
@@ -257,6 +265,11 @@ struct PortPtclCullState {
     int tevN = 0;
     GXTevRegID tevId[4];
     GXColor tevColor[4];
+    // (GXV_PTCL_CULLCB: the particle's texture and texture matrix, owed in the same way)
+    JPAResourceManager* texMgr = nullptr;
+    int texWant = -1, texHave = -1;       // (texture indices: set by the last particle / loaded by this loop; -1 none)
+    JPABaseParticle* texMtxPtcl = nullptr;
+    JPAEmitterWorkData* texMtxWork = nullptr;
 };
 PortPtclCullState sPtclCull;
 unsigned long long sPcLoops = 0, sPcTested = 0, sPcOut = 0, sPcOwed = 0, sPcNoClip = 0;
@@ -340,6 +353,34 @@ __attribute__((noinline)) static void PortPtclPreLog() {
                          port_ptcl_pre_mode() == 2 ? " (verify: the kernel decided every quad)" : "", sPcPreBad);
     }
 }
+// GXV_PTCL_CULLCB (ptcl324; perf.cpp; exact; default 1, 0 in env.txt: as before). GXV_HOTPROF_PTCLCULL left alone every loop of an emitter that has a
+// particle callback, and every effect made through a MultiEmitter has one (MultiEmitterParticleCallBack, whose execute AND draw are the empty ones
+// of JPAParticleCallBack: portCalcKind() 1): in the PGO routes only 3.04 M of 9.06 M particle loops were tested. With the switch on such a callback
+// counts as none, and so does a per-particle texture (JPALoadTexAnm): its load is kept like the TEV colours, for the quad when it is sent or for the
+// end of the loop, and a texture equal to the one this loop loaded last is not loaded again (nothing else in the loop writes texture map 0). The
+// per-particle texture matrix is kept the same way (it was sent for the quads left out as well).
+extern "C" int port_ptcl_cullcb_on(void) __attribute__((weak));
+static inline bool PortPtclCullCb() {
+    return port_ptcl_cullcb_on && port_ptcl_cullcb_on() != 0;
+}
+static bool sPtclOweTex = false;  // (of the loop being drawn: the switch, and mode 1)
+void port_jpa_load_tex_crd(JPAEmitterWorkData* work, JPABaseParticle* ptcl);  // (JPABaseShape.cpp: JPALoadCalcTexCrdMtxAnm's body)
+bool port_jpa_ptcl_owe_tex(JPAEmitterWorkData* work, int texIdx) {
+    if (!sPtclOweTex) {
+        return false;
+    }
+    sPtclCull.texMgr = work->mpResMgr;
+    sPtclCull.texWant = texIdx;
+    return true;
+}
+bool port_jpa_ptcl_owe_tex_mtx(JPAEmitterWorkData* work, JPABaseParticle* ptcl) {
+    if (!sPtclOweTex) {
+        return false;
+    }
+    sPtclCull.texMtxWork = work;
+    sPtclCull.texMtxPtcl = ptcl;
+    return true;
+}
 static void PortPtclCullBegin(bool listOk) {
     PortPtclCullState& s = sPtclCull;
     s.mode = 0;
@@ -353,10 +394,22 @@ static void PortPtclCullBegin(bool listOk) {
     if (m != 0 && listOk && GXGetProjectionv && GXGetViewportv && GXGetScissor) {
         s.mode = m;
     }
+    s.texWant = s.texHave = -1;
+    s.texMtxPtcl = nullptr;
+    sPtclOweTex = s.mode == 1 && PortPtclCullCb();
     gPortPtclCullArmed = static_cast< unsigned char >(s.mode);  // (1: tested, colours handed over; 2: tested only)
     sPcCensusOn = s.mode != 0 && port_hotprof_ptclcensus_on && port_hotprof_ptclcensus_on() != 0;
 }
 static inline void PortPtclCullSendTev(PortPtclCullState& s) {
+    if (__builtin_expect(s.texWant != s.texHave, 0)) {
+        s.texMgr->load(static_cast< u16 >(s.texWant), GX_TEXMAP0);
+        s.texHave = s.texWant;
+    }
+    if (__builtin_expect(s.texMtxPtcl != nullptr, 0)) {
+        JPABaseParticle* const p = s.texMtxPtcl;
+        s.texMtxPtcl = nullptr;
+        port_jpa_load_tex_crd(s.texMtxWork, p);
+    }
 #ifdef PORT_PTCLCULL_NEG2  // (tools/test_jpa_ptcl_cull.sh's second negative control: the colours kept are never sent: the test must fail)
     s.tevN = 0;
 #endif
@@ -396,6 +449,7 @@ static void PortPtclCullEnd(JPAEmitterWorkData* work) {
         ++sPcOwed;
     }
     s.mode = 0;
+    sPtclOweTex = false;
     gPortPtclCullArmed = 0;
     if ((++sPcLoops & 0xFFF) == 0 && port_log_summary) {
         port_log_summary("ptcl-cull: GXV_HOTPROF_PTCLCULL=%d: since the start %llu particle loops, %llu quads tested, %llu outside the clip volume "
@@ -441,7 +495,7 @@ extern "C" void port_ptcl_pre_counts(unsigned long long out[2]) {
     out[0] = sPcPre;
     out[1] = sPcPreBad;
 }
-static const u8* PortPtclCullPosBase(int posOffset);
+static const u8* PortPtclCullPosBase(int posOffset, bool cross);
 // A quad function is about to load position matrix `m` and call the 4-vertex (cross: 8-vertex) list. true: left out, nothing to send.
 bool port_jpa_ptcl_cull(JPAEmitterWorkData* work, const Mtx m, bool cross) {
     PortPtclCullState& s = sPtclCull;
@@ -469,7 +523,7 @@ bool port_jpa_ptcl_cull(JPAEmitterWorkData* work, const Mtx m, bool cross) {
     }
     const int t = cross ? 1 : 0;
     if (!s.haveVerts[t]) {
-        const u8* base = PortPtclCullPosBase(s.posOffset);
+        const u8* base = PortPtclCullPosBase(s.posOffset, cross || !PortPtclCullCb());
         if (base == nullptr) {
             s.clipOk = false;
             s.pending = false;
@@ -502,13 +556,23 @@ bool port_jpa_ptcl_cull(JPAEmitterWorkData* work, const Mtx m, bool cross) {
 
 extern "C" int port_gx_fx_begin(void);
 extern "C" void port_gx_fx_end(void);
-static bool PortFxListOk(JPAResource::ParticleFunc const* list, int n, const JPABaseEmitter* emtr) {
+// 0: not a known list; 1: known; 2: known but for JPALoadTexAnm, which only the cull takes (GXV_PTCL_CULLCB), not the gathering (GXV_FXMERGE).
+static int PortFxListKind(JPAResource::ParticleFunc const* list, int n, const JPABaseEmitter* emtr) {
     typedef JPAResource::ParticleFunc F;
-    if (list == NULL || n <= 0 || emtr->mpPtclCallBack != NULL) {
-        return false;
+    if (list == NULL || n <= 0) {
+        return 0;
     }
+    const bool cb = PortPtclCullCb();
+    if (emtr->mpPtclCallBack != NULL && !(cb && emtr->mpPtclCallBack->portCalcKind() == 1)) {
+        return 0;
+    }
+    int kind = 1;
     for (int i = 0; i < n; i++) {
         const F f = list[i];
+        if (cb && f == static_cast<F>(&JPALoadTexAnm)) {
+            kind = 2;
+            continue;
+        }
         if (f == static_cast<F>(&JPADrawBillboard) || f == static_cast<F>(&JPADrawRotBillboard) || f == static_cast<F>(&JPADrawYBillboard) ||
             f == static_cast<F>(&JPADrawRotYBillboard) || f == static_cast<F>(&JPADrawDirection) || f == static_cast<F>(&JPADrawRotDirection) ||
             f == static_cast<F>(&JPADrawDBillboard) || f == static_cast<F>(&JPADrawRotation) || f == static_cast<F>(&JPADrawParticleCallBack) ||
@@ -516,9 +580,9 @@ static bool PortFxListOk(JPAResource::ParticleFunc const* list, int n, const JPA
             f == static_cast<F>(&JPARegistPrmAlphaEnv) || f == static_cast<F>(&JPARegistAlphaEnv) || f == static_cast<F>(&JPARegistEnv)) {
             continue;
         }
-        return false;
+        return 0;
     }
-    return true;
+    return kind;
 }
 
 // The start of a draw of this emitter: the look functions its calcs left out, for every particle calculated at least once.
@@ -602,6 +666,231 @@ extern "C" void port_jpa_look_flush_emitter(JPABaseEmitter* emtr, JPAEmitterWork
 }
 #endif
 
+#ifdef TARGET_PC
+// ============================================================== GXV_PTCL_IDLE (ptcl324; perf.cpp; default 1, 0 as before)
+// An emitter that puts no quad into the picture still paid its whole set-up in every picture: ~35 GX calls on the game thread (blend, depth, TEV,
+// textures, arrays, two matrices), then the same registers again in the front end. Three kinds:
+//   A  no particle alive (an effect between two emissions, or whose far emission GXV_PB_PTCL thinned to nothing);
+//   B  a small far emitter that GXV_PTCL_THIN leaves out whole (sPtclThinKeep 0: about 80 % of the small ones past D1 at FMIN 0.2);
+//   C  every particle outside one plane of the clip volume: GXV_HOTPROF_PTCLCULL would leave out every quad.
+// JPAEmitterManager::draw asks here first and goes on to the next emitter.
+//   Why the picture is the same. No draw is lost: A and B have none; C is a sphere around the particle's centre that holds every vertex the quad
+// functions make (they place the quad at mPosition with unit axes times the two scales; vertices within 50 of 0 on each axis), tested with 0.4 % to
+// spare against the float error. The registers: a set-up is skipped only for a plain resource (quad types, no second / indirect texture), whose
+// set-up writes nothing but what every plain emitter's set-up or first particle writes again before its first quad (blend, depth, alpha test, TEV
+// stage 0, arrays, counts of stages, texgen 0, texture map 0, TEV registers 0 and 1; a child's: the same and texture map 1). So the next
+// emitter needs nothing of it. One kind does read what the emitters before it left: a stripe whose colour or texture is set per particle (its strip
+// is drawn before those run). Nothing is skipped in front of such an emitter (the group is looked through once first). At the end of the group the
+// last skipped emitter is drawn as before, so that what follows finds the registers an emitter leaves.
+//   Not touched by C: the direction types, whose draw turns the particle's base axis (JPADrawDirection writes mBaseAxis): they are drawn as before.
+// The look functions a calc left out (GXV_JPA_LOOK) stay owed for A and B: the next draw or calc makes them, as for a turn without a picture.
+//   1 on; 2 A and B only; 3 verify (nothing is skipped; an emitter judged idle whose draw sends a list is counted: "ptcl-idle:" must say 0 wrong).
+extern "C" int port_ptcl_idle_mode(void) __attribute__((weak));
+extern "C" u32 __PortGXDrawSerial __attribute__((weak));
+namespace {
+const JPABaseEmitter* sThinReadyFor = nullptr;  // (PortThinBegin has run for this emitter's next draw)
+struct PortIdleState {
+    bool haveClip, clipOk;
+    float rowLen;  // the longest row of the camera matrix's 3x3 part, 1 at least
+    port::ptclcull::ClipNow clip;
+};
+PortIdleState sIdle;
+unsigned long long sIdleSeen = 0, sIdleA = 0, sIdleB = 0, sIdleC = 0, sIdleOwed = 0, sIdleWrong = 0;
+inline bool PortQuadType(u32 t) {
+    return t == 2 || t == 3 || t == 4 || t == 7 || t == 8 || t == 9 || t == 10;
+}
+inline bool PortDirType(u32 t) {
+    return t == 3 || t == 4;
+}
+// Every quad of the list's particles is outside the clip volume.
+bool PortListOutside(JPAEmitterWorkData* work, JPAList< JPABaseParticle >& list, float sclX, float sclY) {
+    const port::ptclcull::ClipNow& c = sIdle.clip;
+    const float (*m)[4] = reinterpret_cast< const float (*)[4] >(&work->mPosCamMtx[0][0]);
+    const float ap0 = std::fabs(c.p[0]), ap1 = std::fabs(c.p[1]), ap2 = std::fabs(c.p[2]), ap3 = std::fabs(c.p[3]);
+    const float kSlack = 4e-3f;
+    for (JPANode< JPABaseParticle >* node = list.getFirst(); node != list.getEnd(); node = node->getNext()) {
+        const JPABaseParticle* p = node->getObject();
+        const float x = p->mPosition.x, y = p->mPosition.y, z = p->mPosition.z;
+        const float ex = m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3], ey = m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3],
+                    ez = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3];
+        const float sx = std::fabs(sclX * p->mParticleScaleX), sy = std::fabs(sclY * p->mParticleScaleY);
+        // (|vertex - centre| <= 50 (|axis0| + |axis1| + |axis2|); an axis is a unit vector times sx, sy, or 1 where the vertices are 0 on it)
+        const float r = 50.5f * (sx + sy + (sx > sy ? sx : sy)) * sIdle.rowLen;
+        // (the rounding of the eye-space centre grows with the world coordinates, the front end's own margin with the eye-space ones)
+        const float eps = kSlack * (std::fabs(ex) + std::fabs(ey) + std::fabs(ez) + r + 1.0f) +
+                          4e-6f * (std::fabs(m[0][3]) + std::fabs(m[1][3]) + std::fabs(m[2][3]) + (std::fabs(x) + std::fabs(y) + std::fabs(z)) * sIdle.rowLen);
+        // (a NaN or an infinite number anywhere: every comparison is false, "not outside")
+        if (ez > r + eps) {
+            continue;  // (behind the eye)
+        }
+        const float rx = (ap0 + ap1 + c.kx) * (r + eps), ry = (ap2 + ap3 + c.ky) * (r + eps);
+        const float a = c.p[0] * ex + c.p[1] * ez, b = c.p[2] * ey + c.p[3] * ez, kx = c.kx * ez, ky = c.ky * ez;
+        if (c.sides && (a + kx > rx || kx - a > rx || b + ky > ry || ky - b > ry)) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+bool PortAllOutside(JPAResource* res, JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
+    JPABaseShape* const bsp = res->mpBaseShape;
+    JPAChildShape* const csp = res->mpChildShape;
+    const bool anyP = emtr->mAlivePtclBase.getNum() != 0, anyC = csp != nullptr && emtr->mAlivePtclChld.getNum() != 0;
+    if (!sIdle.haveClip) {
+        // (once a group: no emitter's draw writes the projection, the viewport or the scissor)
+        sIdle.haveClip = true;
+        sIdle.clipOk = false;
+        if (GXGetProjectionv && GXGetViewportv && GXGetScissor && PortPtclCullMode() == 1) {
+            f32 proj[7], vp[6];
+            u32 sc[4];
+            GXGetProjectionv(proj);
+            GXGetViewportv(vp);
+            GXGetScissor(&sc[0], &sc[1], &sc[2], &sc[3]);
+            const uint32_t scis[4] = {sc[0], sc[1], sc[2], sc[3]};
+            sIdle.clipOk = port::ptclcull::ClipFromGx(sIdle.clip, proj, vp, scis);
+            float best = 0.0f;
+            for (int i = 0; i < 3; i++) {
+                const float* r = &work->mPosCamMtx[i][0];
+                const float l = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+                if (!(l <= best)) best = l;
+            }
+            sIdle.rowLen = best > 1.0f ? std::sqrt(best) : 1.0f;  // (the billboards are made in eye space: 1 at least)
+            sIdle.clipOk = sIdle.clipOk && sIdle.rowLen < 1e10f;
+        }
+    }
+    if (!sIdle.clipOk || (anyP && PortDirType(bsp->getType())) || (anyC && PortDirType(csp->getType()))) {
+        return false;
+    }
+    if ((anyP && PortFxListKind(res->mpDrawParticleFuncList, res->mpDrawParticleFuncListNum, emtr) == 0) ||
+        (anyC && PortFxListKind(res->mpDrawParticleChildFuncList, res->mpDrawParticleChildFuncListNum, emtr) == 0)) {
+        return false;
+    }
+    if (emtr->mPortLookStale) {
+        work->mpEmtr = emtr;
+        work->mpRes = res;
+        PortLookFlush(res, work, emtr);  // (the scales; the draw would have done it)
+    }
+    const float bx = emtr->mGlobalPScl.x * bsp->getBaseSizeX(), by = emtr->mGlobalPScl.y * bsp->getBaseSizeY();
+    if (anyP && !PortListOutside(work, emtr->mAlivePtclBase, bx, by)) {
+        return false;
+    }
+    if (anyC) {
+        const bool inh = csp->isScaleInherited();
+        if (!PortListOutside(work, emtr->mAlivePtclChld, inh ? bx : emtr->mGlobalPScl.x * csp->getScaleX(), inh ? by : emtr->mGlobalPScl.y * csp->getScaleY())) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+// A resource whose set-up and first particle write every register its quads read, and nothing else (above).
+static bool PortIdlePlain(const JPAResource* res) {
+    return PortQuadType(res->mpBaseShape->getType()) && (res->mpChildShape == nullptr || PortQuadType(res->mpChildShape->getType()));
+}
+static bool PortReadsLeftovers(const JPAResource* res) {
+    // (a stripe's particle functions: the callback hook alone, or also a colour / texture function, which run after the strip)
+    const u32 t = res->mpBaseShape->getType();
+    if ((t == 5 || t == 6) && res->mpDrawParticleFuncListNum > 1) {
+        return true;
+    }
+    if (res->mpChildShape != nullptr) {
+        const u32 c = res->mpChildShape->getType();
+        return (c == 5 || c == 6) && res->mpDrawParticleChildFuncListNum > 1;
+    }
+    return false;
+}
+// 0: draw it; 1..3: kind A..C.
+static int port_jpa_idle(JPAEmitterWorkData* work, JPABaseEmitter* emtr, int mode) {
+    JPAResource* const res = emtr->mpRes;
+    ++sIdleSeen;
+    sThinReadyFor = nullptr;
+    if (res->mpExTexShape != nullptr || !PortIdlePlain(res)) {
+        return 0;
+    }
+    if (emtr->mAlivePtclBase.getNum() == 0 && (res->mpChildShape == nullptr || emtr->mAlivePtclChld.getNum() == 0)) {
+        ++sIdleA;
+        return 1;
+    }
+    PortThinBegin(work, emtr);
+    sThinReadyFor = emtr;
+    if (sPtclThinKeep <= 0.0f && !sPtclThinDry) {
+        ++sIdleB;
+        return 2;
+    }
+    if (mode != 2 && PortAllOutside(res, work, emtr)) {
+        ++sIdleC;
+        return 3;
+    }
+    return 0;
+}
+// verify: the emitter judged idle is drawn; a list or a primitive sent by it is a wrong answer.
+static void port_jpa_idle_verify(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
+    const u32 s0 = &__PortGXDrawSerial ? __PortGXDrawSerial : 0;
+    emtr->mpRes->draw(work, emtr);
+    if (&__PortGXDrawSerial && __PortGXDrawSerial != s0) {
+        ++sIdleWrong;
+    }
+}
+extern "C" void port_jpa_idle_counts(unsigned long long out[6]) {
+    out[0] = sIdleSeen; out[1] = sIdleA; out[2] = sIdleB; out[3] = sIdleC; out[4] = sIdleOwed; out[5] = sIdleWrong;
+}
+static void port_jpa_idle_end(int mode) {
+    static unsigned long long next = 65536;
+    if (sIdleSeen >= next && port_log_summary) {
+        next = sIdleSeen + 65536;
+        port_log_summary("ptcl-idle: GXV_PTCL_IDLE=%d: since the start %llu emitter draws asked, no particle %llu, thinned whole %llu, all off screen %llu; "
+                         "%llu drawn after all for their registers; verify: %llu wrong",
+                         mode, sIdleSeen, sIdleA, sIdleB, sIdleC, sIdleOwed, sIdleWrong);
+    }
+}
+// JPAEmitterManager::draw's loop over a group. false: the switch is off and nothing was drawn.
+bool port_jpa_idle_draw_group(JPAEmitterWorkData* work, JPAResourceManager** mgrs, JSUList< JPABaseEmitter >& list) {
+    const int mode = port_ptcl_idle_mode ? port_ptcl_idle_mode() : 0;
+    if (mode == 0) {
+        return false;
+    }
+    sIdle.haveClip = false;
+    // (the last emitter that reads registers other emitters left: nothing is skipped up to it)
+    const JPABaseEmitter* reader = nullptr;
+#ifndef PORT_PTCL_IDLE_NEG  // (tools/test_jpa_ptcl_idle.sh's negative control)
+    for (JSULink< JPABaseEmitter >* pLink = list.getFirst(); pLink != list.getEnd(); pLink = pLink->getNext()) {
+        if (PortReadsLeftovers(pLink->getObject()->mpRes)) {
+            reader = pLink->getObject();
+        }
+    }
+#endif
+    JPABaseEmitter* owed = nullptr;  // (the last one passed over, when none was drawn after it)
+    for (JSULink< JPABaseEmitter >* pLink = list.getFirst(); pLink != list.getEnd(); pLink = pLink->getNext()) {
+        JPABaseEmitter* emtr = pLink->getObject();
+        const bool mayPass = reader == nullptr;
+        if (emtr == reader) {
+            reader = nullptr;
+        }
+        if (emtr->checkStatus(0x04)) {
+            continue;
+        }
+        work->mpResMgr = mgrs[emtr->mResMgrID];
+        if (mayPass && port_jpa_idle(work, emtr, mode)) {
+            if (mode == 3) {
+                port_jpa_idle_verify(work, emtr);
+            } else {
+                owed = emtr;
+            }
+            continue;
+        }
+        owed = nullptr;
+        emtr->mpRes->draw(work, emtr);
+    }
+    if (owed != nullptr) {
+        ++sIdleOwed;
+        work->mpResMgr = mgrs[owed->mResMgrID];
+        owed->mpRes->draw(work, owed);
+    }
+    port_jpa_idle_end(mode);
+    return true;
+}
+#endif
+
 JPAResource::JPAResource() {
     mpDrawEmitterChildFuncList = NULL;
     mpDrawEmitterFuncList = NULL;
@@ -649,9 +938,10 @@ static u8 jpa_pos[324] ATTRIBUTE_ALIGN(32) = {
 };
 
 #ifdef TARGET_PC
-// (GXV_HOTPROF_PTCLCULL: the position array a loop's quads index; nullptr when the crossed quad's last vertex would lie past the table)
-static const u8* PortPtclCullPosBase(int posOffset) {
-    if (posOffset < 0 || posOffset + (0x4B + 1) * 3 > static_cast< int >(sizeof(jpa_pos))) {
+// (GXV_HOTPROF_PTCLCULL: the position array a loop's quads index; nullptr when the crossed quad's last vertex would lie past the table.
+// GXV_PTCL_CULLCB: a plain quad asks for its own four vertices only, so that the quads lying in another base plane are tested too)
+static const u8* PortPtclCullPosBase(int posOffset, bool cross) {
+    if (posOffset < 0 || posOffset + (cross ? (0x4B + 1) * 3 : 4 * 3) > static_cast< int >(sizeof(jpa_pos))) {
         return nullptr;
     }
     return jpa_pos + posOffset;
@@ -1414,7 +1704,12 @@ void JPAResource::draw(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
     calcWorkData_d(work);
     mpBaseShape->setGX(work);
 #ifdef TARGET_PC
-    PortThinBegin(work, emtr);  // (GXV_PTCL_THIN)
+    if (sThinReadyFor != emtr) {
+        PortThinBegin(work, emtr);  // (GXV_PTCL_THIN)
+    }
+    sThinReadyFor = nullptr;  // (GXV_PTCL_IDLE asked for this emitter just before)
+    const u8 portAlpha = emtr->mGlobalPrmClr.a;
+    if (sPtclThinFade < 1.0f && !sPtclThinDry) emtr->mGlobalPrmClr.a = static_cast< u8 >(portAlpha * sPtclThinFade + 0.5f);  // (GXV_PTCL_SMALLFADE)
 #endif
     for (s32 i = 1; i <= emtr->getDrawTimes(); i++) {
         work->mDrawCount++;
@@ -1425,6 +1720,7 @@ void JPAResource::draw(JPAEmitterWorkData* work, JPABaseEmitter* emtr) {
             drawC(work);
     }
 #ifdef TARGET_PC
+    emtr->mGlobalPrmClr.a = portAlpha;
     sPtclThinKeep = 1.0f;
 #endif
 }
@@ -1464,10 +1760,10 @@ void JPAResource::drawP(JPAEmitterWorkData* work) {
 
 #ifdef TARGET_PC
     // (GXV_FXMERGE: the particles' GX calls gathered, above)
-    const bool portFxOk = PortFxListOk(mpDrawParticleFuncList, mpDrawParticleFuncListNum, work->mpEmtr);
-    const bool portFx = portFxOk && port_gx_fx_begin();
-    PortPtclCullBegin(portFxOk);  // (GXV_HOTPROF_PTCLCULL)
-    const bool portTevScope = portFxOk && !portFx && port_gx_tevcol_scope;  // (GXV_HOTPROF_TEVCOL: not while the loop is gathered)
+    const int portFxOk = PortFxListKind(mpDrawParticleFuncList, mpDrawParticleFuncListNum, work->mpEmtr);
+    const bool portFx = portFxOk == 1 && port_gx_fx_begin();
+    PortPtclCullBegin(portFxOk != 0);  // (GXV_HOTPROF_PTCLCULL)
+    const bool portTevScope = portFxOk != 0 && !portFx && port_gx_tevcol_scope;  // (GXV_HOTPROF_TEVCOL: not while the loop is gathered)
     if (portTevScope) {
         port_gx_tevcol_scope(1);
     }
@@ -1551,10 +1847,10 @@ void JPAResource::drawC(JPAEmitterWorkData* work) {
 
 #ifdef TARGET_PC
     // (GXV_FXMERGE, as in drawP)
-    const bool portFxOk = PortFxListOk(mpDrawParticleChildFuncList, mpDrawParticleChildFuncListNum, work->mpEmtr);
-    const bool portFx = portFxOk && port_gx_fx_begin();
-    PortPtclCullBegin(portFxOk);  // (GXV_HOTPROF_PTCLCULL)
-    const bool portTevScope = portFxOk && !portFx && port_gx_tevcol_scope;  // (GXV_HOTPROF_TEVCOL: not while the loop is gathered)
+    const int portFxOk = PortFxListKind(mpDrawParticleChildFuncList, mpDrawParticleChildFuncListNum, work->mpEmtr);
+    const bool portFx = portFxOk == 1 && port_gx_fx_begin();
+    PortPtclCullBegin(portFxOk != 0);  // (GXV_HOTPROF_PTCLCULL)
+    const bool portTevScope = portFxOk != 0 && !portFx && port_gx_tevcol_scope;  // (GXV_HOTPROF_TEVCOL: not while the loop is gathered)
     if (portTevScope) {
         port_gx_tevcol_scope(1);
     }

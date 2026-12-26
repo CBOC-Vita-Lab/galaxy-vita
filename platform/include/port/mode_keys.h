@@ -66,7 +66,7 @@ inline constexpr Row kRows[] = {
     // OWNER DECISION 13 Nov 07:04 ("use the cheaper beach glow"): Performance folds both bloom chains (simple bloom 5 texture scenes + 1 EFB split -> 3 scenes; normal bloom 4 -> 3).
     // Level 1 keeps the blur's shape (host harness PSNR 36 dB, mean difference 1.1 levels); it is a stage-entry choice (stage knob bloom_fold, read when the stage loads), so
     // nothing switches in play. Quality keeps the original chain.
-    {"GXV_BLOOM_FOLD", "3", "-", "g30 Wave 1/3: symmetric 4-fold Gaussian reduced-tap bloom (9 vs 18 draws = 36 vs 72 taps, <1% energy error, identical shape) in Performance; Quality untouched; env.txt GXV_BLOOM_FOLD=2 restores fold 2"},
+    {"GXV_BLOOM_FOLD", "4", "-", "glow324 (#56): the normal bloom (lamps, windows, candles) unfolded: 3 put flat square plates of twice the brightness round lit windows; 4 texture scenes instead of 2 on a picture that makes the glow. The simple bloom as before (2). env.txt GXV_BLOOM_FOLD=3 restores 3.2.3"},
     // Underwater (Beach Bowl, Ocean Ring) the NORMAL bloom is the water filter's glow: the existing reduced-glow chain (2 scenes) replaces 4; only where WaterAreaHolder::mUseBloom.
     {"GXV_WATER_BLOOMFOLD", "2", "-", "owner-approved coarser glow; underwater normal bloom 4 -> 2 scenes (est. -1.5..-2.5 ms while wet, dive27); never run on a console"},
     // scenes28 item 3: the silhouette alpha capture (cut A) is removed by the stencil path (stencil43); windows that cannot be classified fall back to the exact capture per picture
@@ -109,6 +109,7 @@ inline constexpr Row kRows[] = {
     // now resources only, and a buffer whose indexed commands dangle is never executed). Console check on c171: library trips and Honeyhive with it on.
     {"GXV_HRW_WARP_FRESH", "1", "-", "the player drawn fresh on the second picture; with GXV_HRW_FRESH_AUTO (default 1) it is left out while the pairs have no room; c135 Honeyhive 59.9 / even 100 with it"},
     {"GXV_DRAIN33", "1", "-", "console c118: pad to flip 99 -> 70 ms at Honeyhive, 137 -> 70 at Freezeflame, 115 -> 88 at Beach Bowl"},
+    {"GXV_DRAIN33_REST", "600", "-", "port/drain33.h: a queue of one picture that is back within 20 s of its drain is left for 10 s, 20, 40 .. 120; model only (tests/drain_rest_test.cpp): at worst up to one refresh more pad to flip; 0 = as 3.2.3"},
     {"GXV_LATENCY24", "1", "-", "the latency rule the drain needs (entry.cpp sets it only when env.txt asks for the drain); pad resample on with it"},
     {"GXV_LATENCY24_WINDOW", "45", "-", "L comes down every 3 s instead of 6: the value of every console drain run; code default 90"},
     {"GXV_FE_GOV", "3", "-", "the front end's governor up to level 3 (c161, owner 14 Nov: the hub's full far-cut step as a rung before the 60 gives way; was 1); its floor is the stage's static level less one; code default 0"},
@@ -192,6 +193,7 @@ inline constexpr Row kRows[] = {
     // w25f exact wins (both Performance and Quality; identical pixels and deterministic in SP + MP lockstep).
     {"GXV_LIGHTVOL", "3", "3", "night60 2h-LVOL3: exact light-volume frustum cull (bit 1) + pass-major grouping (bit 2); measured -0.31..-0.57 ms 3D and -1.04..-2.26 ms TA; exact pixels in both modes"},
     {"GXV_FLUSH_OFFSCREEN", "1", "1", "gamepar exact (tests/view_cone.cpp): off-screen plants (mLogicFreeJoints != 0) skipped in flush; strictly render-only, deterministic in SP and MP lockstep, both modes"},
+    {"GXV_FISH_POSE", "1", "-", "beach: far small fish carried every turn, bent every 2nd (10 m) / 3rd (25 m) turn (port/fish_pose.h); not run on a console yet"},
     {"GXV_PLANT_DRAWCULL", "1", "1", "gamepar exact (with GXV_FLUSH_OFFSCREEN=1): off-screen plants (mLogicFreeJoints != 0) also skipped in DrawBuffer; strictly render-only, deterministic in SP and MP lockstep, both modes"},
     // g30 Wave 3 exact zero-pack-refill wins (both Performance and Quality; identical pixels, zero shader-text change, 100% env.txt-overridable).
     {"GXV_VRAM24_HYST", "1", "1", "vram24 hysteresis: stops pool-trim urgent limit and seam68 low-memory limit from oscillating"},
@@ -210,6 +212,8 @@ inline constexpr Row kRows[] = {
     // SCE_GXM_ERROR_INVALID_VALUE 0x805B0000 on 32x32 swizzled backgroundTex; opt-in via env.txt still safe via patch 0028 VP26_SURFACE_RETRY).
     {"GXV_INDCAP_PEEK", "1", "1", "peek25: omits dead Indirect EFB capture when next queued CmdBuf overwrites it before any read (exact, 0 stale reads)"},
     {"GXV_INDCAP_VIS", "1", "1", "indvis38 (Wave 3 decoupled from port_hrw_indcap_exact): omits Indirect EFB capture when every reader is invisible/culled (exact)"},
+    {"GXV_SHV_REPEAT", "1", "1", "shvbatch (3.2.4): the game sends a shadow volume's far faces only, the front end makes the same records again right behind them as the near faces: the back end's commands are the old order's (host: same command buffers), the front end's work for a volume about a third less (host count). 2: all far faces, then all near faces"},
+    {"GXV_SHV_JOIN", "0", "0", "shvbatch (3.2.4): 2 = the volumes of a pass in one streamed record. Console, Honeyhive fly-in: front end -1.1 ms, but render thread +0.9 ms and the finisher +0.5 for 146 draws fewer, 34.0 -> 32.5 fps; off, GXV_SHV_REPEAT=1 keeps the front end's part"},
     {"GXV_BE_MERGE", "1", "1", "ta24 (Wave 3 boundary-hardened RunFrom): merges adjacent backend draws with identical program/state/uniforms/buffer and contiguous indices (exact)"},
     {"GXV_BE_USEPROG", "1", "1", "cpu24: skips redundant glUseProgram calls in backend draw loop (exact Core 1 CPU win)"},
     {"GXV_SEAM72", "1", "1", "seam72 (Wave 2 + Carbon fixes): parks spare EFB buffers per rung and defers size-down to covers (eliminates resolution-change hitches)"},
@@ -233,6 +237,9 @@ inline constexpr Row kRows[] = {
     {"GXV_Q30_MSAA_STENCIL", "-", "1", "g30 Wave 4 Quality max-out: keeps Vita shadow-stencil optimization active under 2x MSAA (Vita-only guard in MsaaStencilOn)"},
     {"GXV_MP_DET_LOD", "1", "1", "g30 Wave 8: deterministic lockstep-safe visual-only LOD (mLogicFreeJoints != 0) recovers CPU headroom during multiplayer"},
     {"GXV_PASSHALF", "2", "0", "3.2.3: full-size bloom blur in Quality 30 (proven 30 fps with 11-14 ms GPU headroom), half-size in Performance"},
+    // gpucut324: GPU time in the heavy stages. Both act on the game's whole-EFB "Indirect" capture (an EFB split: ~1.3 ms of GPU and ~0.8 ms of render thread; vgx_draw.cpp).
+    {"GXV_INDCAP_DECAY", "120", "-", "3.2.4: the stage latch ends 120 pictures after the last reader of an earlier capture; console tours 3.2.3: 600 of 600 captures unread at Good Egg, 80-100 % in the heavy parts of Honeyhive / Beach Bowl; worst case one picture whose refraction is up to 8 pictures old; 0 = as 3.2.3; no console run yet"},
+    {"GXV_INDCAP_HALF_PRE", "0", "-", "3.2.4, off: 1 = where the stage's captures are at half rate, also those only the next picture's early readers use (refraction 1 or 2 pictures old in turn: it shivers while the camera moves); no console run yet"},
     // GXV_INDPREV (row removed 25 Nov to make room: it set nothing in either mode): candidate, off: refraction/haze source is one picture old; scene saving
     // unproven and never run on a console; needs console stills (GXV_INDPREV_AB=30 for A/B) before Performance takes it.
 };

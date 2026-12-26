@@ -177,6 +177,35 @@ int main() {
         CHECK(LogCount("upnp: removed UDP") == 1);
     }
 
+    // ---- a bare address finds a host on either default port: a PC's (41100) and a Vita's (24120) -----------------------------------
+    for (int k = 0; k < 2; k++) {
+        const uint16_t p = k ? MP_DIRECT_PORT_VITA : MP_DIRECT_PORT_PC;
+        char env[8];
+        snprintf(env, sizeof env, "%u", (unsigned)p);
+        setenv("SMG_MP_DIRECT_PORT", env, 1);
+        MpCore* h = NewCore("Toad", 55 + k, 0x1234);
+        MpCore* g = NewCore("Peach", 66 + k, 0x1234);
+        std::vector<MpCore*> pair = {h, g};
+        MpHostParams q = DirectHost();
+        CHECK(h->uiHost(&q));
+        CHECK(WaitFor(pair, h, MP_UI_LOBBY, 2000));
+        CHECK(g->uiJoinAddress("127.0.0.1"));
+        CHECK(WaitFor(pair, g, MP_UI_LOBBY, 3000));
+        CHECK(h->slotPresent(1) && g->localSlot() == 1);
+        // the silent-host rejoin must find the same port again
+        const int again = LogCount("rejoin start conn=direct");
+        std::vector<MpCore*> only = {g};
+        for (int t = 0; t < MP_HOST_LOST_MS + 1500; t += 20) StepReal(only, 20);
+        CHECK(WaitFor(pair, g, MP_UI_LOBBY, 6000));
+        CHECK(LogCount("rejoin start conn=direct") == again + 1 && h->slotPresent(1));
+        g->uiLeave();
+        h->uiLeave();
+        StepReal(pair, 500);
+        delete g;
+        delete h;
+    }
+    setenv("SMG_MP_DIRECT_PORT", portText, 1);
+
     // ---- nobody at the address: the attempt times out with an error, nothing hangs ------------------------------------------------
     char nobody[32];
     snprintf(nobody, sizeof nobody, "127.0.0.1:%d", FreePort());

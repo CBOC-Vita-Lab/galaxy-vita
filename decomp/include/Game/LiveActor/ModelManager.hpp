@@ -105,5 +105,6 @@ public:
     // material animation); flushes left out since the last refresh
     u8 mCalmRun = 0;
     u8 mCalmSkip = 0;
+    u8 mDlFarHeld = 0;  // (GXV_DL_FAR) its material list was left to the next picture's flush
 #endif
 };

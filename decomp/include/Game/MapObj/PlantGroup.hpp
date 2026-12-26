@@ -3,6 +3,7 @@
 #include "Game/MapObj/CutBushModelObj.hpp"
 
 class PlantMember;
+struct PortPlantMerge;  // (GXV_PLANT_MERGE, PlantGroup.cpp)
 
 class PlantGroup : public LiveActor {
 public:
@@ -39,6 +40,11 @@ public:
     u8 mPortFloorKept = 0;     // (popin31b: the decor floor kept this group at its last budget judgement (ClippingActorInfo.cpp): its control is timed for the census)
     void portSplitDecorReveal(const TVec3f& camera, u32 picture);
     void portPayOwed();
+    u8 mPortFarTier = 0;       // (GXV_DECOR_KEEP=2, port/plantfar.h)
+    bool mPortFarSeen = false; // false: the next turn takes the tier's sizes at once (nothing of the bed has been shown)
+    void portFarTurn(bool pointing);
+    PortPlantMerge* mPortMerge = nullptr;  // (GXV_PLANT_MERGE, port/plantmerge.h; null: this bed cannot be drawn as one)
+    bool portMergeTurn(bool want);
 #endif
 };
 
@@ -69,6 +75,7 @@ public:
     /* 0x9D */ bool mHasItem;
 #ifdef TARGET_PC
     u8 mPortOwed = 0;  // (GXV_HR_PLANTMOVE, gamepar: 1 = the last turn's movement was left out; its clock step is still owed)
+    f32 mPortFarScale = 1.0f;  // (GXV_DECOR_KEEP=2) the size factor in force (mScale is this, never 0)
     bool portCanRest() const;
     void portPayOwed();
 #endif

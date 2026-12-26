@@ -18,6 +18,9 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
+#ifdef TARGET_PC
+#include <cstdlib>
+#endif
 
 void PrologueDirector_FORCE_MATCH_SDATA2() {
     1.0f;
@@ -124,6 +127,12 @@ void PrologueDirector::exePictureBook() {
     }
 
     bool isEndOrDead = mPictureBook->isEnd() || MR::isDead(mPictureBook);
+#ifdef TARGET_PC
+    {   // PETARI_PROLOGUE=2 (test only): no picture book, straight to the letter.
+        static const bool sSkipBook = [] { const char* e = std::getenv("PETARI_PROLOGUE"); return e != nullptr && std::atoi(e) == 2; }();
+        isEndOrDead = isEndOrDead || sSkipBook;
+    }
+#endif
 
     if (isEndOrDead) {
         MR::forceCloseWipeFade();

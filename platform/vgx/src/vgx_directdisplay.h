@@ -13,6 +13,7 @@
 // scene-begin failure counter grows) the whole thing is off for good.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -38,11 +39,12 @@ enum Reason : int {
     kNoPlan,          // the copy does not clear and the frame planning (GXV_DEPTHPLAN / GXV_EFBSWAP) is off: nobody can say the next picture overwrites the colour whole
     kLive,            // the last pictures after a flip began with the old colour live (read or partly kept): flipping them costs a draw-back each, so it waits (back-off)
     kHrw,             // (dd24, GXV_DD_DYN) a 60 Assist pair is armed, about to arm, or ended less than kHrwLead presents ago: the present is the old way
+    kStillShown,      // (corner324) kMaxHeld flipped buffers are still waiting for the screen to leave them: this picture is presented the old way
     kCount
 };
 inline const char* ReasonName(int r) {
     static const char* const n[kCount] = {"direct", "off", "no-api", "self-off", "size", "msaa", "hud", "clear", "capture", "sharpen",
-                                          "not-displayable", "no-successor", "refused", "host", "no-plan", "live", "hrw"};
+                                          "not-displayable", "no-successor", "refused", "host", "no-plan", "live", "hrw", "still-shown"};
     return r >= 0 && r < kCount ? n[r] : "?";
 }
 
@@ -152,6 +154,7 @@ struct Census {
     uint64_t pictures = 0, direct = 0, flips = 0, reason[kCount] = {};
     uint64_t startsDead = 0, startsRestored = 0; // after a flip: the next picture's start found the colour dead (nothing done) / live (drawn back from the picture shown)
     uint64_t lastLog = 0;
+    uint64_t onScreen = 0;                       // (GXV_DD_SCANOUT) buffers old enough by the count of pictures that the screen could still read
     uint64_t switches = 0;                       // (dd24) pictures whose way (direct / old present) differs from the picture before
     int lastDirect = -1;
     uint64_t dynReturned = 0, dynHeld = 0;       // (pace25) display textures given back to the spares instead of becoming a texture's storage (AdoptEfbBuffer) / display textures a plain texture holds now
@@ -178,6 +181,8 @@ struct Census {
         if (dyn && n > 0 && n < static_cast<int>(cap)) // (dd24) the verify figures of GXV_DD_DYN: the share shown directly, the way changes, the pictures held back for a pair
             n += std::snprintf(out + n, cap - static_cast<size_t>(n), " DD_DYN: %.1f %% direct, mode switches %llu, held for 60 Assist %llu, no new display texture %llu, vitaGL refusals ridden out %llu, display textures returned to the spares (not adopted) %llu, held by plain textures now %llu;", pictures ? 100.0 * static_cast<double>(direct) / static_cast<double>(pictures) : 0.0,
                                static_cast<unsigned long long>(switches), static_cast<unsigned long long>(reason[kHrw]), static_cast<unsigned long long>(dynDenied), static_cast<unsigned long long>(dynRefused), static_cast<unsigned long long>(dynReturned), static_cast<unsigned long long>(dynHeld));
+        if (onScreen && n > 0 && n < static_cast<int>(cap))
+            n += std::snprintf(out + n, cap - static_cast<size_t>(n), " still on the screen when their turn came %llu;", static_cast<unsigned long long>(onScreen));
         bool any = false;
         int top = -1;
         for (int r = kSwitchOff; r < kCount && n > 0 && n < static_cast<int>(cap); ++r)
@@ -196,6 +201,52 @@ struct Census {
     }
 };
 
+// ---- GXV_DD_SCANOUT (corner324, #56 item 7: black box / lines at the bottom left on light screens)
+// The display queue's callback returns right after sceDisplaySetFrameBuf(NEXTFRAME) (vitaGL's own vblank wait is off: the host paces the pictures before that
+// call), and GXM releases the PREVIOUS buffer when the callback returns. The screen goes on reading that buffer until the next vblank, up to a whole refresh.
+// The ordinary present survives it: the display's buffer is written by one whole picture at the END of a frame. A flipped EFB buffer is written from the
+// START of a frame: its clear and its first draws land in the picture that is being scanned out. It needs a queue with pictures waiting, so it shows on light
+// screens. Counting pictures (kFlightPictures) cannot see it; this log can: the callback notes which address it is about to show and the vblank from which the
+// screen reads it, and a flipped buffer goes back into use only when another address has taken its place on the screen.
+// One writer (the display queue's thread), one reader (the render thread). No SDK here: tests/vgx_directdisplay_test.cpp drives it.
+class ScanoutLog {
+public:
+    static constexpr uint32_t kSize = 16;
+    static constexpr uint32_t kGone = 8; // entries after the flip was asked for: the queue holds at most 3, so the flip has been shown and replaced, or never was queued
+    uint32_t Seq() const { return w_.load(std::memory_order_acquire); }
+    void Note(uint32_t addr, uint32_t latch) {
+        const uint32_t w = w_.load(std::memory_order_relaxed);
+        e_[w % kSize].store((static_cast<uint64_t>(latch) << 32) | addr, std::memory_order_relaxed);
+        w_.store(w + 1, std::memory_order_release);
+    }
+    // May the screen still read (or have yet to read) `addr`, whose flip was asked for when Seq() was `since`? now: the vblank count.
+    bool Busy(uint32_t addr, uint32_t since, uint32_t now) const {
+        const uint32_t w = Seq();
+        if (w - since >= kGone) return false;
+        bool shown = false;
+        for (uint32_t i = since; i != w; ++i) {
+            const uint64_t v = e_[i % kSize].load(std::memory_order_relaxed);
+            if (static_cast<uint32_t>(v) == addr) { shown = true; continue; }
+            if (shown) return static_cast<int32_t>(now - static_cast<uint32_t>(v >> 32)) < 0; // (the entry that replaced it: from its vblank on)
+        }
+        return true; // (not shown yet, or on the screen with nothing after it)
+    }
+private:
+    std::atomic<uint64_t> e_[kSize] = {};
+    std::atomic<uint32_t> w_{0};
+};
+// The vblank from which a buffer handed over now is on the screen. count: the vblank counter now; asked: the vblank the pacing chose (0: none); sinceVblankUs: the
+// time since a vblank the callback itself waited for (UINT64_MAX: none lately). Within 0.5 ms of the next vblank, or with the phase unknown, the hand-over
+// may miss it: one later.
+inline uint32_t LatchVblank(uint32_t count, uint32_t asked, uint64_t sinceVblankUs) {
+    uint32_t latch = count + 1;
+    if (asked != 0 && static_cast<int32_t>(asked - latch) > 0) latch = asked;
+    const bool known = sinceVblankUs < 2000000u;
+    if (!known || 16683350u - (sinceVblankUs * 1000u) % 16683350u < 500000u) ++latch;
+    return latch;
+}
+constexpr size_t kMaxHeld = 4; // flipped buffers held at most (2 MiB each); with more waiting the picture is presented the old way
+
 constexpr int kFlightPictures = 2; // default; GXV_DIRECT_DISPLAY_FLIGHT=2..4 (1 would put a buffer back to use at the very next picture: its scene would wait, on the GPU, for the picture just queued to reach the screen)
 
 // The rotation. Api (real: vgx_backend_gl.cpp; fake: the test):
@@ -213,6 +264,8 @@ public:
     Census census;
     int backoffLen = 120; // pictures that would flip are presented the old way after four live starts in a row (GXV_DIRECT_DISPLAY_BACKOFF)
     bool selfOff = false;
+    bool (*stillShown)(unsigned id) = nullptr; // (GXV_DD_SCANOUT; null: only the count of pictures) the screen may still read this flipped buffer
+    bool holdShown = true;                     // GXV_DD_SCANOUT=0: such a buffer is only counted and goes back as before
     unsigned Next() const { return next_; }
     size_t InFlight() const { return flights_.size(); }
     const std::vector<std::pair<unsigned, uint64_t>>& Flights() const { return flights_; }
@@ -242,8 +295,11 @@ public:
                 a_.Discard(next_);
                 next_ = 0;
             }
-            if (next_ == 0) next_ = a_.TakeSuccessor();
-            if (next_ == 0) r = kNoSuccessor;
+            if (next_ == 0 && stillShown && holdShown && flights_.size() >= kMaxHeld) r = kStillShown;
+            else {
+                if (next_ == 0) next_ = a_.TakeSuccessor();
+                if (next_ == 0) r = kNoSuccessor;
+            }
         }
         efb_ = efb;
         offered_ = r == kDirect;
@@ -296,7 +352,13 @@ private:
         // with >= 2 pictures that has long happened.
         size_t keep = 0;
         for (size_t i = 0; i < flights_.size(); ++i) {
-            if (pictures_ - flights_[i].second >= static_cast<uint64_t>(flight_)) a_.Release(flights_[i].first);
+            const uint64_t age = pictures_ - flights_[i].second;
+            bool go = age >= static_cast<uint64_t>(flight_);
+            if (go && stillShown && stillShown(flights_[i].first)) {
+                if (age == static_cast<uint64_t>(flight_)) ++census.onScreen; // (each buffer once)
+                go = !holdShown;
+            }
+            if (go) a_.Release(flights_[i].first);
             else flights_[keep++] = flights_[i];
         }
         flights_.resize(keep);

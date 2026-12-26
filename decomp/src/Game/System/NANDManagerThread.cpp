@@ -1,5 +1,8 @@
 #include "Game/System/NANDManagerThread.hpp"
 #include "Game/System/NANDManager.hpp"
+#ifdef TARGET_PC
+extern "C" int port_nand_write_again(const char* path, s32 result, int attempt);  // (platform/src/nand/nand.cpp, GXV_SAVE_RETRY)
+#endif
 
 NANDManagerThread::NANDManagerThread(int priority, int msgCount, JKRHeap* pHeap) : OSThreadWrapper(0x8000, msgCount, priority, pHeap) {
 }
@@ -22,7 +25,20 @@ void* NANDManagerThread::run() {
             pRequestInfo->mResult = NANDMove(pRequestInfo->mPath, pRequestInfo->mMoveDestDir);
             break;
         case 2:
+#ifdef TARGET_PC
+        {
+            // (GXV_SAVE_RETRY) a save the card did not take is written again, whole: a card that comes back after sleep needs seconds, and the game
+            // has no way on from a failed save (NANDErrorSequence::exeErrorToFreeze stops the game).
+            const u32 size = pRequestInfo->mFsBlock;
+            int attempt = 0;
+            do {
+                pRequestInfo->mFsBlock = size;
+                executeWriteSequence(pRequestInfo);
+            } while (port_nand_write_again(pRequestInfo->mPath, pRequestInfo->mResult, attempt++));
+        }
+#else
             executeWriteSequence(pRequestInfo);
+#endif
             break;
         case 3:
             executeReadSequence(pRequestInfo);

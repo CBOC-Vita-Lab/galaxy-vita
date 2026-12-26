@@ -988,7 +988,11 @@ void Mario::calcMoveDir(float stickX, float stickY, TVec3f* pMoveDir, bool isDis
         calcDir2D(stickX, stickY, pMoveDir);
     } else if (_10._15) {
         calcMoveDir2D(stickX, stickY, pMoveDir);
+#ifdef TARGET_PC
+    } else if (mMovementStates._3A && !(_6AC >= 4 && MR::isNearZero(_6B0))) {  // (3.2.4: no axes yet, updateAxisFromMode: by the camera)
+#else
     } else if (mMovementStates._3A) {
+#endif
         calcMoveDir25D(stickX, stickY, pMoveDir);
     } else if (!isDisableMove || !retainMoveDir(stickX, stickY, pMoveDir)) {
 #ifdef TARGET_PC

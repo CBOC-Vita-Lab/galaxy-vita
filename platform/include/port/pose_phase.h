@@ -70,6 +70,23 @@ struct Phase {
     bool Broken(bool drawn) const { return drawn && lastSkip; }
 };
 
+// assist324 (GXV_PAIR_CONFIRM, default 0 = as before until the console A/B): is the drawn turn after an undrawn one really the first of a pair? The pair cuts (GXV_PAIRPOSE, GXV_CLIP_PAIR,
+// GXV_PAIR_LAYOUT, GXV_POSE_PHASE) leave work out on it because the NEXT turn is undrawn and makes it again. That holds in a steady rhythm (an even 30, 60 Assist's pairs), not after
+// the single catch-up turn of a plain 60 that slipped: there the next turn draws, and its picture shows far models, the clipping and the HUD one turn old, right after the lost
+// picture. The rule: the answer the last such turn got. Broken pairs in a row are never cut; a steady rhythm is cut from its second pair on; a rhythm that ends costs one stale picture.
+struct PairConfirm {
+    bool prevDrawn = true;
+    bool candidate = false;  // the turn before was a drawn turn after an undrawn one
+    bool held = false;       // the last such turn was followed by an undrawn one
+    // At every turn's start. true: this turn is a drawn one after an undrawn one, and the last such turn's pair held.
+    bool Begin(bool drawn) {
+        if (candidate) held = !drawn;
+        candidate = drawn && !prevDrawn;
+        prevDrawn = drawn;
+        return candidate && held;
+    }
+};
+
 // The count a cut runs at: mode 1 caps every-3rd / every-4th at every 2nd.
 inline int EffN(int mode, int n) {
     if (PORT_PP_MUT(3)) return n;

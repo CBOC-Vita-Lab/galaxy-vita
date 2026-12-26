@@ -307,6 +307,10 @@ void MoviePlayingSequence::exePlayStart() {
 #endif
         MR::startMoviePlayer(::getMovieName(mInfo));
         MR::tryFrameToScreenCinemaFrame();
+#ifdef TARGET_PC
+    } else if (tryGiveUp()) {
+        return;
+#endif
     } else if (MR::isMoviePlayerPlaying()) {
         MR::setMovieVolume(0.0f, 0);
         setNerve(GET_NERVE(MoviePlayingSequence, HostTypePlay));
@@ -325,6 +329,11 @@ void MoviePlayingSequence::exePlay() {
     tryStartSubtitles();
     mPadRumbler->update(MR::getMovieCurrentFrame());
 
+#ifdef TARGET_PC
+    if (tryGiveUp()) {
+        return;
+    }
+#endif
     if (trySkip()) {
         return;
     }
@@ -374,6 +383,22 @@ bool MoviePlayingSequence::tryEnd() {
     }
 }
 
+#ifdef TARGET_PC
+extern "C" int port_movie_given_up(void);  // (THPSimplePlayerWrapper.cpp, GXV_MOVIE_RETRY)
+
+// The movie's file cannot be read or is no whole movie: on as if the player had skipped it (it would never end by itself).
+bool MoviePlayingSequence::tryGiveUp() {
+    if (!port_movie_given_up() || !MR::isActiveMoviePlayer()) {
+        return false;
+    }
+    port_log_summary("movie: %s cannot be read (or is cut short): the rest of it is left out", ::getMovieName(mInfo));
+    MR::stopMoviePlayer();
+    MR::forceCloseWipeFade();
+    setNerve(GET_NERVE(MoviePlayingSequence, HostTypeEndWait));
+    return true;
+}
+#endif
+
 bool MoviePlayingSequence::trySkip() {
     if (!MR::isActiveMoviePlayer()) {
         return false;
@@ -413,6 +438,11 @@ void MoviePlayingSequence::exeCloseWipeOnPlaying() {
         ::closeWipe(WipeType(mInfo->mCloseWipeType), -1);
     }
 
+#ifdef TARGET_PC
+    if (tryGiveUp()) {
+        return;
+    }
+#endif
     if (!MR::isActiveMoviePlayer()) {
         setNerve(GET_NERVE(MoviePlayingSequence, HostTypeEndWait));
     }

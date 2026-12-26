@@ -10,6 +10,17 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/RailUtil.hpp"
 #include "port/bowl_pose.h"  // (GXV_BOWL_POSE, bowl31)
+#ifdef TARGET_PC
+#include "Game/Animation/XanimePlayer.hpp"
+#include "Game/LiveActor/ModelManager.hpp"
+#include "Game/Util/CameraUtil.hpp"
+#include "JSystem/J3DGraphAnimator/J3DModel.hpp"
+#include "port/fish_pose.h"
+#include "port/hot_knob.h"
+#include "port/lockstep.h"
+#include <math.h>
+#include <stdlib.h>
+#endif
 
 void FishGroup_FORCE_MATCH_SDATA2() {
     (void)1.0f;
@@ -67,6 +78,8 @@ Fish::Fish(const char* pName, FishGroup* pGroup, int fishType, bool canEscape)
     // or part, MR::getJointMtx is never asked for its joints, and its animation never changes after init ("Swim", only its rate follows the speed). The
     // rule checks each of these again at run time before it leaves a pose out.
     mBowlPose = port::bowlpose::kFish;
+    static u8 sPhase = 0;  // (GXV_FISH_POSE: neighbours start on different turns)
+    mPoseAge = sPhase++ % 3;
 #endif
 }
 
@@ -225,6 +238,9 @@ void Fish::calcAndSetBaseMtx() {
         mHaveBasis = true;
     }
     mBasisMtx.setTrans(mPosition);
+    mShownPos.set(mPosition);
+    mPoseAge = 0;
+    mPoseMade = true;
     MR::setBaseTRMtx(this, mBasisMtx);
 #else
     TPos3f mtx;
@@ -234,6 +250,56 @@ void Fish::calcAndSetBaseMtx() {
     MR::setBaseTRMtx(this, mtx);
 #endif
 }
+
+#ifdef TARGET_PC
+extern bool gPortParViewOpen;  // (GXV_PAR_VIEW, as J3DModel::calc: a view job still pending on the joints runs before they are written)
+extern "C" void port_par_view_touch(void* buf);
+// GXV_FISH_POSE (port/fish_pose.h). A fish never changes its animation and nothing but the picture reads its joints (the constructor's note), so leaving one
+// computation out needs only the clock's release, as every other left-out pose has it (LiveActor.cpp PortPoseLeftOut).
+bool Fish::holdPose() {
+    const int mode = PORT_HOT_KNOB(int, [] {
+        const char* e = getenv("GXV_FISH_POSE");
+        return e != nullptr && *e == '1' ? 1 : 0;
+    }());
+    // (mStaleAnim, the window bits of mBowlPose: another rule owes this fish a pose)
+    if (mode == 0 || !mPoseMade || mStaleAnim || mBowlPose != port::bowlpose::kFish || mFlag.mIsNoCalcAnim || mFlag.mIsDead || mFlag.mIsClipped ||
+        mFlag.mIsHiddenModel || mModelManager == nullptr || mModelManager->mModel == nullptr || port::lockstep::On()) {
+        return false;
+    }
+    J3DModel* const model = mModelManager->mModel;
+    J3DMtxBuffer* const buf = model->mMtxBuffer;
+    if (buf == nullptr || buf->mpAnmMtx == nullptr || buf->mJointTree == nullptr) {
+        return false;
+    }
+    const TVec3f cam = MR::getCamPos();
+    if (mPoseAge >= port::fishpose::MaxAge(cam.squared(mPosition), tanf(MR::getFovy() * (3.14159265f / 360.0f)))) {
+        return false;
+    }
+    const f32 d[3] = {mPosition.x - mShownPos.x, mPosition.y - mShownPos.y, mPosition.z - mShownPos.z};
+    if (gPortParViewOpen) {
+        port_par_view_touch(buf);
+    }
+    if (!model->checkFlag(J3DMdlFlag_UseDefaultJ3D)) {  // (with it the joints are relative to the base matrix)
+        port::fishpose::Carry(buf->mpAnmMtx, buf->mJointTree->getJointNum(), d);
+        if (buf->mpWeightEvlpMtx != nullptr) {
+            port::fishpose::Carry(buf->mpWeightEvlpMtx, buf->mJointTree->getWEvlpMtxNum(), d);
+        }
+    }
+    port::fishpose::Carry(&model->mBaseTransformMtx, 1, d);
+    mShownPos.set(mPosition);
+    ++mPoseAge;
+    if (mModelManager->mXanimePlayer != nullptr) {
+        mModelManager->mXanimePlayer->_88 = false;
+    }
+    return true;
+}
+
+void Fish::calcAnim() {
+    if (!holdPose()) {
+        LiveActor::calcAnim();
+    }
+}
+#endif
 
 bool Fish::tryEscapeFromPlayer() {
     if (!mCanEscape) {

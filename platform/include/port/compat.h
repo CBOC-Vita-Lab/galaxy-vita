@@ -166,6 +166,13 @@ void port_input_use_tilt(float neutralPitchDeg);
 #define PORT_GX_MARK_PREWARM312_ADDR_LO 44
 #define PORT_GX_MARK_PREWARM312_SIZE_HI 45
 #define PORT_GX_MARK_PREWARM312_SIZE_LO_GO 46
+// shvbatch (GXV_SHV_REPEAT): the shadow volumes' pass (ShadowVolumeDrawer): bits 8-15: PORT_SHV_BEGIN before the first volume's far faces (alpha added);
+// PORT_SHV_REPEAT once every volume's far faces are sent and the near faces' cull mode and blend are set: the vgx front end makes every draw since the
+// begin a second time with that cull mode and blend. Written only while port_vgx_shv_mode() is not 0; ignored by every other renderer.
+#define PORT_GX_MARK_SHV 47
+#define PORT_SHV_BEGIN 1
+#define PORT_SHV_REPEAT 2
+#define PORT_SHV_VOLUME 3 // (before each volume: the box and line volumes are three draws, and the near faces may be made early only between two volumes)
 #define PORT_HRW_OWN_MARIO 1
 #define PORT_HRW_OWN_POINTER 2
 #define PORT_HRW_OWN_SKY 0xFE

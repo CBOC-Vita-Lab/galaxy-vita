@@ -30,6 +30,10 @@ namespace nw4r {
             // alpha 128) for 2, the two ends of what a pane's alpha and vertex colours make of the material's TEV set-up; TextBox::DrawSelf draws one
             // glyph (pass 1 only). Game thread only.
             extern int gPortWarmPass;
+            // GXV_HUD_NULL (3.2.4; LayoutManager::draw sets it for one layout's draw): a pane whose alpha is 0 in every corner sends nothing.
+            // 1: not drawn. 2: drawn as before, counted. The two counters: the panes tested, the panes found to draw nothing.
+            extern int gPortNullPanes;
+            extern u32 gPortNullTested, gPortNullFound;
 #endif
             const ut::Color MultipleAlpha(const ut::Color, u8);
             void MultipleAlpha(ut::Color*, const ut::Color*, u8);

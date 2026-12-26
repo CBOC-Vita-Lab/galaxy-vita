@@ -641,6 +641,64 @@ namespace nw4r {
             }
         }
 
+#ifdef TARGET_PC
+        // GXV_HUD_NULL. The proof: (1) the rasterised alpha is exactly 0 at every corner (the corners' alpha times the pane's, as DrawQuad sends
+        // it, or the material colour's, as SetupGX sends it), so it is 0 at every pixel; (2) the TEV set-up below makes an alpha of exactly 0 of it
+        // whatever the texture holds; (3) the blend is source * alpha + target * (1 - alpha), or + target * 1. A layout has no depth test or write
+        // (MR::setupDrawForNW4RLayout) and the caller has checked that no constant alpha is written: then nothing changes in the picture. Every
+        // "not sure" answers false. SetupGX sets all a pane's draw reads, so a pane left out takes nothing from the next one (as a hidden pane).
+        bool Material::PortDrawsNothing(const ut::Color* pVtxColors, u8 alpha) {
+            const bool chanCap = IsChanCtrlCap();
+            if ((chanCap ? GetChanCtrlAry()->GetAlphaSrc() : GX_SRC_VTX) == GX_SRC_VTX) {
+                if (alpha != 0) {
+                    if (pVtxColors == nullptr) {
+                        return false;
+                    }
+                    for (int i = 0; i < 4; i++) {
+                        if (detail::MultipleAlpha(pVtxColors[i], alpha).a != 0) {
+                            return false;
+                        }
+                    }
+                }
+            } else if (detail::MultipleAlpha(IsMatColorCap() ? *GetMatColAry() : ut::Color(ut::Color::WHITE), alpha).a != 0) {
+                return false;
+            }
+
+            if (IsBlendModeCap()) {
+                const BlendMode& rBlend = *GetBlendModePtr();
+                if (rBlend.GetType() != GX_BM_BLEND || rBlend.GetSrcFactor() != GX_BL_SRCALPHA ||
+                    (rBlend.GetDstFactor() != GX_BL_INVSRCALPHA && rBlend.GetDstFactor() != GX_BL_ONE)) {
+                    return false;
+                }
+            }
+
+            if (mGXMemNum.tevStage == 0) {
+                // (SetupGX's own stages: the last one is previous alpha * rasterised alpha, through swap table 0)
+                return !IsTevSwapCap() || GetTevSwapAry()[0].GetA() == GX_CH_ALPHA;
+            }
+
+            // The registers known to hold an alpha of 0: previous, 0, 1, 2 (GXTevRegID and the first four GXTevAlphaArg have the same order).
+            bool zero[4] = {false, mTevCols[0].a == 0, mTevCols[1].a == 0, mTevCols[2].a == 0};
+            const TevStage* const pTevStage = GetTevStageAry();
+            bool last = false;
+            for (int i = 0; i < mGXMemNum.tevStage; i++) {
+                const TevStage& rStage = pTevStage[i];
+                const GXChannelID chan = rStage.GetColorChan();
+                const bool rasZero = (chan == GX_COLOR0A0 || chan == GX_ALPHA0 || chan == GX_COLOR0) &&
+                                     (!IsTevSwapCap() || GetTevSwapAry()[rStage.GetRasSwapSel()].GetA() == GX_CH_ALPHA);
+                const auto isZero = [&](GXTevAlphaArg arg) {
+                    return arg == GX_CA_ZERO || (arg == GX_CA_RASA && rasZero) || (arg <= GX_CA_A2 && zero[arg]);
+                };
+                const bool a = isZero(rStage.GetAlphaInA()), b = isZero(rStage.GetAlphaInB()), c = isZero(rStage.GetAlphaInC());
+                // d +- ((1 - c) * a + c * b)
+                last = (rStage.GetAlphaOp() == GX_TEV_ADD || rStage.GetAlphaOp() == GX_TEV_SUB) && rStage.GetAlphaBias() == GX_TB_ZERO &&
+                       isZero(rStage.GetAlphaInD()) && a && (b || c);
+                zero[rStage.GetAlphaOutReg()] = last;
+            }
+            return last && pTevStage[mGXMemNum.tevStage - 1].GetAlphaOutReg() == GX_TEVPREV;
+        }
+#endif
+
         bool Material::SetupGX(bool modulate, u8 alpha) {
             static GXTevKColorSel kColSels[GX_MAX_TEXMAP] = {GX_TEV_KCSEL_K3_A, GX_TEV_KCSEL_K3_B, GX_TEV_KCSEL_K3_G, GX_TEV_KCSEL_K3_R,
                                                              GX_TEV_KCSEL_K2_A, GX_TEV_KCSEL_K2_B, GX_TEV_KCSEL_K2_G, GX_TEV_KCSEL_K2_R};

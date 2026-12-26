@@ -1,5 +1,6 @@
 // Register file, command-stream parser and vertex decoding (front end).
 #include "vgx_state.h"
+#include "vgx_fe_order.h"
 #include "vgx_framecap.h" // (GXV_FRAMECAP: the references the front end resolves, noted while a capture runs)
 #include "vgx_j3n2.h"
 #include "vgx_twocore.h"
@@ -38,6 +39,10 @@ uint64_t g_mtxPostUnsent = ~0ull;
 static GuestHooks g_hooks;
 bool FixLodBias() {
     const bool on = VGX_KNOB(EnvInt("GXV_FIX_LODBIAS", 0) != 0) != 0;
+    return on;
+}
+bool FixSuScale() {
+    const bool on = VGX_KNOB(EnvInt("GXV_FIX_SUSCALE", 1) != 0) != 0;
     return on;
 }
 int LodSamplerMode() {
@@ -543,6 +548,12 @@ void WriteBP(uint32_t rv) {
                 two::Abandon(1);
 #endif
                 TileSaveMarker();
+            }
+            else if (kind == 47) {                                       // (PORT_GX_MARK_SHV + the sub-kind, GXV_SHV_REPEAT: vgx_draw.cpp ShvMarker)
+#if defined(VGX_CLONE_B)
+                two::Abandon(1);
+#endif
+                ShvMarker((val >> 8) & 0xFFu);
             }
             else if (kind >= 21 && kind <= 23) {                         // (PORT_GX_MARK_CENSUS*, GXV_STREAM_CENSUS: vgx_census.inc; written only in a counted picture)
 #if defined(VGX_CLONE_B)
@@ -4385,7 +4396,7 @@ static uint32_t ProcessStreamT(const uint8_t* p, uint32_t nbytes, bool inList, b
                     if constexpr (kC) sc::CallBefore(list, size, snap);
                     g_tlSite = 1; // (GXV_TINYLIST_CENSUS: the call site)
                     if (__builtin_expect(g_j3n2On, 0)) J3n2Shape(list, size, handle); // (GXV_J3DNATIVE=4 / 5)
-                    else if (RetainedOn()) CallListRetained(list, size, handle);
+                    else if (RetainedOn()) CallListKept(list, size, handle);
                     else CallList(list, size);
                     g_tlSite = 0;
                     if constexpr (kC) { sc::CallAfter(list, size, snap); sc::Shape(); }
@@ -4557,6 +4568,23 @@ inline bool SlPoolOn() {
     static const bool on = EnvInt("GXV_SLPOOL", 0) != 0;
     return on;
 }
+// GXV_FE_ORDER (default 1, read once; vgx_fe_order.h, and CallList in vgx_dlcache.cpp): SlEntry::delta and SlEntry::bytes from cells in calling order. 0: from the heap.
+feorder::Arena& SlCells() { // (never destroyed: the store that holds its cells is destroyed in an order of its own)
+    static feorder::Arena& a = *[] { auto* const p = new feorder::Arena; p->on = EnvInt("GXV_FE_ORDER", 1) != 0; return p; }();
+    return a;
+}
+template <typename T> struct SlCellAlloc {
+    using value_type = T;
+    SlCellAlloc() = default;
+    template <typename U> SlCellAlloc(const SlCellAlloc<U>&) {}
+    T* allocate(size_t n) {
+        void* const p = SlCells().Take(n * sizeof(T));
+        return static_cast<T*>(p ? p : ::operator new(n * sizeof(T)));
+    }
+    void deallocate(T* p, size_t n) { if (!SlCells().Give(p, n * sizeof(T))) ::operator delete(p); }
+    template <typename U> bool operator==(const SlCellAlloc<U>&) const { return true; }
+    template <typename U> bool operator!=(const SlCellAlloc<U>&) const { return false; }
+};
 struct alignas(32) SlEntry {
     static auto& Pool() {
         static FixedPool<sizeof(SlEntry), 32, 64> pool;
@@ -4588,12 +4616,12 @@ struct alignas(32) SlEntry {
     // ---- the rest
     uint64_t quietUntil = 0;
     uint64_t hash = 0;
-    std::vector<uint8_t> bytes; // (GXV_SLBYTES: the list as parsed, to tell a rewrite with the same bytes from a change)
+    std::vector<uint8_t, SlCellAlloc<uint8_t>> bytes; // (GXV_SLBYTES: the list as parsed, to tell a rewrite with the same bytes from a change)
     uint64_t parseFrame = 0; // (GXV_SLDELTA) the frame of the last parse
     uint8_t quietWhy = 0, quietCmd = 0; // (GXV_FE_CENSUS, fedl25: why quietUntil was set: 3 refused (the opcode), 4 churn)
     std::vector<SlOp> ops;
     std::vector<uint32_t> words;
-    std::vector<uint32_t> delta;
+    std::vector<uint32_t, SlCellAlloc<uint32_t>> delta;
     std::unique_ptr<MixPlan, MixPlanDel> mix; // (GXV_FEPLAN: usable false and the list holds draws / calls: its exact plan, or none)
     uint8_t mixMiss = 0;                       // (GXV_FEPLAN: consecutive replays that found a draw's vertex size changed)
     SlEntry() : delta0(0), changes(0), quiet(0) {}
@@ -5951,6 +5979,7 @@ StateListStore StateListsSceneGone(const void* const* lo, const void* const* hi,
     if (gone.size() == g_slStore.size()) {
         std::memset(g_slTable, 0, sizeof g_slTable);
         g_slStore.clear();
+        SlCells().Retire(); // (GXV_FE_ORDER)
         return s;
     }
     std::sort(gone.begin(), gone.end());
@@ -5974,6 +6003,7 @@ StateListStore StateListsSceneGone(const void* const* lo, const void* const* hi,
         ++kept;
     }
     g_slStore.resize(kept);
+    SlCells().Retire(); // (GXV_FE_ORDER: the next scene's lists in fresh blocks)
     return s;
 }
 
@@ -6005,6 +6035,7 @@ inline bool StateListCallP(const uint8_t* list, uint32_t nbytes, bool plans) {
             SlForgetFront();
             std::memset(g_slTable, 0, sizeof g_slTable);
             g_slStore.clear();
+            SlCells().Retire(); // (GXV_FE_ORDER)
             ++g_slClears;
             J3n2SceneGone();
             ++g_slEpoch;

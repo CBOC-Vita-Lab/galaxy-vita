@@ -8,6 +8,7 @@ namespace {
 inline bool DjEligible(const Entry& e) { return e.bufId != 0 && !(e.copyable && g_learnMax != 0) && !e.runs.empty(); }
 
 void DjEmit(RtSlot& s, const uint8_t* list, Entry& e, uint32_t nbytes) {
+    if (__builtin_expect(g_shvJoin, 0) && ShvEmit(e, nbytes)) return; // (GXV_SHV_JOIN)
     if (dj::Mode() == 0 || !DjEligible(e) || !dj::Usable()) {
         // (fe27 census: why this call is not armed, the first reason; four counters, read by the "direct J3D not armed" line)
         dj::CountNotArmed(e.bufId == 0 && !e.copyable ? 0u : e.copyable && g_learnMax != 0 ? 1u : e.bufId != 0 && e.runs.empty() ? 2u : 3u);

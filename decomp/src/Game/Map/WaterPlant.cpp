@@ -6,6 +6,11 @@
 #include <JSystem/J3DGraphAnimator/J3DAnimation.hpp>
 #include <JSystem/JGeometry/TUtil.hpp>
 #include <JSystem/JUtility/JUTTexture.hpp>
+#ifdef TARGET_PC
+#include "port/hot_knob.h"
+#include "port/plant_batch.h"
+#include <stdlib.h>
+#endif
 
 namespace {
     f32 gxArray[] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.2f, 1.0f, 0.2f, 0.0f, 0.5f, 1.0f, 0.5f, 0.0f, 1.0f, 1.0f, 1.0f};
@@ -219,7 +224,113 @@ void WaterPlant::initPlantAfterPlacement() {
     }
 }
 
+#ifdef TARGET_PC
+namespace {
+// GXV_WATERPLANT_BATCH (port/plant_batch.h). Nothing else may be reading or recording the stream (a GX capture): then the strips.
+bool PlantBatchOn() {
+    return PORT_HOT_KNOB(int, [] {
+               const char* e = getenv("GXV_WATERPLANT_BATCH");
+               return e != nullptr && *e == '0' ? 0 : 1;
+           }()) != 0 &&
+           !__PortGXFx;
+}
+bool PlantBatchSend(const port::plantbatch::Rungs* plants, unsigned n) {
+    namespace pb = port::plantbatch;
+    // (room for the packet and for the pending state GXBegin sends in front of it; the stream's next publish step is asked for now if it is nearer than that)
+    const u32 bytes = n * pb::kBytes;
+    u8* dst;
+    if (!__PortGXFifoRoom(&dst, bytes + 2048)) {
+        if (!__PortGXFifoBatch || !__PortGXFifoReserve) {
+            return false;
+        }
+        __PortGXFifoReserve(bytes + 2048);
+        if (!__PortGXFifoRoom(&dst, bytes + 2048)) {
+            return false;
+        }
+    }
+    GXBegin(GX_QUADS, GX_VTXFMT0, static_cast< u16 >(n * pb::kVerts));
+    if (__PortGXFifoRoom(&dst, bytes)) {
+        for (unsigned i = 0; i < n; ++i) {
+            dst = pb::Write(dst, plants[i]);
+        }
+        __PortGXFifoCommit(dst);
+    } else {
+        for (unsigned i = 0; i < n; ++i) {
+            for (unsigned v = 0; v < pb::kVerts; ++v) {
+                f32 p[3];
+                pb::Corner(plants[i], pb::kOrder[v], p);
+                GXPosition3f32(p[0], p[1], p[2]);
+                GXPosition1x8(pb::kOrder[v]);
+            }
+        }
+    }
+    GXEnd();
+    return true;
+}
+void PlantStrip(const port::plantbatch::Rungs& r) {
+    GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 8);
+    for (unsigned v = 0; v < 8; ++v) {
+        f32 p[3];
+        port::plantbatch::Corner(r, v, p);
+        GXPosition3f32(p[0], p[1], p[2]);
+        GXPosition1x8(v);
+    }
+    GXEnd();
+}
+}  // namespace
+#endif
+
 void WaterPlant::drawDirect() const {
+#ifdef TARGET_PC
+    if (PlantBatchOn()) {
+        namespace pb = port::plantbatch;
+        f32 proj[7];
+        GXGetProjectionv(proj);
+        port::viewcone::Cone cone;
+        pb::ConeFromProjection(&cone, MR::getCameraViewMtx(), proj);
+        pb::Rungs list[pb::kMaxPlants];
+        unsigned n = 0;
+        const auto send = [&] {
+            if (n != 0 && !PlantBatchSend(list, n)) {
+                for (unsigned i = 0; i < n; ++i) {
+                    PlantStrip(list[i]);
+                }
+            }
+            n = 0;
+        };
+        for (s32 i = 0; i < mPlantNum; i++) {
+            const PlantData& d = mPlantDataArray[i];
+            pb::Rungs& r = list[n];
+            const f32 swing[3] = {*d.mSwingStrength3, *d.mSwingStrength2, *d.mSwingStrength1};
+            const f32 height[3] = {d.mHeight3, d.mHeight2, d.mHeight1};
+            const TVec3f* const spin[3] = {&d.mSpinWaveSwingVec3, &d.mSpinWaveSwingVec2, &d.mSpinWaveSwingVec1};
+            for (int k = 0; k < 3; k++) {
+                TVec3f v(d.mRotation);
+                v.scale(swing[k]);
+                v.add(d.mPosition);
+                if (d.mSpinWaveSwingTimer > 0) {
+                    v.add(*spin[k]);
+                }
+                r.c[k][0] = v.x;
+                r.c[k][1] = v.y + height[k];
+                r.c[k][2] = v.z;
+            }
+            r.c[3][0] = d.mPosition.x;
+            r.c[3][1] = d.mPosition.y;
+            r.c[3][2] = d.mPosition.z;
+            r.dx = mHalfWidth * ::sDrawVec.x;
+            r.dz = mHalfWidth * ::sDrawVec.z;
+            if (pb::Outside(cone, r, mHalfWidth)) {
+                continue;
+            }
+            if (++n == pb::kMaxPlants) {
+                send();
+            }
+        }
+        send();
+        return;
+    }
+#endif
     for (int i = 0; i < mPlantNum; i++) {
         TVec3f* position(&mPlantDataArray[i].mPosition);
         TVec3f drawVec1(mPlantDataArray[i].mRotation);

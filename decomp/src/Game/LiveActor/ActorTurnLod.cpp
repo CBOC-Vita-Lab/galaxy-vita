@@ -497,6 +497,8 @@ int FlEnvLevel() {
     return pf::ClampLevel(e != nullptr && *e != 0 ? atoi(e) : 0);
 }
 int FlArm() { return PORT_HOT_KNOB(int, AlodEnvInt("GXV_FARLOGIC_ARM", 0, 0, 1)); }
+// GXV_FARLOGIC_MOB (default 0: far walkers at the game's own pace; 1 = half pace beyond 25 m, as 3.2.3): port/farlogic.h LimitFor
+bool FlMobHalf() { return PORT_HOT_KNOB(int, AlodEnvInt("GXV_FARLOGIC_MOB", 0, 0, 1)) != 0; }
 
 void FlMeasureRead() {
     const int64_t t0 = port_host_time_ns();
@@ -636,7 +638,7 @@ void FlMovement(LiveActor* a) {
     const int bucket = a->mFlFam != 0 && a->mFlFam < pf::kFamN ? a->mFlFam : 8;
     // 4. the far state of the level (hysteresis: one bit per level)
     auto eval = [&](int lvl, u8 bit) -> bool {
-        float base = pf::BaseLimit(cls, pf::RuleFor(lvl));
+        float base = pf::LimitFor(cls, pf::RuleFor(lvl), dry || FlMobHalf());  // (dry: the census keeps pricing them)
         if (qLim > 0.0f) {   // (far3: the Quality step's own limit replaces level 1's, for ambient actors that are not collectibles)
             base = (cls == pf::kAmbient && a->mFlFam != pf::kFamStarPiece && a->mFlFam != pf::kFamCoin && qLim >= pf::kNearFloor) ? qLim : 0.0f;
         }

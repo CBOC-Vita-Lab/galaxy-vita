@@ -216,6 +216,11 @@ void GXSetDstAlpha(GXBool enable, u8 alpha) {
     BP_SENT();
 }
 
+#ifdef TARGET_PC
+// (GXV_HUD_NULL, LayoutManager.cpp) 1 while a constant alpha is written instead of the blended one (GXSetDstAlpha).
+int port_gx_dst_alpha_on(void) { return (gx->cmode1 & 0x100u) != 0; }
+#endif
+
 void GXSetFieldMask(GXBool odd_mask, GXBool even_mask) {
     PORT_GXCAP(GXSetFieldMask, (odd_mask, even_mask));
     u32 reg;

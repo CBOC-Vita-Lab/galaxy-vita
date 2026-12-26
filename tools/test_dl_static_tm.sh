@@ -15,3 +15,8 @@ for n in 1 2; do
   if PORT_DLS_NEG=$n ASAN_OPTIONS=detect_leaks=0 "$out/dl_static_tm" "$rounds" > "$out/neg$n.txt" 2>&1; then echo "negative control $n did not fail"; cat "$out/neg$n.txt"; exit 1; fi
   echo "negative control $n fails as it must: $(grep -m1 FAIL "$out/neg$n.txt")"
 done
+
+# dlshare324: GXV_DL_SHARE (the answer of one model data kept for the rest of a flush): the same checks; an answer kept past its flush must FAIL
+PORT_DLS_SHARE=1 ASAN_OPTIONS=detect_leaks=0 "$out/dl_static_tm" "$rounds"
+if PORT_DLS_SHARE=2 ASAN_OPTIONS=detect_leaks=0 "$out/dl_static_tm" "$rounds" > "$out/negs.txt" 2>&1; then echo "share negative control did not fail"; tail -3 "$out/negs.txt"; exit 1; fi
+echo "share negative control fails as it must: $(grep -m1 FAIL "$out/negs.txt")"

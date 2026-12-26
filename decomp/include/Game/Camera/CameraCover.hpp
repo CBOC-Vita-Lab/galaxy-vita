@@ -27,4 +27,7 @@ public:
     u8 _42[2];
     u32 _44;
     CaptureScreenActor* mActor;  // 0x48
+#ifdef TARGET_PC
+    bool mPortCaptured;  // (GXV_CAPTURE_FRESH) this cover's own capture was made
+#endif
 };

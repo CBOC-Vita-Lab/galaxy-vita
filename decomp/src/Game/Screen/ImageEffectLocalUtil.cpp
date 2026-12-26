@@ -18,6 +18,7 @@
 #include "port/stage_knob.h"
 #include "port/lockstep.h"
 #include "port/glow26.h"
+#include "port/bloom_turn.h"
 #include "port/compat.h"
 #include <revolution/mtx.h>
 
@@ -306,7 +307,76 @@ void ImageEffectLocalUtil::portTileSaveMark() {
     port_gx_marker(PORT_GX_MARK_TILE_SAVE);
 }
 
-bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner) {
+// GXV_BLOOM_TURN (port/bloom_turn.h): the reuse also while the camera turns 1 to 2 degrees a game turn, with the old glow moved half the turn; only where the caller can move it.
+extern "C" u32 port_camera_rot_turns(void) __attribute__((weak));  // (CameraRotChecker.cpp: one a game turn)
+namespace {
+    enum { BLOOM_REUSED, BLOOM_MOVED, BLOOM_FIRST, BLOOM_SIZE, BLOOM_TURNING, BLOOM_PAIR, BLOOM_COUNT };
+    u32 sTurnWhy[BLOOM_COUNT] = {0, 0, 0, 0, 0, 0}, sTurnPictures = 0, sTurnMadeAt = 0;
+    f32 sTurnMade[3][4];
+    f32 sTurnDu = 0.0f, sTurnDv = 0.0f, sTurnMax = 0.0f;
+    bool sTurnMadeSet = false;
+
+    bool bloomTurnOn() {
+        static int sOn = -1;
+        if (sOn < 0) {
+            const char* e = getenv("GXV_BLOOM_TURN");
+            sOn = e && *e && atoi(e) == 1 ? 1 : 0;
+        }
+        return sOn != 0;
+    }
+    void bloomTurnRemember() {  // (a picture that makes its glow)
+        const TPos3f& view = MR::getCameraViewMtx();
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 4; j++) {
+                sTurnMade[i][j] = view.mMtx[i][j];
+            }
+        }
+        sTurnMadeAt = port_camera_rot_turns ? port_camera_rot_turns() : 0;
+        sTurnMadeSet = true;
+    }
+    bool bloomTurnMove() {  // (the camera turns hard: may this picture use the glow of the last one, moved?)
+        if (!sTurnMadeSet) {
+            return false;
+        }
+        f32 now[3][4];
+        const TPos3f& view = MR::getCameraViewMtx();
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 4; j++) {
+                now[i][j] = view.mMtx[i][j];
+            }
+        }
+        const u32 turns = port_camera_rot_turns ? port_camera_rot_turns() - sTurnMadeAt : 1;
+        const port::bloomturn::Shift s = port::bloomturn::Make(now, sTurnMade, turns > 2 ? 2 : static_cast< int >(turns), MR::getFovy(), MR::getAspect());
+        if (s.ok) {
+            sTurnDu = s.du;
+            sTurnDv = s.dv;
+            sTurnMax = s.angle > sTurnMax ? s.angle : sTurnMax;
+        }
+        return s.ok;
+    }
+    void bloomTurnNote(int why) {
+        ++sTurnWhy[why];
+        if (++sTurnPictures < 600) {
+            return;
+        }
+        port_log_summary("bloom-turn: GXV_BLOOM_TURN=%d, 600 pictures with a bloom: previous glow used %u, used moved %u (most %.2f degrees); glow made: in its turn %u, picture size %u, "
+                         "camera turning %u, 60 Assist pair %u",
+                         bloomTurnOn() ? 1 : 0, (unsigned)sTurnWhy[BLOOM_REUSED], (unsigned)sTurnWhy[BLOOM_MOVED], (double)(sTurnMax / port::bloomturn::kDeg),
+                         (unsigned)sTurnWhy[BLOOM_FIRST], (unsigned)sTurnWhy[BLOOM_SIZE], (unsigned)sTurnWhy[BLOOM_TURNING], (unsigned)sTurnWhy[BLOOM_PAIR]);
+        for (int i = 0; i < BLOOM_COUNT; i++) {
+            sTurnWhy[i] = 0;
+        }
+        sTurnPictures = 0;
+        sTurnMax = 0.0f;
+    }
+}  // namespace
+
+void ImageEffectLocalUtil::portBloomTurnShift(f32* pDu, f32* pDv) {
+    *pDu = sTurnDu;
+    *pDv = sTurnDv;
+}
+
+bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner, bool canMove) {
     if (sRehearsing) {
         return false;  // (dive27: the rehearsal makes the full chain and leaves the reuse history alone)
     }
@@ -316,14 +386,32 @@ bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner) {
     }
     const u32 sizeGen = port_render_size_gen();
     bool reuse = false;
+    int why = BLOOM_FIRST;  // (the picture before made its glow in no way this one can use: the usual second picture, or a gap)
+    sTurnDu = sTurnDv = 0.0f;
     if (bloomHalfRateOn() && pOwner == sBloomOwner && sBloomChainPic + 1 == sBloomPic && sizeGen == sBloomSizeGen) {
         reuse = !MR::getCameraDirector()->isRotatingHard();
+        why = reuse ? BLOOM_REUSED : BLOOM_TURNING;
+        if (!reuse && canMove && bloomTurnOn() && bloomTurnMove()) {
+            reuse = true;
+            why = BLOOM_MOVED;
+        }
         if (reuse && hrwPairing()) {
             reuse = false;  // (GXV_HRW_CAPFIX)
+            why = BLOOM_PAIR;
             ++sHrwFresh[0];
         }
+    } else if (sizeGen != sBloomSizeGen) {
+        why = BLOOM_SIZE;
+    }
+    if (bloomHalfRateOn()) {
+        bloomTurnNote(why);
     }
     if (!reuse) {
+        if (canMove && bloomTurnOn()) {
+            bloomTurnRemember();
+        } else {
+            sTurnMadeSet = false;
+        }
         sBloomOwner = pOwner;
         sBloomChainPic = sBloomPic;
         sBloomSizeGen = sizeGen;
@@ -841,6 +929,9 @@ int ImageEffectLocalUtil::portBloomFastMode() {
 // Why a GXM scene is only saved by folding draws, not by reordering them: a pass can read only what an EARLIER scene made (a texture cannot be drawn
 // to and sampled at once), so the chain's depth (copy, threshold, blur 1, blur 2, add) is the scene count. The folds below cut the depth by making a
 // pass read what an earlier scene made at MORE places: the TEV evaluates a tap's threshold where the original read the thresholded texture.
+//   4            (glow324, Performance's default) the simple bloom as 2; the NORMAL bloom not folded. Levels 2 / 3 keep one sum of all taps on a 40x28 grid and add it twice:
+//                the original's narrow and wide blurs clamp at 1 EACH, so its wide halo is at most 1 x the area's intensity; the one sum clamps at 2 x, a flat, square-edged
+//                plate of double brightness round every lit window, whose 16-pixel steps jump while the camera moves (#56).
 // The helpers draw a tile (an EFB rectangle) from taps of one texture. Each draw holds as many taps as the TEV has stages (16) and texture
 // coordinate generators (8); the draws of one pass add into the target (blend ONE / ONE, as the original ring blurs do).
 namespace {
@@ -850,19 +941,19 @@ namespace {
     inline GXTevKAlphaSel foldKa(u32 slot) {
         return static_cast< GXTevKAlphaSel >(0x10 + 4 * (slot / 4) + (slot % 4));
     }
-    void foldQuad(bool dry, f32 left, f32 top, f32 right, f32 bottom) {
+    void foldQuad(bool dry, f32 left, f32 top, f32 right, f32 bottom, f32 du = 0.0f, f32 dv = 0.0f) {
         if (dry) {
             return;  // (PETARI_BLOOM_SKIP: state only)
         }
         GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 4);
         GXPosition3f32(left, bottom, -1.0f);
-        GXTexCoord2f32(0.0f, 1.0f);
+        GXTexCoord2f32(du, 1.0f + dv);
         GXPosition3f32(left, top, -1.0f);
-        GXTexCoord2f32(0.0f, 0.0f);
+        GXTexCoord2f32(du, dv);
         GXPosition3f32(right, bottom, -1.0f);
-        GXTexCoord2f32(1.0f, 1.0f);
+        GXTexCoord2f32(1.0f + du, 1.0f + dv);
         GXPosition3f32(right, top, -1.0f);
-        GXTexCoord2f32(1.0f, 0.0f);
+        GXTexCoord2f32(1.0f + du, dv);
         GXEnd();
     }
     // Texture coordinate i = the quad's coordinate + (du, dv)
@@ -895,18 +986,19 @@ int ImageEffectLocalUtil::portBloomFoldMode() {
         char sb[16];
         const char* e = StageEnv("GXV_BLOOM_FOLD", sb, sizeof sb);
         const int v0 = e && *e ? atoi(e) : 0;
-        const int v0Clamped = (v0 == 1 || v0 == 2 || (v0 == 3 && !port::stageknob::Quality())) ? v0 : 0;
+        const int v0Clamped = (v0 == 1 || v0 == 2 || ((v0 == 3 || v0 == 4) && !port::stageknob::Quality())) ? v0 : 0;
         char sg[16];
         const char* g = StageEnv("GXV_GLOW26", sg, sizeof sg);  // (glow26: level 1 raises the fold to 1, level 2 to 2; never lowers it)
         const int v = port::glow26::BloomFoldFloor(port::glow26::ClampLevel(g && *g ? atoi(g) : 0), v0Clamped);
-        sFoldMode = (v >= 1 && v <= 3) ? v : 0;  // (never a value that removes the glow: anything else is 0)
-        static const char* const sText[4] = {
+        sFoldMode = (v >= 1 && v <= 4) ? v : 0;  // (never a value that removes the glow: anything else is 0)
+        static const char* const sText[5] = {
             "off (the chain GXV_BLOOM_FAST says)",
             "folded chain, the glow of the original blur shape (normal bloom: copy + threshold + one blur pass = 3 texture scenes; simple bloom: 2 copies "
             "+ one pass = 3)",
             "reduced glow, one small pass of gated taps with the chain's energy and extent (normal bloom: copy + one pass = 2 texture scenes; simple "
             "bloom: 2 copies + one pass = 3)",
-            "reduced-tap symmetric Gaussian glow (normal bloom: copy + 9-draw 36-tap pass = 2 texture scenes; simple bloom: 2 copies + one pass = 3)"};
+            "reduced-tap symmetric Gaussian glow (normal bloom: copy + 9-draw 36-tap pass = 2 texture scenes; simple bloom: 2 copies + one pass = 3)",
+            "normal bloom: the chain GXV_BLOOM_FAST says (round, 4 texture scenes); simple bloom: as 2"};
         port_log_summary("bloom-fold: GXV_BLOOM_FOLD=%s: %s", e && *e ? e : "0", sText[sFoldMode]);
     }
     return sFoldMode;
@@ -916,7 +1008,8 @@ int ImageEffectLocalUtil::portBloomFoldMode() {
 // (WaterAreaHolder::mUseBloom: Beach Bowl, Ocean Ring) the level is raised to at least this one. There the normal bloom is on only while the camera is under water (the simple bloom of the
 // dry beach keeps the stage's level), so the level is the same whenever the chain runs: no switch-over, no pop.
 int ImageEffectLocalUtil::portBloomFoldModeNormal() {
-    const int base = portBloomFoldMode();
+    const int mode = portBloomFoldMode();
+    const int base = mode == 4 ? 0 : mode;  // (4, glow324: the reduced one-pass glow is for the simple bloom only: BloomEffect's two clamped blurs cannot be one sum)
     static const int sWaterFold = [] {
         const char* w = getenv("GXV_WATER_BLOOMFOLD");
         const int n = w && *w ? atoi(w) : 0;
@@ -1159,7 +1252,7 @@ void ImageEffectLocalUtil::portFoldGatedBox(JUTTexture* pTex, const FoldTap& rTa
 }
 
 // The glow add of the fold chains: EFB += texture x intensity (x 2 with scale2), one stage, blend ONE / ONE as the original's last draw.
-void ImageEffectLocalUtil::portFoldGlow(JUTTexture* pTex, u8 intensity, bool scale2, bool dry) {
+void ImageEffectLocalUtil::portFoldGlow(JUTTexture* pTex, u8 intensity, bool scale2, bool dry, f32 du, f32 dv) {
     pTex->load(GX_TEXMAP0);
     GXSetChanMatColor(GX_COLOR0A0, Color8(intensity, intensity, intensity, 255));
     GXSetNumTevStages(1);
@@ -1170,7 +1263,7 @@ void ImageEffectLocalUtil::portFoldGlow(JUTTexture* pTex, u8 intensity, bool sca
     GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
     GXSetTevDirect(GX_TEVSTAGE0);
     foldBlend(true);
-    foldQuad(dry, 0.0f, 0.0f, static_cast< f32 >(MR::getFrameBufferWidth()), static_cast< f32 >(MR::getFrameBufferHeight()));
+    foldQuad(dry, 0.0f, 0.0f, static_cast< f32 >(MR::getFrameBufferWidth()), static_cast< f32 >(MR::getFrameBufferHeight()), du, dv);
 }
 
 // Back to the state initDraw / setupDrawTexture leave (one texture coordinate, one modulate stage), and the TEV registers, konst colours and swap

@@ -18,10 +18,12 @@
 #define MP_SESSION_PORT 0x5347   // "SG": the session socket on the VLink (DESIGN.md section 3)
 #define MP_LAN_PORT 0x5348       // discovery beacons (Same Wi-Fi / Nearby)
 #define MP_ADDR_BROADCAST 0xFFFFFFFFu
+#define MP_DIRECT_PORT_PC 41100     // the desktop host's; also what a typed address without a port meant in 3.0-3.2.3
+#define MP_DIRECT_PORT_VITA 24120   // the Vita host's since 3.2.3
 #ifdef __vita__
-#define MP_DIRECT_PORT 24120     // netx: internet by address: the host's UDP port (below Vita's 32768 bind limit, matching vlink 24100/24110; 24121..24127 when taken)
+#define MP_DIRECT_PORT MP_DIRECT_PORT_VITA     // netx: internet by address: the host's UDP port (below Vita's 32768 bind limit, matching vlink 24100/24110; 24121..24127 when taken)
 #else
-#define MP_DIRECT_PORT 41100     // netx: internet by address: the host's UDP port (41101..41107 when taken)
+#define MP_DIRECT_PORT MP_DIRECT_PORT_PC       // netx: internet by address: the host's UDP port (41101..41107 when taken)
 #endif
 
 struct MpAddr {
@@ -54,6 +56,7 @@ struct MpConnectorParams {
     MpSettings settings;          // online host (announced to the service through the weak hooks below)
     uint32_t directIp;            // netx: by address (guest): the host's IPv4 (host order) and UDP port
     uint16_t directPort;
+    uint16_t directAltPort;   // a second port to ask at the same address (address typed without a port), else 0
     uint32_t linkId;              // netx: by address: this console's id for the run (its link address is made from it; 0 = random)
 };
 
@@ -100,7 +103,7 @@ MpConnector* mp_connector_vlink_create(MpConn conn);
 MpConnector* mp_connector_online_create(const MpConnectorParams& p);
 // netx (mp_conn_direct.cpp): internet by address. Weak: the session-layer host tests link without it (null = not available).
 MpConnector* mp_connector_direct_create(const MpConnectorParams& p) __attribute__((weak));
-bool mp_direct_parse_address(const char* text, uint32_t* ip, uint16_t* port) __attribute__((weak));
+bool mp_direct_parse_address(const char* text, uint32_t* ip, uint16_t* port, bool* bare = 0) __attribute__((weak));   // bare: no port was typed
 uint32_t mp_direct_local_ip(void) __attribute__((weak));   // core2: this console's LAN address (host order), 0 = none
 
 // ---- hooks other modules may provide (weak references: absent = default behaviour) ------------------------------------------

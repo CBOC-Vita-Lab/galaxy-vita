@@ -403,6 +403,7 @@ MpCore::MpCore(const MpCoreOptions& o)
     memset(&m_rejoinAddr, 0, sizeof m_rejoinAddr);
     m_directIp = 0;
     m_directPort = 0;
+    m_directAltPort = 0;
     m_lastProbe = 0;
     m_probeWindow = 0;
     m_probeAnswers = 0;
@@ -1039,6 +1040,7 @@ bool MpCore::startRejoinLocked() {
         memset(&p, 0, sizeof p);
         p.directIp = m_directIp;     // netx: by address: the same host again (its HELLO names the session)
         p.directPort = m_directPort;
+        p.directAltPort = m_directAltPort;
         p.linkId = m_rejoinWireId;
         MpConnector* c = makeConnector(m_rejoinConn, p);
         if (!c || !allocMem()) {
@@ -5552,19 +5554,22 @@ bool MpCore::uiJoinAddress(const char* text) {
         if (m_phase != MP_UI_IDLE || !text) return false;
         uint32_t ip = 0;
         uint16_t port = 0;
-        if (!mp_direct_parse_address || !mp_direct_parse_address(text, &ip, &port)) {
+        bool bare = false;
+        if (!mp_direct_parse_address || !mp_direct_parse_address(text, &ip, &port, &bare)) {
             m_error = MP_ERR_ROOM_NOT_FOUND;
             mp_log("join refused: not an address");
             return false;
         }
         if (!m_pskArmed) memset(m_psk, 0, sizeof m_psk);   // core2: a typed address has no code secret (unless one was just set)
-        if (!joinDirectLocked(ip, port)) return false;
+        // a bare address does not say whether the host is a PC (41100) or a Vita (24120): ask both (GXV_MP_BAREPORT=0: 41100 only)
+        const char* e = getenv("GXV_MP_BAREPORT");
+        if (!joinDirectLocked(ip, port, bare && !(e && e[0] == '0') ? MP_DIRECT_PORT_VITA : 0)) return false;
     }
     ensureThread();
     return true;
 }
 
-bool MpCore::joinDirectLocked(uint32_t ip, uint16_t port) {
+bool MpCore::joinDirectLocked(uint32_t ip, uint16_t port, uint16_t altPort) {
     if (!randomOk()) return false;
     {
         m_pskArmed = false;
@@ -5574,6 +5579,7 @@ bool MpCore::joinDirectLocked(uint32_t ip, uint16_t port) {
         snprintf(p.name, sizeof p.name, "%s", m_name);
         p.directIp = ip;
         p.directPort = port;
+        p.directAltPort = altPort;
         useWireId(0);   // corefix 6: the session id is not known before the HELLO: this run's random id
         p.linkId = m_wireId;
         MpConnector* c = makeConnector(MP_CONN_DIRECT, p);
@@ -5597,6 +5603,7 @@ bool MpCore::joinDirectLocked(uint32_t ip, uint16_t port) {
         m_error = MP_ERR_NONE;
         m_directIp = ip;
         m_directPort = port;
+        m_directAltPort = altPort;
         setPhase(MP_UI_JOINING);
         mp_log("join start conn=direct addr=%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, (unsigned)port);
     }

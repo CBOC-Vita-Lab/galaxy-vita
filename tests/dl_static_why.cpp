@@ -143,7 +143,11 @@ static void Take(const Scene& s, Snap& o) {
 }
 // the flush as port_dl_flush_stale / PortDlRefreshOne do it for a list `order` (mode: 0 every model in full, 1 on, 2 verify)
 static unsigned g_xanLeft = 0, g_xanListed = 0;
+static const bool SHARE = std::getenv("PORT_DLS_SHARE") != nullptr;  // (dlshare324, GXV_DL_SHARE: the data's answer kept within a flush; 2: never dropped between flushes, must FAIL)
 static void Flush(Scene& s, const std::vector<unsigned>& order, int mode, unsigned* left, unsigned* verified, unsigned* bad, unsigned* why) {
+    static bool begun = false;
+    if (SHARE && (std::getenv("PORT_DLS_SHARE")[0] != '2' || !begun)) DlShareBegin(mode == 1);
+    if (SHARE && std::getenv("PORT_DLS_SHARE")[0] == '2') { sDlShareOn = mode == 1 && g_flagfix; begun = true; }
     for (unsigned k : order) {
         StaleDL e{s.actors[k], s.mms[k]};
         const bool xan = s.mms[k]->xanimModel != nullptr;

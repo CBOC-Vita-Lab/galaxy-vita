@@ -3,6 +3,8 @@
 #include "../platform/vgx/src/vgx_autoq.cpp"
 
 #include <cinttypes>
+#include <cstdarg>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -10,6 +12,8 @@ std::uint64_t nowUs = 1000000;
 std::int64_t cpuUs = 100000, gameCpuUs = 200000, backendCpuUs = 100000;
 unsigned cpuReads = 0, timerReads = 0, divisor = 0;
 unsigned guardSets = 0, guardReads = 0, guardDrops = 0;
+unsigned overflowLogs = 0, recoverLogs = 0;
+std::uint32_t framesLost = 0;
 std::uint32_t publication = 0;
 VgxRtGpuFrame gpu{};
 bool target30 = false;
@@ -75,10 +79,34 @@ SceGxmNotification query_fence{nullptr, 0};
 std::uint64_t sceKernelGetProcessTimeWide(void) { return nowUs; }
 std::int64_t port_thread_cpu_us(void) { ++cpuReads; return cpuUs; }
 unsigned port_vgx_pace_divisor(void) { return divisor; }
-void port_log(const char*, ...) {}
-void port_log_summary(const char*, ...) {}
+void port_log(const char* fmt, ...) {
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (std::strstr(line, "timer ring overflow")) ++overflowLogs;
+    if (std::strstr(line, "timer recovered")) ++recoverLogs;
+    if (std::getenv("SHOW_LOG")) std::puts(line);
+}
+void port_log_summary(const char* fmt, ...) {
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (std::strstr(line, "timer ring overflow")) ++overflowLogs;
+    if (std::strstr(line, "timer recovered")) ++recoverLogs;
+    if (std::getenv("SHOW_LOG")) std::puts(line);
+}
+#ifdef RECOVERING_DRIVER // (a library that leaves the spoilt pictures out itself; without it: 3.2.3's)
+void vglRtRingStats(std::uint32_t* overflows, std::uint32_t* lost, std::uint32_t* outOfStep) { *overflows = 1; *lost = framesLost; *outOfStep = 0; }
+#endif
+int port_vita_core3_available(void) { return std::getenv("TEST_THREE_CORES") ? 0 : 1; }
 void vglRtSetup(std::uint32_t flags, int priority, int affinity) {
-    int expectedPrio = 0x8F;
+    // Three cores: below the back end and the workers in Performance only (vgx_autoq.h GpuTimerPriorityFor).
+    const char* target = std::getenv("GXV_AUTOQ_TARGET");
+    int expectedPrio = std::getenv("TEST_THREE_CORES") && target && !std::strcmp(target, "60") ? 0xA1 : 0x8F;
     if (const char* e = std::getenv("GXV_GPU_TIMER_PRIO"); e && *e) {
         expectedPrio = static_cast<int>(std::clamp(std::strtol(e, nullptr, 0), 0x40L, 0xBFL));
     }
@@ -209,6 +237,52 @@ int main(int argc, char** argv) {
                         f.busyKnown, f.gpuBusyUs, f.quiet, f.scene, c.Current(), c.Changes(),
                         port_autoq_picture_work_us(), cpuReads, timerReads);
         }
+    } else if (mode == "overflow") {
+#ifdef RECOVERING_DRIVER
+        const bool recovering = true;
+#else
+        const bool recovering = false;
+#endif
+        Config cfg = RecoveryConfig();
+        cfg.targetFps = targetFps;
+        cfg.maxRung = kTopSingle;
+        cfg.startRung = kTopSingle;
+        Controller c(cfg);
+        std::uint32_t gpuUs = 0, pipeUs = 0, head = 0;
+        int low = 0;
+        for (int episode = 1; episode <= 7; ++episode) {
+            for (int i = 0; i < 12; ++i) c.Add(Present(++head, 4, 4, 14300));
+            if (episode == 1 || recovering) Require(port_autoq_stages(&gpuUs, &pipeUs, &low) == (targetFps == 60) && (targetFps != 60 || gpuUs == 14300), "timed pictures give the pacing the GPU's time");
+            const int rung = c.Current();
+            const unsigned changes = c.Changes();
+            // the watcher sleeps: scenes are dropped, no picture is handed out, and the pictures come late (150 ms, not a stall)
+            for (int i = 0; i < 90; ++i) {
+                guardDrops += 4;
+                nowUs += 60000;
+                const auto f = Present(head, 4, 4, 14300);
+                Require(!f.busyKnown && f.gpuBusyUs == 0 && f.gpuLost == recovering, "no time while the timers are lost, and the reason is given");
+                c.Add(f);
+                if (recovering) {
+                    Require(port_autoq_gpu_lost() == 1 && port_autoq_stages(&gpuUs, &pipeUs, &low) == 0, "the pacing and the Quality ladder are told the GPU's time is not known");
+                    Require(c.Current() == rung && c.Changes() == changes, "the quality is held: a late picture with the GPU unknown is no evidence");
+                }
+            }
+            if (!recovering) {
+                Require(targetFps != 60 || port_autoq_stages(&gpuUs, &pipeUs, &low) == 0 || gpuUs == 14300, "control: the older library's last value stays");
+                break;
+            }
+            framesLost += 92;
+            // a picture that came with a new drop does not end it; the next whole one does
+            ++guardDrops;
+            Require(Present(++head, 4, 4, 9000).gpuLost, "a drop since the last present: still lost");
+            Require(Present(head, 4, 4, 9000).gpuLost, "nothing new: still lost");
+            Require(Present(++head, 4, 3, 9000).gpuLost, "a picture not wholly timed: still lost");
+            const auto f = Present(++head, 4, 4, 9000);
+            Require(!f.gpuLost && f.busyKnown && f.gpuBusyUs == 9000 && port_autoq_gpu_lost() == 0, "the first whole picture: timed again");
+            c.Add(f);
+        }
+        if (recovering) Require(overflowLogs == 4 && recoverLogs == 4, "four overflows and their recoveries are logged, not more");
+        else Require(overflowLogs == 1 && recoverLogs == 0, "the older library: one line");
     } else Require(false, "known scenario");
     std::printf("PASS: autoq clock %s target=%d\n", mode.c_str(), targetFps);
 }

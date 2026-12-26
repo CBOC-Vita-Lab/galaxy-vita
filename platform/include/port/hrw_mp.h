@@ -123,6 +123,11 @@ struct Params {
     double dlCpuFitMs = 15.5, dlGpuFitMs = 18.5;   // the deadline a picture's stages must fit for the return to 60
     double dlSpikeMs = 40.0;         // one game turn this long in a second whose other drawn turns fit a refresh is an isolated spike
     int dlDropSecs = 4;              // skipping seconds in a row with costs that cannot hold 60 before the even 30 (0 = only the ten-second rule)
+    double trialMeanFps = 0;         // GXV_EVEN60_TRIAL_MEAN (the game: 54 with the deadline model; 0 = off): a trial that would fail is kept when its judged seconds together ran at this rate or
+                                     // more. Two seconds at 55 among two at 60 failed the vote, and the stage went back to 30 (console 21 Dec, Beach Bowl: ten seconds at 58.5 fps thrown away)
+    int trialRecover = 0;            // GXV_EVEN60_TRIAL_RECOVER (the game: 3 with the deadline model; 0 = off): a trial that would fail while its last second already runs at dropBelowFps or
+                                     // more is judged by its latest three seconds instead of all four, and goes on for at most this many seconds. A trial often starts in the last seconds of
+                                     // a heavy stretch: 8 of 14 first trials at Beach Bowl failed (console 22 Dec), 6 of them at 59-61 fps in their last second, and each cost 20 s more at 30.
     int dlTrialExtra = 2;            // a trial is extended by at most this many event seconds
     int flight30 = 0;                // flight30 (GXV_FLIGHT30; set per tick): 0 = off (every rule as before, tick for tick), 1 = on, 2 = census only (log, change nothing)
     int flightNeed = 2;              // flight seconds in a row (quiet, no event) whose costs cannot hold plain 60 (PlainCostsHopeless) before the even 30 for the rest of the flight
@@ -371,7 +376,9 @@ private:
             stall_ = stall_ == Stall::Armed && s.forgiven == 1 && trialTick_ >= 4 &&
                      trialTick_ <= 5 && recentPass_ ? Stall::LateGap : Stall::Off;
         }
-        if (trialTick_ == 1) return o;   // (the first second after the switch is ignored)
+        if (trialTick_ == 1) { trialSum_ = 0; trialN_ = 0; return o; }   // (the first second after the switch is ignored)
+        trialSum_ += s.nativeFps; ++trialN_;
+        trialLast_[2] = trialLast_[1]; trialLast_[1] = trialLast_[0]; trialLast_[0] = s.nativeFps;
         recentPass_ = ((recentPass_ << 1u) | unsigned(pass)) & 15u;
         if (trialTick_ <= p_.trialSecs) {
             // A pause clears the rolling mask. Do not resurrect earlier
@@ -408,6 +415,22 @@ private:
                 o.trial = 4;
                 o.why = "borderline recovery: rechecking the last four seconds";
                 return o;
+            }
+            if (p_.deadline && p_.trialMeanFps > 0 && trialN_ >= 3 && trialSum_ / trialN_ >= p_.trialMeanFps && s.nativeFps >= p_.dropBelowFps) {
+                trial_ = false; trialWait_ = p_.trialFirst; fastArmed_ = true; holdsOffRun_ = 0; n_ = 0;
+                o.trial = 2; o.why = "plain 60 holds in the trial by its mean rate: kept";
+                return o;
+            }
+            if (p_.deadline && p_.trialRecover > 0 && p_.trialMeanFps > 0 && stall_ != Stall::Proving && clean && s.nativeFps >= p_.dropBelowFps) {
+                if (trialN_ >= 3 && (trialLast_[0] + trialLast_[1] + trialLast_[2]) / 3.0 >= p_.trialMeanFps) {
+                    trial_ = false; trialWait_ = p_.trialFirst; fastArmed_ = true; holdsOffRun_ = 0; n_ = 0;
+                    o.trial = 2; o.why = "plain 60 holds in the trial's latest three seconds: kept";
+                    return o;
+                }
+                if (trialTick_ < p_.trialSecs + p_.trialRecover) {
+                    o.trial = 4; o.why = "the trial is recovering: its latest three seconds are judged, one second more";
+                    return o;
+                }
             }
             return FailTrial(nowSec);
         }
@@ -494,6 +517,9 @@ private:
     bool fit_[kMax] = {}, bad_[kMax] = {};
     double entered_ = 0, lastChange_ = -1e9, blockedSec_ = 0;
     int playSec_ = 0, quietRun_ = 0, modeSec_ = 0, evenSec_ = 0, holdsRun_ = 0, holdsOffRun_ = 0, retryMul_ = 1, trialWait_ = 10, trialTick_ = 0, trialGood_ = 0, okRun_ = 0;
+    double trialSum_ = 0;   // (GXV_EVEN60_TRIAL_MEAN: the judged seconds of the trial)
+    int trialN_ = 0;
+    double trialLast_[3] = {};   // (GXV_EVEN60_TRIAL_RECOVER: the latest three judged seconds)
     bool trial_ = false, fastArmed_ = true;
     int overRun_ = 0, trialExtra_ = 0;                       // (pace312b)
     bool trialFit_ = false;

@@ -115,6 +115,12 @@ namespace nw4r {
                 return;
             }
 
+#ifdef TARGET_PC
+            if (detail::gPortNullPanes != 0 && PortNullSkip(mpMaterial->PortDrawsNothing(mVtxColors, mGlbAlpha))) {  // (GXV_HUD_NULL)
+                return;
+            }
+#endif
+
             LoadMtx(rInfo);
 
             bool useVtxColor = mpMaterial->SetupGX(detail::IsModulateVertexColor(mVtxColors, mGlbAlpha), mGlbAlpha);

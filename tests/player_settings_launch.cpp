@@ -287,12 +287,13 @@ int main() {
         auto picture = [&env](int mode, const char* tiles, const char* recheck) {
             unsetenv("GXV_TILESAVE"); unsetenv("GXV_TRIAL_RECHECK");
             unsetenv("GXV_FLAT_MIP"); unsetenv("GXV_PTCL_RESUME");
-            unsetenv("GXV_TRIAL_STALL"); unsetenv("GXV_EVEN60_DEADLINE"); unsetenv("GXV_SIM_EXACT"); unsetenv("GXV_SPIKE_ABSORB");
+            unsetenv("GXV_TRIAL_STALL"); unsetenv("GXV_EVEN60_DEADLINE"); unsetenv("GXV_SIM_EXACT"); unsetenv("GXV_SPIKE_ABSORB"); unsetenv("GXV_PENDING_PAY"); unsetenv("GXV_TURN_ELASTIC");
             unsetenv("GXV_PTCL_LOOKPAR"); unsetenv("GXV_OCEAN_DEFER"); unsetenv("GXV_OCEAN_ROWS");
             port::perf312::ApplyPicture(mode);
             assert(env("GXV_TILESAVE")==tiles && env("GXV_TRIAL_RECHECK")==recheck);
             assert(env("GXV_EVEN60_DEADLINE")==(std::string(tiles)=="0" ? "0" : "1"));  // (ab7: the deadline model in Performance only)
             assert(env("GXV_SIM_EXACT")==(std::string(tiles)=="0" ? "0" : "1") && env("GXV_SPIKE_ABSORB")==(std::string(tiles)=="0" ? "0" : "2"));  // (ab9)
+            assert(env("GXV_PENDING_PAY")==(std::string(tiles)=="0" ? "0" : "1") && env("GXV_TURN_ELASTIC")==env("GXV_PENDING_PAY"));
             assert(env("GXV_FLAT_MIP")==recheck && env("GXV_PTCL_RESUME")==recheck);
             assert(env("GXV_TRIAL_STALL")==recheck);
         };

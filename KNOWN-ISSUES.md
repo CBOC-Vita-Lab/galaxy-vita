@@ -4,8 +4,12 @@ Thanks for playing! If something here bothers you, or you find something new, op
 
 ## Open reports
 
+- **Square lamp glow, vanishing flowers, the Bowser emblem, the jingle when you leave a dome (#56): fixed in 3.2.4** and checked on a PS Vita.
+- **White eyes in first person and lamps that blink in Quality mode (#56): changed in 3.2.4,** but not looked at on a PS Vita yet. Please tell us on #56 how it looks for you.
+- **Damaged bottom left corner, pictures from the previous save (#56): addressed in 3.2.4.** We found causes and fixed them, but could not see the faults ourselves. If one is still there for you, please tell us on #56 and attach `ux0:data/smg/log.txt`.
+- **The memory card is full or missing when the game saves.** Since 3.2.4 you see the message and can keep playing. What you did since the last save is lost when you close the game without a save that worked.
 - **Blue screen or frozen picture on the Star Ball (#54, #55, #57): fixed in 3.2.2.** The cause was found and fixed: off the ground (jump holes, rails) the ball's spin was worked out from a value that had already gone out of scope, which the Vita's compiler reuses. 3.2.1's safety checks caught the result (the blue screen) but not always the cause (the frozen picture in Rolling Green). If you still see either on 3.2.2, please attach `ux0:data/smg/log.txt` copied before you start the game again (or `log.txt.prev` if you already restarted).
-- **Rosalina's white eyes / missing eyelids and Gateway Galaxy skybox clouds (#56): fixed in 3.2.3.** Automatic mipmap coverage scaling (`automip::Coverage`) previously reduced opaque alpha texels on `Rosetta_eye_Lid` and `Rosetta_eyeball` mips below the alpha-test threshold; opaque mip texels are now preserved intact, and Gateway's `VROrbit.bdl` (`Cloud01k`) now uses the same linear base-level sampler fix as Comet Observatory. Note: Mario's eyes turning white briefly during the 3rd-to-1st-person fade is original Wii `MarioActorSpecialDraw::updateAlphaDL` behaviour. If you still see eye issues in other cutscenes, please share a screenshot and `ux0:data/smg/log.txt` on #56.
+- **Rosalina's white eyes / missing eyelids and Gateway Galaxy skybox clouds (#56): fixed in 3.2.3.** Automatic mipmap coverage scaling (`automip::Coverage`) previously reduced opaque alpha texels on `Rosetta_eye_Lid` and `Rosetta_eyeball` mips below the alpha-test threshold; opaque mip texels are now preserved intact, and Gateway's `VROrbit.bdl` (`Cloud01k`) now uses the same linear base-level sampler fix as Comet Observatory. Mario's eyes turning white for a moment in the switch to first person is what the original game does; 3.2.4 hides it. If you still see eye issues in other cutscenes, please share a screenshot and `ux0:data/smg/log.txt` on #56.
 - **Lamp lights at the start blinking, and Toads looking simpler up close, in Performance mode (#56): addressed in 3.2.2.** Toads and other characters near Mario keep their full model, and small glows such as the lamps are no longer thinned sparkle by sparkle (far away, one is drawn complete or left out). If the lamps still blink for you, please tell us on #56.
 - **Life count back to 4 after closing the game (reported on #54).** One player sees the life count reset to 4 every time the game is closed and reopened. This is how the original game works: every time a save file is loaded, Mario starts with 4 lives.
 
@@ -17,7 +21,7 @@ Thanks for playing! If something here bothers you, or you find something new, op
 ## Picture
 
 - **Good Egg, Star 2: strong glare inside the glass capsule (#43, open).** Some players see a mostly opaque, blown-out glow inside the glass shell (`ReverseGravityTowerPlanet`). Version 3.0.2 improved sun glare elsewhere, but this spot is not fixed yet. If you see it, please open an issue with a photo and your `log.txt`.
-- **60 Assist shimmer in heavy Performance stretches.** When Performance mode cannot hold a native 60 fps on the game thread, **60 Assist** (on by default) displays an estimated in-between picture; thin moving edges and Mario behind thin geometry can briefly shimmer. Set **Settings > Picture > 60 Assist** to **Off** to display only real pictures.
+- **60 Assist does not show estimated pictures at present.** Performance mode shows only real pictures: an even 60, or an even 30 where 60 cannot be held. The setting **60 Assist** is still there, but the estimated in-between picture is held back (`GXV_HRW_EVEN60_ASSIST=0`) because it did not run evenly on the console. Testers can turn it on with `GXV_HRW_EVEN60_ASSIST=1` in `ux0:data/smg/env.txt`; thin moving edges can then shimmer.
 - **Older stage-specific visual reports still welcome retesting on 3.2:** Terrace/Fountain dome floors (#8, improved in 3.0.2), Matter Splatter walkways (#21, addressed in 3.0), Beach Bowl water seam (#12), Dusty Dune stray light (#17), and Dark Matter Plant void (#18) were not re-checked in the 3.2 automated tour.
 
 ## Performance
@@ -31,12 +35,13 @@ Thanks for playing! If something here bothers you, or you find something new, op
 - **Rare unseeded shader compiles in play:** the package ships a complete **5,651-shader Wave 7 FP16 native PS Vita seed pack** (seed `8ab5b3ee`, ABI `36a1ddf20df1d2e6`, preloaded into RAM in ~0.4 s) covering all 134 Galaxy:Scenario stops, 18 bosses, all 7 power-ups, multiplayer menus/puppets, and Settings. If an unusual state triggers a new shader, your memory card caches it once so it never compiles again.
 - **Loading screen and Settings background** use your own title screen (from your second start on). Delete `ux0:data/smg/art/title.rgba` to capture it again, or add `GXV_TITLEART=0` to `ux0:data/smg/env.txt` to switch it off.
 
-## Version 3.2–3.2.3
+## Version 3.2–3.2.4
 
+- **Far flower beds stand still in Performance mode.** They stay in view, but do not sway until you come closer, and only the eight nearest far beds are drawn.
 - **3.2–3.2.3 network changes are host-tested only:** 3.2's TLS 1.3 session-ticket handling, STUN fast-complete, non-blocking HTTPS polling, and 3.2.3's Vita UDP `24120` Play by Address bind have been verified in computer tests and have not yet been exercised in a live console online session.
 - **Remembered Quality-mode cuts across updates:** from 3.2.3 onward, `ux0:data/smg/q30lock.txt` is stamped with the build version so upgrades start clean instead of inheriting cuts from earlier builds (deleting `ux0:data/smg/q30lock.txt` also resets it at any time).
 - **Beach Bowl at 30 fps in Performance & Quality step-downs:** Beach Bowl's heaviest swimming stretch still steps to an even 30 fps in Performance mode and steps down resolution/MSAA behind loading wipes in Quality mode.
-- **Launch Guard Safe Mode covers 3.2–3.2.3 switches:** 59 optional parallel, rendering, and vitaGL switches (including 10 added in 3.2.3) are wired into Launch Guard Safe Mode; see [If Something Goes Wrong](#if-something-goes-wrong) below if performance drops after repeated early crashes.
+- **Launch Guard Safe Mode covers 3.2–3.2.4 switches:** 97 optional parallel, rendering, and vitaGL switches (including 38 added in 3.2.4) are wired into Launch Guard Safe Mode; see [If Something Goes Wrong](#if-something-goes-wrong) below if performance drops after repeated early crashes.
 - **Quality mode, Comet Observatory:** in 3.2.3 hardware tours all five test stages (including Comet Observatory) ran with `0` shader compiles; rare edge-case shaders outside the 5,651-shader pack still cache on first use.
 
 ## Multiplayer (3.0–3.2)

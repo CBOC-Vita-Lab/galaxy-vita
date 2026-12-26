@@ -241,6 +241,7 @@ bool GameSystem::isPreparedReset() const {
 #ifdef TARGET_PC
 extern "C" int port_audio_window_wide_on(void);  // (imp45, GXV_AUDIO_WINDOW_WIDE: platform/src/port/perf.cpp)
 extern "C" int port_frameskip_turn(int allowed);
+extern "C" int port_frameskip_nowait(void);   // (perf.cpp, GXV_TURN_ELASTIC: this drawn turn pays a lost refresh back and takes no retrace)
 // GXV_HRW (hrw26, platform/src/gx/vgx_galaxy.cpp): half-rate world, full-rate camera. Nothing but a mode read when it is 0.
 extern "C" void port_hrw_turn_begin(void);
 extern "C" void port_hrw_draw_begin(void);
@@ -604,6 +605,10 @@ void GameSystem::frameLoop() {
     port_turn_prof_end(1);
     port_undrawn_turn_end(1);
     port_hrw_turn_end(1);
+    if (port_frameskip_nowait()) {
+        PORT_GAME_PROGRESS(PORT_GAME_PHASE_FRAME_COMPLETE);
+        return;
+    }
 #endif
     PORT_GAME_PROGRESS(PORT_GAME_PHASE_WAIT_RETRACE);
     MainLoopFramework::sManager->waitForRetrace();

@@ -4,6 +4,8 @@
 // is somewhere exactly once (EFB, spares, successor, flights).
 #include "vgx_directdisplay.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -427,7 +429,108 @@ static void TestDynCapAndRefusal() {
     CHECK(std::string(line).find("returned to the spares (not adopted) 3, held by plain textures now 2") != std::string::npos);   // (pace25)
 }
 
+// corner324 GXV_DD_SCANOUT (#56 item 7). A clock model of the console's pipeline round the real Machine and ScanoutLog: one CPU submits a picture, one GPU draws it
+// (its first scene waits for the buffer's sync object = the return of the callback that replaced the buffer), the display queue's callback runs after the GPU,
+// waits for the picture's slot (turn + L), hands the buffer over and RETURNS AT ONCE; the screen reads the old buffer until the next vblank. At most two
+// entries wait. Counted: pictures whose first scene wrote a buffer that the screen was still reading.
+struct ScanSim {
+    static constexpr double V = 16.68335;
+    struct Entry { unsigned buf; double ret, latch; uint32_t note; };
+    std::vector<Entry> q;
+    ScanoutLog log;
+    size_t fed = 0;
+    double now = 0;
+    std::map<unsigned, uint32_t> since;
+    static ScanSim* self;
+    void Feed() { while (fed < q.size() && q[fed].ret <= now) { log.Note(q[fed].buf, q[fed].note); ++fed; } }
+    static bool Busy(unsigned id) { self->Feed(); return self->log.Busy(id, self->since[id], static_cast<uint32_t>(self->now / V)); }
+};
+ScanSim* ScanSim::self = nullptr;
+struct ScanResult { int drawnOnScreen = 0; uint64_t onScreen = 0; double direct = 0, fps = 0; int buffers = 0; };
+static ScanResult RunScan(bool hold, double cpuMs, double gpuMs, int latency, double jitter, int flight = 2) {
+    ScanSim s;
+    ScanSim::self = &s;
+    Fake f;
+    Machine<Fake> m(f, flight);
+    m.stillShown = ScanSim::Busy;
+    m.holdShown = hold;
+    ScanResult res;
+    unsigned long long seed = 99;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ULL + 1442695040888963407ULL; return static_cast<double>(seed >> 40) / 16777216.0; };
+    std::map<unsigned, size_t> flippedAt; // buffer -> its entry
+    double cpu = 0, gpuEnd = 0;
+    unsigned ownBuf = 1000000;
+    const int n = 6000;
+    for (int i = 0; i < n; ++i) {
+        ++f.picture;
+        const double turn = std::max(cpu, i * ScanSim::V);
+        const double submit = turn + 0.3 * cpuMs, done = turn + cpuMs * (1.0 + jitter * rnd());
+        double start = std::max(gpuEnd, submit);
+        auto it = flippedAt.find(f.efb);
+        if (it != flippedAt.end()) {
+            CHECK(it->second + 1 < s.q.size()); // (else the scene would wait for an entry that is not queued yet)
+            if (it->second + 1 < s.q.size()) {
+                const ScanSim::Entry& r = s.q[it->second + 1];
+                start = std::max(start, r.ret);
+                if (start < r.latch) ++res.drawnOnScreen;
+            }
+        }
+        gpuEnd = std::max(start + gpuMs * (1.0 + jitter * rnd()), done);
+        s.now = done;
+        Reason why = kDirect;
+        const unsigned id = m.Offer(Good(), f.efb, true, &why);
+        if (id) { s.Feed(); s.since[id] = s.log.Seq(); }
+        const size_t e = s.q.size();
+        const double add = e >= 2 ? std::max(done, s.q[e - 2].ret) : done;       // (displayQueueMaxPendingCount 2)
+        double cb = std::max(gpuEnd, e ? s.q[e - 1].ret : 0.0);
+        const double slot = (std::floor(turn / ScanSim::V) + latency - 1) * ScanSim::V + 0.05;
+        cb = std::max(cb, slot) + 0.02;
+        const uint32_t count = static_cast<uint32_t>(cb / ScanSim::V);
+        s.q.push_back({id ? id : ++ownBuf, cb, (count + 1) * ScanSim::V, LatchVblank(count, 0, static_cast<uint64_t>((cb - count * ScanSim::V) * 1000.0))});
+        if (id) flippedAt[id] = e;
+        m.Done(id != 0, why);
+        cpu = add;
+    }
+    res.onScreen = m.census.onScreen;
+    res.direct = 100.0 * static_cast<double>(m.census.direct) / n;
+    res.buffers = static_cast<int>(f.owned.size());
+    res.fps = 1000.0 * n / s.q.back().latch;
+    return res;
+}
+static void TestScanout() {
+    // the log's own rules
+    ScanoutLog l;
+    l.Note(7, 10);
+    const uint32_t at = l.Seq();
+    CHECK(l.Busy(1, at, 100));                       // queued, not shown yet
+    l.Note(8, 11); l.Note(1, 12);
+    CHECK(l.Busy(1, at, 100));                       // on the screen, nothing after it
+    l.Note(2, 14);
+    CHECK(l.Busy(1, at, 13) && !l.Busy(1, at, 14));  // replaced from vblank 14 on
+    CHECK(l.Busy(55, at, 100));
+    for (int i = 0; i < 8; ++i) l.Note(100 + i, 20 + i);
+    CHECK(!l.Busy(55, at, 100));                     // never queued: let go
+    ScanoutLog wrap;
+    wrap.Note(1, 0xFFFFFFFFu); wrap.Note(2, 1u);
+    CHECK(wrap.Busy(1, 0, 0xFFFFFFFFu) && !wrap.Busy(1, 0, 1u));
+    CHECK(LatchVblank(5, 0, 1000) == 6 && LatchVblank(5, 7, 1000) == 7 && LatchVblank(5, 0, 16400) == 7 && LatchVblank(5, 0, UINT64_MAX) == 7);
+    struct { const char* name; double cpu, gpu; int lat; } c[] = {
+        {"light screen, latency 3", 8, 7, 3}, {"light screen, latency 4", 8, 7, 4}, {"light screen, latency 5", 8, 7, 5}, {"near the limit, latency 4", 12, 14, 4},
+        {"GPU-bound", 12, 22, 3}, {"CPU-bound", 21, 9, 3}};
+    int oldBad = 0;
+    for (const auto& k : c) {
+        const ScanResult o = RunScan(false, k.cpu, k.gpu, k.lat, 0.15), h = RunScan(true, k.cpu, k.gpu, k.lat, 0.15), o4 = RunScan(false, k.cpu, k.gpu, k.lat, 0.15, 4);
+        std::printf("scanout, %-26s: before: %4d of 6000 pictures drawn into the buffer on the screen (counted %llu), flight 4: %d; now %d, %.1f %% direct (was %.1f), %d buffers (was %d), %.2f fps (was %.2f)\n",
+                    k.name, o.drawnOnScreen, static_cast<unsigned long long>(o.onScreen), o4.drawnOnScreen, h.drawnOnScreen, h.direct, o.direct, h.buffers, o.buffers, h.fps, o.fps);
+        oldBad += o.drawnOnScreen;
+        CHECK(h.drawnOnScreen == 0);
+        CHECK(h.buffers <= 6 && h.fps > o.fps - 0.05);
+    }
+    CHECK(oldBad > 0); // (the negative control: the model does show the fault)
+}
+
 int main() {
+    TestScanout();
     TestHrwGuard();
     TestDyn();
     TestDynCapAndRefusal();

@@ -16,6 +16,12 @@
 //     taken anyway: three seconds of 100 ms controls are worse than one 1/60 s step in a moving picture.
 // What the player sees of one drain: one picture is left out, the next one comes a refresh early, once: the game's time on the screen steps two turns in one refresh (17 ms). From then on every
 // picture is one refresh (16.7 ms) closer to the pad. It repeats until no picture is behind: the chain then sits at L, and L at what the pipeline needs.
+//
+// REST (GXV_DRAIN33_REST; the lesson of Melee HD's delay governor). A queue that is back soon after it was drained is no left-over of a hitch: pictures that come now and then a little late refill it,
+// and the one waiting picture is the slack that hides them. Too few are late for L to come up (that takes 4 of 32), so the drain and the late pictures took turns: tests/drain_rest_test.cpp, front end
+// 14.4 ms with a 3-9 ms spike in 1 of 200 pictures, camera still: 16 pictures given up and 16 refreshes missed a minute, none of either without the drain. Now a queue of ONE picture that is back within
+// kSoonPics of the last drain is left alone for restPics pictures, twice as long each time it is back again, at most restMax. Two or more waiting, or a cover: drained as before. A cover ends the rest.
+// The cost: up to one refresh more from pad to picture while it rests.
 #include <cstdint>
 #include <stdio.h>
 
@@ -27,12 +33,15 @@ struct Config {
     uint32_t gapUs = 1000000;        // GXV_DRAIN33_GAP_MS
     unsigned gapQuietPics = 2;
     uint32_t stillWaitUs = 3000000;  // GXV_DRAIN33_STILL_MS (0 = never wait for a still moment)
+    unsigned restPics = 0;           // GXV_DRAIN33_REST: pictures without a drain once a queue of one was back soon after its drain (0 = off)
+    unsigned restMax = 7200;         // ... the longest rest (2 minutes at 60)
 };
 
 struct Stats {
     uint32_t pictures = 0, behind = 0;
     uint32_t drops = 0, dropsStill = 0, dropsQuiet = 0, dropsWaited = 0;   // given up: in all; at a still moment; behind a cover; after the wait for a still moment ran out
     uint32_t heldConfirm = 0, heldGap = 0, heldMoving = 0;                 // behind, not given up: not confirmed yet; too soon after the last; the camera moves
+    uint32_t heldRest = 0, rests = 0;                                      // GXV_DRAIN33_REST: kept because the drain rests; rests begun
 };
 
 class Drain {
@@ -40,13 +49,18 @@ public:
     void Configure(const Config& c) { c_ = c; Reset(); stats_ = Stats(); total_ = 0; }
     bool Enabled() const { return c_.on; }
     const Config& Cfg() const { return c_; }
-    void Reset() { run_ = 0; sinceDrop_ = 1000000u; lastDropUs_ = 0; haveDrop_ = false; waitSince_ = 0; }
+    void Reset() { run_ = 0; sinceDrop_ = 1000000u; lastDropUs_ = 0; haveDrop_ = false; waitSince_ = 0; rest_ = restLen_ = calm_ = 0; sincePlayDrop_ = kSoonPics; }
     // One call per stamped picture, before PresentSync::Target. behind: see above. still: 1 the camera stands still, 0 it moves, -1 not known. quiet: the screen is covered.
+    // depth: how many refreshes behind (PresentSync::BehindBy), for the rest.
     // True: this picture may take the previous picture's vblank (call Dropped() if PresentSync did it).
-    bool Allow(uint64_t nowUs, bool behind, int still, bool quiet) {
+    bool Allow(uint64_t nowUs, bool behind, int still, bool quiet, unsigned depth = 1) {
         if (!c_.on) return false;
         ++stats_.pictures;
         if (sinceDrop_ < 1000000u) ++sinceDrop_;
+        if (sincePlayDrop_ < kSoonPics) ++sincePlayDrop_;
+        if (quiet) rest_ = restLen_ = 0;
+        else if (rest_) { if (--rest_ == 0) calm_ = 0; }
+        else if (restLen_ && ++calm_ > 2u * restLen_) restLen_ = 0;   // (a long time without a return: the next queue is a hitch's again)
         if (!behind) { run_ = 0; waitSince_ = 0; return false; }
         ++stats_.behind;
         ++run_;
@@ -57,6 +71,15 @@ public:
             return true;
         }
         if (run_ < c_.confirmPics) { ++stats_.heldConfirm; return false; }
+        if (c_.restPics && depth <= 1) {
+            if (!rest_ && sincePlayDrop_ < kSoonPics) {   // (back soon: rest)
+                restLen_ = !restLen_ ? c_.restPics : restLen_ * 2u < c_.restMax ? restLen_ * 2u : c_.restMax;
+                rest_ = restLen_;
+                sincePlayDrop_ = kSoonPics;
+                ++stats_.rests;
+            }
+            if (rest_) { ++stats_.heldRest; waitSince_ = 0; return false; }
+        }
         if (haveDrop_ && nowUs - lastDropUs_ < c_.gapUs) { ++stats_.heldGap; return false; }
         if (!waitSince_) waitSince_ = nowUs ? nowUs : 1;
         if (still == 1 || c_.stillWaitUs == 0) { why_ = 1; return true; }
@@ -67,14 +90,18 @@ public:
     void Dropped(uint64_t nowUs) {
         ++stats_.drops; ++total_;
         if (why_ == 1) ++stats_.dropsStill; else if (why_ == 2) ++stats_.dropsQuiet; else if (why_ == 3) ++stats_.dropsWaited;
+        if (why_ != 2) sincePlayDrop_ = 0;
         lastDropUs_ = nowUs; haveDrop_ = true; sinceDrop_ = 0; run_ = 0; waitSince_ = 0;
     }
     const Stats& GetStats() const { return stats_; }
     void ClearStats() { stats_ = Stats(); }
     uint32_t Total() const { return total_; }
 
+    static constexpr unsigned kSoonPics = 1200;   // 20 s at 60
+
 private:
     Config c_;
+    unsigned rest_ = 0, restLen_ = 0, calm_ = 0, sincePlayDrop_ = kSoonPics;
     unsigned run_ = 0, sinceDrop_ = 1000000u;
     uint64_t lastDropUs_ = 0, waitSince_ = 0;
     bool haveDrop_ = false;
@@ -88,9 +115,9 @@ private:
 inline int FormatLine(char* out, unsigned cap, const Stats& s, const Config& c, uint32_t total, double seconds, double turnToShownVblanks, unsigned latency) {
     return snprintf(out, cap, "drain: GXV_DRAIN33=1: %.1f s, %u pictures, %u behind their slot (finished a refresh or more before they could be shown: the standing queue); pictures given up to "
                               "shorten it %u (at a still moment %u, behind a cover %u, after waiting %.1f s for a still moment %u), %u since the start; behind but kept: not yet %u in a row %u, "
-                              "less than %.1f s after the last %u, the camera moving %u; shown %.2f vblanks after the turn's stamp now, L %u",
+                              "less than %.1f s after the last %u, the camera moving %u, resting %u (%u rests begun); shown %.2f vblanks after the turn's stamp now, L %u",
                     seconds, s.pictures, s.behind, s.drops, s.dropsStill, s.dropsQuiet, c.stillWaitUs / 1e6, s.dropsWaited, total, c.confirmPics, s.heldConfirm, c.gapUs / 1e6,
-                    s.heldGap, s.heldMoving, turnToShownVblanks, latency);
+                    s.heldGap, s.heldMoving, s.heldRest, s.rests, turnToShownVblanks, latency);
 }
 
 }  // namespace port::drain33

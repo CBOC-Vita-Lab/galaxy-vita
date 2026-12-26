@@ -175,6 +175,8 @@ struct Entry {
     // (GXV_PREWARM312, in what was padding: 0 = built at a draw; 1 = built ahead of its first draw (DlPrewarm312List) and not seen drawn yet: not aged out while its stage
     // is the current one; 2 = prewarmed and drawn since; 3 = verify mode: prewarmed, and its first draw builds it again and compares)
     uint8_t pw312 = 0;
+    uint8_t shvMesh = 0;           // (GXV_SHV_JOIN) the list's joined mesh: its id (ShvMeshAdd), 0 not looked at, 0xFF none, 0xFE the entry is to be built again; put back to 0 when the entry is built again
+    uint16_t card = 0;             // (GXV_FE_KEEP, vgx_fe_shapekeep.inc) the kept shape call that names this entry; 0: none
     std::vector<OccShape> occ;     // (GXV_OCCLCULL / GXV_GEOPASS: per run, OcclAnalyse at the promotion; empty with both off)
     std::vector<facecull::Run> face; // (GXV_FACECULL: per run, what a view list is made from and the list's state; empty with the switch off or no eligible run)
 };
@@ -463,6 +465,11 @@ inline void MapFrontClear() {
 // together with that): a record of the trace names an entry, and is used only while no entry was freed since it was made.
 uint32_t g_rpEpoch = 1;
 inline void RpBump() { ++g_rpEpoch; }
+// GXV_FE_KEEP (vgx_fe_shapekeep.inc). Out of line: the functions that call them keep their control flow, and so their counts in tools/pgo/smg.profdata.
+void StampMove(Entry& e);             // ++rpStamp, and the kept shape call of the entry is over
+void ShapeCardDrop(Entry& e);         // the entry goes
+uint64_t LastUseOf(const Entry& e);   // lastUse, a kept call's uses included
+void ShapeCardsSweep(uint64_t age);   // every sweep: the kept calls' uses into the entries; those not called for a while go
 struct Bypass {
     uint64_t until = 0;
     uint8_t level = 0; // each time a list proves volatile again it is left alone twice as long
@@ -1394,8 +1401,9 @@ __attribute__((noinline)) void InitSlow() {
 // Walks a list that consists of draw commands (and padding) only. Fills
 // e.segs / e.verts / spans; false if the list holds anything else.
 bool Build(Entry& e, const uint8_t* p, uint32_t nbytes) {
+    e.shvMesh = 0;
     g_buildWhy = BrOk;
-    ++e.rpStamp; // (GXV_DRAWREPLAY: records of the entry as it was are void)
+    StampMove(e); // (GXV_DRAWREPLAY: records of the entry as it was are void)
     const uint8_t* const list = p;
     const uint8_t* const end = p + nbytes;
     ReleaseBuffer(e);
@@ -1696,7 +1704,7 @@ void InstNote(Entry& e) {
             e.instBytes = 0;
             ++g_instRec[f->second].refs;
             ++g_dd.instShared;
-            ++e.rpStamp;
+            StampMove(e);
             return;
         }
     }
@@ -1706,7 +1714,7 @@ void InstNote(Entry& e) {
     e.instWant = 1;
     e.raced = true;
     e.checkedEpoch = ~0ull;
-    ++e.rpStamp;
+    StampMove(e);
     ++g_ic.rebuilds;
 }
 void MakeInstBuffer(Entry& e, const BufUpload& up) {
@@ -1809,7 +1817,61 @@ void ReleaseInstBuffer(Entry& e) {
     e.instWant = 1; // (rebuilt or freed: a rebuild makes it again, while it fits)
 }
 
+// GXV_SHV_JOIN (vgx_draw.cpp "shadow volume batch"): the list as one small indexed mesh in the frame's arena, where the CPU transform lets every volume of the
+// pass join one record. The mesh is made at the list's first draw in the pass, from the decoded vertices (they go to the back end at the promotion, a use later).
+uint8_t ShvMeshOf(const Entry& e) {
+    if (e.segs.empty() || e.verts.empty()) return 0; // (promoted before the pass drew it: asked again when it is next built)
+    const Seg& f = e.segs[0];
+    if (e.totalVerts > 1024 || !f.stride || f.stride > 128) return 0xFF;
+    ShvMesh m;
+    m.layoutMask = f.layoutMask;
+    m.stride = f.stride;
+    m.posOnly = ShvPosOnly();
+    const size_t same = m.posOnly ? 16 : m.stride; // (x, y, z and the matrix row: a rigid list has one)
+    std::vector<uint16_t> tri;
+    for (const Seg& s : e.segs) {
+        if (s.prim < 0x80 || s.prim > 0xA7 || s.layoutMask != f.layoutMask || s.stride != f.stride || s.posMtxMax != f.posMtxMax ||
+            static_cast<size_t>(s.offset) + static_cast<size_t>(s.count) * s.stride > e.verts.size()) return 0xFF;
+        std::vector<uint16_t> at(s.count);
+        for (uint32_t i = 0; i < s.count; ++i) {
+            const uint8_t* const v = e.verts.data() + s.offset + static_cast<size_t>(i) * s.stride;
+            uint32_t k = 0;
+            while (k < m.count && std::memcmp(m.verts.data() + static_cast<size_t>(k) * m.stride, v, same) != 0) ++k;
+            if (k == m.count) {
+                if (++m.count > ShvMeshLimit()) return 0xFF;
+                m.verts.insert(m.verts.end(), v, v + same);
+                m.verts.resize(static_cast<size_t>(m.count) * m.stride);
+            }
+            at[i] = static_cast<uint16_t>(k);
+        }
+        tri.resize(PrimIndices(static_cast<uint8_t>(s.prim), s.count, 0, nullptr));
+        if (tri.empty()) continue;
+        PrimIndices(static_cast<uint8_t>(s.prim), s.count, 0, tri.data());
+        for (const uint16_t t : tri) m.idx.push_back(at[t]);
+    }
+    if (m.idx.empty()) return 0xFF;
+    const uint32_t id = ShvMeshAdd(std::move(m));
+    return id ? static_cast<uint8_t>(id) : 0xFF;
+}
+__attribute__((noinline)) bool ShvEmit(Entry& e, uint32_t nbytes) {
+    if (g.vcd[0] || TraceFrame()) return false;
+    if (e.shvMesh == 0) e.shvMesh = ShvMeshOf(e);
+    if (e.shvMesh == 0 && e.bufId) { // (built ahead of its first draw, GXV_PREWARM312, and promoted: built once more at its next use, as InstNote asks for it)
+        e.raced = true;
+        e.checkedEpoch = ~0ull;
+        StampMove(e);
+        e.shvMesh = 0xFE;
+    }
+    if (e.shvMesh == 0 || e.shvMesh >= 0xFE || !ShvEmitMesh(e.shvMesh)) { ShvNoMesh(); return false; }
+    stats::Frame& fr = stats::Cur();
+    ++fr.streams;
+    fr.streamBytes += nbytes;
+    ++fr.primsDL;
+    fr.vertsDL += e.totalVerts;
+    return true;
+}
 void Emit(Entry& e, uint32_t nbytes, bool batchFirstUse = false) {
+    if (__builtin_expect(g_shvJoin, 0) && ShvEmit(e, nbytes)) return;
     stats::Frame& fr = stats::Cur();
     ++fr.streams;
     fr.streamBytes += nbytes;
@@ -1919,6 +1981,7 @@ void Free(Entry* e) {
     if (__builtin_expect(e->pw312 != 0, 0)) Pw312Forget(e);
     split::Settle(e->ticket); // (GXV_SPLIT_COPY)
     if (g_instPrevE == e) { g_instPrevE = nullptr; g_instPrevBuf = 0; } // (GXV_STATIC_INST)
+    ShapeCardDrop(*e); // (GXV_FE_KEEP)
     RpBump();
     for (Use& u : g_uses)
         if (u.e == e) u.e = nullptr;
@@ -1996,6 +2059,7 @@ void DedupReport() {
 void Sweep(uint64_t frame, uint64_t age) {
     if (StaticInstSlots()) InstReport(frame); // (GXV_STATIC_INST)
     if (DedupMode()) DedupReport(); // (GXV_DL_DEDUP)
+    ShapeCardsSweep(age); // (GXV_FE_KEEP: before anything below reads lastUse)
     bool erasedAny = false;
     if (__builtin_expect(g_pwMode != 0, 0)) Pw312SweepMark(); // (GXV_PREWARM312)
     // (GXV_DL_KEEP_MIB: the due entries that stay: with a cap, the oldest are chosen to go when the due bytes are over it)
@@ -2306,6 +2370,14 @@ inline int RpMode() {
     const int m = static_cast<int>(VGX_KNOB(static_cast<int>(EnvInt("GXV_DRAWREPLAY", 1))));
     return m;
 }
+// GXV_FE_ORDER (default 1; read once; its other half: vgx_fe_order.h): a lean trace. Only with GXV_RETAINED=1, where the shapes' lists seldom reach the trace, does it pay:
+//   - a material list is answered before the trace (CallList). The trace never had an entry for one, yet each call wrote a record and searched the previous picture's;
+//     most of a picture's records were such, and the first call out of step had all of them read into g_rpMap, 16 KiB emptied first;
+//   - a call that ended at no entry is not written down: finding such a record and finding none lead to the same path;
+//   - a trace of at most kRpShort records is searched directly.
+// The trace stays a hint: every record found passes the marks and the hit's own tests, whichever it is.
+constexpr uint32_t kRpShort = 32;
+inline bool RpLean() { return VGX_KNOB(EnvInt("GXV_FE_ORDER", 1) != 0) != 0 && RetainedOn() && !Cache24Pf(); }
 inline uint32_t RpSlot(const uint8_t* list) {
     return (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(list) >> 5) * 2654435761u) >> (32 - kRpMapBits);
 }
@@ -2331,6 +2403,11 @@ inline const RpRec* RpFind(const uint8_t* list, uint32_t nbytes) {
         }
     }
     if (!n) return nullptr;
+    if (n <= kRpShort && RpLean()) { // (GXV_FE_ORDER: a short trace is searched from its end: the record the map would name, without the map's 16 KiB)
+        for (uint32_t i = n; i-- > 0;)
+            if (g_rpOld[i].list == list && g_rpOld[i].nbytes == nbytes) { ++g_rp.realigned; g_rpCur = i + 1; return &g_rpOld[i]; }
+        return nullptr;
+    }
     if (!g_rpMapMade) {
         g_rpMapMade = true;
         std::memset(g_rpMap, 0, sizeof g_rpMap);
@@ -2673,6 +2750,14 @@ void CallList(const uint8_t* list, uint32_t nbytes) {
         CallListBody(list, nbytes, cls);
         return;
     }
+    // (GXV_FE_ORDER: a material list before the trace. CallListBody's own first test takes the same lists; the replay's hit, which would come before it, and a state-list
+    // hit of the same bytes exclude each other: "draw replay" above)
+    const bool lean = RpLean();
+    if (lean && StateListFastHit(list, nbytes)) {
+        if (cls.slot >= 0) cls.slot = workload::FeMatHit;
+        g_rpOutE = nullptr;
+        return;
+    }
     // ---- draw replay
     RpFrame();
     ++g_rp.calls;
@@ -2694,6 +2779,7 @@ void CallList(const uint8_t* list, uint32_t nbytes) {
     g_rpOutE = nullptr;
     CallListBody(list, nbytes, cls);
     // (a hit or build of the entry that is the first variant of its list, not raced: see the note above)
+    if (lean && !g_rpOutE) return;
     g_rpNew.push_back(RpRec{list, g_rpOutE, nbytes, g_rpOutE ? g_rpOutE->rpStamp : 0u, g_rpEpoch});
     if (g_rpOutE) ++g_rp.recorded;
 }
@@ -2921,7 +3007,7 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
         Entry* lru = nullptr;
         for (Entry* v = li.head; v; v = v->next) {
             ++n;
-            if (!lru || v->lastUse < lru->lastUse) lru = v;
+            if (!lru || LastUseOf(*v) < LastUseOf(*lru)) lru = v;
         }
         if (n) {
             if (li.lastNewVariant + 1 == frame) ++li.streak;
@@ -2952,8 +3038,8 @@ static void CallListBody(const uint8_t* list, uint32_t nbytes, workload::FeScope
             li.lastNewVariant = frame;
             li.streak = 1;
         }
-        if (RtInstMode() != 0) { for (Entry* v = li.head; v; v = v->next) ++v->rpStamp; } // (GXV_RT_INST: a record of any variant is void: a new first one is walked before it)
-        else if (li.head) ++li.head->rpStamp; // (GXV_DRAWREPLAY: no longer the first variant)
+        if (RtInstMode() != 0) { for (Entry* v = li.head; v; v = v->next) StampMove(*v); } // (GXV_RT_INST: a record of any variant is void: a new first one is walked before it)
+        else if (li.head) StampMove(*li.head); // (GXV_DRAWREPLAY: no longer the first variant)
         e = new Entry();
         e->next = li.head;
         li.head = e;
@@ -3450,6 +3536,8 @@ void CallListRetained(const uint8_t* list, uint32_t nbytes, uint32_t handle) {
     }
 }
 
+#include "vgx_fe_shapekeep.inc" // GXV_FE_KEEP: CallListKept, StampMove, LastUseOf
+
 // GXV_FACECULL (see "view lists"): the record side's services (vgx_draw.cpp FaceTake). Front-end thread only.
 // A new list for the run: its buffer is uploaded (vtx / idx are taken); the list it had goes.
 void DlFaceInstall(facecull::Run& r, std::vector<uint8_t>& vtx, std::vector<uint16_t>& idx, const float eye[3], float margin, int side) {
@@ -3785,8 +3873,8 @@ uint8_t DlPrewarm312List(const uint8_t* list, uint32_t nbytes) {
     two::Bump(VGX2_EP_DL);
     if (!li) li = &g_map[list];
     MapFrontClear(); // (the front table holds ListInfo addresses: a new list in the map may have moved them; the draw's own insert goes through the front table)
-    if (RtInstMode() != 0) { for (Entry* v = li->head; v; v = v->next) ++v->rpStamp; } // (GXV_RT_INST: as a new variant at a draw)
-    else if (li->head) ++li->head->rpStamp;                                             // (GXV_DRAWREPLAY: no longer the first variant)
+    if (RtInstMode() != 0) { for (Entry* v = li->head; v; v = v->next) StampMove(*v); } // (GXV_RT_INST: as a new variant at a draw)
+    else if (li->head) StampMove(*li->head);                                             // (GXV_DRAWREPLAY: no longer the first variant)
     Entry* e = new Entry();
     e->next = li->head;
     li->head = e;

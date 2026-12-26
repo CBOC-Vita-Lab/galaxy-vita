@@ -154,7 +154,7 @@ public:
     virtual void draw(JPABaseEmitter*, JPABaseParticle*) {
     }
 #ifdef TARGET_PC
-    // GXV_PAR_PTCL: as JPAEmitterCallBack::portCalcKind (1: execute does nothing; 2: runs game code on the game thread and writes only
+    // GXV_PAR_PTCL: as JPAEmitterCallBack::portCalcKind (1: execute and draw do nothing (GXV_PTCL_CULLCB relies on both); 2: runs game code on the game thread and writes only
     // the particle it is given; 0: unknown, the turn stays serial).
     virtual int portCalcKind() const {
         return 0;

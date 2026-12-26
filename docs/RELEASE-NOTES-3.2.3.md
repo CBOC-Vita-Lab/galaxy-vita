@@ -1,6 +1,6 @@
 # Super Mario Galaxy for PS Vita — 3.2.3 Release Notes
 
-> **Faster on stock Vitas, smoother stage starts, sharper Quality bloom, and graphics & stability fixes.** 3.2.3 fixes Rosalina's white eyes and missing eyelids (#56), fixes Gateway Galaxy's skybox clouds, eliminates display-list stutter spikes on stage entry, turns on direct EFB colour-load reuse by default (giving stock 444 MHz / 3-core Vitas a large boost in Beach Bowl), and upgrades `libvitaGL` (`vdeps-323`) with six rendering and safety fixes.
+> **Faster on stock Vitas, smoother stage starts, sharper Quality bloom, and graphics & stability fixes.** 3.2.3 fixes Rosalina's white eyes and missing eyelids (#56), fixes Gateway Galaxy's skybox clouds, eliminates display-list stutter spikes on stage entry, turns on direct EFB colour-load reuse by default, and upgrades `libvitaGL` (`vdeps-323`) with six rendering and safety fixes.
 
 Install `Galaxy-Vita.vpk` over any 2.x or 3.x install. Your saves, settings and `hdtex.pack` stay untouched, and multiplayer remains cross-compatible with 3.0–3.2.2 (build id `3.0.0`, protocol 5).
 
@@ -16,7 +16,7 @@ Install `Galaxy-Vita.vpk` over any 2.x or 3.x install. Your saves, settings and 
 Measured on a real PS Vita (`0` crashes, `0` core dumps, `0` shader compiles across all five test stages):
 
 - **Stock PS Vita (442 MHz, 3 cores, no overclock or 4th core):**
-  - **Beach Bowl:** `37.57 → 46.04 fps` (`+8.47 fps`, `36%` fewer missed frames)
+  - **Beach Bowl:** figure withdrawn in 3.2.4 (the graphics timer had failed during that run)
   - **Comet Observatory:** `51.96 → 52.56 fps` (`0` hitches)
   - **Good Egg:** `58.06 → 58.63 fps` (`-29%` missed frames, `0` hitches, worst frame `83–117 → 50.1 ms`)
   - **Freezeflame:** `57.61 → 57.86 fps` (`-9%` missed frames)

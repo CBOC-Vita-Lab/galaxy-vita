@@ -2,6 +2,7 @@
 
 #include "vgx_cmd.h"
 #include "vgx_indcap_vis.h"
+#include "vgx_recsig.h"
 
 namespace vgx::indcapvis {
 // A sampler may be bound to the same capture on more than one unit.
@@ -20,11 +21,14 @@ inline uint32_t Channels(const DrawRec& draw, uint32_t id, const Sources& source
 
 // Each overwrite ends the lifetime of this capture. A copy can read the
 // old value and replace it in the same command; the read wins.
-inline size_t NextReader(const CmdBuf& buf, size_t from, uint32_t id) {
+// sigs (GXV_REC_SIG, vgx_recsig.h; may be null): a word per record; a record whose word lacks the texture's class does not sample it.
+inline size_t NextReader(const CmdBuf& buf, size_t from, uint32_t id, const uint32_t* sigs = nullptr) {
     const size_t end = buf.cmds.size();
+    const uint32_t cls = recsig::Bit(id);
     for (size_t i = from; i < end; ++i) {
         const Cmd& cmd = buf.cmds[i];
         if (cmd.type == CMD_DRAW) {
+            if (sigs && !(sigs[cmd.arg] & cls)) continue;
             const auto& d = buf.draws[cmd.arg];
             for (unsigned bits = d.texMask; bits; bits &= bits - 1)
                 if (d.tex[__builtin_ctz(bits)].texId == id) return i;
@@ -43,8 +47,8 @@ inline size_t NextReader(const CmdBuf& buf, size_t from, uint32_t id) {
 // Read until a channel not contained in the raw buffer is requested.
 // A *skipped* second copy is not an overwrite and ends no lifetime.
 template <class Sources>
-inline bool CanHandOver(const CmdBuf& buf, size_t from, uint32_t id, uint32_t valid, const Sources& sources) {
-    for (size_t j = NextReader(buf, from, id); j < buf.cmds.size(); j = NextReader(buf, j + 1, id)) {
+inline bool CanHandOver(const CmdBuf& buf, size_t from, uint32_t id, uint32_t valid, const Sources& sources, const uint32_t* sigs = nullptr) {
+    for (size_t j = NextReader(buf, from, id, sigs); j < buf.cmds.size(); j = NextReader(buf, j + 1, id, sigs)) {
         const Cmd& cmd = buf.cmds[j];
         const uint32_t need = cmd.type == CMD_COPY_TEX ? 0xfu : Channels(buf.draws[cmd.arg], id, sources);
         if (need & ~valid) return false;
@@ -55,9 +59,9 @@ inline bool CanHandOver(const CmdBuf& buf, size_t from, uint32_t id, uint32_t va
 // Start at the known first reader. Only invisible readers require a
 // lookahead. V_HELD is a final refusal, not a reason to ignore a later
 // visible/atlas/occlusion reader in the diagnostic classification.
-inline Verdict ClassifyReaders(const CmdBuf& buf, size_t first, uint32_t id, const Facts& facts) {
+inline Verdict ClassifyReaders(const CmdBuf& buf, size_t first, uint32_t id, const Facts& facts, const uint32_t* sigs = nullptr) {
     Verdict verdict = V_VISIBLE;
-    for (size_t i = first; i < buf.cmds.size(); i = NextReader(buf, i + 1, id)) {
+    for (size_t i = first; i < buf.cmds.size(); i = NextReader(buf, i + 1, id, sigs)) {
         const Cmd& cmd = buf.cmds[i];
         Reader r;
         if (cmd.type == CMD_COPY_TEX) r.atlas = true;

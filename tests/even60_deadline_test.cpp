@@ -2,6 +2,7 @@
 // The console figures are from the 12 Dec tours (Beach Bowl, Performance, 60 Assist off): 38.8 fps at plain 60 with game 20.3 / front end 21.0 / GPU 22.5 ms a picture;
 // at the even 30 afterwards game 13.1 / front end 10.7 / GPU 16.9 ms, and the trial that followed was kept at 60.2 fps.
 #include "port/hrw_mp.h"
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <vector>
@@ -201,6 +202,49 @@ int main() {
         std::printf("a trial of nothing but events: begun t=%d, ended t=%d, the next at t=%d\n", trialT, endT, second);
         CHECK(trialT > 0 && endT > 0 && endT - trialT <= 5 + 2);
         CHECK(second - endT >= 20);   // (the deadline's fast return is disarmed by the failure: the timed trial, backed off, as before)
+    }
+    {   // GXV_EVEN60_TRIAL_MEAN: 55 / 60 / 55 / 59 fps fails the 3-of-4 vote; its mean, 57, keeps the trial. A trial at 50 to 53, or one whose last second skips badly, still fails; off = as before.
+        auto end = [](double mean, std::vector<double> f, bool deadline = true) {
+            Params p = P(deadline); p.trialMeanFps = mean;
+            Policy pol; pol.Configure(p); pol.Begin(0, kEven30);
+            int trialT = -1;
+            for (int t = 1; t <= 60; ++t) {
+                Sec s = pol.Mode() == kEven30 ? S(30.0, 13.0, 11.0, 14.0) : S(f[std::min<size_t>(f.size() - 1, static_cast<size_t>(t - trialT - 1))], 13.0, 11.0, 16.0);
+                if (pol.Mode() == kEven30) s.holdsVerdict = true;
+                const Out o = pol.Tick(t, s);
+                if (o.trial == 1 && trialT < 0) trialT = t;
+                if (o.trial == 2 || o.trial == 3) return o.trial;
+            }
+            return 0;
+        };
+        const std::vector<double> close = {40, 55, 60, 55, 59};
+        CHECK(end(0, close) == 3 && end(54, close) == 2 && end(54, close, false) == 3);
+        CHECK(end(54, {40, 50, 53, 50, 53}) == 3 && end(54, {40, 60, 55, 55, 47}) == 3 && end(54, {40, 60, 60, 60, 60}) == 2);
+    }
+    {   // GXV_EVEN60_TRIAL_RECOVER: a trial that starts in the last seconds of a heavy stretch (console 22 Dec, Beach Bowl). The latest three seconds decide, at most three more are given.
+        auto end = [](int recover, std::vector<double> f, int* secs, bool deadline = true) {
+            Params p = P(deadline); p.trialMeanFps = 54; p.trialRecover = recover;
+            Policy pol; pol.Configure(p); pol.Begin(0, kEven30);
+            int trialT = -1;
+            for (int t = 1; t <= 60; ++t) {
+                Sec s = pol.Mode() == kEven30 ? S(30.0, 13.0, 11.0, 14.0) : S(f[std::min<size_t>(f.size() - 1, static_cast<size_t>(t - trialT - 1))], 13.0, 11.0, 16.0);
+                if (pol.Mode() == kEven30) s.holdsVerdict = true;
+                const Out o = pol.Tick(t, s);
+                if (o.trial == 1 && trialT < 0) trialT = t;
+                if (o.trial == 2 || o.trial == 3) { *secs = t - trialT; return o.trial; }
+            }
+            return 0;
+        };
+        int n = 0;
+        const std::vector<double> tail = {35, 40, 42, 47, 61, 60, 60, 60};          // (the log's shape: 46.8 in the fourth second, 61.4 in the last)
+        CHECK(end(0, tail, &n) == 3 && n == 5);
+        CHECK(end(3, tail, &n) == 2 && n == 6);                                     // (47, 61, 60: kept one second later)
+        CHECK(end(3, tail, &n, false) == 3 && n == 5);                              // (only with the deadline model)
+        CHECK(end(3, {35, 40, 42, 44, 55.5, 55, 55, 55}, &n) == 2 && n == 7);
+        CHECK(end(3, {35, 38, 40, 42, 44, 45, 45, 45}, &n) == 3 && n == 5);         // (not recovering: no extra second)
+        CHECK(end(3, {35, 40, 42, 44, 53, 45, 60, 60}, &n) == 3 && n == 6);         // (falls back: over at once)
+        CHECK(end(3, {35, 40, 42, 44, 53, 53, 53, 53, 53}, &n) == 3 && n == 8);     // (52-54 for ever: bounded)
+        CHECK(end(3, {40, 60, 60, 60, 60}, &n) == 2 && n == 4);                     // (a good trial ends as before)
     }
     std::printf(fails ? "even60_deadline_test: %d FAILED\n" : "even60_deadline_test: ALL PASSED\n", fails);
     return fails ? 1 : 0;

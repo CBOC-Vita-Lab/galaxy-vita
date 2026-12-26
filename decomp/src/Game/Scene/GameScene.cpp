@@ -167,6 +167,7 @@ extern "C" int port_bglayer_scene_picture(int disallow);  // (SceneFunction.cpp:
 extern "C" void port_draw_prof_stage(int stage, int64_t ns);
 #include "port/turn_prof.h"  // (GXV_TURN_PROF, gamepar)
 // GXV_TURN_PROF=2 / GXV_DRAW_PROF=2 (gamecpu23): a part of draw() timed (platform/src/port/perf.cpp port_draw_part_*: one load when off)
+extern "C" void port_shadow_volume_flush(void);  // (LiveActor/ShadowVolumeDrawer.cpp, GXV_SHV_REPEAT)
 #define PORT_DPART(part, call)          \
     do {                                \
         port_draw_part_begin(part);     \
@@ -191,6 +192,7 @@ static void portStartOverrideSet(bool on);
 static u32 portScriptSceneBegin();                      // (route24: PETARI_SCRIPT_ANCHOR=play, end of this file)
 static void portScriptTurn(u32 gen, bool playing);
 static void portScriptSceneEnd(u32 gen);
+static void portHarnessTurn(u32 gen, bool playing);  // (test switches, end of this file)
 // fastboot32 (13 Nov): PETARI_BOOT, from the logos straight into a galaxy with save file 1 loaded (no title, file select, hub). End of this file.
 static void portBootTurn(bool playing);
 extern "C" void port_boot_play_began(void);  // perf.cpp: ends the Vita's loading screen (no title on this path)
@@ -211,6 +213,7 @@ extern "C" void port_workload_view_entry_end(void);
 #include "Game/Camera/CameraParamChunkID.hpp"
 #else
 #define PORT_DPART(part, call) call
+#define port_shadow_volume_flush() ((void)0)
 #define port_draw_part_begin(part)
 #define port_draw_part_end(part)
 #endif
@@ -665,6 +668,7 @@ void GameScene::update() {
                           isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive(), port_xskip_cinema_blank(), MR::getCurrentStageName(),
                           static_cast< int >(MR::getCurrentScenarioNo()));  // (xskip27: the markers of a skip; one story per stage entry)
     portScriptTurn(mPortScriptGen, isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive());  // (route24)
+    portHarnessTurn(mPortScriptGen, isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive());  // (PETARI_KILL_AT / _DOME_EXIT / _RELOAD)
     BallGoalDbg::turn();  // (repro: GXV_GOAL_LOG, a flag test unless a goal hole ended a Star Ball ride)
     portBootTurn(isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive());  // (fastboot32: PETARI_BOOT's "play began" line)
     portSurveyTurn(mPortScriptGen, isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isDemoActive());  // (routes25: PETARI_SURVEY)
@@ -1684,7 +1688,7 @@ void GameScene::draw3D() const {
     GXSetAlphaUpdate(GX_TRUE);
     PORT_GEO_PHASE(4);
     PORT_GEO_PHASE(20);
-    PORT_DPART(PORT_DP_SHADOW, PORT_DPART(PORT_DP_SHV, CategoryList::execute(MR::DrawType_ShadowVolume)));
+    PORT_DPART(PORT_DP_SHADOW, PORT_DPART(PORT_DP_SHV, (CategoryList::execute(MR::DrawType_ShadowVolume), port_shadow_volume_flush())));  // (the flush: GXV_SHV_REPEAT)
     PORT_GEO_PHASE(31);
     GXSetColorUpdate(GX_TRUE);
     GXSetDstAlpha(GX_TRUE, 0);
@@ -2832,10 +2836,12 @@ namespace {
     bool sScriptLog = false;
     char sScriptNames[512];
     bool sScriptAny = true;
+    bool sScriptFromScene = false;  // PETARI_SCRIPT_ANCHOR=scene: t = 0 is the scene's first turn, demos included
 
     void portScriptRead() {
         const char* a = getenv("PETARI_SCRIPT_ANCHOR");
-        sScriptState = a != nullptr && strcmp(a, "play") == 0 ? 1 : 0;
+        sScriptFromScene = a != nullptr && strcmp(a, "scene") == 0;
+        sScriptState = sScriptFromScene || (a != nullptr && strcmp(a, "play") == 0) ? 1 : 0;
         const char* l = getenv("PETARI_SCRIPT_LOG");
         sScriptLog = l != nullptr && atoi(l) != 0;
         const char* list = getenv("PETARI_SCRIPT_STAGE");
@@ -2914,7 +2920,7 @@ static void portScriptTurn(u32 gen, bool playing) {
         sScriptTurn.store(0, std::memory_order_relaxed);
     }
     if (!sScriptStarted) {
-        if (!playing) {
+        if (!playing && !sScriptFromScene) {
             return;
         }
         if (!portScriptStageMatches()) {
@@ -2944,6 +2950,88 @@ static void portScriptTurn(u32 gen, bool playing) {
         }
     }
 }
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Test switches for console runs with no hands, all default unset (one cached test a turn). Seconds are turns / 60 since the
+// first play turn of a game scene.
+//   PETARI_KILL_AT=<s>        Mario falls (the game's own abyss death) once in the run, <s> seconds into a stage.
+//   PETARI_DOME_EXIT=<s>      in AstroDome, <s> seconds in, the dome's own exit area (AstroChangeStageCube) counts Mario as inside:
+//                             the exit jingle, the circle wipe and the move to the Observatory, as when a player walks out.
+//   PETARI_RELOAD=<s>:<file>  once in the run, <s> seconds into a stage: the screen fades with a captured picture and the game
+//                             goes back to the title's scene, which shows the file planets and then plays file <file> (1-6) as
+//                             "Play This File" does. Use with PETARI_BOOT (it never writes the save).
+// ---------------------------------------------------------------------------------------------------------------------------------
+namespace {
+    u32 sHarnessGen = 0;
+    s32 sHarnessTurns = -1;  // -1: no play turn yet in this scene
+    int sHarnessRead = 0;
+    s32 sKillAt = 0, sDomeExitAt = 0, sReloadAt = 0;  // turns; 0 = off
+    int sReloadFile = 0;
+    bool sKilled = false, sReloadGone = false;
+    int sReloadPending = 0;  // the file the file select is to play; 0 = none
+
+    s32 portHarnessTurnsOf(const char* pName) {
+        const char* e = getenv(pName);
+        return e != nullptr && atof(e) > 0.0 ? static_cast< s32 >(atof(e) * 60.0) : 0;
+    }
+}  // namespace
+
+extern "C" int port_test_dome_exit(void) {  // (AreaObj/AstroChangeStageCube.cpp)
+    return sDomeExitAt != 0 && sHarnessTurns >= sDomeExitAt;
+}
+extern "C" int port_test_reload_file(void) {  // (Map/FileSelector.cpp)
+    return sReloadPending;
+}
+extern "C" void port_test_reload_done(void) {
+    sReloadPending = 0;
+}
+
+static void portHarnessTurn(u32 gen, bool playing) {
+    if (sHarnessRead == 0) {
+        sKillAt = portHarnessTurnsOf("PETARI_KILL_AT");
+        sDomeExitAt = portHarnessTurnsOf("PETARI_DOME_EXIT");
+        sReloadAt = portHarnessTurnsOf("PETARI_RELOAD");
+        const char* r = getenv("PETARI_RELOAD");
+        const char* colon = r != nullptr ? strchr(r, ':') : nullptr;
+        sReloadFile = colon != nullptr ? atoi(colon + 1) : 0;
+        if (sReloadFile < 1 || sReloadFile > 6) {
+            sReloadAt = 0;
+        }
+        sHarnessRead = sKillAt || sDomeExitAt || sReloadAt ? 1 : -1;
+    }
+    if (sHarnessRead < 0) {
+        return;
+    }
+    if (gen != sHarnessGen) {
+        sHarnessGen = gen;
+        sHarnessTurns = -1;
+    }
+    if (MR::isStageFileSelect()) {
+        return;
+    }
+    if (sHarnessTurns < 0) {
+        if (playing) {
+            sHarnessTurns = 0;
+        }
+        return;
+    }
+    sHarnessTurns++;
+    if (sKillAt != 0 && !sKilled && playing && sHarnessTurns >= sKillAt && MR::isExistMario()) {
+        sKilled = true;
+        port_log_summary("test: PETARI_KILL_AT: Mario falls now (%s)", MR::getCurrentStageName());
+        MR::forceKillPlayerByAbyss();
+    }
+    if (sDomeExitAt != 0 && sHarnessTurns == sDomeExitAt && strcmp(MR::getCurrentStageName(), "AstroDome") == 0) {
+        port_log_summary("test: PETARI_DOME_EXIT: leaving the dome now");
+    }
+    if (sReloadAt != 0 && !sReloadGone && playing && sHarnessTurns >= sReloadAt) {
+        sReloadGone = true;
+        sReloadPending = sReloadFile;
+        port_log_summary("test: PETARI_RELOAD: back to the title from %s; file %d is played next", MR::getCurrentStageName(), sReloadFile);
+        MR::closeSystemWipeFadeWithCaptureScreen(30);
+        MR::requestChangeSceneTitle();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // routes25 (10 Nov): benchmark moments without a human. Debug only; every switch unset = off (one test of a file-scope int a turn).
 //

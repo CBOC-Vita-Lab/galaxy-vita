@@ -71,6 +71,9 @@ public:
     bool tryStartSubtitles();
     bool tryEnd();
     bool trySkip();
+#ifdef TARGET_PC
+    bool tryGiveUp();  // (GXV_MOVIE_RETRY)
+#endif
     void exeCloseWipeOnPlaying();
     void exeEndWait();
 

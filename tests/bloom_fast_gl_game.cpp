@@ -47,6 +47,17 @@ alignas(16) unsigned char sVideo[512];  // (a JUTVideo: its vtable pointer, then
 }  // namespace
 JUTVideo* JUTVideo::sManager = reinterpret_cast< JUTVideo* >(sVideo);
 
+namespace {
+u32 sCamTurns = 0;  // (BF_TURNS game turns a picture)
+f32 envF(const char* name) {
+    const char* e = std::getenv(name);
+    return e ? static_cast< f32 >(std::atof(e)) : 0.0f;
+}
+}  // namespace
+extern "C" u32 port_camera_rot_turns(void) {
+    return sCamTurns;
+}
+
 // ---- MR:: and J3D stand-ins (the GX calls of the real ones)
 namespace MR {
     s32 getFrameBufferWidth() {
@@ -169,13 +180,25 @@ namespace MR {
     CameraDirector* getCameraDirector() {
         return nullptr;
     }
+    // (GXV_BLOOM_TURN, tools/test_bloom_turn_gl.sh) the camera turned by the BF_YAW / BF_PITCH degrees of every game turn so far
+    f32 getFovy() {
+        return 45.0f;
+    }
+    const TPos3f& getCameraViewMtx() {
+        static TPos3f m;
+        const f32 k = 3.14159265f / 180.0f, y = sCamTurns * envF("BF_YAW") * k, p = sCamTurns * envF("BF_PITCH") * k;
+        const f32 cy = std::cos(y), sy = std::sin(y), cp = std::cos(p), sp = std::sin(p);
+        const f32 v[3][4] = {{cy, 0.0f, sy, 0.0f}, {sp * sy, cp, -sp * cy, 0.0f}, {-cp * sy, sp, cp * cy, 0.0f}};  // (to the right, up)
+        std::memcpy(m.mMtx, v, sizeof v);
+        return m;
+    }
 }  // namespace MR
 // (dive27: ImageEffectLocalUtil.cpp asks; the scene here is not a water stage)
 bool WaterAreaFunction::isBloomForWater() {
     return false;
 }
 bool CameraDirector::isRotatingHard() const {
-    return false;
+    return std::getenv("BF_HARD") != nullptr;
 }
 
 // ---- JUTTexture (JUTTexture.cpp's GX calls; the image in the guest arena)
@@ -336,7 +359,15 @@ void drawScene(int n) {
 void drawGlow(int n) {
     setupColourDraw(true, true, false);
     if (const char* one = std::getenv("BF_ONE")) {  // (bloomfold25: ONE source only, a disc of radius BF_ONE (pixels), away from the edges: the glow's energy and extent)
-        disc(320, 228, static_cast< f32 >(std::atoi(one)), 400, 255, 235, 200, 255, 235, 200);
+        f32 x = 320, y = 228;
+        if (std::getenv("BF_FAR")) {  // (a point at the horizon: the camera's turns since picture 1 move it)
+            const f32 k = 3.14159265f / 180.0f, f = 228.0f / std::tan(22.5f * k), t = (n - 1) * (std::getenv("BF_TURNS") ? envF("BF_TURNS") : 1.0f);
+            x = 320 - std::tan(t * envF("BF_YAW") * k) * f * (320.0f / 228.0f) / (16.0f / 9.0f);
+            y = 228 - std::tan(t * envF("BF_PITCH") * k) * f;  // (BF_PITCH turns the camera down: the horizon goes up)
+        }
+        x += envF("BF_OFF");  // (another place on the glow's 16 pixel grid)
+        y += envF("BF_OFF");
+        disc(x, y, static_cast< f32 >(std::atoi(one)), 400, 255, 235, 200, 255, 235, 200);
         return;
     }
     // a sun, partly off the top-left edge
@@ -439,6 +470,7 @@ extern "C" void hg_init(int threshold) {
 // One picture. glow: 0 = no glow source drawn (PETARI_BLOOM_SKIP's case), 1 = the sources above.
 extern "C" void hg_frame(int n, int glow) {
     ImageEffectLocalUtil::portPictureTick();  // (GameSystem::draw: a new picture)
+    sCamTurns += std::getenv("BF_TURNS") ? static_cast< u32 >(std::atoi(std::getenv("BF_TURNS"))) : 1u;
     GXSetViewport(0.0f, 0.0f, kW, kH, 0.0f, 1.0f);
     GXSetScissor(0, 0, kW, kH);
     drawScene(n);

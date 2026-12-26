@@ -32,6 +32,8 @@ const GuestHooks& Hooks();
 // GXV_FIX_LODBIAS (default 0, read once): stages sample with the texture unit's LOD bias (FsKey::Stage::lodBias, vgx_fixes.h LodBiasOf). With it on, the
 // texture unit's mode0 / mode1 registers feed the shader key hash and mark the keys dirty.
 bool FixLodBias();
+// GXV_FIX_SUSCALE (default 1, read once): an indirect lookup reads its coordinate at the size GX gave that coordinate (vgx_fixes.h IndSuScale). 0: as before.
+bool FixSuScale();
 // GXV_LODBIAS_SAMPLER (default 0, read once; needs GXV_FIX_LODBIAS): 1 a stage's unit bias that the picture cannot tell from the sampler's is given to the
 // sampler (TexBind::lodSteps) and the stage loses its shader bias (vgx_lodsampler.h says when); 2 count only (nothing moves, the census runs).
 int LodSamplerMode();
@@ -320,6 +322,9 @@ void CallList(const uint8_t* list, uint32_t nbytes); // a display list in guest 
 constexpr uint8_t kRetainedOp = 0x59;
 bool RetainedOn();                                                          // GXV_RETAINED >= 1 (read once)
 void CallListRetained(const uint8_t* list, uint32_t nbytes, uint32_t handle);
+// GXV_FE_KEEP (vgx_fe_shapekeep.inc): the same call, answered from the shape's card when nothing it depends on changed.
+void CallListKept(const uint8_t* list, uint32_t nbytes, uint32_t handle);
+void ShapeKeepCounters(uint64_t out[8]); // calls, kept, cards made, ended, lists refused, no room, checked, wrong
 // calls, hits, no record for the handle, a record that failed a test, recorded, (=2) checked, (=2) mismatching
 void RetainedCounters(uint64_t out[7]);
 bool CallListIsTinyStream(const uint8_t* list, uint32_t nbytes); // (GXV_FXMERGE) CallList would parse it at once with ProcessStream
@@ -631,6 +636,22 @@ void SilhHintMarker(uint32_t v); // PORT_GX_MARK_SILH_HINT (BP 0xFF kind 32, the
 int TailFoldMode(); // GXV_TAILFOLD (0 off, 1 / 2 count, 3 apply; read once): vgx_draw.cpp
 int BloomBracketMode(); // GXV_BLOOM_BRACKET (0 off, 1 on, 2 count only; read once)
 int TileSaveMode(); // GXV_TILESAVE (gpu-beach; 0 off, 1 on, 2 count only; read once): vgx_draw.cpp TileSavePass, vgx_tilesave.h
+// ---- the shadow volumes' pass (GXV_SHV_REPEAT, GXV_SHV_JOIN; vgx_draw.cpp "shadow volume batch")
+int ShvMode();               // 0 off, 1 the near faces are repeated records, 2 and small volume meshes are joined into one record
+void ShvMarker(uint32_t sub); // PORT_GX_MARK_SHV (BP 0xFF kind 47, the sub-kind in bits 8-15)
+struct ShvMesh {             // a small list's triangles with equal vertices joined; never changed or freed once it has an id
+    uint32_t layoutMask = 0, stride = 0, count = 0;
+    bool posOnly = false;       // (GXV_SHV_JOIN=2) joined by position alone, the other attributes are 0: only for a shader that reads none (ShvPosOnly)
+    std::vector<uint8_t> verts;
+    std::vector<uint16_t> idx;
+    float corner[8][4] = {};   // the corners of its box (ShvMeshAdd): the culls and the alpha bounds read these 8 points, as a static run's box is read
+};
+extern bool g_shvJoin;       // between the pass's two markers, with GXV_SHV_JOIN and room left in the batch (the player thread)
+bool ShvPosOnly();
+uint32_t ShvMeshLimit();     // the most joined vertices a mesh may have
+uint32_t ShvMeshAdd(ShvMesh&& m); // its id + 1; 0: the table is full
+bool ShvEmitMesh(uint32_t id);    // draws mesh id - 1 with the state of the moment; false: not drawn (the caller draws its list)
+void ShvNoMesh();            // (counted: a list of the pass without a mesh)
 void TileSaveMarker(); // PORT_GX_MARK_TILE_SAVE (BP 0xFF kind 41): the next EFB copy is a tile save (vgx_draw.cpp)
 void TileSaveCounters(uint64_t out[4]); // (tests) pictures with a marked save, saves, left out (=2: would be), stale reads
 int CornerPassMode(); // GXV_CORNERPASS (imp45; 0 off, 1 on, 2 count only; read once): vgx_draw.cpp marks the copy, vgx_backend_gl.cpp PlanCornerPass makes it
@@ -882,6 +903,7 @@ void CapReadCounters(uint64_t out[7]); // (tests) GXV_CAPREAD: pictures, whole-E
 void PrevCapCounters(uint64_t out[16]); // (tests) GXV_PREVCAP: pictures, marked, left out, reader draws redirected, earlier-picture readers redirected, keeps, refusals (no previous, cut, alpha, atlas, no reader, shape, direct, skipped)
 void IndCapCounters(uint64_t out[8]); // (tests) GXV_INDCAP_SKIP totals: pictures, marked, left out, kept, left out by the half rate, stale reads,
                                        // kept for readers of the previous picture's capture (PREDICT / HOLD), such reads
+void IndCapDecayCounters(uint64_t out[3]); // (tests) GXV_INDCAP_DECAY: left out after the latch ended, still made; GXV_INDCAP_HALF_PRE: left out
 void IndCapRunCounters(uint64_t out[4]); // (tests) GXV_INDCAP_REFRESH made, kept in the warm-up, kept for a learned stage, stages learned
 uint64_t TevInPrewrapKeys(); // (tests) GXV_TEVIN_PREWRAP: fragment keys built with a wrapped-copy row
 int ClearQMode(); // GXV_CLEARQ (pixcuts25), read once, stage-settable: 0 off, 1 the game's EFB clear quad as a constant glClear, 2 count only

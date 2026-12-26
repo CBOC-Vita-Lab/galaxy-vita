@@ -10,7 +10,8 @@ extern "C" void port_log(const char*, ...) {}
 extern "C" void port_thread_register(const char*) {}
 extern "C" int port_vita_core3_available(void) { return 0; }
 extern "C" int port_vita_thread_core3(int, int) { return 0; }
-extern "C" uint64_t sceKernelGetProcessTimeWide() { return 0; }
+static uint64_t nowUs;
+extern "C" uint64_t sceKernelGetProcessTimeWide() { return nowUs; }
 int sceAudioOutOpenPort(int, int, int, int) { return 7; }
 int sceAudioOutSetVolume(int, int, int*) { return 0; }
 int sceAudioOutReleasePort(int) { ++released; return 0; }
@@ -54,5 +55,12 @@ int main() {
     assert(port_resume_generation() == 0);
     port_resume_note(); port_resume_note();
     assert(port_resume_generation() == 2);
+    // A reopening is left alone by the stall watchdog for 3 s, not for ever (one that hangs in the driver is then recovered as a stall).
+    assert(!port_vita_audio_reopening());
+    sReopenSinceUs = 1000001;
+    nowUs = 1000002; assert(port_vita_audio_reopening());
+    nowUs = 1000001 + kReopenMaxUs - 1; assert(port_vita_audio_reopening());
+    nowUs = 1000001 + kReopenMaxUs; assert(!port_vita_audio_reopening());
+    sReopenSinceUs = 0; assert(!port_vita_audio_reopening());
     std::puts("PASS: audio close is bounded when the output thread is stuck; resume reports are counted");
 }

@@ -9,6 +9,9 @@
 #include "Game/Util/NerveUtil.hpp"
 #include <JSystem/JKernel/JKRExpHeap.hpp>
 #include <cstdio>
+#ifdef TARGET_PC
+extern "C" int port_nand_banner_optional(s32 result);  // (platform/src/nand/nand.cpp)
+#endif
 
 namespace {
     struct SaveFileSpec {
@@ -214,6 +217,13 @@ void SaveDataHandler::exeSaveProcessingBanner() {
         mBannerCreator->execute();
     } else if (mBannerCreator->isDone()) {
         NANDResultCode resultCode = mBannerCreator->getResultCode();
+#ifdef TARGET_PC
+        // (GXV_SAVE_RETRY) banner.bin is the Wii menu's picture of this save: nothing here reads it, and the save itself is on the card by now. A banner
+        // that could not be written must not end the game with a save error.
+        if (!resultCode.isSuccess() && port_nand_banner_optional(resultCode.getCode())) {
+            resultCode = NANDResultCode(NAND_RESULT_OK);
+        }
+#endif
         mNANDRequestInfo->mResult = resultCode.getCode();
 
         if (resultCode.isSuccess()) {

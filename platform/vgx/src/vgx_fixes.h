@@ -124,5 +124,31 @@ inline unsigned LinePointTexCode(unsigned lpsize, bool point) {
 // SU_SSIZEn: GXEnableTexOffsets(coord, line, point) bits 18 and 19.
 inline bool LinePointTexEnabled(unsigned suSsize, bool point) { return ((suSsize >> (point ? 19 : 18)) & 1u) != 0; }
 
+// ------------------------------------------------------------------ texture coordinate scale (BP 0x30 + 2c / 0x31 + 2c, SU_SSIZE / SU_TSIZE)
+// GXV_FIX_SUSCALE: GX turns a coordinate into texels ONCE, in the setup unit, with one size per COORDINATE (GXSetTexCoordScaleManually, or the size of the
+// last texture of the TEV / indirect order: __GXSetSUTexRegs, J3D's loadTexCoordScale). Whatever reads the coordinate afterwards reads those texels. The
+// generated shaders carry normalised coordinates, which is the same thing only while the texture read has that size. It has not when a material gives one
+// coordinate to a colour texture and to an indirect map of another size (J3D bumped materials: the base picture's coordinate drives the indirect lookup):
+// the lookup then runs at  uv * (coordinate's size / indirect map's size) * 2^-scale  on the Wii.
+// The factor for indirect stage i of `fs`: 1, 1 and false when nothing is to be corrected. Only while the coordinate's size is that of a colour texture the
+// key samples with it: a register nobody set for this draw is never believed. bp: the BP registers. A lookup scaled in the vertex shader (indVs) has a
+// coordinate of its own and is left as it is.
+template <class Key>
+inline bool IndSuScale(const Key& fs, const uint32_t* bp, const uint16_t texW[8], const uint16_t texH[8], int i, float out[2]) {
+    out[0] = out[1] = 1.0f;
+    const unsigned c = fs.ind[i].texCoord, im = fs.ind[i].texMap & 7u;
+    if (c >= fs.numTexGens || fs.indVs(i) || !texW[im] || !texH[im]) return false;
+    const uint32_t w = (bp[0x30 + 2 * c] & 0xFFFFu) + 1u, h = (bp[0x31 + 2 * c] & 0xFFFFu) + 1u;
+    if (w == texW[im] && h == texH[im]) return false;
+    for (int s = 0; s < fs.numStages; ++s) {
+        const auto& st = fs.stage[s];
+        if (!st.texEnable || st.texCoord != c || texW[st.texMap & 7u] != w || texH[st.texMap & 7u] != h) continue;
+        out[0] = static_cast<float>(w) / static_cast<float>(texW[im]);
+        out[1] = static_cast<float>(h) / static_cast<float>(texH[im]);
+        return true;
+    }
+    return false;
+}
+
 } // namespace fixes
 } // namespace vgx

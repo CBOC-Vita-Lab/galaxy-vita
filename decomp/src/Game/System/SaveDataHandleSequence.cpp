@@ -770,6 +770,20 @@ bool SaveDataHandleSequence::executeSaveFinish(bool* pIsErr, const Nerve* pNerve
         return true;
     }
 
+#ifdef TARGET_PC
+    if (mNANDErrorSequence->portStartErrorGoOn(resultCode.getCode())) {
+        // (GXV_SAVE_FAIL_GOON) after the message: the question again, where the player was asked (it can be answered with No); else on, as tryNoSave does
+        if (pNerveForError == GET_NERVE_ANON(SaveDataHandleSequenceSaveConfirm)) {
+            mNerveForError = pNerveForError;
+        } else {
+            mNerveForError = GET_NERVE_ANON(SaveDataHandleSequenceNoOperation);
+            _24 = 2;
+        }
+        setNerve(GET_NERVE_ANON(SaveDataHandleSequenceErrorHandling));
+        return true;
+    }
+#endif
+
     if (tryNANDErrorSequence(resultCode.getCode())) {
         return true;
     }

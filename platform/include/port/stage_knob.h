@@ -311,13 +311,13 @@ inline constexpr Desc kDesc[] = {
     {"fxlow_defer", "GXV_FXLOWRES_DEFER", 0, 2, 'N', 'a'},       // compositor25 round 2: the routed additive draws of a stretch in one run at the depth-final point (2: across captures)
     {"fxlow_defer_tol", "GXV_FXLOWRES_DEFER_TOL", 0, 1000, 'N', 'a'},
     {"fxlow_tri", "GXV_FXLOWRES_TRI", 0, 1, 'N', 'a'},
-    {"indcap_camgate", "GXV_INDCAP_CAMGATE", 0, 1, 'U', 'a', -1e9f, 0, 'b', 0, -1e9f, 1e9f},
+    {"indcap_camgate", "GXV_INDCAP_CAMGATE", 0, 2, 'U', 'a', -1e9f, 0, 'b', 0, -1e9f, 1e9f},
     {"clip_skipempty", "PETARI_CLIPCHAIN_SKIPEMPTY", 0, 1, 'E', 'g', -1e9f, 0, 'x'},
     {"clip_half", "PETARI_CLIPCHAIN_HALFRATE", 0, 2, 'U', 'g'},
     {"clip_onepass", "PETARI_CLIPCHAIN_ONEPASS", 0, 2, 'N', 'g'},
     {"bloom_half", "PETARI_BLOOM_HALFRATE", 0, 2, 'N', 'g'},
     {"bloom_fast", "GXV_BLOOM_FAST", 0, 2, 'N', 'g'},
-    {"bloom_fold", "GXV_BLOOM_FOLD", 0, 3, 'N', 'g'},
+    {"bloom_fold", "GXV_BLOOM_FOLD", 0, 4, 'N', 'g'},
     {"shadowtex_half", "PETARI_SHADOWTEX_HALFRATE", 0, 2, 'N', 'g'},
     {"hud_native", "GXV_HUD_NATIVE", 0, 2, 'N', 'c', -1e9f, 0, 'b', 0, -1e9f, 1e9f},
     // ---- draw order (hsrorder25's planner; dread25 made the pair stage-settable: read again at the next picture after a Commit)

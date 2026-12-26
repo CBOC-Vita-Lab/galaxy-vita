@@ -122,6 +122,29 @@ static inline int PortShvProfOn() {
 }
 #endif
 
+#ifdef TARGET_PC
+// GXV_SHV_REPEAT (shvbatch, 22 Dec): the far faces of every volume of the pass first, one after the other under one state; at the pass's end
+// (port_shadow_volume_flush, GameScene::draw3D) the near faces' state once, and the renderer makes the same draws again with it
+// (platform/vgx/src/vgx_draw.cpp "shadow volume batch"). Half the calls of this function's GX work, and the renderer can join the volumes.
+#include "port/compat.h"
+extern "C" int port_vgx_shv_mode(void);  // (platform/src/gx/vgx_galaxy.cpp; 0: off, or a renderer without it)
+extern "C" void __GXSetDirtyState(void);
+static bool sPortShvOpen = false;
+extern "C" void port_shadow_volume_flush(void) {
+    if (!sPortShvOpen) {
+        return;
+    }
+    sPortShvOpen = false;
+    GXSetCullMode(GX_CULL_BACK);
+    GXSetBlendMode(GX_BM_SUBTRACT, GX_BL_ZERO, GX_BL_ZERO, GX_LO_COPY);
+    __GXSetDirtyState();  // (the cull mode is written with the next draw's state: here there is no next draw)
+    port_gx_marker(PORT_GX_MARK_SHV | (PORT_SHV_REPEAT << 8));
+    GXSetCullMode(GX_CULL_NONE);
+    GXSetColorUpdate(1);
+    GXSetDstAlpha(1, 0);
+}
+#endif
+
 void ShadowVolumeDrawer::draw() const {
     if (!isDraw()) {
 #ifdef TARGET_PC
@@ -135,6 +158,25 @@ void ShadowVolumeDrawer::draw() const {
     const bool portProf = PortShvProfOn() != 0;
     const unsigned char* const portP0 = portProf ? __PortGXFifoPtr : nullptr;
     const int64_t portT0 = portProf ? port_host_time_ns() : 0;
+    if (port_vgx_shv_mode() != 0) {
+        if (!sPortShvOpen) {
+            sPortShvOpen = true;
+            GXSetTevColor(GX_TEVREG0, reinterpret_cast< GXColor& >(::sShapeColor));
+            GXSetColorUpdate(0);
+            GXSetDstAlpha(0, 0);
+            GXSetCullMode(GX_CULL_FRONT);
+            GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_COPY);
+            port_gx_marker(PORT_GX_MARK_SHV | (PORT_SHV_BEGIN << 8));
+        }
+        port_gx_marker(PORT_GX_MARK_SHV | (PORT_SHV_VOLUME << 8));
+        loadModelDrawMtx();
+        drawShape();
+        if (portProf) {
+            const unsigned char* const p1 = __PortGXFifoPtr;
+            port_shv_note(1, p1 >= portP0 && p1 - portP0 < 65536 ? static_cast< unsigned >(p1 - portP0) : 0u, static_cast< long long >(port_host_time_ns() - portT0));
+        }
+        return;
+    }
 #endif
     loadModelDrawMtx();
     GXColor shapeColor = reinterpret_cast< GXColor& >(::sShapeColor);

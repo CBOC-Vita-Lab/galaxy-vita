@@ -228,14 +228,17 @@ void BloomEffectSimple::draw() const {
         PriceBloom() { port_gx_marker(PORT_GX_MARK_PHASE | (18 << 8)); }
         ~PriceBloom() { port_gx_marker(PORT_GX_MARK_PHASE | (31 << 8)); }
     } priceBloom;
-    if (ImageEffectLocalUtil::portBloomReuse(this)) {
+    const bool canMove = sSimpleGlowKind == 1 || (sSimpleGlowKind == 2 && mFoldTex != nullptr);  // (GXV_BLOOM_TURN: portFoldGlow adds the kept glow and can move it)
+    if (ImageEffectLocalUtil::portBloomReuse(this, canMove)) {
         // PETARI_BLOOM_HALFRATE: the glow the previous picture made (_28), added as the last draw below adds it; the EFB's corner
         // is not used, so it is not restored either.
         MR::reinitGX();
         ImageEffectLocalUtil::setupDrawTexture();
         if (sSimpleGlowKind != 0 && (sSimpleGlowKind == 1 || mFoldTex != nullptr)) {
             const u8 foldReuseAlpha = 255.0f * mIntensity * get_10() / sSimpleGlowGain;
-            ImageEffectLocalUtil::portFoldGlow(sSimpleGlowKind == 1 ? _28 : mFoldTex, foldReuseAlpha, false, false);
+            f32 du, dv;
+            ImageEffectLocalUtil::portBloomTurnShift(&du, &dv);
+            ImageEffectLocalUtil::portFoldGlow(sSimpleGlowKind == 1 ? _28 : mFoldTex, foldReuseAlpha, false, false, du, dv);
             ImageEffectLocalUtil::portFoldEnd();
         } else {
             const u8 reuseAlpha = 255.0f * mIntensity * get_10();

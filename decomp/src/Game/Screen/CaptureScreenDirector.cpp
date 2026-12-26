@@ -8,6 +8,22 @@
 #include <JSystem/JUtility/JUTTexture.hpp>
 #include <JSystem/JUtility/JUTVideo.hpp>
 #include <cstring>
+#ifdef TARGET_PC
+#include <cstdlib>
+
+// GXV_CAPTURE_FRESH=1 (default; 0 = as before): the screen-capture texture outlives every scene (stationed heap), and so does the capture timing asked for. A camera cover ends its
+// "Camera" timing three turns after a camera hop; a scene destroyed inside them left it set for good: no "Indirect" capture was made in any later scene, and the next hop's request
+// was refused (same priority), so its cover drew the old scene's picture over the whole screen.
+// portSceneGone ends that timing with the scene, and CameraCover draws only a capture made for it (port_capture_screen_serial).
+static unsigned sPortCaptureSerial = 0;
+extern "C" unsigned port_capture_screen_serial(void) {
+    return sPortCaptureSerial;
+}
+extern "C" int port_capture_fresh_on(void) {
+    static const bool on = [] { const char* e = getenv("GXV_CAPTURE_FRESH"); return !(e && *e == '0'); }();
+    return on ? 1 : 0;
+}
+#endif
 
 namespace {
     const TimingInfo cTimingInfo[] = {{"GameScreen", 32, true, 1}, {"Indirect", 1, false, 0},    {"Camera", 4, true, 1},
@@ -50,7 +66,25 @@ void CaptureScreenDirector::captureIfAllow(const char* pName) {
     }
 }
 
+#ifdef TARGET_PC
+void CaptureScreenDirector::portSceneGone() {
+    if (!port_capture_fresh_on() || _C == nullptr || strcmp(_C, "Camera") != 0) {
+        return;  // ("SystemWipe" and "GameScreen" belong to objects that outlive the scene and end them themselves)
+    }
+    _C = nullptr;
+    _18 = false;
+    static unsigned logged = 0;
+    if (logged < 8) {
+        ++logged;
+        port_log_summary("capture: the destroyed scene left its camera cover's capture timing set: ended (GXV_CAPTURE_FRESH)");
+    }
+}
+#endif
+
 void CaptureScreenDirector::capture() {
+#ifdef TARGET_PC
+    ++sPortCaptureSerial;
+#endif
     GXRenderModeObj* pRenderModeObj = JUTVideo::getManager()->getRenderMode();
 
     GXSetCopyFilter(GX_FALSE, pRenderModeObj->sample_pattern, GX_FALSE, pRenderModeObj->vfilter);

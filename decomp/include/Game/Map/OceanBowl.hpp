@@ -31,7 +31,8 @@ public:
     void loadMaterialBloom() const;
 #ifdef TARGET_PC
     void loadMaterialForm(bool wet) const;  // (dive27: loadMaterial with the camera's wetness given)
-    void rehearse() const;                  // (dive27 GXV_REHEARSE: the wet surface's material and one strip, in a warm-up scope)
+    void rehearse() const;
+    void rehearseForm(bool wet) const;                  // (dive27 GXV_REHEARSE: the wet surface's material and one strip, in a warm-up scope)
 #endif
     // void drawDebug();
 

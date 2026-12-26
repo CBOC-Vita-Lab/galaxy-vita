@@ -84,6 +84,7 @@ extern "C" void port_logic_count(int what, unsigned n);  // (platform/src/port/p
 bool PortPbDecorFar(const ClippingActorInfo* pInfo, float dist, float camX, float camY, float camZ);  // (ClippingActorInfo.cpp, GXV_PB_DECOR)
 extern "C" float port_popin_clip_lead(void);  // (popin25, GXV_POPIN_LEAD: LodCtrl.cpp; the clipping spheres' growth for a fast camera, 0 when off)
 extern "C" void port_popin_turn(void);  // (popin24, LodCtrl.cpp: the zoom ratio of the turn, the GXV_POPIN_LOG census line)
+extern "C" void port_plant_far_begin(void);  // (GXV_DECOR_KEEP_BEDS, PlantGroup.cpp)
 extern "C" void port_popin_event(int kind, int appear, const LiveActor* pActor, const TVec3f* pPos, float radius);
 namespace {
 int ClipFastMode() {
@@ -387,7 +388,12 @@ float CrDrawLinesStatic() {
 // honey25 (GXV_CPUGOV, port/cpugov.h): the far-draw rule's four inputs are the static values (above, and below) combined with the governor's level
 // (platform/src/port/perf.cpp; 0 = off or calm: the static values exactly as they were, one relaxed load a call).
 extern "C" float port_q30lock_far_ramp(void);  // (q30lock26: step 3b's ramp, 0..1 over a second; 1 outside the Quality lock)
+// GXV_FARDRAW_KEEP (default 0; 1 = never leave a small far thing out). GXV_FARDRAW (16 lines of 456 in Performance's stage rows, through cpulod) does not draw small
+// far objects inside the game's own far clip; no town object a player misses has been named, so it stays as it was until one is.
 float CrDrawLines() {
+    if (PORT_HOT_KNOB(int, CrEnvF("GXV_FARDRAW_KEEP", 0.0f, 0.0f, 1.0f) >= 1.0f ? 1 : 0) != 0) {
+        return 0.0f;
+    }
     const float b = CrDrawLinesStatic();
     const int g = port_cpugov_level();
     if (g <= 0) return b;
@@ -1414,7 +1420,8 @@ static float FamposeMoveAt(int lv) {
 static int PieceNAt(int lv) { const int b = PieceNStatic(); return lv > 0 ? port::fegov::CountMax(b, FgNL(lv, "GXV_PIECETHIN")) : b; }
 static float PieceDistAt(int lv) {
     const float b = PORT_STAGE_KNOB(float, [] { const float d = port::cpulod::Num("GXV_PIECETHIN_DIST", 4500.0f); return d >= 1500.0f ? d : 1500.0f; }());
-    return lv > 0 ? port::fegov::DistFor(PieceNStatic(), b, FgNL(lv, "GXV_PIECETHIN"), FgTableL(lv, "GXV_PIECETHIN_DIST", b)) : b;
+    const float d = lv > 0 ? port::fegov::DistFor(PieceNStatic(), b, FgNL(lv, "GXV_PIECETHIN"), FgTableL(lv, "GXV_PIECETHIN_DIST", b)) : b;
+    return port::cpulod::PieceNear(d, PORT_HOT_KNOB(float, CrEnvF("GXV_PIECETHIN_NEAR", 8000.0f, 0.0f, 100000.0f)), port::stageknob::Quality());
 }
 extern "C" int port_cpulod_matlod_n(void) { return MatlodNAt(port_fegov_level()); }
 extern "C" float port_cpulod_matlod_dist(void) { return MatlodDistAt(port_fegov_level()); }
@@ -1893,6 +1900,7 @@ void ClippingActorHolder::movement() {
     CpulodTurn();  // (cpulod26: the census line)
     CcTurnGuard ccGuard(_10, _1C, _14);  // (GXV_CLIPCENSUS: the pass over the lists runs when this function has judged them; off: one load and a branch)
     port_popin_turn();  // (popin24: GXV_POPIN_ZOOM's ratio for this turn; GXV_POPIN_LOG's census)
+    port_plant_far_begin();
     // cpu34g (14 Nov 2026), GXV_CLIP_PAIR (perf.cpp): the drawn turn of a drawn + undrawn pair does not judge. The picture is drawn from the state the undrawn turn
     // leaves, and that turn judges every actor with its own camera, so every picture has verdicts as fresh as before; an actor's movement stops or resumes at most one
     // turn later (a camera cut made in the drawn turn is judged by the undrawn one, before its picture). Never two turns in a row. The picture stamps of the culls below

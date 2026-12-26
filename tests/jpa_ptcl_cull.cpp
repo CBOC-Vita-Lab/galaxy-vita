@@ -40,6 +40,11 @@ extern "C" int port_ptcl_pre_mode(void) {
     return gPre;
 }
 extern "C" void port_ptcl_pre_counts(unsigned long long out[2]);
+// (GXV_PTCL_CULLCB: on for the scenarios that ask for it, in every run of them: with the cull off it does nothing)
+static int gCullCb = 0;
+extern "C" int port_ptcl_cullcb_on(void) {
+    return gCullCb;
+}
 extern "C" int port_jpa_look_on(void) {
     return 0;
 }
@@ -98,6 +103,7 @@ struct Regs {
     float pos0[12], tex0[12];
     unsigned tev[4];
     const unsigned char* posArray;
+    const void* tex;  // (texture map 0)
 };
 struct Call {
     Regs r;
@@ -110,7 +116,7 @@ extern "C" {
 extern Regs gRegs;
 extern float gProj[7], gVp[6];
 extern unsigned gScis[4];
-extern unsigned long long gGxCalls[3];
+extern unsigned long long gGxCalls[4];
 void jpa_cull_record(const Regs* r, const unsigned char* list, unsigned nbytes);
 }
 static std::vector< Call >* gCalls = nullptr;
@@ -146,6 +152,15 @@ struct NoDraw : JPAParticleCallBack {
     }
 };
 
+// (the callback of every MultiEmitter effect: portCalcKind 1, execute and draw do nothing)
+struct PureCb : JPAParticleCallBack {
+    int portCalcKind() const override {
+        return 1;
+    }
+};
+void JPALoadTexAnm(JPAEmitterWorkData*, JPABaseParticle*);
+void JPALoadCalcTexCrdMtxAnm(JPAEmitterWorkData*, JPABaseParticle*);
+
 struct Scenario {
     const char* name;
     u32 baseFlags;   // JPABaseShapeData::mFlags: type (2 billboard, 7 rotation, 8 crossed rotation), 0x100000 projection texture, 0x200000 drawn from the last
@@ -155,6 +170,7 @@ struct Scenario {
     bool callback;
     bool ortho;
     bool bigScissor;  // a scissor wider than the viewport: no side planes
+    bool cullCb;      // GXV_PTCL_CULLCB: a do-nothing callback, a texture and (no projection) a texture matrix per particle
 };
 
 static GXColor gPrmTbl[64], gEnvTbl[64];
@@ -271,13 +287,15 @@ static void run(const Scenario& sc, int mode, unsigned seed, std::vector< Call >
     bsp.mpPrmClrAnmTbl = gPrmTbl;
     bsp.mpEnvClrAnmTbl = gEnvTbl;
     bsp.mpTexIdxAnimTbl = gTexTbl;
+    static const float texCrd[16] = {0.1f, 0.2f, 1.0f, 1.0f, 0.3f, 0.01f, 0.02f, 0.03f, 0.01f, 5.0f};
+    bsp.mpTexCrdMtxAnmTbl = texCrd;
     JPAExtraShape esp(esd);
     JPAChildShape csp(csd);
     JPADynamicsBlock dyn(dyd);
 
     // The lists as JPAResource::init builds them (run from the last entry to the first): the look, and for the picture the colours, then
     // the quad (then the callback hook, when there is a callback).
-    static JPAResource::ParticleFunc plist[16], clist[4], drawP[3], drawC[3];
+    static JPAResource::ParticleFunc plist[16], clist[4], drawP[6], drawC[3];
     int np = 0;
     plist[np++] = &JPACalcTexIdxRepeat;
     plist[np++] = &JPACalcAlphaFlickAnm;
@@ -293,6 +311,15 @@ static void run(const Scenario& sc, int mode, unsigned seed, std::vector< Call >
     clist[nc++] = &JPACalcChildAlphaOut;
     drawP[0] = sc.quad == 0 ? &JPADrawBillboard : sc.quad == 1 ? &JPADrawRotBillboard : &JPADrawRotation;
     drawP[1] = &JPARegistPrmAlphaEnv;
+    int nd = 2;
+    if (sc.cullCb) {
+        drawP[1] = &JPADrawParticleCallBack;
+        drawP[2] = &JPALoadTexAnm;
+        nd = 3;
+        if (!(sc.baseFlags & 0x100000)) drawP[nd++] = &JPALoadCalcTexCrdMtxAnm;
+        drawP[nd++] = &JPARegistPrmAlphaEnv;
+    }
+    gCullCb = sc.cullCb;
     drawC[0] = &JPADrawBillboard;
     drawC[1] = &JPARegistPrmAlphaEnv;
 
@@ -315,7 +342,7 @@ static void run(const Scenario& sc, int mode, unsigned seed, std::vector< Call >
     res.mpCalcEmitterFuncList = nullptr;
     res.mpCalcEmitterFuncListNum = 0;
     res.mpDrawParticleFuncList = drawP;
-    res.mpDrawParticleFuncListNum = 2;
+    res.mpDrawParticleFuncListNum = static_cast< u8 >(nd);
     res.mpDrawParticleChildFuncList = drawC;
     res.mpDrawParticleChildFuncListNum = 2;
     res.mpDrawEmitterFuncList = nullptr;
@@ -382,7 +409,8 @@ static void run(const Scenario& sc, int mode, unsigned seed, std::vector< Call >
     emtr.mTexAnmIdx = 0;
     emtr.mpEmtrCallBack = nullptr;
     NoDraw touch;
-    emtr.mpPtclCallBack = sc.callback ? &touch : nullptr;
+    PureCb pure;
+    emtr.mpPtclCallBack = sc.callback ? static_cast< JPAParticleCallBack* >(&touch) : sc.cullCb ? &pure : nullptr;
     emtr.mRndm.mSeed = seed;
     emtr.mGroupID = 0;
     emtr.mResMgrID = 0;
@@ -483,7 +511,7 @@ static bool CallOutside(const Call& k, const ClipNow& c) {
 
 static bool sameRegs(const Regs& a, const Regs& b) {
     return memcmp(a.pos0, b.pos0, sizeof a.pos0) == 0 && memcmp(a.tex0, b.tex0, sizeof a.tex0) == 0 && memcmp(a.tev, b.tev, sizeof a.tev) == 0 &&
-           a.posArray == b.posArray;
+           a.posArray == b.posArray && a.tex == b.tex;
 }
 static bool sameCall(const Call& a, const Call& b) {
     return a.turn == b.turn && a.list == b.list && a.nbytes == b.nbytes && sameRegs(a.r, b.r) && memcmp(a.proj, b.proj, sizeof a.proj) == 0;
@@ -497,7 +525,7 @@ int main() {
     }
     for (int i = 0; i < 16; ++i) {
         gTexTbl[i] = static_cast< u8 >((i * 5) % 16);
-        gTDB1[i] = 0;
+        gTDB1[i] = static_cast< u16 >(i / 2);
     }
     const Scenario scenarios[] = {
         {"billboards", 2, 0, false, 0, false, false, false},
@@ -509,22 +537,26 @@ int main() {
         {"a scissor wider than the viewport", 2, 0, true, 0, false, false, true},
         {"orthographic projection (no test)", 2, 0, true, 0, false, true, false},
         {"particle callback (left alone)", 2, 0, true, 0, true, false, false},
+        {"particle callback, CULLCB on (left alone)", 2, 0, true, 0, true, false, false, true},
+        {"CULLCB: billboards with children", 2, 0, true, 0, false, false, false, true},
+        {"CULLCB: another base plane, projection", 7 | 0x100000 | 0x400, 2, false, 0, false, false, false, true},
+        {"CULLCB: orthographic (no test)", 2, 1, true, 0, false, true, false, true},
     };
     int failures = 0;
-    unsigned long long totalOff = 0, totalLeft = 0, feOutsideKept = 0, gxOff[3] = {}, gxOn[3] = {};
+    unsigned long long totalOff = 0, totalLeft = 0, feOutsideKept = 0, gxOff[4] = {}, gxOn[4] = {};
     for (const Scenario& sc : scenarios) {
         unsigned long long nOff = 0, nLeft = 0, nKeptOut = 0;
         for (unsigned seed = 1; seed <= 8; ++seed) {
             std::vector< Call > off, on, dry;
             std::vector< Regs > aOff, aOn, aDry;
-            unsigned long long g0[3], g1[3], g2[3];
+            unsigned long long g0[4], g1[4], g2[4];
             memcpy(g0, gGxCalls, sizeof g0);
             run(sc, 0, seed * 7919u, off, aOff);
             memcpy(g1, gGxCalls, sizeof g1);
             run(sc, 1, seed * 7919u, on, aOn);
             memcpy(g2, gGxCalls, sizeof g2);
             run(sc, 2, seed * 7919u, dry, aDry);
-            for (int k = 0; k < 3; ++k) {
+            for (int k = 0; k < 4; ++k) {
                 gxOff[k] += g1[k] - g0[k];
                 gxOn[k] += g2[k] - g1[k];
             }
@@ -591,8 +623,8 @@ int main() {
         feOutsideKept += nKeptOut;
     }
     printf("%llu list calls, %llu left out, %llu drawn though the front end's test would drop them (callback / orthographic scenarios, a scissor wider than the viewport)\n", totalOff, totalLeft, feOutsideKept);
-    printf("GX calls of the particle loops, off -> on: GXSetTevColor %llu -> %llu, matrix loads %llu -> %llu, list calls %llu -> %llu\n", gxOff[0], gxOn[0],
-           gxOff[1], gxOn[1], gxOff[2], gxOn[2]);
+    printf("GX calls of the particle loops, off -> on: GXSetTevColor %llu -> %llu, matrix loads %llu -> %llu, list calls %llu -> %llu, texture loads %llu -> %llu\n", gxOff[0], gxOn[0],
+           gxOff[1], gxOn[1], gxOff[2], gxOn[2], gxOff[3], gxOn[3]);
     printf("GXV_PTCL_PRE: %llu of the %llu quads left out were answered by the centre test; calls and registers identical with it on and in verify mode\n", gPreAnswered, totalLeft);
     if (gPreAnswered == 0) { printf("FAIL: GXV_PTCL_PRE answered nothing (the switch did nothing)\n"); ++failures; }
     printf(failures ? "jpa_ptcl_cull: FAIL\n" : "jpa_ptcl_cull: PASS\n");

@@ -11,7 +11,7 @@ typedef unsigned SceSize;
 typedef struct { int unused; } SceGxmContext;
 typedef struct { volatile unsigned int *address; uint32_t value; } SceGxmNotification;
 typedef struct { uint32_t busy_us, span_us, tail_us; uint16_t scenes, timed; } vglRtGpuFrame;
-typedef struct { uint32_t seq, frame, tag, begin_us, submit_us, vdone_us, fdone_us; uint8_t timed, vtimed, pad0, pad1; } vglRtGpuScene; // (scene timers)
+typedef struct { uint32_t seq, frame, tag, begin_us, submit_us, vdone_us, fdone_us; uint8_t timed, vtimed, lost, pad1; } vglRtGpuScene; // (scene timers)
 #define GL_FALSE 0
 #define GL_TRUE 1
 #define VGL_RT_GPU_TIMERS 8
@@ -82,7 +82,7 @@ static int scenes_test(void) {
     const uint32_t n = vglRtReadScenes(out, 8);
     assert(n == 4);
     for (uint32_t i = 0; i < n; ++i) {
-        assert(out[i].seq == i && out[i].tag == tags[i] && out[i].timed && out[i].vtimed);
+        assert(out[i].seq == i && out[i].tag == tags[i] && out[i].timed && out[i].vtimed && out[i].lost == 0);
         assert(out[i].frame == (i < 3 ? 0u : 1u));
         assert(out[i].vdone_us != 0 && out[i].fdone_us != 0 && out[i].begin_us != 0);
         assert((int32_t)(out[i].submit_us - out[i].begin_us) > 0);
@@ -120,12 +120,7 @@ int main(int argc, char **argv) {
         assert(rt_produced - rt_consumed <= RT_SCENES);
 #ifdef FIXTURE_HAS_RING_GUARD
         assert(vglRtRingDrops() == (inject_count >= RT_SCENES ? inject_count + 1 - RT_SCENES : 0));
-        rt_gpu_frame_head = 1;
-        rt_gpu_frames[0].scenes = 1;
-        rt_gpu_frames[0].timed = 1;
         vglRtGpuFrame sample;
-        assert(vglRtLastGpuFrame(&sample) == 1);
-        assert(sample.timed == (vglRtRingDrops() ? 0 : 1));
         const uint32_t drops = vglRtRingDrops();
         drain = 1;
         gpu_completed = query_fence.value;
@@ -139,8 +134,17 @@ int main(int argc, char **argv) {
         assert(rt_consumed == rt_produced);
         assert(notifications[0] == gpu_completed);
         assert(vglRtRingDrops() == drops);
-        assert(vglRtLastGpuFrame(&sample) == 1);
-        assert(sample.timed == (drops ? 0 : 1));
+        // The picture all of that belongs to ends: with drops in it, it is never handed out; the next whole one is.
+        assert(vglRtLastGpuFrame(&sample) == 0);
+        vgl_rt_frame_end();
+        submit_scene();
+        uint32_t overflows, lost, out_of_step;
+        if (!setjmp(stop_watcher)) rt_watcher(0, NULL);
+        vgl_rt_frame_end();
+        submit_scene();
+        if (!setjmp(stop_watcher)) rt_watcher(0, NULL);
+        vglRtRingStats(&overflows, &lost, &out_of_step);
+        assert(out_of_step == 0 && (overflows != 0) == (drops != 0));
         printf("PASS: ring drains and resumes recording without accepting incomplete timing; drops=%u\n", drops);
 #endif
     } else if (inject_count >= RT_SCENES) {

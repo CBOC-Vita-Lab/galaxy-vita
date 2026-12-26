@@ -98,8 +98,8 @@ bool mp_ui_local_get(int index, MpLocalRoom* out);
 bool mp_ui_join_local_room(MpConn conn, uint32_t roomId);
 
 // netx: internet play by address (no service). The host opens a room with MpHostParams.conn = MP_CONN_DIRECT; its lobby shows
-// mp_ui_host_address(). A guest types that address: mp_ui_join_address("203.0.113.7") or ("203.0.113.7:41101"; port 41100 when
-// omitted). False when the text is not a unicast IPv4 address (MpUiStatus.error = MP_ERR_ROOM_NOT_FOUND) or a session exists.
+// mp_ui_host_address(). A guest types that address: mp_ui_join_address("203.0.113.7") or ("203.0.113.7:41101"; with no port typed,
+// 41100 (PC host) and 24120 (Vita host) are both asked). False when the text is not a unicast IPv4 address (MpUiStatus.error = MP_ERR_ROOM_NOT_FOUND) or a session exists.
 enum MpAddrSource : uint8_t { MP_ADDR_SRC_NONE = 0, MP_ADDR_SRC_LAN, MP_ADDR_SRC_STUN, MP_ADDR_SRC_ROUTER };
 struct MpAddressInfo {
     char addr[24];       // "203.0.113.7:41100": what the others type; "" until known (a few seconds)

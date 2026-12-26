@@ -14,7 +14,7 @@ python3 -I - "$OUT/all.txt" <<'PY'
 import re, sys
 path = sys.argv[1]
 rx = re.compile(r"^/.*?(?=/(?:decomp|platform|vita)/)")
-drop_rx = re.compile(r"(?:^|;)_ZN3vgx6CmdBuf5clearEv$|NoInitAlloc(?:ator)?.*(?:_M_default_append|__append)")
+drop_rx = re.compile(r"(?:^|;)_ZN3vgx6CmdBuf5clearEv$|NoInitAlloc(?:ator)?.*(?:_M_default_append|__append)|NK?(?:12_GLOBAL__N_1)?(?:3vgx6beprep|.*7beprepx|.*6prepgl)")   # (the last three: GXV_BE_PREP cannot run without vitaGL; no record = not taken for cold)
 with open(path, encoding="utf-8", errors="surrogateescape") as f:
     lines = f.read().split("\n")
 n = 0

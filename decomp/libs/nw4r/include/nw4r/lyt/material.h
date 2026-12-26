@@ -47,6 +47,11 @@ namespace nw4r {
             virtual AnimationLink* FindAnimationLink(AnimTransform*);
             virtual void SetAnimationEnable(AnimTransform*, bool);
 
+#ifdef TARGET_PC
+            // (GXV_HUD_NULL) True only when a quad drawn with SetupGX(.., alpha) and these four corner colours (null: white) leaves every pixel as it was.
+            bool PortDrawsNothing(const ut::Color* pVtxColors, u8 alpha);
+#endif
+
             void Init();
             void InitBitGXNums(detail::BitGXNums*);
             void ReserveGXMem(u8 texMapNum, u8 texSRTNum, u8 texCoordGenNum, u8 tevStageNum, bool allocTevSwap, u8 indStageNum, u8 indSRTNum,

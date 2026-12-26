@@ -106,6 +106,11 @@ inline void ApplyPicture(int mode) {
     // rest sat at the even 30 for 10-20 s). Honey Hive and the other stages unchanged.
     setenv("GXV_SIM_EXACT", perf ? "1" : "0", 0);
     setenv("GXV_SPIKE_ABSORB", perf ? "2" : "0", 0);
+    // A late picture at plain 60 is paid for with one turn without a picture, not with 32 pictures at the back end's old limit (frame_pace.h PresentSync::PayAllowance; tests/pending_pay_model.cpp:
+    // one long GPU picture 18 missed refreshes -> 1; a GPU at 17.5 ms 48.8 -> 57.1 fps, at 19 ms 46.2 -> 52.6; up to 0.7 of a refresh more latency while the GPU is over). 0 = as before.
+    setenv("GXV_PENDING_PAY", perf ? "1" : "0", 0);
+    // A turn one refresh late draws and takes no retrace while the display has room for it (perf.cpp TurnElasticWanted; tests/turn_elastic_model.cpp). 0 = left out as before.
+    setenv("GXV_TURN_ELASTIC", perf ? "1" : "0", 0);
     // Trials, off by default (3.1.2 review: no matched console win; the R18 pacing pair measured lower than R17). Each can be turned on
     // by env for an A/B: the 60 <-> 30 recheck rules, the flat mip filter (no console picture comparison yet) and the particle resume.
     setenv("GXV_TRIAL_RECHECK", "0", 0);

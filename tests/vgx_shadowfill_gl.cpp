@@ -24,24 +24,27 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <vector>
 
 #include <cstdarg>
 // The basic log (GXV_SHADOW_STENCIL's "shadow-stencil:" line, every GXV_SHADOW_STENCIL_LOG_EVERY pictures): printed here as "LOG: ...".
 extern "C" void port_log_summary(const char* fmt, ...) {
-    if (!std::getenv("SF_STENCIL")) return;
+    if (!std::getenv("SF_STENCIL") && !std::getenv("GXV_BE_PREP")) return;
     char line[1200];
     va_list ap;
     va_start(ap, fmt);
     std::vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    if (std::strncmp(line, "shadow-stencil", 14) == 0 || std::strncmp(line, "stencil classes", 15) == 0) std::printf("LOG: %s\n", line);
+    if (std::strncmp(line, "shadow-stencil", 14) == 0 || std::strncmp(line, "stencil classes", 15) == 0 || std::strncmp(line, "be-prep", 7) == 0 || std::strncmp(line, "[WARN] be-prep", 14) == 0) std::printf("LOG: %s\n", line);
 }
 namespace vgx {
 bool LogEnabled() { return false; }
 unsigned g_staticBoundedFrame = 0;
+unsigned long long g_records = 0; // (all pictures: printed at the end with SF_SHV or SF_LISTVOL)
 void SubmitToBackend(CmdBuf& b) {
     for (const DrawRec& d : b.draws) g_staticBoundedFrame += d.vbuf != 0 && d.ab != 0;
+    g_records += static_cast<unsigned>(b.draws.size());
     if (std::getenv("SF_DUMP")) {
         for (size_t i = 0; i < b.cmds.size(); ++i) {
             const Cmd& c = b.cmds[i];
@@ -88,8 +91,14 @@ void Check(bool ok, const char* name) {
     std::printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) ++failures;
 }
-void BP(unsigned reg, unsigned value) { WriteBP(reg << 24 | value); }
-void XF(unsigned reg, unsigned value) { WriteXF(reg, 1, &value); }
+// SF_SHV=1 (GXV_SHV_REPEAT): consecutive volumes are sent as ShadowVolumeDrawer does with it: the far faces of each under one state between two markers, the
+// near faces' state before the second one. Any register write outside a volume ends the pass (its state goes first, then the write). Pictures must not change.
+bool Shv() { static const bool on = std::getenv("SF_SHV") && std::atoi(std::getenv("SF_SHV")) == 1; return on; }
+bool g_shvOpenT = false, g_shvInside = false;
+unsigned g_shvPasses = 0, g_shvVolumes = 0;
+void ShvEnd();
+void BP(unsigned reg, unsigned value) { if (g_shvOpenT && !g_shvInside) ShvEnd(); WriteBP(reg << 24 | value); }
+void XF(unsigned reg, unsigned value) { if (g_shvOpenT && !g_shvInside) ShvEnd(); WriteXF(reg, 1, &value); }
 void Viewport(int x, int y, int w, int h) {
     const uint32_t v[] = {f2u(w / 2.0f), f2u(-h / 2.0f), f2u(16777215.0f + 1), f2u(342.0f + x + w / 2.0f), f2u(342.0f + y + h / 2.0f), f2u(16777215.0f + 1)};
     WriteXF(0x101A, 6, v);
@@ -138,7 +147,10 @@ void Box(float x0, float x1, float y0, float y1, float z0, float z1) {
         Tri(v, c[q[0]], c[q[1]], c[q[2]]);
         Tri(v, c[q[0]], c[q[2]], c[q[3]]);
     }
-    DrawDecoded(0x90, 0, reinterpret_cast<const uint8_t*>(v.data()), static_cast<uint32_t>(v.size() / 4));
+    // SF_BOXDRAWS=2: a volume is two draws, three faces each (the game's box and line volumes are three): neither is a closed body
+    static const uint32_t parts = std::getenv("SF_BOXDRAWS") && std::atoi(std::getenv("SF_BOXDRAWS")) == 2 ? 2 : 1;
+    const uint32_t n = static_cast<uint32_t>(v.size() / 4) / parts;
+    for (uint32_t k = 0; k < parts; ++k) DrawDecoded(0x90, 0, reinterpret_cast<const uint8_t*>(v.data() + k * n * 4), n);
 }
 // Display lists in guest RAM: a unit box (positions indexed 16-bit, one matrix: the current one), and a "skinned" one whose lower half
 // uses matrix rows 3..5 and upper half rows 6..8 (a direct PNMTXIDX per vertex), as the game's skinned models are drawn.
@@ -182,7 +194,58 @@ void BoxRows(unsigned row, float x0, float x1, float y0, float y1, float z0, flo
     WriteXF(row * 4, 12, w);
 }
 constexpr uint32_t kMatIdxBase = 0x3CF3CF00u & ~0x3Fu; // (texture matrices: identity)
+// SF_LISTVOL=2: the volumes' list as the game's sphere is made: more position / normal pairs (384) than GXV_SHV_JOIN_VERTS, fewer positions (98): the unit box, each
+// face 4 x 4 squares, a normal of its own per square.
+int ListKind() { static const int k = std::getenv("SF_LISTVOL") ? std::atoi(std::getenv("SF_LISTVOL")) : 0; return k; }
+uint8_t* g_finePos = nullptr;
+uint8_t* g_fineNrm = nullptr;
+uint8_t* g_fineList = nullptr;
+uint32_t g_fineBytes = 0;
+void MakeFineList() {
+    static uint8_t mem[65536] __attribute__((aligned(64)));
+    g_finePos = mem; g_fineNrm = mem + 8192; g_fineList = mem + 16384;
+    std::vector<std::array<int, 3>> pos;
+    uint8_t* p = g_fineList;
+    *p++ = 0x90; *p++ = (6 * 16 * 6) >> 8; *p++ = (6 * 16 * 6) & 255;
+    int sq = 0;
+    const int corner[8][3] = {{0, 0, 0}, {4, 0, 0}, {4, 4, 0}, {0, 4, 0}, {0, 0, 4}, {4, 0, 4}, {4, 4, 4}, {0, 4, 4}};
+    for (const auto& f : kBoxFaces)
+        for (int u = 0; u < 4; ++u)
+            for (int v = 0; v < 4; ++v, ++sq) {
+                Put32(g_fineNrm + sq * 12, f2u(0.01f * static_cast<float>(sq))); Put32(g_fineNrm + sq * 12 + 4, f2u(1.0f)); Put32(g_fineNrm + sq * 12 + 8, f2u(-0.5f));
+                const int uv[4][2] = {{u, v}, {u + 1, v}, {u + 1, v + 1}, {u, v + 1}}, order[6] = {0, 1, 2, 0, 2, 3};
+                for (int k : order) {
+                    std::array<int, 3> at;
+                    for (int a = 0; a < 3; ++a)
+                        at[a] = corner[f[0]][a] + (corner[f[1]][a] - corner[f[0]][a]) * uv[k][0] / 4 + (corner[f[3]][a] - corner[f[0]][a]) * uv[k][1] / 4;
+                    size_t ix = 0;
+                    while (ix < pos.size() && pos[ix] != at) ++ix;
+                    if (ix == pos.size()) {
+                        pos.push_back(at);
+                        for (int a = 0; a < 3; ++a) Put32(g_finePos + ix * 12 + a * 4, f2u(0.25f * static_cast<float>(at[a])));
+                    }
+                    *p++ = static_cast<uint8_t>(ix >> 8); *p++ = static_cast<uint8_t>(ix);
+                    *p++ = 0; *p++ = static_cast<uint8_t>(sq);
+                }
+            }
+    g_fineBytes = static_cast<uint32_t>(p - g_fineList);
+    hle::RegisterGuestRam(mem, sizeof mem);
+}
 void ListBox(bool skinned) {
+    if (ListKind() == 2 && !skinned) {
+        if (!g_fineList) MakeFineList();
+        SetVcd(0, 0);
+        SetVcd(9, 3);
+        SetVcd(10, 3);
+        SetVat(0, 9, 1, 4, 0);
+        SetVat(0, 10, 0, 4, 0);
+        g.arrays[9] = {g_finePos, 98 * 12, 12, false};
+        g.arrays[10] = {g_fineNrm, 96 * 12, 12, false};
+        g.cpArrayStale = 0;
+        CallList(g_fineList, g_fineBytes);
+        SetVcd(10, 0);
+        return;
+    }
     SetVcd(0, skinned ? 1 : 0); // PNMTXIDX direct
     SetVcd(9, 3);               // position, 16-bit index
     SetVat(0, 9, 1, 4, 0);      // xyz, f32
@@ -193,13 +256,24 @@ void ListBox(bool skinned) {
     SetVcd(0, 0);
 }
 // A shadow volume drawn from the box list through matrix slot 1 (rows 3..5), then the matrix back to slot 0.
-void ListVolume(float x0, float x1, float y0, float y1, float z0, float z1) {
+bool ShvAdd(unsigned alpha);
+void ListVolume(float x0, float x1, float y0, float y1, float z0, float z1, unsigned alpha = 0x40) {
+    if (Shv()) {
+        ShvAdd(alpha);
+        BoxRows(3, x0, x1, y0, y1, z0, z1);
+        XF(0x1018, kMatIdxBase | 3);
+        ListBox(false);
+        XF(0x1018, kMatIdxBase);
+        g_cull = 0;
+        g_shvInside = false;
+        return;
+    }
     BoxRows(3, x0, x1, y0, y1, z0, z1);
     XF(0x1018, kMatIdxBase | 3);
     Persp();
     DstAlpha(false, 0);
     ZMode(true, 6, false);
-    Color(0xC0, 0xC0, 0, 0x40);
+    Color(0xC0, 0xC0, 0, alpha);
     g_cull = 1;
     Plain();
     BlendReg(1u | kAU | (1u << 5) | (1u << 8));
@@ -360,8 +434,42 @@ void Scene(bool coverSky) {
     const float w0[3] = {1.5f, -1, -9}, w1[3] = {4, -1, -9}, w2[3] = {4, 2, -9}, w3[3] = {1.5f, 2, -9};
     Quad3(w0, w1, w2, w3);
 }
+// (inside a pass, or opening one: the far faces' state; true: the caller sends its shape once and calls ShvDone)
+bool ShvAdd(unsigned alpha) {
+    if (!Shv()) return false;
+    g_shvInside = true;
+    Persp();
+    DstAlpha(false, 0);
+    ZMode(true, 6, false);
+    Color(0xC0, 0xC0, 0, alpha);
+    g_cull = 1;
+    Plain();
+    BlendReg(1u | kAU | (1u << 5) | (1u << 8));
+    if (!g_shvOpenT) { WriteBP(0xFFu << 24 | 47u | (1u << 8)); ++g_shvPasses; }
+    g_shvOpenT = true;
+    static const bool noMark = std::getenv("SF_SHV_NOMARK") != nullptr; // (the control: parts may then end inside a volume)
+    if (!noMark) WriteBP(0xFFu << 24 | 47u | (3u << 8));
+    ++g_shvVolumes;
+    return true;
+}
+void ShvEnd() {
+    g_shvInside = true;
+    const unsigned cull = g_cull; // (a write that is part of a Plain() with its own cull mode)
+    g_cull = 2;
+    Plain();
+    BlendReg(1u | (1u << 11) | kAU);
+    WriteBP(0xFFu << 24 | 47u | (2u << 8));
+    g_cull = 0;
+    Plain();
+    g_cull = cull;
+    g_shvInside = g_shvOpenT = false;
+}
 // A shadow volume (ShadowVolumeDrawer::draw): colour off, alpha ONE / ONE with one face set culled, then SUBTRACT with the other.
+// SF_LISTVOL=1: every volume from the box display list through a matrix of its own (the game's sphere and cylinder models).
+bool ListVol() { static const bool on = std::getenv("SF_LISTVOL") && std::atoi(std::getenv("SF_LISTVOL")) >= 1; return on; }
 void Volume(float x0, float x1, float y0, float y1, float z0, float z1) {
+    if (ListVol()) { ListVolume(x0, x1, y0, y1, z0, z1, g_vAlpha); return; }
+    if (ShvAdd(g_vAlpha)) { Box(x0, x1, y0, y1, z0, z1); g_cull = 0; g_shvInside = false; return; }
     Persp();
     DstAlpha(false, 0);
     ZMode(true, 6, false); // GEQUAL
@@ -544,6 +652,8 @@ std::vector<uint8_t> Frame(int n) {
         break;
     // pass24 (GXV_SHADOW_STENCIL): the stencil cases. g_vAlpha 4 is the game's volume alpha; the rest by what the picture checks.
     case 17: // overlapping volumes: the count is 2 and 3 where they overlap
+        // SF_DEEP=<n>: and n volumes wholly under the floor there: each adds and takes away at once in the game's order; all additions first would pass 255
+        for (int k = std::getenv("SF_DEEP") ? std::atoi(std::getenv("SF_DEEP")) : 0; k > 0; --k) { g_vAlpha = 4; Volume(-2.0f, 1.0f, -2.2f, -1.4f, -9.0f, -6.0f); }
         g_vAlpha = 4;
         Volume(-2.0f, 1.0f, -1.6f, 0.2f, -9.0f, -6.0f);
         Volume(-1.0f, 2.0f, -1.6f, 0.5f, -8.0f, -5.0f);
@@ -760,7 +870,9 @@ std::vector<uint8_t> Frame(int n) {
 // gpucut23: SF_HOOK=1 installs a present hook that does what the console's does for the back end (the display drawn: the EFB's next scene is
 // certainly a new one), so the depth plan (GXV_DEPTHPLAN, GXV_FIRSTCLEAR) decides the first EFB scene of every frame as on the console.
 static bool FakePresent(unsigned, int, int, int, int) { return true; }
+struct ShvSummary { ~ShvSummary() { if (Shv() || ListVol()) std::printf("volumes: %u in %u passes; draw records in all pictures %llu\n", g_shvVolumes, g_shvPasses, g_records); } };
 int main() {
+    ShvSummary shvSummary;
     const int rw = std::getenv("SF_RW") ? std::atoi(std::getenv("SF_RW")) : kEfb;
     const int rh = std::getenv("SF_RH") ? std::atoi(std::getenv("SF_RH")) : kEfb;
     if (std::getenv("SF_HOOK") && std::atoi(std::getenv("SF_HOOK")) == 1) backend::SetPresentHook(FakePresent);

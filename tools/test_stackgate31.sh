@@ -26,6 +26,12 @@ has "names the worst chain" "$tmp/o1.txt" "worst chain:"
 mut() { # dir sed-expression
   mkdir -p "$tmp/$1"; sed -E "$2" "$fx" > "$tmp/$1/a.su"
 }
+# (3.2.4) the wrapper ShowDisplay<Pace>: its own frame is counted under the chain; with the function inlined into it, its frame is the function's
+printf 'x.cpp:1:_ZN12_GLOBAL__N_111ShowDisplayIXadL_ZNS_11SyncDisplayEPvEEEEvS1_\t72\tstatic\n' > "$tmp/wrap.txt"
+mkdir -p "$tmp/m-wrap" "$tmp/m-inl"; cat "$fx" "$tmp/wrap.txt" > "$tmp/m-wrap/a.su"
+python3 -I "$gate" --su-dir "$tmp/m-wrap" > "$tmp/ow.txt" 2>&1; rc_is "a wrapper over its 64 bytes is red" 1 $?
+{ grep -v '11SyncDisplayEPv	' "$fx"; sed 's/\t72\t/\t700\t/' "$tmp/wrap.txt"; } > "$tmp/m-inl/a.su"
+python3 -I "$gate" --su-dir "$tmp/m-inl" > "$tmp/oi.txt" 2>&1; rc_is "SyncDisplay inlined into the wrapper is found" 0 $?
 mut m-pace '/PaceDisplayEPv/ s/\t336\t/\t2384\t/'          # a 2 KiB buffer back in PaceDisplay (q30cush31's tail + pose + line)
 python3 -I "$gate" --su-dir "$tmp/m-pace" > "$tmp/o2.txt" 2>&1; rc_is "2 KiB buffer in PaceDisplay is red" 1 $?
 has "names PaceDisplay" "$tmp/o2.txt" "PaceDisplay: frame 2384 bytes > budget 448"

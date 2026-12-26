@@ -125,6 +125,48 @@ void scenario(const char* name, bool missing, bool invalidEntry, bool retainErro
                 reads, errors, stream.mPrepareCount, reports);
     handle.releaseSound();
 }
+
+// A playing stream (GXV_STREAM_RECOVER=1): one block read fails. The paused voice asks for no more blocks, so the stream has to
+// ask again itself, or the music stays silent.
+void liveReadFailure(const std::string& valid) {
+    reset(false);
+    streamPath = valid;
+    Aram aram;
+    JAIStreamMgr manager(false);
+    manager.setStreamAramMgr(&aram);
+    JAIStream stream(&manager, nullptr);
+    JAISoundHandle handle;
+    stream.JAIStreamMgr_startID_(JAISoundID(0x02000001), 7, nullptr, nullptr, 0);
+    stream.attachHandle(&handle);
+    stream.lockWhenPrepared();
+    stream.prepare_();
+    stream.prepare_();
+    drain();
+    stream.prepare_();
+    JASAramStream& s = stream.inner_.aramStream;
+    JASAramStream::channelProcCallback(&s);
+    require(s._0AC && !(s._0AE & 8) && s._118 == 0, "stream is live and unmuted");
+
+    streamPath = valid + ".gone";
+    s._118++;  // (what updateChannel does with each request)
+    JASAramStream::sLoadThread->sendCmdMsg(JASAramStream::loadToAramTask, &s);
+    drain();
+    JASAramStream::channelProcCallback(&s);
+    require((s._0AE & 8) && tasks.empty(), "failed read pauses the stream; no immediate retry");
+    const unsigned block = s.mBlock, copiesBefore = copies;
+
+    for (unsigned i = 0; i < 1000; ++i) { JASAramStream::channelProcCallback(&s); drain(); }
+    require((s._0AE & 8) && s.mBlock == block && errors >= 3 && errors <= 7, "retries are paced while reads keep failing");
+
+    streamPath = valid;
+    for (unsigned i = 0; i < 201; ++i) { JASAramStream::channelProcCallback(&s); drain(); }
+    require(!(s._0AE & 8) && s._118 == 0, "stream unmutes after the card reads again");
+    require(copies == copiesBefore + 2 && s.mBlock == (block + 1) % 4, "the lost block, and only it, was loaded");
+    for (unsigned i = 0; i < 1000; ++i) { JASAramStream::channelProcCallback(&s); drain(); }
+    require(copies == copiesBefore + 2, "no further loads");
+    std::printf("live-read-failure: recovered, reads=%u errors=%u\n", reads, errors);
+    handle.releaseSound();
+}
 }
 
 // Host seams replace scheduling, disc access and hardware only. The three
@@ -222,6 +264,7 @@ int main() {
     scenario("invalid-entry-control", false, true);
     streamPath = valid;
     scenario("fresh-boot-recovery", false, false);
+    if (recoverOn) liveReadFailure(valid);
     require(unlink(valid.c_str()) == 0 && rmdir(directory) == 0, "remove only owned synthetic files");
     std::printf("PASS: %u checks, actual stream preparation; no game assets, game run or Vita evidence\n", checks);
 }

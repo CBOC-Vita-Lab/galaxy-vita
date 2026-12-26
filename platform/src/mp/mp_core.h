@@ -283,7 +283,7 @@ public:
     bool uiJoinLocal(MpConn conn, int index);
     bool uiJoinLocalRoom(MpConn conn, uint32_t roomId);   // fix2: by identity (MpLocalRoom::id)
     bool uiJoinAddress(const char* text);                   // netx: internet by address
-    bool joinDirectLocked(uint32_t ip, uint16_t port);
+    bool joinDirectLocked(uint32_t ip, uint16_t port, uint16_t altPort = 0);
     bool uiHostAddress(MpAddressInfo* out);                 // netx: what the host's lobby shows
     bool uiStart();
     void uiLeave();
@@ -598,6 +598,7 @@ private:
     MpAddr m_rejoinAddr;
     uint32_t m_directIp;         // netx: by address (guest): the host's address, kept for the reconnect path
     uint16_t m_directPort;
+    uint16_t m_directAltPort = 0;
     // thread
     MpThread m_thread;
     bool m_threadAlive, m_threadExiting, m_threadStop;

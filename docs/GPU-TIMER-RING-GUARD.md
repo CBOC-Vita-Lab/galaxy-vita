@@ -17,11 +17,15 @@ scenes still submit through the existing hardware completion fence, without
 waiting for the watcher or discarding rendering commands. Only their timing
 records are dropped. Recording resumes after the watcher drains space.
 
-After the first dropped record, GPU cost samples are treated as unknown until
-restart, including outside target-30 mode. This avoids mistaking partial GPU
-work for spare capacity. One basic-log message reports the overflow. Automatic
-quality's other signals retain their existing behavior; this does not freeze
-the renderer or promise a fixed resolution.
+Since 3.2.4 an overflow no longer ends GPU timing for the run. The library
+leaves out every picture with a dropped scene or with a scene stamped while the
+watcher was catching up, and hands out whole pictures again once the watcher is
+in step with the GPU (`gpu_timers.py`, "Recovery from an overflow"). Until then
+the GPU's time is unknown (`FrameTimes::gpuLost`): automatic quality and the
+Quality ladder hold their state, and the pacing is given no GPU figure instead
+of the last one. The first four overflows and recoveries are logged:
+`GPU timer ring overflow N` and `GPU timer recovered from overflow N after ... ms`.
+With an older library the first overflow still ends the timing until restart.
 
 ## Local Checks
 
@@ -36,7 +40,9 @@ CXX=clang++ bash tools/test_vgx_autoq.sh
 The ring test executes C extracted from the actual driver recipe under
 ASan/UBSan. It forces the producer to run while the watcher is blocked, verifies
 the guard, drains and resumes the ring, and checks that incomplete timing stays
-invalid. The OFF oracle deliberately confirms the old premature-fence defect
+invalid. A second program (`tests/vgx_gpu_timer_recover.c`) runs both watchers in
+simulated time, keeps one of them asleep past an overflow, and checks that every
+picture handed out carries its exact cost and that timing returns. The OFF oracle deliberately confirms the old premature-fence defect
 when 256 or more new scenes arrive. This is a deterministic fault injection,
 not proof that a physical console reached that backlog.
 

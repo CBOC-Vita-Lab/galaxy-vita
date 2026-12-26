@@ -24,3 +24,14 @@ inline int sceGxmMidSceneFlush(SceGxmContext*, unsigned int, SceGxmSyncObject*, 
 // compile and link cleanly, while tests defining a concrete sceGxmFinish still win overload resolution.
 template <class T = SceGxmContext>
 inline void sceGxmFinish(T*) {}
+
+// (GXV_BE_PREP, vgx_be_prep.inc) a program parameter and the default uniform buffers the context holds, as the tests' vitaGL models keep them
+enum SceGxmParameterType { SCE_GXM_PARAMETER_TYPE_F32, SCE_GXM_PARAMETER_TYPE_F16 };
+struct SceGxmProgramParameter { SceGxmParameterType type; unsigned components, arraySize, resourceIndex; };
+inline SceGxmParameterType sceGxmProgramParameterGetType(const SceGxmProgramParameter* p) { return p->type; }
+inline unsigned sceGxmProgramParameterGetComponentCount(const SceGxmProgramParameter* p) { return p->components; }
+inline unsigned sceGxmProgramParameterGetArraySize(const SceGxmProgramParameter* p) { return p->arraySize; }
+inline unsigned sceGxmProgramParameterGetResourceIndex(const SceGxmProgramParameter* p) { return p->resourceIndex; }
+inline const void *g_stubVertexUniforms = nullptr, *g_stubFragmentUniforms = nullptr;
+inline int sceGxmSetVertexDefaultUniformBuffer(SceGxmContext*, const void* b) { g_stubVertexUniforms = b; return 0; }
+inline int sceGxmSetFragmentDefaultUniformBuffer(SceGxmContext*, const void* b) { g_stubFragmentUniforms = b; return 0; }

@@ -6,6 +6,7 @@
 #include "Game/Scene/ScenarioSelectScene.hpp"
 #include "Game/Scene/SceneFactory.hpp"
 #include "Game/Scene/SceneFunction.hpp"
+#include "Game/Screen/CaptureScreenDirector.hpp"
 #include "Game/System/AudSystemWrapper.hpp"
 #include "Game/System/GameSystem.hpp"
 #include "Game/System/GameSystemFunction.hpp"
@@ -29,6 +30,9 @@
 #include "Game/MP/MpStartHold.hpp"
 #endif
 
+#ifdef TARGET_PC
+extern "C" void port_audio_load_hint(void);  // (platform/src/audio/ai_dsp.cpp)
+#endif
 #if defined(__vita__)
 extern "C" void port_debug_dump_threads(void);
 // (platform/src/port/perf.cpp) the stage being loaded, for the renderer's stage warm-up (GXV_STAGEWARM)
@@ -115,6 +119,13 @@ void GameSystemSceneController::checkRequestAndChangeScene() {
         mSpine->setNerve(mNextNerve);
         mNextNerve = nullptr;
     }
+#ifdef TARGET_PC
+    // (jingle, #56: GXV_AUDIO_LOADQ_MS, platform/src/audio/ai_dsp.cpp) a scene is changing: audio may queue deeper. Not while the player
+    // is choosing a star over the load: the menu's sounds would be late.
+    if (!isCurrentNerve(GET_NERVE(GameSystemSceneController, GameSystemSceneControllerNormal)) && !mScenarioSelectScene->isScenarioSelecting()) {
+        port_audio_load_hint();
+    }
+#endif
 
 #if defined(__vita__)
     static unsigned reported = 0;
@@ -476,6 +487,11 @@ void GameSystemSceneController::exeDestroyScene() {
         // objects (TalkPeekZ: a crash at a stage entry with mode 4 on 3 Nov): it finishes before anything of the scene goes)
         port_gx_drawdone_settle(0);
         portPostGuidanceKeep(nullptr);  // rev32 F2: on the game thread too, before the scene goes (destroyScene's call runs on the async thread)
+        if (GameSystemObjHolder* pObjHolder = SingletonHolder< GameSystem >::get()->mObjHolder) {
+            if (pObjHolder->mCaptureScreenDirector != nullptr) {
+                pObjHolder->mCaptureScreenDirector->portSceneGone();  // (GXV_CAPTURE_FRESH: the screen-capture timing the scene leaves behind)
+            }
+        }
         port_hrw_scene_drop();  // (crash1114: GXV_HRW's late partial draw follows the update this destroy runs in; it must find no scene, not this one)
         port_anim_flush_stale(1);  // (GXV_ANIM_LOD, GXV_DL_LAZY) the scene's actors and models go with its heap: forget them
         port_dl_flush_stale(1);

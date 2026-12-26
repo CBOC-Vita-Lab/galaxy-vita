@@ -17,3 +17,4 @@ done
   "$root/platform/vgx/src/vgx_autoq.cpp" -o "$out/vgx_async_link_backend" -lpthread
 for m in 0 1 2; do "$out/vgx_async_link_backend" $m; done
 GXV_MISS_STANDIN=0 "$out/vgx_async_link_backend" 1   # (tests31: hitch33's default stands the draws in; 0 is nohitch26's skip)
+GXV_STANDIN_SHAPE=0 "$out/vgx_async_link_backend" 1   # (the look-alike of 3.2.3: any program of the vertex shader)

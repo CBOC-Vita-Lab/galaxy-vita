@@ -23,6 +23,7 @@ extern "C" int port_gx_drawdone_must_wait(int point);
 extern "C" void port_gx_drawdone_waited(int64_t ns);
 extern "C" void port_gx_drawdone_settle(int point);
 extern "C" void GXWaitDrawDone(void);
+extern "C" int port_frameskip_two_in_one(void);  // (perf.cpp, GXV_TURN_ELASTIC)
 // GXV_DRAWDONE_OTHER (port/drawdone_other.h): the thread that arms the deferred wait (the game thread), set at its first arm.
 static OSThread* sDrawDoneOwner = nullptr;
 #endif
@@ -201,7 +202,10 @@ void MainLoopFramework::exchangeXfb_triple() {
         // takes interrupts at safe points, which this loop had none of, so
         // the game hung here for good (a black cinematic after the first
         // Grand Star).
+        // (GXV_TURN_ELASTIC: a turn that pays a lost refresh back begins in the same refresh as the one before it. These buffers
+        //  only carry an index on the port, the renderer shows its own pictures: the wait would undo what the turn gains.)
         if (nextIdx == ::getDisplayingXfbIndex()) {
+            if (port_frameskip_two_in_one()) break;
             port_host_sleep_ns(200000);
             port_irq_poll();
         }

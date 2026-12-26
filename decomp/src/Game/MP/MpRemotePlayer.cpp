@@ -42,6 +42,7 @@
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/Util/MutexHolder.hpp"
 #include <JSystem/J3DGraphAnimator/J3DMtxBuffer.hpp>
+#include <stdlib.h>
 #include <string.h>
 #include "port/mp_prof.h"
 
@@ -1266,7 +1267,28 @@ void MpRemotePlayer::drawPuppet() const {
     // wave8: reset J3D's VCD/VAT cache before directDraw() so custom GX drawers (SpinDriverPathDrawer during fly-ins)
     // can never leave a stale VCD active when Luigi's skinned Body1_v (GX_VA_PNMTXIDX) is drawn.
     J3DShape::resetVcdVatCache();
+    // eyes324 (GXV_FP_EYES, as in MarioActorDraw): the see-through list paints "EyeLid_v" whole (its opening is cut out by the alpha
+    // test alone, which the list turns off), so the eyeballs under it turn blank white. A puppet never swaps the lid's picture, so
+    // it is always the open one: leave the lid out of the see-through draw.
+    J3DShapePacket* lidPacket = nullptr;
+    static const bool sFpEyes = [] {
+        const char* e = getenv("GXV_FP_EYES");
+        return e == nullptr || *e != '0';
+    }();
+    if (sFpEyes && mDLGhost && (!isCosmic() || raceGhost || arrivalAlpha() != 0xFF)) {   // (the same draws that set the list above)
+        const u16 lid = MR::getMaterialNo(model, "EyeLid_v");
+        if (lid < model->getModelData()->getMaterialNum()) {
+            J3DShapePacket* packet = model->getMatPacket(lid)->getShapePacket();
+            if (packet != nullptr && (packet->mFlags & 0x10) == 0) {
+                packet->mFlags |= 0x10;
+                lidPacket = packet;
+            }
+        }
+    }
     model->directDraw(nullptr);
+    if (lidPacket != nullptr) {
+        lidPacket->mFlags &= ~0x10;
+    }
     for (int i = 0; i < nShapes; i++) {
         if (touched[i]) {
             data->getShapeNodePointer((u16)i)->mFlags = saved[i];
