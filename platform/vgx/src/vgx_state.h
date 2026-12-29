@@ -711,6 +711,8 @@ void PassCheckReport(FILE* f);           // result of GXV_PASSCHECK=1, for the s
 void TexCacheEndFrame();                 // frees least recently used textures when over the budget
 void SetTextureBudget(uint64_t bytes);   // RGBA8 bytes of guest textures to keep; 0 = unlimited (also GXV_TEXBUDGET=<MiB>)
 uint32_t AcquireCopyTexture(const void* dest, uint16_t w, uint16_t h, uint32_t fmt);
+bool IsCopyAddress(const void* p); // (GXV_IND_FLAT_KEEP) an EFB copy was made to this address
+bool CopyFromEarlierPicture(const void* p); // an EFB copy's address whose last copy was not made in this picture
 uint32_t AllocTextureId(); // a back-end texture id that belongs to no guest texture (copy atlases)
 void DestroyCopyTexture(const void* dest);
 // polish23 (GXV_COPY_DROP): the EFB-copy textures with a destination in [lo, hi) (a destroyed scene heap): counted, freed when `drop`.
@@ -903,6 +905,7 @@ void CapReadCounters(uint64_t out[7]); // (tests) GXV_CAPREAD: pictures, whole-E
 void PrevCapCounters(uint64_t out[16]); // (tests) GXV_PREVCAP: pictures, marked, left out, reader draws redirected, earlier-picture readers redirected, keeps, refusals (no previous, cut, alpha, atlas, no reader, shape, direct, skipped)
 void IndCapCounters(uint64_t out[8]); // (tests) GXV_INDCAP_SKIP totals: pictures, marked, left out, kept, left out by the half rate, stale reads,
                                        // kept for readers of the previous picture's capture (PREDICT / HOLD), such reads
+uint64_t IndCapCoverCount(); // (tests) GXV_INDCAP_COVER: captures the half rate would have left out, made because their readers cover much of the picture
 void IndCapDecayCounters(uint64_t out[3]); // (tests) GXV_INDCAP_DECAY: left out after the latch ended, still made; GXV_INDCAP_HALF_PRE: left out
 void IndCapRunCounters(uint64_t out[4]); // (tests) GXV_INDCAP_REFRESH made, kept in the warm-up, kept for a learned stage, stages learned
 uint64_t TevInPrewrapKeys(); // (tests) GXV_TEVIN_PREWRAP: fragment keys built with a wrapped-copy row

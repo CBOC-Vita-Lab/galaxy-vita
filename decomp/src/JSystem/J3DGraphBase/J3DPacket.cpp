@@ -256,6 +256,9 @@ bool J3DPortDiffKeepOn() {
 bool J3DPortMatMergeOn() {
     return PORT_HOT_KNOB(bool, j3dPortEnv("GXV_J3D_MATMERGE", 1) != 0);
 }
+int J3DPortMatMergeMode() {
+    return PORT_HOT_KNOB(int, j3dPortEnv("GXV_J3D_MATMERGE", 1));
+}
 bool J3DPortDiffSkipOn() {
     return PORT_HOT_KNOB(bool, j3dPortEnv("GXV_J3D_DIFFSKIP", 1) != 0);
 }
@@ -342,10 +345,10 @@ extern "C" void port_j3d_picture_begin(void) {
         const double n = 300.0;
         port_log_summary("j3d lists: per picture %.1f material lists (%.1f merged with a differed list, GXV_J3D_MATMERGE), differed lists %.1f sent, "
                  "%.1f merged, %.1f not sent (GXV_J3D_DIFFSKIP); merged lists made %.2f; differed lists made %.1f, %.1f of them unchanged "
-                 "and not stored (GXV_J3D_DIFFKEEP)",
+                 "and not stored (GXV_J3D_DIFFKEEP); so far %u merged lists without room, %u WRONG (GXV_J3D_MATMERGE=2)",
                  drawers / n, (c.matMerged - b.matMerged) / n, (c.diffSent - b.diffSent) / n, (c.diffMerged - b.diffMerged) / n,
                  (c.diffSkipped - b.diffSkipped) / n, (c.mergeWrites - b.mergeWrites) / n, (c.diffMade - b.diffMade) / n,
-                 (c.diffKept - b.diffKept) / n);
+                 (c.diffKept - b.diffKept) / n, static_cast< unsigned >(c.mergeNoRoom), static_cast< unsigned >(c.mergeWrong));
     }
     sJ3DPortLogBase = c;
     if (J3DPortSortMode() != 0) {

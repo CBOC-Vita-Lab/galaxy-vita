@@ -93,4 +93,15 @@ grep -q "^long: .*returned to the spares [1-9]" "$out/dyn_long_fixed.log" || { e
 run dyn_off_long 1 GXV_EFBSWAP=1 DD_RUNGS=1 GXV_AUTOQ=1 DD_LONG=600
 grep -q "^long: .*returned to the spares 0," "$out/dyn_off_long.log" || { echo "FAILED: without GXV_DD_DYN something was returned"; exit 1; }
 echo "PASS GXV_DD_DYN long run: display textures held by plain textures 0 (without the fix: many), count bounded, switch off changes nothing"
+# GXV_DD_DYN_SWAP: three captures a picture, then too little video memory for a new display texture. 0: every hand-over is refused from there on (also after the memory is back, until
+# the cool-down ends); 1: all are made, with plain buffers. The same pictures as with the switch off.
+low="GXV_EFBSWAP=1 GXV_EFBSWAP2=1 DD_LOWVRAM=1"
+run low_off 0 $low > /dev/null
+run low_old 1 $low GXV_HRW=5 GXV_DD_DYN=1 GXV_DD_DYN_SWAP=0 > /dev/null
+run low_new 1 $low GXV_HRW=5 GXV_DD_DYN=1 GXV_DD_DYN_SWAP=1 > /dev/null
+for t in low_off low_old low_new; do grep "^lowvram [0-9]" "$out/$t.log" > "$out/$t.pic"; [[ $(wc -l < "$out/$t.pic") == 90 ]] || { echo "FAILED: $t: pictures missing"; exit 1; }; grep "^lowvram:" "$out/$t.log" | sed "s/^/$t /"; done
+cmp "$out/low_off.pic" "$out/low_old.pic" && cmp "$out/low_off.pic" "$out/low_new.pic" || { echo "FAILED: pictures differ"; exit 1; }
+grep -q "little video memory 0$" "$out/low_old.log" || { echo "FAILED: the refusal is not reproduced (the check proves nothing)"; exit 1; }
+grep -q "little video memory 108$" "$out/low_new.log" || { echo "FAILED: a hand-over was refused"; exit 1; }
+echo "PASS little video memory: every hand-over made (GXV_DD_DYN_SWAP=1), the same pictures"
 echo "direct-display GL: all runs passed"

@@ -20,6 +20,7 @@
 #include "port/draw_pipe.h"  // (GXV_DRAWPIPE, drawpipe24: a drawer's packets from the live list or from a frame frozen at the hand-over)
 #include "port/gx_fifo.h"  // (GXV_REPLAY25: the stream's write position)
 #include "port/array_skip.h"
+#include "port/gx_dedup.h"  // (GXV_GX_DEDUP: the merged list's call)
 #include "port/shapecull_math.h"  // (cpu24: the plane test, with a host test against the original)
 #include "port/fpbits.h"  // (neonbox40: shapecull::Out and the front end compare floats without vcmp / vmrs)
 #include <cmath>
@@ -33,6 +34,11 @@
 #include <cstdio>
 extern "C" void port_log_summary(const char* fmt, ...);  // (port_log is a no-op in the player build, PORT_RUNTIME_DIAGNOSTICS=0: census lines go to log.txt through port_log_summary)
 extern "C" u32 __PortGXDrawSerial;  // (GXDisplayList.c)
+#include <JSystem/JKernel/JKRSolidHeap.hpp>
+namespace MR {  // (MemoryUtil.cpp; weak: the host tests that link this file have no scene)
+    JKRSolidHeap* getSceneHeapNapa() __attribute__((weak));
+    JKRSolidHeap* getSceneHeapGDDR3() __attribute__((weak));
+}  // namespace MR
 #endif
 
 DrawBufferShapeDrawer::DrawBufferShapeDrawer(J3DMaterial* pMaterial, J3DMatPacket* pMatPacket)
@@ -47,6 +53,11 @@ DrawBufferShapeDrawer::DrawBufferShapeDrawer(J3DMaterial* pMaterial, J3DMatPacke
     mMergedQuietUntil = 0;
     mMergedChanges = 0;
     mMergedGen = 0;
+    mMergedMatObj = nullptr;
+    mMergedDiffObj = nullptr;
+    mMergedMatVer = 0;
+    mMergedDiffVer = 0;
+    mMergedSerial = 0;
     mPortSerial = 0;
     mPortFamily = nullptr;
 #endif
@@ -1259,9 +1270,10 @@ extern "C" void port_gx_call_prologue(void);  // RVL_SDK/gx/GXDisplayList.c
 //   GXV_J3D_MATMERGE=1 (default): when the first packet has a differed list, no light and no user list, the material's list and
 //     that differed list are one call of a list holding both, one after the other (callMergedList). The differed list then comes
 //     before loadPreDrawSetting's writes (CP registers, XF 0x1008 / 0x1018 / 0x1019) instead of after them: it must write none of
-//     them, and nothing between reads a register (no draw). The merged list is in the drawer's heap (guest memory, as the front
-//     end's list cache needs), made when the two lists' bytes change, and called only from the picture after it was made, when
-//     its bytes are still those of the two lists (compared on every call). It is never written in a picture that follows one that
+//     them, and nothing between reads a register (no draw). The merged list is in the scene's large heap (guest memory, as the front
+//     end's list cache needs; GXV_J3D_MERGEHEAP, makeMergedList), made when the two lists' bytes change, and called only from the
+//     picture after it was made, when its bytes are still those of the two lists (their versions are the same, J3DDisplayListObj::
+//     mPortVer, or the bytes are compared; 2 compares at every call and counts). It is never written in a picture that follows one that
 //     called it: the front end may still be reading the picture before (the guarantee J3D's own double buffers rely on).
 //     Lists that keep changing (animated materials) are left alone for 300 pictures after three changes in a row.
 //   GXV_J3D_DIFFSKIP=1 (default): a differed list with the bytes of the last one sent (instances of a model in the same state) is not
@@ -1423,8 +1435,18 @@ void portDrawPortImpl(const DrawBufferShapeDrawer* pDrawer, const Packets& rPack
             if (rPackets.hidden(i)) vB = vB * 31u + static_cast< u32 >(i) + 1u;
         }
     }
+    // (a first packet left out of this picture, GXV_PLANT_DRAWCULL / GXV_SHAPECULL: its differed list is not sent below, so it must not be merged
+    // either; the shape's test is made once, its answer kept for the loop)
+    const u32 cullPicture = J3DPortPicture();
+    int firstOut = -1;
+    const auto firstDrawn = [&]() {
+        if (rPackets.culled(0, cullPicture)) return false;
+        firstOut = rPackets.shapeOut(0) ? 1 : 0;
+        return firstOut == 0;
+    };
     if (J3DPortMatMergeOn() && mNumPackets > 0 && firstUser == nullptr && !rPackets.hasLight(0) && !rPackets.hidden(0) &&
-        firstPacket->mpDisplayListObj != nullptr && pDrawer->callMergedList(mMatPacket->mpDisplayListObj, firstPacket->mpDisplayListObj, rPackets.ext())) {
+        firstPacket->mpDisplayListObj != nullptr && firstDrawn() &&
+        pDrawer->callMergedList(mMatPacket->mpDisplayListObj, firstPacket->mpDisplayListObj, rPackets.ext())) {
         mergedDiff = firstPacket->mpDisplayListObj;
         ++st.matMerged;
     } else if (nativeOn) {
@@ -1455,7 +1477,6 @@ void portDrawPortImpl(const DrawBufferShapeDrawer* pDrawer, const Packets& rPack
     // shape: its light loader still runs (the light group's state is the next packets'), its differed list and its shape are not sent.
     // What a hidden shape does in the original (the same branch), so the state the packets after it see is the one they see after a
     // hidden one; and a model outside the view pyramid puts no pixel in the picture.
-    const u32 cullPicture = J3DPortPicture();
     // (GXV_REPLAY25, above: the live drawers' shape draws, replayed from the bytes the last picture wrote when the words they depend on repeat)
     replay25::Ctx replayCtx;
     bool replayOn = false;
@@ -1501,7 +1522,7 @@ void portDrawPortImpl(const DrawBufferShapeDrawer* pDrawer, const Packets& rPack
                 last = nullptr;
             }
 
-            if (!rPackets.hidden(idx) && !rPackets.culled(idx, cullPicture) && !rPackets.shapeOut(idx)) {
+            if (!rPackets.hidden(idx) && !rPackets.culled(idx, cullPicture) && !(idx == 0 && firstOut >= 0 ? firstOut != 0 : rPackets.shapeOut(idx))) {
                 PortCensusModelBegin(packet);
                 PortHrwTagScope hrwTag(packet);  // (GXV_HRW, hrw28)
                 J3DDisplayListObj* dl = packet->mpDisplayListObj;
@@ -1662,9 +1683,25 @@ bool DrawBufferShapeDrawer::callMergedList(J3DDisplayListObj* pMatDL, J3DDisplay
     }
     // (the block: the merged list's room, matSize + diffSize + 0x80, then the copy of the two lists)
     const u32 room = matSize + diffSize + 0x80;
-    if (mMergedMatSize == matSize && mMergedDiffSize == diffSize && memcmp(mMergedDL + room, mat, matSize) == 0 &&
-        memcmp(mMergedDL + room + matSize, diff, diffSize) == 0) {
-        // (made in an earlier picture from these bytes)
+    bool made = mMergedMatSize == matSize && mMergedDiffSize == diffSize;
+    if (made) {
+        // (made in an earlier picture from these bytes: the same two lists at the same versions, or the bytes compared)
+        const bool known = mMergedMatObj == pMatDL && mMergedDiffObj == pDiffDL && mMergedMatVer == pMatDL->mPortVer &&
+                           mMergedDiffVer == pDiffDL->mPortVer && mMergedSerial == mPortSerial;
+        if (!known || __builtin_expect(J3DPortMatMergeMode() == 2, 0)) {
+            made = memcmp(mMergedDL + room, mat, matSize) == 0 && memcmp(mMergedDL + room + matSize, diff, diffSize) == 0;
+            if (made) {
+                mMergedMatObj = pMatDL;
+                mMergedDiffObj = pDiffDL;
+                mMergedMatVer = pMatDL->mPortVer;
+                mMergedDiffVer = pDiffDL->mPortVer;
+                mMergedSerial = mPortSerial;
+            } else if (known) {
+                ++gJ3DPortListStats.mergeWrong;
+            }
+        }
+    }
+    if (made) {
         mMergedChanges = 0;
         mMergedLastCall = picture;
         const int nat = J3DPortNativeMode();
@@ -1674,7 +1711,12 @@ bool DrawBufferShapeDrawer::callMergedList(J3DDisplayListObj* pMatDL, J3DDisplay
             port_gx_call_bracketed(mMergedDL, mMergedSize, static_cast< u32 >(reinterpret_cast< uintptr_t >(mMergedDL)), vA, mPortSerial, ext,
                                    2u | (pDiffDL->mPortKinds << 8));
         } else {
+            // (as J3DDisplayListObj::callDL: no CP command in it, see below)
+            __PortArrKeep = 1;
+            PORT_GXDD_KEEP(PORT_GXDD_BUMP_NOCP);
             GXCallDisplayList(mMergedDL, mMergedSize);
+            PORT_GXDD_KEEP(0);
+            __PortArrKeep = 0;
         }
         return true;
     }
@@ -1682,13 +1724,16 @@ bool DrawBufferShapeDrawer::callMergedList(J3DDisplayListObj* pMatDL, J3DDisplay
     if (mMergedLastCall != 0 && mMergedLastCall + 1 >= picture) {
         return false;
     }
+    // (the drawers of a scene ask for the first time in one picture: their next tries are spread over 64, not made in one again)
+    const u32 spread = static_cast< u32 >(reinterpret_cast< uintptr_t >(this) >> 4) & 63u;
     if (++mMergedChanges >= 3) {
         mMergedChanges = 0;
-        mMergedQuietUntil = picture + 300;  // (an animated material: its differed list changes on every picture)
+        mMergedQuietUntil = picture + 300 + spread;  // (an animated material: its differed list changes on every picture)
         return false;
     }
-    if (!J3DPortMergeable(J3DPortScanDL(mat, matSize), J3DPortScanDL(diff, diffSize))) {
-        mMergedQuietUntil = picture + 600;
+    const u32 matFlags = J3DPortScanDL(mat, matSize);
+    if ((matFlags & J3DPortDL_CP) != 0 || !J3DPortMergeable(matFlags, J3DPortScanDL(diff, diffSize))) {
+        mMergedQuietUntil = picture + 600 + spread;
         return false;
     }
     if (gPortPipeOverlap) {
@@ -1716,14 +1761,30 @@ void DrawBufferShapeDrawer::makeMergedList(J3DDisplayListObj* pMatDL, J3DDisplay
     if (mMergedDL == nullptr || mMergedCap < room + matSize + diffSize) {
         // In the heap that holds the drawer (the scene's), and only with room to spare there; not freed (the old one may be read by
         // the front end still), the heap goes with the scene.
+        // GXV_J3D_MERGEHEAP=0 (default): the scene's heaps are solid ones, so the test for an expanding heap never holds in the game and no
+        // list is ever merged. 1: the block of a drawer in a scene heap comes from the scene's large one, which keeps 2 MiB (as
+        // PortPlantMerge does). 0 until a console run has shown "WRONG 0" with GXV_J3D_MATMERGE=2 and a gain with 1.
         static const u32 kRoomLeft = 0x40000;
+        static const u32 kSceneRoomLeft = 2u << 20;
+        static const bool sSceneHeap = []() {
+            const char* e = getenv("GXV_J3D_MERGEHEAP");
+            return e != nullptr && *e != '\0' && atoi(e) != 0;
+        }();
         const u32 cap = (room + matSize + diffSize + 0x7F) & ~0x1Fu;
         JKRHeap* heap = JKRHeap::findFromRoot(const_cast< DrawBufferShapeDrawer* >(this));
         void* p = nullptr;
-        if (heap != nullptr && heap->getHeapType() == 'EXPH' && heap->getFreeSize() >= static_cast< s32 >(cap + kRoomLeft)) {
-            p = JKRHeap::alloc(cap, 0x20, heap);
+        if (heap != nullptr && heap->getHeapType() == 'EXPH') {
+            if (heap->getFreeSize() >= static_cast< s32 >(cap + kRoomLeft)) {
+                p = JKRHeap::alloc(cap, 0x20, heap);
+            }
+        } else if (heap != nullptr && sSceneHeap && MR::getSceneHeapGDDR3 != nullptr) {
+            JKRHeap* const big = MR::getSceneHeapGDDR3();
+            if (big != nullptr && (heap == big || heap == MR::getSceneHeapNapa()) && big->getFreeSize() >= static_cast< s32 >(cap + kSceneRoomLeft)) {
+                p = JKRHeap::alloc(cap, 0x20, big);
+            }
         }
         if (p == nullptr) {
+            ++gJ3DPortListStats.mergeNoRoom;
             mMergedQuietUntil = picture + 3600;
             return;
         }
@@ -1741,6 +1802,11 @@ void DrawBufferShapeDrawer::makeMergedList(J3DDisplayListObj* pMatDL, J3DDisplay
     mMergedSize = size;
     mMergedMatSize = matSize;
     mMergedDiffSize = diffSize;
+    mMergedMatObj = pMatDL;
+    mMergedDiffObj = pDiffDL;
+    mMergedMatVer = pMatDL->mPortVer;
+    mMergedDiffVer = pDiffDL->mPortVer;
+    mMergedSerial = mPortSerial;
     DCStoreRange(mMergedDL, size);  // (the front end's list cache learns the new bytes)
     ++mMergedGen;
     ++gJ3DPortListStats.mergeWrites;

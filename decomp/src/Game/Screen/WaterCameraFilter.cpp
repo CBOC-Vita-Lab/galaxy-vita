@@ -5,6 +5,7 @@
 #include "Game/Screen/MissLayout.hpp"
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/Util/DemoUtil.hpp"
+#include "Game/Util/DrawUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
 #include "Game/Util/MathUtil.hpp"
 #include "Game/Util/MemoryUtil.hpp"
@@ -159,7 +160,50 @@ void WaterCameraFilter::rehearse() {
 }
 #endif
 
+#ifdef TARGET_PC
+// GXV_WATERCAM_BLEND (default 1; 0 = as 3.2.4): the filter without its copy of the picture. It draws, over the whole screen, copy - water colour, blended by the effect's alpha. In
+// Performance the copy is read without the wobble (GXV_IND_FLAT), so at every pixel copy = picture and the sum is picture - alpha x water colour: one flat quad, subtracted. No copy
+// of the EFB (a scene less), no second and third full-screen layer. The same picture where the water colour does not exceed it or the alpha is 255 (always but for the 12 pictures of
+// the fade); there at most alpha x colour (up to 50 levels, in the dark) x (1 - alpha) darker. The program is MR::fillScreen's: no new shader.
+static bool WaterFilterBlend() {
+    static const bool on = [] {
+        const char* e = getenv("GXV_WATERCAM_BLEND");
+        const char* f = getenv("GXV_IND_FLAT");
+        return !(e != nullptr && *e == '0') && f != nullptr && *f != 0 && *f != '0';
+    }();
+    return on;
+}
+
+bool WaterCameraFilter::portDrawBlend() const {
+    if (!WaterFilterBlend()) {
+        return false;
+    }
+    const int alpha = static_cast< u8 >(mWaterAlpha);
+    const Color8 sub((mWaterColor.r * alpha + 127) / 255, (mWaterColor.g * alpha + 127) / 255, (mWaterColor.b * alpha + 127) / 255, 255);
+    static bool sLogged = false;
+    if (!sLogged) {
+        sLogged = true;
+        port_log_summary("water-filter: GXV_WATERCAM_BLEND=1: the underwater filter subtracts the water's colour from the picture itself (no copy of it)");
+    }
+    if (sub.r != 0 || sub.g != 0 || sub.b != 0) {  // (near the surface the water has no colour: nothing to draw)
+        GXSetTevDirect(GX_TEVSTAGE0);
+        GXSetNumIndStages(0);
+        GXSetBlendMode(GX_BM_SUBTRACT, GX_BL_ONE, GX_BL_ONE, GX_LO_NOOP);
+        MR::fillScreen(sub.mGXColor);
+        GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+    }
+    MR::loadProjectionMtx();
+    MR::loadViewMtx();
+    return true;
+}
+#endif
+
 void WaterCameraFilter::drawBody() const {
+#ifdef TARGET_PC
+    if (portDrawBlend()) {
+        return;
+    }
+#endif
     GXRenderModeObj* pRenderMode = JUTVideo::getManager()->getRenderMode();
     GXSetCopyFilter(GX_FALSE, pRenderMode->sample_pattern, GX_FALSE, pRenderMode->vfilter);
 #ifdef TARGET_PC

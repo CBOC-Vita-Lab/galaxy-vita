@@ -38,6 +38,9 @@ int main(int argc, char** argv) {
     expect[h+20]=expect[h+24]=1;
     Bytes got=b;
     assert(apply(got) && got==expect && !apply(got));
+    Bytes levels=b,unbiased=b;
+    unbiased[h+26]=0;
+    assert(port::titlecloud::BaseCloud(levels.data(),levels.size(),true) && levels==unbiased);
     for (size_t i=0;i<b.size();++i) {
         Bytes truncated(b.begin(),b.begin()+i);const auto orig=truncated;
         assert(!apply(truncated) && orig==truncated);

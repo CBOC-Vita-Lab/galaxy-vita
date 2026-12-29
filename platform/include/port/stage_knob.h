@@ -274,6 +274,7 @@ inline constexpr Desc kDesc[] = {
     {"indcap_skip", "GXV_INDCAP_SKIP", 0, 2, 'E', 'a', -1e9f, 0, 'x'},
     {"scenes_dry", "GXV_SCENES25_DRY", 0, 7, 'E', 'a', -1e9f, 0, 'x'},
     {"indcap_half", "GXV_INDCAP_HALFRATE", 0, 2, 'U', 'a'},
+    {"indcap_cover", "GXV_INDCAP_COVER_STAGE", 0, 1000, 'U', 'a'},   // (#60: no half rate where the capture's readers cover this many thousandths of the picture; GXV_INDCAP_COVER in env.txt wins)
     {"indcap_vis", "GXV_INDCAP_VIS", 0, 2, 'E', 'a', -1e9f, 0, 'x'},   // indvis38: the Indirect capture left out when every reader is invisible (1; 2 counts only)
     {"indcap_refresh", "GXV_INDCAP_REFRESH", 0, 100000, 'U', 'a', -1e9f, 0, 'b', 0, -1e9f, 1e9f},
     {"clearq", "GXV_CLEARQ", 0, 3, 'E', 'a', -1e9f, 0, 'x'},

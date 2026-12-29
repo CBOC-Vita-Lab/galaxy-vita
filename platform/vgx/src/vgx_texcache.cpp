@@ -223,6 +223,7 @@ struct CopyEntry {
     uint32_t texId = 0;
     uint16_t w = 0, h = 0;
     uint32_t fmt = 0;
+    uint64_t frame = 0; // the picture of the last copy into it
 };
 
 std::unordered_map<Key, Entry, KeyHash> g_cache;
@@ -350,11 +351,13 @@ uint64_t g_tlutHash[kTlutSlots] = {};
 uint32_t g_tlutSeen[kTlutSlots] = {};
 
 inline bool IsPow2(uint32_t v) { return v && !(v & (v - 1)); }
-// GXV_NPOT_MIRROR (vgx_npotmirror.h): `out` has the game's wrap modes. true: the mirror along the power-of-two side stays asked for (the caller
-// must see to it that the texture is a resampled one, Entry::npotPot, or drop the mirror); the odd side only clamps, as before.
+// GXV_NPOT_MIRROR / GXV_NPOT_WRAP (vgx_npotmirror.h): `out` has the game's wrap modes. true: the mirror or repeat along the power-of-two side stays asked for (the
+// caller must see to it that the texture is a resampled one, Entry::npotPot, or drop it); the odd side only clamps, as before.
 inline bool NpotMirrorWrap(const TexObj& o, TexBind& out) {
-    const bool on = VGX_KNOB(EnvInt("GXV_NPOT_MIRROR", 1) != 0) != 0;
-    if (!on || !npotmirror::Wanted(o.width, o.height, out.wrapS == WRAP_MIRROR, out.wrapT == WRAP_MIRROR)) return false;
+    if (IsPow2(o.width) == IsPow2(o.height)) return false;
+    const bool mirror = VGX_KNOB(EnvInt("GXV_NPOT_MIRROR", 1) != 0) != 0, repeat = VGX_KNOB(EnvInt("GXV_NPOT_WRAP", 1) != 0) != 0;
+    if (!(mirror && npotmirror::Wanted(o.width, o.height, out.wrapS == WRAP_MIRROR, out.wrapT == WRAP_MIRROR)) &&
+        !(repeat && npotmirror::WantedRepeat(o.width, o.height, out.wrapS == WRAP_REPEAT, out.wrapT == WRAP_REPEAT))) return false;
     (IsPow2(o.width) ? out.wrapT : out.wrapS) = WRAP_CLAMP;
     return true;
 }
@@ -757,8 +760,15 @@ uint32_t AcquireCopyTexture(const void* dest, uint16_t w, uint16_t h, uint32_t f
     CopyEntry& c = g_copies[dest];
     if (!c.texId) { c.texId = g_nextTexId++; ++g_copiesGen; }
     c.w = w; c.h = h; c.fmt = fmt;
+    c.frame = CurrentFrame();
     return c.texId;
 }
+bool CopyFromEarlierPicture(const void* p) {
+    const CopyEntry* c = p ? FindCopy(p) : nullptr;
+    return c && c->frame != CurrentFrame();
+}
+bool IsCopyAddress(const void* p) { return p && FindCopy(p) != nullptr; }
+extern "C" int vgx2_is_copy(const void* p) { return g_copies.count(p) ? 1 : 0; }
 
 // polish23 (8 Nov; GXV_COPY_DROP, vgx_galaxy.cpp port_vgx_scene_heaps_gone): the EFB-copy textures whose destination lies in
 // [lo, hi), a destroyed scene's heap. Nothing calls DestroyCopyTexture: an entry and its back-end render texture (video memory, the copy's
@@ -878,7 +888,7 @@ texid::Budget& OpenBudget() {   // (read at first use, after entry.cpp's setenv:
 double OpenWindowMs() { static const double v = static_cast<double>(std::max(0L, EnvInt("GXV_TEXWARM_OPEN_S", 3))) * 1000.0; return v; }
 
 // The game thread's reports (port_texwarm_cand, below) wait here for the front end.
-struct RawCand { uint32_t key, serial, addr; uint16_t w, h; uint8_t fmt, mips, minF, maxLod8; uint32_t order; };
+struct RawCand { uint32_t key, serial, addr; uint16_t w, h; uint8_t fmt, mips, minF, maxLod8, wraps; uint32_t order; };
 std::mutex g_inMu;
 std::vector<RawCand> g_inbox;
 bool g_inDone = false;
@@ -1161,6 +1171,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
         upload = true;
     }
     if (npotMirror && !e.npotTried && !e.hd) upload = true; // (GXV_NPOT_MIRROR: uploaded before by a bind that did not mirror it, or by a warm-up)
+    if (npotMirror && wantMirror && e.npotPot && !e.everMirror) upload = true; // (resampled for a repeat before, maybe stored linear: once more, swizzled)
     if (wantMirror && e.amOwn && !AmMirrorChain()) upload = true; // (automip324: given its own chain by a bind that did not mirror it, or by a warm-up: again, plain)
     if (upload) {
         if (wantMirror) e.everMirror = true;
@@ -1441,7 +1452,7 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
             std::vector<uint8_t> pot;
             uint32_t pw = 0, ph = 0;
             npotmirror::Dump("in", up.levels[0], o.width, o.height, bpp);
-            npotmirror::Resample(up.levels[0], o.width, o.height, bpp, pot, pw, ph);
+            npotmirror::Resample(up.levels[0], o.width, o.height, bpp, pot, pw, ph, !(wantMirror || e.everMirror));
             npotmirror::Dump("out", pot, pw, ph, bpp);
             up.levels[0].swap(pot);
             up.width = static_cast<uint16_t>(pw);
@@ -1450,7 +1461,8 @@ static bool ResolveTextureFull(int texMap, TexBind& out, uint16_t& width, uint16
             static uint32_t said = 0; // (front end thread, under the cache's lock)
             if (port_log_summary && said < 16) {
                 ++said;
-                port_log_summary("npot-mirror: a %ux%u texture (GX format %u) mirrored along its power-of-two side is stored as %ux%u (GXV_NPOT_MIRROR=1)",
+                port_log_summary(wantMirror || e.everMirror ? "npot-mirror: a %ux%u texture (GX format %u) mirrored along its power-of-two side is stored as %ux%u (GXV_NPOT_MIRROR=1)"
+                                                            : "npot-wrap: a %ux%u texture (GX format %u) repeated along its power-of-two side is stored as %ux%u (GXV_NPOT_WRAP=1)",
                                  static_cast<unsigned>(o.width), static_cast<unsigned>(o.height), static_cast<unsigned>(fmt), pw, ph);
             }
         }
@@ -2079,7 +2091,9 @@ namespace tw {
 // texwarm30: the upload both replays make. 0 = uploaded, 1 = the texture was there already, 2 = dropped (the back end gave no texture). The bytes at `p` are decoded and sent exactly as the
 // first bind of the same texture would do it (the cache's own path: the same key, the same hash, the same conversion): whatever the caller believed about them, what the game then
 // binds from that address is this texture or, if the bytes changed meanwhile, the cache's ordinary check uploads them again.
-static int ReplayUpload(const void* p, uint32_t w, uint32_t h, uint32_t fmtv, uint32_t levels, uint32_t size, double& ms) {
+// wraps: the model's wrap modes (S | T << 2). They matter for a texture with one power-of-two side only (GXV_NPOT_MIRROR / GXV_NPOT_WRAP): made here as a clamped one, its first
+// bind in play would decode and upload it once more. Any other texture is made with a clamp, as always.
+static int ReplayUpload(const void* p, uint32_t w, uint32_t h, uint32_t fmtv, uint32_t levels, uint32_t size, uint32_t wraps, double& ms) {
     ms = 0;
     {
         two::AGuard lk;
@@ -2100,6 +2114,7 @@ static int ReplayUpload(const void* p, uint32_t w, uint32_t h, uint32_t fmtv, ui
     o.height = static_cast<uint16_t>(h);
     o.format = fmtv;
     o.wrapS = o.wrapT = WRAP_CLAMP;
+    if (IsPow2(w) != IsPow2(h)) { o.wrapS = static_cast<uint8_t>(wraps & 3u); o.wrapT = static_cast<uint8_t>((wraps >> 2) & 3u); }
     o.magFilter = 1;
     o.mipmap = levels > 1 ? 1 : 0;
     o.minFilter = levels > 1 ? FILT_LIN_MIP_LIN : FILT_LINEAR;
@@ -2121,7 +2136,7 @@ static texwarm::Outcome TryItem(const texwarm::Item& it, double& ms, uint32_t& k
     const void* p = reinterpret_cast<const void*>(static_cast<uintptr_t>(it.addr));
     if (!IsGuestRam(p, it.size)) return texwarm::kMissMemory;
     if (XXH3_64bits(p, it.size) != it.hash) return texwarm::kMissBytes;
-    const int r = ReplayUpload(p, it.w, it.h, it.fmt, it.levels, it.size, ms);
+    const int r = ReplayUpload(p, it.w, it.h, it.fmt, it.levels, it.size, 0, ms); // (the old book does not know the wrap)
     if (r == 1) return texwarm::kAlready;
     if (r == 2) return texwarm::kDropped;
     kib = it.size >> 10;
@@ -2152,6 +2167,7 @@ static void AddCand(const RawCand& r) {
     c.h = r.h;
     c.fmt = r.fmt;
     c.levels = static_cast<uint8_t>(levels);
+    c.wraps = r.wraps;
     c.seq = r.order;
     c.maxBytes = TexDataSize(r.w, r.h, r.fmt, std::max<uint32_t>(levels, r.mips ? r.mips : 1u));
     c.qh = texid::QuickKey(XXH3_64bits(p, texid::QuickLen(l0)));
@@ -2217,7 +2233,7 @@ static texid::Outcome TryId(const texid::Item& it, double& ms, uint32_t& kib, bo
         texid::Cand& c = g_ci.At(match[j]);
         c.uploaded = true;
         double one = 0;
-        const int r = ReplayUpload(reinterpret_cast<const void*>(static_cast<uintptr_t>(c.addr)), it.w, it.h, it.fmt, it.levels, it.size, one);
+        const int r = ReplayUpload(reinterpret_cast<const void*>(static_cast<uintptr_t>(c.addr)), it.w, it.h, it.fmt, it.levels, it.size, c.wraps, one);
         if (r == 0) { if (hit) ++dups; hit = true; kib += it.size >> 10; } else if (r == 1) there = true;
     }
     ms = NowMs() - t0;
@@ -2352,7 +2368,7 @@ static void StepId() {
                 const void* p = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.addr));
                 if (!IsGuestRam(p, size)) continue;
                 double ms = 0;
-                const int r = ReplayUpload(p, c.w, c.h, c.fmt, c.levels, size, ms);
+                const int r = ReplayUpload(p, c.w, c.h, c.fmt, c.levels, size, c.wraps, ms);
                 if (r != 0) continue;
                 const uint32_t kib = size >> 10;
                 b.Spend(ms, kib);
@@ -2789,6 +2805,7 @@ extern "C" int vgx2_tex_peek(const void* slotP, uint64_t tlutHash, void* outBind
         if (!e.npotTried && !e.hd) return 0; // (the full path uploads it again)
         out.wrapS = out.wrapT = WRAP_CLAMP;
     }
+    if (npotMirror && e.npotPot && !e.everMirror && (out.wrapS == WRAP_MIRROR || out.wrapT == WRAP_MIRROR)) return 0; // (likewise)
     if (e.amOwn && (out.wrapS == WRAP_MIRROR || out.wrapT == WRAP_MIRROR) && !AmMirrorChain()) return 0; // (automip324: likewise)
     out.texId = e.texId;
     if (e.hd && out.minFilter < FILT_NEAR_MIP_NEAR) out.minFilter = out.minFilter == FILT_NEAR ? FILT_NEAR_MIP_NEAR : g_replaceMipFilter;
@@ -2804,7 +2821,7 @@ extern "C" int vgx2_tex_channel_range(uint32_t id, uint8_t* lo, uint8_t* hi) { r
 
 // texwarm30: the game's walk of the stage's loaded models reports its textures here (decomp/src/Game/System/PortTexEnum.cpp). Game thread; the front end takes them at its next picture.
 extern "C" int port_texwarm_cand_mode(void) { return vgx::tw::Mode() != 0 && vgx::tw::KeyMode() ? 1 : 0; }
-extern "C" void port_texwarm_cand(uint32_t key, uint32_t serial, const void* image, unsigned w, unsigned h, unsigned fmt, unsigned mips, unsigned minFilter, unsigned maxLod8, unsigned order) {
+extern "C" void port_texwarm_cand(uint32_t key, uint32_t serial, const void* image, unsigned w, unsigned h, unsigned fmt, unsigned mips, unsigned minFilter, unsigned maxLod8, unsigned wraps, unsigned order) {
     vgx::tw::RawCand r;
     r.key = key;
     r.serial = serial;
@@ -2815,6 +2832,7 @@ extern "C" void port_texwarm_cand(uint32_t key, uint32_t serial, const void* ima
     r.mips = static_cast<uint8_t>(mips > 255 ? 255 : mips);
     r.minF = static_cast<uint8_t>(minFilter > 255 ? 255 : minFilter);
     r.maxLod8 = static_cast<uint8_t>(maxLod8 & 0xFF);
+    r.wraps = static_cast<uint8_t>(wraps & 0xF);
     r.order = order;
     vgx::arena::HostAllocScope host;  // (heap36: the game thread grows g_inbox here (GXV_TEXWARM): without this its storage came from the scene's heap, and the front end's swap kept it)
     std::lock_guard<std::mutex> lk(vgx::tw::g_inMu);

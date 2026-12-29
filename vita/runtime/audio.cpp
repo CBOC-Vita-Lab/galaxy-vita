@@ -13,6 +13,8 @@
 #include <psp2/kernel/processmgr.h>
 #if defined(__vita__)
 #include <psp2/power.h>
+#include <psp2/rtc.h>
+#include "port/suspend_watch.h"
 #endif
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -20,6 +22,7 @@
 
 extern "C" void port_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+extern "C" void port_log_flush(void) __attribute__((weak));
 // The fourth core (port/core_layout.h; vita/runtime/memory.cpp): part 1 the output thread, 2 the DSP mixer. Weak: the host tests that
 // build this file have no such function, and then nothing moves.
 extern "C" int port_vita_thread_core3(int part, int planned) __attribute__((weak));
@@ -94,11 +97,34 @@ int powerThread(SceSize, void*) {
     if (registered < 0) return 0;
     const unsigned suspended = SCE_POWER_CB_APP_SUSPEND | SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_THERMAL_SUSPEND | SCE_POWER_CB_LOW_BATTERY_SUSPEND;
     const unsigned slept = SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME | SCE_POWER_CB_SYSTEM_RESUMING;
+    // GXV_SUSPEND_LOG (default 1, 0 = the lines of 3.2.4): "suspended for N s, resumed", the first report named as what it is (the system's state at the
+    // registration, always with the suspend bit), and the suspend line on the card before the process stands still. Lines only.
+    const char* sl = getenv("GXV_SUSPEND_LOG");
+    const bool suspendLog = !(sl && sl[0] == '0') && port_log_summary;
+    const uint64_t registeredUs = sceKernelGetProcessTimeWide();
+    bool first = suspendLog;
+    port::SuspendWatch watch;
     for (;;) {
         sceKernelDelayThreadCB(100000);  // (callbacks run inside this wait; 100 ms poll for prompt clock restore)
         if (port_vita_power_resume_tick) port_vita_power_resume_tick();
         const unsigned pf = sPendingPowerFlags.exchange(0, std::memory_order_acq_rel);
+        if (suspendLog) {
+            SceRtcTick now{};
+            const uint64_t wallUs = sceRtcGetCurrentTick(&now) >= 0 ? now.tick : 0;
+            const auto seen = watch.Look(wallUs, (pf & (slept | SCE_POWER_CB_APP_RESUME)) != 0);
+            if (seen == port::SuspendWatch::Seen::Resumed) port_log_summary("power: suspended for %u s, resumed (the same run goes on)", watch.Seconds());
+            else if (seen == port::SuspendWatch::Seen::ClockOnly)
+                port_log_summary("power: the clock moved %u s with no resume report (a suspend, or the console set its clock); the same run goes on", watch.Seconds());
+        }
         if (!pf) continue;
+        if (first) {
+            first = false;
+            if (!(pf & (slept | SCE_POWER_CB_APP_RESUME)) && sceKernelGetProcessTimeWide() - registeredUs < 1000000) {
+                port_log_summary("power: state at start 0x%08X (not a suspend)", pf);
+                if ((pf & SCE_POWER_CB_APP_SUSPEND) && port_vita_power_app_suspend) port_vita_power_app_suspend();  // (as before)
+                continue;
+            }
+        }
         auto logPow = [](const char* kind, unsigned bits) {
             if (port_log_summary) port_log_summary("power: %s callback (0x%08X)", kind, bits);
             else port_log("power: %s callback (0x%08X)", kind, bits);
@@ -106,7 +132,10 @@ int powerThread(SceSize, void*) {
         if (pf & SCE_POWER_CB_APP_SUSPEND) {
             if (port_vita_power_app_suspend) port_vita_power_app_suspend();
         }
-        if (pf & suspended) logPow("suspend", pf);
+        if (pf & suspended) {
+            logPow("suspend", pf);
+            if (suspendLog && !(pf & (slept | SCE_POWER_CB_APP_RESUME)) && port_log_flush) port_log_flush();
+        }
         if (pf & slept) logPow("system resume", pf);
         else if (pf & SCE_POWER_CB_APP_RESUME) logPow("app resume", pf);
     }
@@ -488,7 +517,10 @@ extern "C" void port_vita_audio_close(void) {
         }
     }
     if (const int old = sAudioPort.exchange(-1, std::memory_order_acq_rel); old >= 0) {
-        sceAudioOutOutput(old, nullptr);
+        // Drain only a port that still holds sound, as reopenPort does: an output call on a port lost in sleep may never return
+        // (this runs on the AI clock thread). GXV_AUDIO_CLOSE_DRAIN=1: drain always, as before.
+        const char* always = getenv("GXV_AUDIO_CLOSE_DRAIN");
+        if ((always && always[0] == '1') || sceAudioOutGetRestSample(old) > 0) sceAudioOutOutput(old, nullptr);
         sceAudioOutReleasePort(old);
     }
     // Keep drainAudio valid: an abandoned output thread stuck in sceAudioOutOutput may still

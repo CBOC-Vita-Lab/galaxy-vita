@@ -34,9 +34,9 @@ u32 port_gx_draw_serial(void);
 // (the draw-bracket markers: not recorded here. GXV_TILESAVE's marker, PORT_GX_MARK_TILE_SAVE = 41, is written as the game's port_vgx_marker writes it; the game
 // sends it only with the switch on, so every other test's stream is as it was)
 void port_gx_marker(unsigned int kind) {
-    if ((kind & 0xFFu) != 41u) return;
+    if ((kind & 0xFFu) != 41u && (kind & 0xFFu) != 10u) return;  // (10: the "Indirect" capture's mark, tests/water_view_gl_game.cpp)
     __PortGXFifo_u8(0x61);
-    __PortGXFifo_u32((0xFFu << 24) | 41u);
+    __PortGXFifo_u32((0xFFu << 24) | kind);
 }
 }
 
@@ -57,6 +57,10 @@ f32 envF(const char* name) {
 extern "C" u32 port_camera_rot_turns(void) {
     return sCamTurns;
 }
+
+const f32* gTestView = nullptr;  // (3 x 4)
+bool gTestWaterStage = false;     // (a stage of WaterAreaHolder::mUseBloom)
+WaterInfo* gTestWater = nullptr;  // (the water the camera is in: then the normal bloom is the one under water)
 
 // ---- MR:: and J3D stand-ins (the GX calls of the real ones)
 namespace MR {
@@ -186,6 +190,10 @@ namespace MR {
     }
     const TPos3f& getCameraViewMtx() {
         static TPos3f m;
+        if (gTestView != nullptr) {  // (tests/water_view_gl_game.cpp: a camera of its own)
+            std::memcpy(m.mMtx, gTestView, 48);
+            return m;
+        }
         const f32 k = 3.14159265f / 180.0f, y = sCamTurns * envF("BF_YAW") * k, p = sCamTurns * envF("BF_PITCH") * k;
         const f32 cy = std::cos(y), sy = std::sin(y), cp = std::cos(p), sp = std::sin(p);
         const f32 v[3][4] = {{cy, 0.0f, sy, 0.0f}, {sp * sy, cp, -sp * cy, 0.0f}, {-cp * sy, sp, cp * cy, 0.0f}};  // (to the right, up)
@@ -193,9 +201,15 @@ namespace MR {
         return m;
     }
 }  // namespace MR
-// (dive27: ImageEffectLocalUtil.cpp asks; the scene here is not a water stage)
+// (dive27: ImageEffectLocalUtil.cpp asks; the scene of this file is not a water stage)
 bool WaterAreaFunction::isBloomForWater() {
-    return false;
+    return gTestWaterStage;
+}
+bool WaterAreaFunction::isCameraInWaterForCameraUtil() {
+    return gTestWater != nullptr;
+}
+WaterInfo* WaterAreaFunction::getCameraWaterInfo() {
+    return gTestWater;
 }
 bool CameraDirector::isRotatingHard() const {
     return std::getenv("BF_HARD") != nullptr;

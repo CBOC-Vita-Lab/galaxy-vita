@@ -6,3 +6,4 @@ int sceAudioOutOpenPort(int, int, int, int);
 int sceAudioOutSetVolume(int, SceAudioOutChannelFlag, int*);
 int sceAudioOutOutput(int, const void*);
 int sceAudioOutReleasePort(int);
+int sceAudioOutGetRestSample(int);

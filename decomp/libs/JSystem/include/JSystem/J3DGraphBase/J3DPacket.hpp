@@ -379,6 +379,7 @@ public:
 // of a list: J3DPortDL.hpp). Each switch is read once.
 bool J3DPortDiffKeepOn();  // GXV_J3D_DIFFKEEP (default 1)
 bool J3DPortMatMergeOn();  // GXV_J3D_MATMERGE (default 1)
+int J3DPortMatMergeMode();  // (2: on, and the bytes compared at every call)
 bool J3DPortDiffSkipOn();  // GXV_J3D_DIFFSKIP (default 1)
 u32 J3DPortPicture();      // the drawn picture's number (port_j3d_picture_begin, GameSystem::frameLoop)
 // Counted on the game thread, logged every 300 pictures ("j3d lists:" line).
@@ -391,6 +392,8 @@ struct J3DPortListStats {
     u32 mergeWrites;  // merged lists written (made again)
     u32 diffMade;     // differed lists made (J3DMaterial::diff)
     u32 diffKept;     // of them, the same bytes as the current buffer: not stored (GXV_J3D_DIFFKEEP)
+    u32 mergeNoRoom;  // merged lists not made: no room in the heap
+    u32 mergeWrong;   // (GXV_J3D_MATMERGE=2) lists found changed under an unchanged version
 };
 extern J3DPortListStats gJ3DPortListStats;
 // GXV_STARBATCH (starbatch25, default 0; J3DPortSort.hpp, DrawBuffer.cpp portSortOrder): 1 = the packets of an opaque drawer are sent with the same

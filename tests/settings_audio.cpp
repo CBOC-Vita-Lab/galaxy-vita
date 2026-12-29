@@ -16,6 +16,7 @@ extern "C" void port_log(const char*, ...) {}
 int sceAudioOutOpenPort(int, int, int, int) { return 7; }
 int sceAudioOutSetVolume(int, int, int*) { return 0; }
 int sceAudioOutReleasePort(int) { return 0; }
+int sceAudioOutGetRestSample(int) { return 0; }
 int sceAudioOutOutput(int, const void* p) {
     while(blockOutput.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::this_thread::sleep_for(std::chrono::milliseconds(2));

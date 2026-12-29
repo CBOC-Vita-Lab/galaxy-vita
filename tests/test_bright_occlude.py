@@ -132,7 +132,7 @@ class BrightOccludeTests(unittest.TestCase):
         flare = LENSFLARE_CPP.read_text()
         self.assertIn('getenv("GXV_BRIGHT_GLASS")', bright)
         self.assertIn("(e && *e && std::atoi(e) == 0) ? 0 : 1", bright)
-        self.assertIn("if (!portBrightGlassThrough())", bright)
+        self.assertIn("if (!portBrightGlassThrough() || port::glarebisect::Is(port::glarebisect::kGlassWall)) {", bright)
         self.assertIn('getenv("GXV_LENSFLARE")', flare)
         self.assertIn("(e && *e && std::atoi(e) == 0) ? 0 : 1", flare)
         self.assertIn('"glare: flare area', flare)

@@ -4,7 +4,7 @@
 // has loaded (J3DTexture: an array of ResTIMG; the image is at resTIMG + mImageDataOffset, which is exactly the pointer J3DSys loadTexNo hands to the GX state: J3DTevs.cpp).
 //
 // The walk. The same one PortStageEnum.cpp makes (every ResourceHolder the ResourceHolderManager holds, in the order they were added; every model of the holder), here every texture of the
-// model's texture table: port_texwarm_cand(key, serial, image, width, height, format, mip count, min filter, max lod, order) once each. Reading only: it writes nothing into the GX
+// model's texture table: port_texwarm_cand(key, serial, image, width, height, format, mip count, min filter, max lod, wrap modes S | T << 2, order) once each. Reading only: it writes nothing into the GX
 // state, draws nothing, and needs no warm-up scope. At the end port_texwarm_cand_done(key, serial, count). A holder added later (an archive that loads after the scene was built)
 // is walked when the manager grows. Texture tables of one model data shared by two holders are reported twice (the renderer keeps one by address).
 //
@@ -24,7 +24,7 @@
 #include "port/offset32.h"
 
 extern "C" int port_texwarm_cand_mode(void) __attribute__((weak));
-extern "C" void port_texwarm_cand(uint32_t key, uint32_t serial, const void* image, unsigned w, unsigned h, unsigned fmt, unsigned mips, unsigned minFilter, unsigned maxLod8, unsigned order)
+extern "C" void port_texwarm_cand(uint32_t key, uint32_t serial, const void* image, unsigned w, unsigned h, unsigned fmt, unsigned mips, unsigned minFilter, unsigned maxLod8, unsigned wraps, unsigned order)
     __attribute__((weak));
 extern "C" void port_texwarm_cand_done(uint32_t key, uint32_t serial, unsigned count) __attribute__((weak));
 extern "C" int port_screen_quiet(void) __attribute__((weak));
@@ -105,7 +105,8 @@ void PortTexEnumSlice() {
         if (img == NULL || img->mWidth == 0 || img->mHeight == 0)
             continue;
         const void* data = port_offset32(img, img->mImageDataOffset);
-        port_texwarm_cand(key, serial, data, img->mWidth, img->mHeight, static_cast< unsigned >(img->mFormat & 0x0f), img->mImageNum, img->mMinType, img->mMaxLod, sTw.order++);
+        port_texwarm_cand(key, serial, data, img->mWidth, img->mHeight, static_cast< unsigned >(img->mFormat & 0x0f), img->mImageNum, img->mMinType, img->mMaxLod,
+                          static_cast< unsigned >((img->mWrapS & 3) | ((img->mWrapT & 3) << 2)), sTw.order++);
         ++sTw.count;
         ++n;
         if ((n & 63) == 0 && port_par_ptcl_now() - t0 >= budgetUs)

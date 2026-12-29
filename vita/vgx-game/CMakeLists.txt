@@ -21,8 +21,9 @@ if(VGL_SHADER_READER_ARCHIVE)
     set(vgl_archive "${VGL_SHADER_READER_ARCHIVE}")
 endif()
 set(SMG_TITLE_ID "SMGV00001" CACHE STRING "Title ID")
-add_executable(galaxy_native main.cpp entry.cpp settings_runtime.cpp title_art_runtime.cpp fd_guard.cpp kubridge_guard.cpp)
-target_link_options(galaxy_native PRIVATE "-Wl,--wrap=_lseek_r" "-Wl,--wrap=fopen" "-Wl,--wrap=freopen" "-Wl,--wrap=fclose" "-Wl,--wrap=remove")
+add_executable(galaxy_native main.cpp entry.cpp settings_runtime.cpp title_art_runtime.cpp fd_guard.cpp rename_guard.c kubridge_guard.cpp)
+target_link_options(galaxy_native PRIVATE "-Wl,--wrap=_lseek_r" "-Wl,--wrap=fopen" "-Wl,--wrap=freopen" "-Wl,--wrap=fclose" "-Wl,--wrap=remove"
+    "-Wl,--wrap=rename")  # (rename_guard.c: the C library's rename deletes the destination even when there is no source)
 # Profile recording on the console (environment VITA_PGO_GENERATE=1, as vita/CMakeLists.txt; tools/pgo/README.md): the instrumented game and
 # renderer need clang's profile runtime, which has no Vita platform. vita/pgo/ has the upstream writer sources (vendored, Apache-2.0 with the LLVM
 # exception, licenses/), the platform layer on the linker's __start_/__stop_ section symbols and the dump thread (vita_pgo.cpp); entry.cpp starts
@@ -356,7 +357,7 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 # key art and logo, shipped as supplied (owner, 17 Nov; never regenerated). The loading-screen pictures are made from the player's own
 # title screen on the first start (title_art_runtime.cpp, docs/ASSETS.md).
 set(sys "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys")
-vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.24 NAME "Super Mario Galaxy"
+vita_create_vpk(smg-vgx.vpk ${SMG_TITLE_ID} eboot.bin VERSION 03.25 NAME "Super Mario Galaxy"
     FILE "${sys}/icon0.png" sce_sys/icon0.png
     FILE "${sys}/pic0.png" sce_sys/pic0.png
     FILE "${sys}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png

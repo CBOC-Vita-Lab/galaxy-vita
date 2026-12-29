@@ -209,6 +209,7 @@ struct Cand {
     uint16_t w = 0, h = 0;
     uint8_t fmt = 0;
     uint8_t levels = 1;      // the levels the game's bind will key (from the model's filter, max lod and mip count)
+    uint8_t wraps = 0;       // the model's wrap modes, S | T << 2
     bool uploaded = false;   // the replay made it (once; a duplicate address is another candidate)
     uint64_t hashAt = 0;     // memo: the full hash over hashLen bytes
     uint32_t hashLen = 0;

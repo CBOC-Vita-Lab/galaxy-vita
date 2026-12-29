@@ -480,6 +480,7 @@ bool UniformPacking();
 // Sizes in vec4 of what a shader with this key declares.
 int FsTevCount(const FsKey& k);  // u_tev
 uint32_t FsTexChannels(const FsKey& k); // texture channels read (ShaderSource::texChan, GXV_EFBSWAP2)
+void FsAlphaLiveModeForTest(long m);         // (GXV_EFBSWAP2_ADEAD: host tests, both rules in one process)
 int VsLightCount(const VsKey& k); // u_lt
 constexpr int kPalRowsFull = 96, kPalRowsShort = 60, kPalShortMaxRow = 27;
 // The small palette (GXV_PALROWS): position rows 0..11, then normal rows 0..11. J3D loads the matrices of a shape into

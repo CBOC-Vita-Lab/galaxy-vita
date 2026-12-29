@@ -23,6 +23,7 @@
 #include "Game/LiveActor/ActorLightCtrl.hpp"
 #include "Game/LiveActor/LiveActor.hpp"
 #include "Game/Map/LightFunction.hpp"
+#include "Game/Scene/SceneObjHolder.hpp"
 #include "Game/System/DrawBuffer.hpp"
 #include "Game/System/ShapePacketUserData.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
@@ -114,7 +115,13 @@ void GXSetArray(GXAttr attr, const void* base, u8 stride) {
     __PortGXFifo_u8(static_cast< u8 >(0xB0 + cp));
     __PortGXFifo_u32(stride);
 }
+#ifdef T_MATMERGE  // (tests/draw_matmerge.cpp includes this file: it logs the calls and has a heap)
+static std::vector< std::pair< const u8*, u32 > > gCalls;
+#endif
 static void SendList(const void* list, u32 n) {
+#ifdef T_MATMERGE
+    gCalls.push_back({static_cast< const u8* >(list), n});
+#endif
     __PortGXFifo_u8(0x40);
     __PortGXFifo_u32(Rel(list));
     __PortGXFifo_u32(n);
@@ -152,6 +159,9 @@ void port_fatal(const char* fmt, ...) { va_list ap; va_start(ap, fmt); vfprintf(
 static void LogV(const char* fmt, va_list ap) { char b[2048]; vsnprintf(b, sizeof b, fmt, ap); fprintf(stderr, "%s\n", b); }
 void port_log(const char* fmt, ...) { va_list ap; va_start(ap, fmt); LogV(fmt, ap); va_end(ap); }
 void port_log_summary(const char* fmt, ...) { va_list ap; va_start(ap, fmt); LogV(fmt, ap); va_end(ap); }
+int port_snprintf(char* out, size_t n, const char* fmt, ...) { va_list ap; va_start(ap, fmt); const int r = vsnprintf(out, n, fmt, ap); va_end(ap); return r; }
+void port_gx_marker(unsigned int) {}
+void GXGetProjectionv(f32* p) { std::memset(p, 0, 7 * sizeof(f32)); }
 int port_turn_prof_on(void) { return 0; }  // (dead26: DrawBuffer.cpp asks since starbatch26; the host fixture times nothing)
 int port_starbatch_dl_mode(void) { return 0; }
 int port_starbatch_far_on(void) { return 0; }
@@ -218,9 +228,17 @@ AreaLightInfo* LightFunction::getAreaLightInfo(const ZoneLightID&) { return null
 void LightFunction::blendActorLightInfo(ActorLightInfo*, const ActorLightInfo&, const ActorLightInfo&, f32) {}
 void LightFunction::loadActorLightInfo(const ActorLightInfo*) {}
 s32 LightFunction::getDefaultStepInterpolate() { return 6; }
+// (ActorLightCtrl.cpp's player-light lines ask for the player's own light control: no scene objects here)
+namespace MR {
+SceneObjHolder* getSceneObjHolder() { return nullptr; }
+bool isExistSceneObj(int) { return false; }
+}  // namespace MR
+NameObj* SceneObjHolder::getObj(int) const { return nullptr; }
+#ifndef T_MATMERGE
 s32 JKRHeap::getFreeSize() { return 0; }
 JKRHeap* JKRHeap::findFromRoot(void*) { return nullptr; }
 void* JKRHeap::alloc(u32, int, JKRHeap*) { return nullptr; }
+#endif
 
 // ---------------------------------------------------------------- the scene
 enum { kData = 7, kMaxMat = 3, kActors = 44, kJointN = 3 };
@@ -457,6 +475,7 @@ static uint64_t StateHash() {
     return h;
 }
 
+#ifndef T_MATMERGE
 int main(int argc, char** argv) {
     const int frames = argc > 1 ? atoi(argv[1]) : 60;
     const unsigned seed = argc > 2 ? static_cast< unsigned >(atoi(argv[2])) : 1u;
@@ -493,3 +512,4 @@ int main(int argc, char** argv) {
     port_replay25_report();
     return 0;
 }
+#endif

@@ -129,7 +129,7 @@ const char* const kMeasuredStages[] = {
 // Ghostly / Dreadnought / Dusty Dune scene counts, the U set by the EU tour, bloom_fold 1 by the glow-fold tour, ind_flat 1 at Freezeflame). Everything else
 // (draw-order planner, light volumes, shadow clip, compositor, far-speck cuts, the governor, fold 2) is for the file until a console run prices it.
 const char* const kMeasuredKeys[] = {"clip_skipempty", "indcap_skip", "indcap_half", "indcap_camgate", "clip_half", "bloom_fold", "ind_flat", "cpulod",
-    "pb_lod", "pb_decor", "pb_ptcl", "pb_fur", "pb_shadow", "ptcl_thin", "ptcl_thin_d0", "ptcl_thin_d1", "piecethin_dist"};   // (14 Nov c160: the level-2 values in force on every console run so far, pinned under the base class's cpulod=3; the hub rows put level 3's back)   // (14 Nov: cpulod measured on the console in the hub, c157 2990a/b)
+    "pb_lod", "pb_decor", "pb_ptcl", "pb_fur", "pb_shadow", "ptcl_thin", "ptcl_thin_d0", "ptcl_thin_d1", "piecethin_dist", "indcap_cover"};   // (14 Nov c160: the level-2 values in force on every console run so far, pinned under the base class's cpulod=3; the hub rows put level 3's back)   // (14 Nov: cpulod measured on the console in the hub, c157 2990a/b)
 bool KeyMeasured(const char* k) {
     for (const char* m : kMeasuredKeys)
         if (!std::strcmp(k, m)) return true;
@@ -205,6 +205,14 @@ void TestResolve() {
     Resolve(*t, "StarDustGalaxy", 1, s);
     Check(!std::strcmp(s.cls, "gpu-light") && s.start == 6 && s.size == kSizeFixed && s.cuts == 1 && KvOf(s, "indcap_half") == 2.0f && KvOf(s, "clip_half") == 2.0f &&
           KvOf(s, "indcap_camgate") == 1.0f && KvOf(s, "clip_skipempty") == 1.0f && KvOf(s, "indcap_skip") == -1e9f, "gpu-light: base + the U set, no capture skip");
+    for (const char* sea : {"HeavenlyBeachGalaxy", "OceanRingGalaxy"}) {
+        Resolve(*t, sea, 1, s);
+        Check(KvOf(s, "indcap_cover") == 15.0f && KvOf(s, "indcap_half") == 2.0f, "#60: Beach Bowl and Sea Slide: no half rate under a large reader");
+    }
+    for (const char* other : {"IceVolcanoGalaxy", "HellProminenceGalaxy", "KoopaBattleVs3Galaxy", "StarDustGalaxy", "HoneyBeeKingdomGalaxy"}) {
+        Resolve(*t, other, 1, s);
+        Check(KvOf(s, "indcap_cover") == -1e9f && KvOf(s, "indcap_half") == 2.0f, "the other half-rate stages as 3.2.4");
+    }
     Resolve(*t, "KoopaBattleVs1Galaxy", 1, s);
     Check(!std::strcmp(s.cls, "gpu-glow") && KvOf(s, "bloom_fold") == -1e9f && KvOf(s, "indcap_half") == 2.0f && KvOf(s, "indcap_skip") == -1e9f, "gpu-glow: gpu-light (inherits GXV_BLOOM_FOLD=2 from mode_keys); Koopa 1 is a stale-read stage: no indcap_skip");
     Resolve(*t, "IceVolcanoGalaxy", 1, s);

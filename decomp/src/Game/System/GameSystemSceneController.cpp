@@ -32,6 +32,8 @@
 
 #ifdef TARGET_PC
 extern "C" void port_audio_load_hint(void);  // (platform/src/audio/ai_dsp.cpp)
+#include <cstdlib>
+#include "port/audio_load_scene.h"
 #endif
 #if defined(__vita__)
 extern "C" void port_debug_dump_threads(void);
@@ -120,9 +122,12 @@ void GameSystemSceneController::checkRequestAndChangeScene() {
         mNextNerve = nullptr;
     }
 #ifdef TARGET_PC
-    // (jingle, #56: GXV_AUDIO_LOADQ_MS, platform/src/audio/ai_dsp.cpp) a scene is changing: audio may queue deeper. Not while the player
-    // is choosing a star over the load: the menu's sounds would be late.
-    if (!isCurrentNerve(GET_NERVE(GameSystemSceneController, GameSystemSceneControllerNormal)) && !mScenarioSelectScene->isScenarioSelecting()) {
+    // (jingle, #56: GXV_AUDIO_LOADQ_MS, platform/src/audio/ai_dsp.cpp) a scene is changing: audio may queue deeper. Not while the star
+    // select waits for the player with the load suspended (GXV_AUDIO_LOADQ_SELECT, default 1): the menu's sounds would be late. The
+    // loads before and after the choice are covered.
+    static const bool selectFix = [] { const char* e = getenv("GXV_AUDIO_LOADQ_SELECT"); return !(e && e[0] == '0'); }();
+    if (port::SceneLoadDeepQueue(!isCurrentNerve(GET_NERVE(GameSystemSceneController, GameSystemSceneControllerNormal)),
+                                 mScenarioSelectScene->isScenarioSelecting(), mScenarioSelectScene->portIsHoldingForChoice(), selectFix)) {
         port_audio_load_hint();
     }
 #endif
@@ -465,6 +470,7 @@ extern "C" unsigned port_jpa_par_drop(int (*dies)(const void* manager));  // (GX
 // (heap23: platform/src/os/os_thread.cpp) the C heap and the blocks outside it once the scene is gone, with the change since the last
 // scene destroyed; arms GXV_HEAP_BIG=1
 extern "C" void port_heap_scene_destroyed(const char* scene, const char* stage) __attribute__((weak));
+extern "C" void port_log_summary(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 namespace {
 // (alodfix23) true when p lies in one of the scene heaps about to be destroyed
 int PortInSceneHeap(const void* p) {
@@ -476,11 +482,21 @@ int PortInSceneHeap(const void* p) {
     }
     return 0;
 }
+// How near the scene came to filling its heaps. A scene heap only grows until the scene is gone, so what is free now is the least that was.
+void portLogSceneHeaps(const char* scene, const char* stage) {
+    JKRHeap* first = MR::getSceneHeapNapa();
+    JKRHeap* second = MR::getSceneHeapGDDR3();
+    if (first == nullptr || second == nullptr) return;
+    port_log_summary("scene-heap: %s %s: %d and %d KiB were left at the least", scene, stage, (int)(first->getTotalFreeSize() / 1024), (int)(second->getTotalFreeSize() / 1024));
+}
 }  // namespace
 #endif
 
 void GameSystemSceneController::exeDestroyScene() {
     if (mSpine->mStep == 0) {
+#ifdef TARGET_PC
+        portLogSceneHeaps(mCurrSceneControlInfo.mScene, mCurrSceneControlInfo.mStage);
+#endif
         mIntermissionScene->setCurrentSceneControllerState("[destroy Scene: %s]", mCurrSceneControlInfo.mScene);
 #ifdef TARGET_PC
         // (GXV_DRAWDONE_DEFER: the front end may still be on the scene's last picture, and its draw-sync callbacks reach scene

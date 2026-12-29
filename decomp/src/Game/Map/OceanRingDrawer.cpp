@@ -13,6 +13,9 @@
 #include <JSystem/JKernel/JKRHeap.hpp>
 #include <revolution/gd/GDBase.h>
 #include <revolution/gx/GXVert.h>
+#ifdef TARGET_PC
+#include "port/ocean_shade.h"
+#endif
 
 namespace {
     const f32 sPointNumInPart = 0.0f;
@@ -332,8 +335,100 @@ void OceanRingDrawer::update() {
     _20 = MR::repeat2(_20 + ::sTexSpeed2V, 0.0f, 1.0f);
 }
 
+#ifdef TARGET_PC
+// GXV_OCEAN_LIVE=2 (port/ocean_live.h), the first draw: the picture x (1 - a x (1 - K)) over the ring's strips, a = the points' alpha. The display lists were made before the points got
+// their alpha (OceanRing::init, then initAfterPlacement): 1 everywhere in them.
+static void PortOceanRingShade(const OceanRingDrawer& drawer) {
+    bool flat = false, ramp = false;
+    const OceanRing* pRing = drawer.mRing;
+    for (s32 i = 0; i < drawer.mDrawerCount || (pRing->mIsClipped && i == 0); i++) {
+        const OceanRingPartDrawer* pPart = pRing->mIsClipped ? nullptr : drawer.getDrawer(i);
+        if (pPart == nullptr || !pPart->portNear()) {
+            if (!flat) {
+                port::oceanlive::ShadeMaterialFlat(::color2);
+                drawer.portVertexFormat();
+            }
+            flat = true;
+            ramp = false;
+            GXCallDisplayList(pPart ? pPart->mDispList : drawer.mDispList, pPart ? pPart->mDispListLength : drawer.mDispListLength);
+            if (pPart == nullptr) {
+                break;
+            }
+            continue;
+        }
+        if (!ramp) {
+            port::oceanlive::ShadeMaterial(::color2);
+        }
+        ramp = true;
+        flat = false;
+        pPart->portShade();
+    }
+}
+
+// Only at the two stages of WaterAreaHolder::mUseBloom (here: Sea Slide), a flat ring: elsewhere (the ray races) one stretch of the track is seen behind another, which FoldMeter does not see.
+static bool PortOceanRingLive(const OceanRingDrawer& drawer) {
+    if (port::oceanlive::Mode() != 2 || !WaterAreaFunction::isBloomForWater()) {
+        return false;
+    }
+    port::oceanlive::FoldMeter meter = port::oceanlive::FoldMeterNow();
+    for (s32 i = 0; !drawer.mRing->mIsClipped && i < drawer.mDrawerCount; i++) {  // (the far parts' display lists have no waves)
+        const OceanRingPartDrawer* pPart = drawer.getDrawer(i);
+        if (pPart->portNear()) {
+            pPart->portFold(meter);
+        }
+    }
+    return port::oceanlive::Decide(meter);
+}
+
+void OceanRingPartDrawer::portFold(port::oceanlive::FoldMeter& rMeter) const {
+    const s32 stride = mOceanRing->mStride > 32 ? 32 : mOceanRing->mStride;
+    port::oceanlive::FoldMeter::Point line[2][32];
+    for (s32 i = 0; i < _14; i++) {
+        const s32 index = i == _14 - 1 && _18 ? 0 : _10 + i;
+        for (s32 j = 0; j < stride; j++) {
+            const TVec3f& p = mOceanRing->getPoint(j, index)->mPosition;
+            line[i & 1][j] = rMeter.At(p.x, p.y, p.z);
+        }
+        if (i != 0) {
+            rMeter.Strip(line[(i - 1) & 1], line[i & 1], stride);
+        }
+    }
+}
+
+bool OceanRingPartDrawer::portNear() const {
+    return mPosition.distance(*MR::getPlayerPos()) < ::sDistancePartDL;
+}
+
+void OceanRingPartDrawer::portShade() const {  // (drawDynamic's strips)
+    for (s32 i = 0; i < _14 - 1; i++) {
+        const s32 index = _10 + i;
+        const s32 indexPlusOne = i == _14 - 2 && _18 ? 0 : index + 1;
+        GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, mOceanRing->mStride * 2);
+        for (s32 j = 0; j < mOceanRing->mStride; j++) {
+            const WaterPoint* pPoint = mOceanRing->getPoint(j, index);
+            port::oceanlive::ShadeVertex(pPoint->mPosition, pPoint->mAlpha / 255.0f);
+            pPoint = mOceanRing->getPoint(j, indexPlusOne);
+            port::oceanlive::ShadeVertex(pPoint->mPosition, pPoint->mAlpha / 255.0f);
+        }
+        GXEnd();
+    }
+}
+#endif
+
 void OceanRingDrawer::draw() const {
+#ifdef TARGET_PC
+    const bool live = PortOceanRingLive(*this);
+    if (live) {
+        PortOceanRingShade(*this);
+    }
+#endif
     loadMaterial();
+#ifdef TARGET_PC
+    if (live) {  // (the waves alone, added)
+        port::oceanlive::LoadBlack(GX_TEXMAP1);
+        GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_NOOP);
+    }
+#endif
 
     if (mRing->mIsClipped) {
         GXCallDisplayList(mDispList, mDispListLength);
@@ -471,6 +566,22 @@ void OceanRingDrawer::drawGD() const {
         U2 += (0.1f * scalex);
     }
 }
+
+#ifdef TARGET_PC
+void OceanRingDrawer::portVertexFormat() const {  // (loadMaterial's: the display lists')
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_POS_XYZ, GX_RGBA8, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX1, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX2, GX_POS_XYZ, GX_F32, 0);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_TEX1, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_TEX2, GX_DIRECT);
+}
+#endif
 
 void OceanRingDrawer::loadMaterial() const {
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);

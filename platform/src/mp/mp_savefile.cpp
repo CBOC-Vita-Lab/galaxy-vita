@@ -385,8 +385,11 @@ static bool commitTmp(const char* path, const char* tmp, const char* bak, const 
     bool ok = mp_save_read_file(tmp, check, cap, &got) == 0 && got == len && memcmp(check, want, len) == 0;
     if (!ok) { free(check); unlink(tmp); return false; }
     // 4-6: keep the old file as .mpbak (rename does not replace on the Vita), then put the new one in place.
+    // (a card that does not answer is not "no such file": the console's rename below would remove the old file with no copy of it anywhere)
     bool moved = false;
-    if (exists(path)) {
+    const int old = existsState(path);
+    if (old < 0) { free(check); unlink(tmp); return false; }
+    if (old) {
         if (unlink(bak) != 0 && errno != ENOENT) { free(check); unlink(tmp); return false; }
         if (crashHere(4)) { free(check); return false; }
         if (rename(path, bak) != 0) { free(check); unlink(tmp); return false; }

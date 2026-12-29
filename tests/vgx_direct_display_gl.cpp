@@ -21,6 +21,7 @@ namespace vgx {
 bool LogEnabled() { return false; }
 void SubmitToBackend(CmdBuf& b) { backend::Execute(b); }
 }
+namespace vgx::backend::slow24 { extern size_t (*g_slowHook)(); } // (GXV_DD_DYN_SWAP: a console with little video memory)
 namespace {
 using namespace vgx;
 constexpr int kEfbW = 640, kEfbH = 456, kScreenW = 960, kScreenH = 544;
@@ -493,6 +494,42 @@ int LongRun(int pictures, bool rungs) {
     }
     return failures ? 1 : 0;
 }
+// (GXV_DD_DYN_SWAP, DD_LOWVRAM=1) three captures a picture that the swap takes, each in a texture of its own (cold water: the refraction's, the underwater filter's, the ripple's), with
+// 32 MiB of video memory free, then 40 pictures with 12 (under kDynVramMin: no new display texture), the last with 32 again. The first 12 MiB picture also writes the three the ordinary
+// way, as a stage's first pictures do, so no texture holds a display buffer to give back. Prints a hash of every shown picture.
+size_t g_freeVram = static_cast<size_t>(32) << 20;
+size_t FakeFree() { return g_freeVram; }
+int LowVramRun() {
+    vgx::backend::slow24::g_slowHook = &FakeFree;
+    unsigned low = 0, lowPics = 0, all = 0;
+    for (int i = 0; i < 90; ++i) {
+        g_freeVram = static_cast<size_t>(i >= 30 && i < 70 ? 12 : 32) << 20;
+        const unsigned s0 = backend::DebugEfbSwaps();
+        World();
+        for (int k = 0; k < 3; ++k) {
+            Marker(1);
+            if (k == 1) HudB(); else HudA();
+            Color((i * 37 + k * 80) & 255, (i * 11) & 255, 255 - i, 255); // (every picture is another one)
+            Rect(60 + 5 * i, 100 + 90 * k, 120 + 5 * i, 160 + 90 * k);
+            Marker(2);
+            if (i == 30) Copy(copyDest + static_cast<size_t>(k) * 4096, 1, EfbRect{0, 0, kEfbW, kEfbH}, false);
+            else Copy(copyDest + static_cast<size_t>(k) * 4096, 4, EfbRect{0, 0, kEfbW, kEfbH}, false);
+        }
+        Finish();
+        FrontPresent(false, nullptr);
+        const std::vector<uint8_t> px = ReadDisplay();
+        uint64_t h = 14695981039346656037ull;
+        for (uint8_t b : px) h = (h ^ b) * 1099511628211ull;
+        const unsigned made = backend::DebugEfbSwaps() - s0;
+        std::printf("lowvram %d hash %016llx\n", i, static_cast<unsigned long long>(h));
+        std::fflush(stdout); // (the tool sends both streams to one file)
+        std::fprintf(stderr, "picture %d: %zu MiB free, hand-overs %u, display textures %zu, flips %u\n", i, g_freeVram >> 20, made, g_displayTex.size(), g_flips);
+        all += made;
+        if (i >= 34 && i < 70) { low += made; ++lowPics; }
+    }
+    std::fprintf(stderr, "lowvram: %u hand-overs in 90 pictures; in %u pictures with little video memory %u\n", all, lowPics, low);
+    return failures ? 1 : 0;
+}
 int main() {
     const int rw = std::getenv("HN_RW") ? std::atoi(std::getenv("HN_RW")) : 960;
     const int rh = std::getenv("HN_RH") ? std::atoi(std::getenv("HN_RH")) : 544;
@@ -509,9 +546,12 @@ int main() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glGenFramebuffers(1, &g_dispFbo);
     glGenFramebuffers(1, &g_srcFbo);
+    GLint efbFbo = 0; // (the back end believes its own object is bound: with DD_RUNGS its first change of size attached the new EFB to the display's object otherwise)
+    glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &efbFbo);
     glBindFramebuffer(GL_FRAMEBUFFER, g_dispFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_dispTex, 0);
     Check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "display framebuffer complete");
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(efbFbo));
     backend::SetPresentHook(Hook);
     backend::SetHudNativeHost(kScreenW, kScreenH);
     ResetState();
@@ -574,6 +614,7 @@ int main() {
         }
         if (g_out) { WriteFile("rungs", "bin", all); WriteFile("rungs", "rgb", StripAlpha(all)); }
     }
+    if (std::getenv("DD_LOWVRAM")) return LowVramRun();
     if (const char* e = std::getenv("DD_LONG")) { if (LongRun(std::atoi(e), rungs)) return 1; }
     if (std::getenv("DD_CENSUS")) { // 700 more pictures: the census line ("direct-display:", every 600)
         for (int i = 0; i < 700; ++i) {

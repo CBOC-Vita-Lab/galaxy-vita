@@ -57,6 +57,9 @@ Syati::Syati(const char* pName)
     _8C.set(0.0f, 0.0f, 0.0f, 1.0f);
     mMarioMoveLocalOffsetVec.zero();
     mBalloonFollowMtx.identity();
+#ifdef TARGET_PC
+    _9C.zero();  // (never set by the original: whatever the heap held there gave the first seconds of the swim a random roll)
+#endif
     mPrizeRingGroup = new LiveActorGroup("\x83\x8a\x83\x93\x83\x4f\x95\xdb\x8e\x9d", 5);
 }
 
@@ -527,6 +530,9 @@ void Syati::updatePoseByRail() {
         directionOnPlane.set(railDirectionOnPlane);
     }
 
+#ifdef TARGET_PC
+    if (MR::isNearZero(_9C)) _9C.set(directionOnPlane);  // (the first turn on the rail: level, as on a straight piece)
+#endif
     MR::vecBlend(_9C, directionOnPlane, &_9C, 0.04f);
     TVec3f turnAxis = railDirectionOnPlane.cross(_9C);
     MR::normalizeOrZero(&turnAxis);

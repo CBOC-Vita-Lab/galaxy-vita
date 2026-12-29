@@ -12,6 +12,7 @@
 // The hold: port_rehearse_pending() (entries still to do, once the scene's first closed picture has come) joins the back end's closed-screen hold (StageWarmHold, capped by GXV_PREWARM_MS).
 // Census: one line a scene when the entries are done: "rehearse: stage ...".
 #ifdef TARGET_PC
+#include "Game/AreaObj/AreaObj.hpp"
 #include "Game/Map/OceanRing.hpp"
 #include "Game/Map/OceanRingDrawer.hpp"
 #include "Game/Map/OceanBowl.hpp"
@@ -23,6 +24,7 @@
 #include "Game/Screen/BloomEffect.hpp"
 #include "Game/Screen/BloomEffectSimple.hpp"
 #include "Game/Screen/WaterCameraFilter.hpp"
+#include "Game/Util/AreaObjUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "port/compat.h"
@@ -34,6 +36,7 @@
 #include <string.h>
 
 extern "C" int port_rehearse_mode(void) __attribute__((weak));
+extern "C" int port_prewarm312_mode(void) __attribute__((weak));  // (on: the renderer honours the warm-up scope with GXV_REHEARSE=0 too)
 extern "C" int port_screen_quiet(void) __attribute__((weak));
 extern "C" uint32_t port_scene_serial(void) __attribute__((weak));
 extern "C" uint32_t port_scene_key(void) __attribute__((weak));
@@ -43,6 +46,7 @@ extern "C" void port_gx_marker(unsigned int kind);
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
 extern "C" int port_res_request(int w, int h, int kind, int depth) __attribute__((weak));  // (stall27: queue a premade target, made in a closed-screen frame)
 extern "C" u32 __PortGXDrawSerial;
+void portColdWaterWarmDraw();  // (Game/Player/MarioActorSpecialDraw.cpp)
 
 namespace {
 port::rehearse::Runner sRun;
@@ -149,6 +153,47 @@ int RehearseBloomSimple() {
     return 1;
 }
 
+// Cold water (a WaterArea whose argument 1 is 1, Freezeflame's pools): the put-back of MarioActor::drawColdWaterDamage and the flash of the life it takes. Draws only, no capture.
+// GXV_COLD_WARM=1 (default; 0 off, read once): made in such a stage with GXV_REHEARSE=0 too: a program no tour ever drew would be linked, or compiled, at the first dive.
+bool HasColdWater() {
+    AreaObjMgr* mgr = Holder() != nullptr ? MR::getAreaObjManager("Water") : nullptr;
+    for (s32 i = 0; mgr != nullptr && i < mgr->getNumAreaObj(); ++i) {
+        if (MR::getAreaObjArg(mgr->getAreaObj(i), 1) == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+int RehearseColdWater() {
+    if (!HasColdWater()) {
+        return port::rehearse::kSkip;
+    }
+    portColdWaterWarmDraw();
+    return 2;
+}
+void ColdWarmSlice() {
+    static const bool on = [] {
+        const char* e = getenv("GXV_COLD_WARM");
+        return (e == nullptr || *e == 0 || atoi(e) != 0) && port_prewarm312_mode && port_prewarm312_mode() != 0;
+    }();
+    static uint32_t sSerial = 0;
+    const uint32_t serial = port_scene_serial ? port_scene_serial() : 0;
+    if (!on || serial == 0 || serial == sSerial || !port_screen_quiet || port_screen_quiet() != 2 || !PlayerReady()) {
+        return;  // (once a scene, behind a closed screen, when the stage has been built)
+    }
+    sSerial = serial;
+    if (!HasColdWater()) {
+        return;
+    }
+    Open();
+    const int draws = RehearseColdWater();
+    Close();
+    if (port_log_summary) {
+        port_log_summary("cold-warm: stage %08x has cold water: its %d materials drawn once behind the closed screen (GXV_COLD_WARM)", port_scene_key ? port_scene_key() : 0u, draws);
+    }
+}
+
+port::rehearse::Registrar sRegCold("water.cold", RehearseColdWater);
 port::rehearse::Registrar sRegFilter("water.camera-filter", RehearseWaterFilter);
 port::rehearse::Registrar sRegOcean("water.wet-ocean", RehearseWaterOcean);
 port::rehearse::Registrar sRegBloom("image.bloom-normal", RehearseBloomNormal);
@@ -186,7 +231,11 @@ void Census() {
 
 // (JPAEmitterManager::draw -> PortPrewarmGroup) once a frame, behind a closed screen only.
 void PortRehearseSlice() {
-    if (!On() || !port_screen_quiet || port_screen_quiet() != 2) {
+    if (!On()) {
+        ColdWarmSlice();
+        return;
+    }
+    if (!port_screen_quiet || port_screen_quiet() != 2) {
         return;
     }
     const uint32_t serial = port_scene_serial ? port_scene_serial() : 0;

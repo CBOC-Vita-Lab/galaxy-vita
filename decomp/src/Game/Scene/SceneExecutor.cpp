@@ -25,6 +25,8 @@ void SceneFunction::movementStopSceneController() {
 #endif
 #ifdef TARGET_PC
 #include "Game/LiveActor/VolumeModelDrawer.hpp"  // (GXV_LIGHTVOL, lightvol25)
+#include "port/glare_bisect.h"  // (GXV_GLARE_BISECT)
+#define PORT_GLARE_STEP(step) port::glarebisect::Is(port::glarebisect::step)
 #include "port/actor_lod.h"  // (GXV_ALOD, actorlod23: the turn counter and this turn's camera for the update LOD of far actors)
 #endif
 
@@ -318,9 +320,15 @@ void SceneFunction::executeDrawBufferListNormalOpaBeforeVolumeShadow() {
 
     if (MR::isExistPriorDrawAir()) {
         PORT_SKY_BUFFER(CategoryList::drawOpa(MR::DrawBufferType_Sky));
+#ifdef TARGET_PC
+        if (!PORT_GLARE_STEP(kNoAir))
+#endif
         CategoryList::drawOpa(MR::DrawBufferType_Air);
         CategoryList::drawOpa(MR::DrawBufferType_Sun);
         PORT_SKY_BUFFER(CategoryList::drawXlu(MR::DrawBufferType_Sky));
+#ifdef TARGET_PC
+        if (!PORT_GLARE_STEP(kNoAir))
+#endif
         CategoryList::drawXlu(MR::DrawBufferType_Air);
         CategoryList::drawXlu(MR::DrawBufferType_Sun);
     }
@@ -360,22 +368,38 @@ void SceneFunction::executeDrawBufferListNormalOpa() {
     PORT_GEO_PHASE(8);
     if (!MR::isExistPriorDrawAir()) {
         PORT_SKY_BUFFER(CategoryList::drawOpa(MR::DrawBufferType_Sky));
+#ifdef TARGET_PC
+        if (!PORT_GLARE_STEP(kNoAir))
+#endif
         CategoryList::drawOpa(MR::DrawBufferType_Air);
         CategoryList::drawOpa(MR::DrawBufferType_Sun);
         PORT_SKY_BUFFER(CategoryList::drawXlu(MR::DrawBufferType_Sky));
+#ifdef TARGET_PC
+        if (!PORT_GLARE_STEP(kNoAir))
+#endif
         CategoryList::drawXlu(MR::DrawBufferType_Air);
         CategoryList::drawXlu(MR::DrawBufferType_Sun);
     }
 }
 
 void SceneFunction::executeDrawBufferListNormalXlu() {
-    CategoryList::drawXlu(MR::DrawBufferType_Planet);
-    CategoryList::drawXlu(MR::DrawBufferType_PlanetLow);
-    CategoryList::drawXlu(MR::DrawBufferType_Environment);
-    CategoryList::drawXlu(MR::DrawBufferType_EnvironmentStrongLight);
-    CategoryList::drawXlu(MR::DrawBufferType_MapObj);
-    CategoryList::drawXlu(MR::DrawBufferType_MapObjWeakLight);
-    CategoryList::drawXlu(MR::DrawBufferType_MapObjStrongLight);
+#ifdef TARGET_PC
+    if (!PORT_GLARE_STEP(kNoPlanetXlu))
+#endif
+    {
+        CategoryList::drawXlu(MR::DrawBufferType_Planet);
+        CategoryList::drawXlu(MR::DrawBufferType_PlanetLow);
+    }
+#ifdef TARGET_PC
+    if (!PORT_GLARE_STEP(kNoMapXlu))
+#endif
+    {
+        CategoryList::drawXlu(MR::DrawBufferType_Environment);
+        CategoryList::drawXlu(MR::DrawBufferType_EnvironmentStrongLight);
+        CategoryList::drawXlu(MR::DrawBufferType_MapObj);
+        CategoryList::drawXlu(MR::DrawBufferType_MapObjWeakLight);
+        CategoryList::drawXlu(MR::DrawBufferType_MapObjStrongLight);
+    }
     CategoryList::drawXlu(MR::DrawBufferType_TripodBoss);
     CategoryList::drawXlu(MR::DrawBufferType_NoShadowedMapObj);
     CategoryList::drawXlu(MR::DrawBufferType_NoShadowedMapObjStrongLight);
@@ -496,6 +520,9 @@ void SceneFunction::executeDrawAlphaShadow() {
 }
 
 void SceneFunction::executeDrawAfterIndirect() {
+#ifdef TARGET_PC
+    if (PORT_GLARE_STEP(kNoIndirect)) return;
+#endif
     CategoryList::drawOpa(MR::DrawBufferType_IndirectPlanet);
     CategoryList::drawOpa(MR::DrawBufferType_IndirectMapObj);
     CategoryList::drawOpa(MR::DrawBufferType_IndirectMapObjStrongLight);
@@ -535,6 +562,9 @@ void SceneFunction::executeDrawAfterIndirect() {
 }
 
 void SceneFunction::executeDrawImageEffect() {
+#ifdef TARGET_PC
+    if (PORT_GLARE_STEP(kNoImageEffect)) return;
+#endif
     if (MR::isNormalBloomOn()) {
         PORT_GEO_PHASE(18);
         MR::reinitGX();

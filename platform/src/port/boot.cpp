@@ -18,6 +18,7 @@ extern "C" void port_zoom_set_root(const char* saveRoot);  // perf.cpp: where th
 extern "C" int port_boot_data_report(const char* message);
 extern "C" int port_vgx_vita_fail(const char* message) __attribute__((weak));  // (vgx_host_galaxy_vita.cpp: a message on the loading screen; 1 when it can be shown)
 extern "C" void port_log_summary(const char* fmt, ...) __attribute__((format(printf, 1, 2), weak));  // (weak: host tests need not define it)
+extern "C" int port_dvd_problem(char* out, size_t size) __attribute__((weak));     // (dvd.cpp, GXV_DATA_FIND: why there are no game files, for the loading screen)
 extern "C" void mp_port_boot(const char* dataRoot) __attribute__((weak));  // MP3: platform/src/mp/mp_boot.cpp (weak: host tests include this file without it)
 
 // GameSystem.cpp's main(), renamed for the port.
@@ -32,7 +33,8 @@ extern "C" void port_boot(const char* dataRoot, const char* saveRoot) {
     port_dvd_set_root(dataRoot);
     const PortDisc* disc = port_dvd_disc();
     if (!disc) {
-        static const char kMissing[] = "Game files not found in ux0:data/smg/game. See the install guide.";
+        static char kMissing[200] = "Game files not found in ux0:data/smg/game. See the install guide.";
+        if (port_dvd_problem) port_dvd_problem(kMissing, sizeof kMissing);
         if (port_boot_data_report(kMissing))
             return;  // The direct splash remains live; no guest was started.
         // (robust-io: as DVDInit does, the message goes on the loading screen whether or not GXV_BOOTDATA is on, instead of an abort that shows only in log.txt)

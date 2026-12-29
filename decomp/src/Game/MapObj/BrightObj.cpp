@@ -22,6 +22,7 @@
 #include "Game/Util/MapUtil.hpp"
 #include "Game/Util/TriangleFilter.hpp"
 #include "port/bright_occlude.h"
+#include "port/glare_bisect.h"
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -71,7 +72,7 @@ public:
         if (!pTri) {
             return false;
         }
-        if (!portBrightGlassThrough()) {
+        if (!portBrightGlassThrough() || port::glarebisect::Is(port::glarebisect::kGlassWall)) {
             return false;
         }
         const s32 code = MR::getFloorCodeIndex(pTri);

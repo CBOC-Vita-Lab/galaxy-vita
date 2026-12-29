@@ -15,7 +15,9 @@ extern "C" uint64_t sceKernelGetProcessTimeWide() { return nowUs; }
 int sceAudioOutOpenPort(int, int, int, int) { return 7; }
 int sceAudioOutSetVolume(int, int, int*) { return 0; }
 int sceAudioOutReleasePort(int) { ++released; return 0; }
-int sceAudioOutOutput(int, const void*) { return 0; }
+static int restSample = 512, drains;
+int sceAudioOutGetRestSample(int) { return restSample; }
+int sceAudioOutOutput(int, const void* buf) { if (!buf) ++drains; return 0; }
 int sceKernelGetThreadCurrentPriority() { return 0; }
 int sceKernelChangeThreadPriority(int, int) { return 0; }
 int sceKernelChangeThreadCpuAffinityMask(int, int) { return 0; }
@@ -50,6 +52,18 @@ int main() {
     waitResults[0] = timeout; waitResults[1] = 0;
     port_vita_audio_close();
     assert(waitCalls == 2 && released == 1 && deleted == 1 && thread == -1);
+
+    // A port lost in sleep (it answers no query) is released without the drain call, which may never return; one with sound is drained.
+    drains = waitCalls = 0;
+    assert(port_vita_audio_open(Drain) == 1);
+    waitResults[0] = 0;
+    restSample = static_cast<int>(0x80260007u);
+    port_vita_audio_close();
+    assert(drains == 0 && sAudioPort == -1);
+    waitCalls = 0; restSample = 512;
+    assert(port_vita_audio_open(Drain) == 1);
+    port_vita_audio_close();
+    assert(drains == 1);
 
     // A resume report is counted.
     assert(port_resume_generation() == 0);

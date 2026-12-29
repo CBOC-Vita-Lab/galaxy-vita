@@ -264,7 +264,8 @@ static void testLaunchGuard() {
                              "GXV_BLOOM_GATE", "GXV_PTCL_SMALLFADE", "GXV_PLANT_MERGE", "GXV_INDCAP_DECAY", "GXV_INDCAP_HALF_PRE", "GXV_INDCAP_HALF_HUB",
                              "GXV_CONSOLE_PROFILE", "GXV_PENDING_PAY", "GXV_TURN_ELASTIC", "GXV_EVEN60_TRIAL_MEAN", "GXV_WATERPLANT_BATCH", "GXV_FISH_POSE",
                              "GXV_FIX_SUSCALE", "GXV_HUD_NULL", "GXV_PTCL_CULLCB", "GXV_PTCL_IDLE", "GXV_POSE_HOLD", "GXV_DL_SHARE", "GXV_DL_FAR",
-                             "GXV_SHV_REPEAT", "GXV_SHV_JOIN", "GXV_REC_SIG", "GXV_DRAIN33_REST", "GXV_EVEN30_FLOOR", "GXV_PLANT_PARK"}) {
+                             "GXV_SHV_REPEAT", "GXV_SHV_JOIN", "GXV_REC_SIG", "GXV_DRAIN33_REST", "GXV_EVEN30_FLOOR", "GXV_PLANT_PARK", "GXV_ZOOMBLUR_FIX", "GXV_SEAM_FILL",
+                             "GXV_HALO_CLIP", "GXV_INDCAP_COVER", "GXV_OCEAN_LIVE", "GXV_WATERCAM_BLEND", "GXV_WATER_GLOW", "GXV_EFBSWAP2_ADEAD", "GXV_DD_DYN_SWAP", "GXV_DD_CHARA", "GXV_J3D_MERGEHEAP"}) {
         int n = 0;
         for (const char* k : kSafeDisableKeys) n += std::strcmp(k, want) == 0;
         assert(n == 1);

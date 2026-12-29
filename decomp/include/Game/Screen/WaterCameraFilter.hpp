@@ -19,6 +19,7 @@ public:
     void exeAir();
     void loadMaterial() const;
 #ifdef TARGET_PC
+    bool portDrawBlend() const;  // (GXV_WATERCAM_BLEND: drawBody without the copy; false: not here)
     void drawBody() const;  // (dive27: draw() without the nerve test and the alpha-0 skip)
     void rehearse();        // (dive27 GXV_REHEARSE: the real draw once, in a warm-up scope behind the closed wipe)
 #endif

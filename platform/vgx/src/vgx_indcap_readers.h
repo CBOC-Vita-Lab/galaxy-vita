@@ -3,6 +3,7 @@
 #include "vgx_cmd.h"
 #include "vgx_indcap_vis.h"
 #include "vgx_recsig.h"
+#include <algorithm>
 
 namespace vgx::indcapvis {
 // A sampler may be bound to the same capture on more than one unit.
@@ -42,6 +43,21 @@ inline size_t NextReader(const CmdBuf& buf, size_t from, uint32_t id, const uint
         }
     }
     return end;
+}
+
+// GXV_INDCAP_COVER: the EFB pixels a reader can write (its scissor cut to its extent and to the EFB); an atlas copy counts as the whole EFB.
+inline uint32_t ReaderPixels(const CmdBuf& buf, const Cmd& cmd, int efbW, int efbH) {
+    if (cmd.type != CMD_DRAW) return static_cast<uint32_t>(efbW * efbH);
+    const DrawRec& d = buf.draws[cmd.arg];
+    const int x0 = std::max({0, static_cast<int>(d.exX), static_cast<int>(d.rs.scX)}), y0 = std::max({0, static_cast<int>(d.exY), static_cast<int>(d.rs.scY)});
+    const int x1 = std::min({efbW, d.exX + d.exW, d.rs.scX + d.rs.scW}), y1 = std::min({efbH, d.exY + d.exH, d.rs.scY + d.rs.scH});
+    return x1 > x0 && y1 > y0 ? static_cast<uint32_t>((x1 - x0) * (y1 - y0)) : 0u;
+}
+// The sum over the readers of `id` from command `first` on, up to `enough` (then the rest is not looked at).
+inline uint32_t ReadersPixels(const CmdBuf& buf, size_t first, uint32_t id, int efbW, int efbH, uint32_t enough, const uint32_t* sigs = nullptr) {
+    uint32_t px = 0;
+    for (size_t i = first; i < buf.cmds.size() && px < enough; i = NextReader(buf, i + 1, id, sigs)) px += ReaderPixels(buf, buf.cmds[i], efbW, efbH);
+    return px;
 }
 
 // Read until a channel not contained in the raw buffer is requested.

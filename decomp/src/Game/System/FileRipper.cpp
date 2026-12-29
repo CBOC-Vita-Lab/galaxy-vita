@@ -4,6 +4,7 @@
 #include <JSystem/JKernel/JKRHeap.hpp>
 #include <cstring>
 #ifdef TARGET_PC
+#include "port/arc_check.h"
 #include <cstdlib>
 extern "C" void port_log_summary(const char* fmt, ...);
 extern "C" int64_t port_host_time_ns(void);
@@ -27,6 +28,12 @@ namespace {
             return !e || *e != '0';
         }();
         return enabled;
+    }
+    // Names an archive that is damaged on the memory card, before the game crashes in it. Log only: the load goes on as it did.
+    void noteArchive(const char* path, const u8* head, u32 fileBytes) {
+        const size_t n = std::strlen(path);
+        const char* fault = n > 4 && std::strcmp(path + n - 4, ".arc") == 0 ? port::arccheck::Fault(head, 32, fileBytes) : nullptr;
+        if (fault) port_log_summary("file-damaged: %s on the memory card: %s (%u bytes). Copy the game folder again", path, fault, (unsigned)fileBytes);
     }
 #endif
 
@@ -82,7 +89,12 @@ void* FileRipper::loadToMainRAM(const char* fpath, u8* dest, bool decompress, JK
     if (!DVDFastOpen(entry, &fileInfo)) {
         OSPanic(__FILE__, 0x77, "DVDOpen() failed");
     }
-    if ((decompress && !fileInfo.length) || fileInfo.length > 0x7fffffe0u) return nullptr;
+    if ((decompress && !fileInfo.length) || fileInfo.length > 0x7fffffe0u) {
+#ifdef TARGET_PC
+        port_log_summary("file-missing: %s is on the disc, but on the memory card it is missing, empty or not readable (length %u)", fpath, (unsigned)fileInfo.length);
+#endif
+        return nullptr;
+    }
     const u32 fsize = (fileInfo.length + 31u) & ~31u;
     alignas(64) u8 header[32];
 
@@ -103,6 +115,7 @@ void* FileRipper::loadToMainRAM(const char* fpath, u8* dest, bool decompress, JK
             compression = checkCompressed(::sStage);
             decompressedSize = (u32(::sStage[4]) << 24) | (u32(::sStage[5]) << 16) | (u32(::sStage[6]) << 8) | ::sStage[7];
             const int align = allocDir == 0 ? 0x40 : -0x40;
+            noteArchive(fpath, ::sStage, fileInfo.length);
             if (!compression) {
                 if (!dest) {
                     dest = (u8*)JKRHeap::alloc(fsize, align, pHeap);
@@ -154,6 +167,9 @@ void* FileRipper::loadToMainRAM(const char* fpath, u8* dest, bool decompress, JK
         }
         DCInvalidateRange(copySrc, sizeof(header));
         compression = checkCompressed(copySrc);
+#ifdef TARGET_PC
+        noteArchive(fpath, copySrc, fileInfo.length);
+#endif
         decompressedSize = (u32(copySrc[4]) << 24) | (u32(copySrc[5]) << 16) | (u32(copySrc[6]) << 8) | copySrc[7];
     }
 

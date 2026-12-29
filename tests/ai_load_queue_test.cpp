@@ -1,6 +1,6 @@
 // GXV_AUDIO_LOADQ_MS (#56): the deeper device queue during a stage change. Links platform/src/audio/ai_dsp.cpp with a device that drains in
 // real time and a game that answers each AI interrupt, runs a 7 sub-frame DSP frame, and, while "loading", stops dead for STALL ms every
-// 400 ms. Usage: <binary> [stall ms]. Prints: late blocks (silence), underruns, early interrupts (the next block asked for above the normal
+// 400 ms. Usage: <binary> [stall ms [select [wait ms]]]. Prints: late blocks (silence), underruns, early interrupts (the next block asked for above the normal
 // depth with the DSP frame unfinished), peak queue while loading, queue 1 s after the load, interrupts per second in play after it.
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +11,7 @@
 #include <chrono>
 #include <thread>
 
+#include "port/audio_load_scene.h"
 #include "port/port.h"
 
 typedef void (*AIDCallback)(void);
@@ -69,6 +70,12 @@ static void OnAiIrq() {
 
 int main(int argc, char** argv) {
     const double stall = argc > 1 ? atof(argv[1]) : 120.0;
+    // "select": the load runs under the star select, before the player is asked (the hint GameSystemSceneController gives then).
+    // With a wait: 1.2 s of load, the menu waits that long with the load suspended, the rest of the load runs ("menuMs": queue at its end).
+    const bool select = argc > 2;
+    const int64_t waitMs = argc > 3 ? atoll(argv[3]) : 0;
+    const char* fixEnv = getenv("GXV_AUDIO_LOADQ_SELECT");
+    const bool selectFix = !(fixEnv && fixEnv[0] == '0');
     static int16_t block[560 * 2];
     for (auto& s : block) s = 0x7777;
     const uint32_t addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(block));  // (built -no-pie: static data is below 4 GiB)
@@ -77,13 +84,22 @@ int main(int argc, char** argv) {
     AIStartDMA();
     AIInit(nullptr);
     std::atomic<int> phase{0};  // 0 play, 1 loading, 2 end
+    std::atomic<int64_t> menuQueue{0};
     std::thread game([&] {
-        int64_t nextStall = 0;
+        int64_t nextStall = 0, loadFrom = 0;
         while (phase.load() != 2) {
             if (phase.load() == 1) {
-                port_audio_load_hint();
-                if (!nextStall) nextStall = Now() + 250000000;
-                if (Now() >= nextStall) {
+                if (!loadFrom) loadFrom = Now();
+                const int64_t t = (Now() - loadFrom) / 1000000;
+                const bool holding = waitMs && t >= 1200 && t < 1200 + waitMs;
+                if (port::SceneLoadDeepQueue(true, select, holding, selectFix)) port_audio_load_hint();
+                if (holding) {
+                    menuQueue = port_audio_queued_ns();
+                    nextStall = 0;
+                } else if (!nextStall) {
+                    nextStall = Now() + 250000000;
+                }
+                if (!holding && Now() >= nextStall) {
                     SleepMs(stall);
                     nextStall = Now() + 400000000;
                 }
@@ -115,8 +131,8 @@ int main(int argc, char** argv) {
     const int64_t after = port_audio_queued_ns();
     const int b0 = sBlocks.load();
     SleepMs(1000);
-    printf("late %d underruns %d early %d peakMs %d afterMs %d playBlocksPerS %d\n", sSilent.load() - silent0, sUnder.load() - under0, sEarly.load(),
-           static_cast<int>(peak / 1000000), static_cast<int>(after / 1000000), sBlocks.load() - b0);
+    printf("late %d underruns %d early %d peakMs %d afterMs %d playBlocksPerS %d menuMs %d\n", sSilent.load() - silent0, sUnder.load() - under0, sEarly.load(),
+           static_cast<int>(peak / 1000000), static_cast<int>(after / 1000000), sBlocks.load() - b0, static_cast<int>(menuQueue.load() / 1000000));
     phase = 2;
     game.join();
     fflush(stdout);

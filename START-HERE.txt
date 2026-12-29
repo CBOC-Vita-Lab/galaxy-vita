@@ -1,12 +1,12 @@
-Super Mario Galaxy for PS Vita — Version 3.2.4
+Super Mario Galaxy for PS Vita — Version 3.2.5
 ==============================================
 
-Thanks for playing Super Mario Galaxy natively on PlayStation Vita! Version
-3.2.4 brings back soft lamp glows, keeps the nearest far flower beds in view,
-mends the Bowser emblem and Mario's white eyes in first person, and no longer
-freezes when a save fails. Version 3.2.2 fixed the Star Ball blue screen and
-frozen picture. 5,651 shaders come precompiled. Multiplayer works over local
-Wi-Fi and online, with the same build id as 3.0-3.2.3 (3.0.0, protocol 5).
+Thanks for playing Super Mario Galaxy natively on PlayStation Vita! In version
+3.2.5 the water keeps up with the camera, swimming at Beach Bowl is much
+smoother, Rosalina's dress is whole, and the game tells you which file is
+missing if it cannot find your game files. 5,651 shaders come precompiled.
+Multiplayer works over local Wi-Fi and online, with the same build id as
+3.0-3.2.4 (3.0.0, protocol 5).
 
 What You Need
 -------------

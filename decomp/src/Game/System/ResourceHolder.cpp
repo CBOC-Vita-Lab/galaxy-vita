@@ -232,9 +232,10 @@ ResFileInfo* ResourceHolder::createAndRegisterObject(const char* pName, void* pD
             const char* enabled = std::getenv("GXV_TITLE_CLOUD");
             if (!enabled || std::strcmp(enabled, "0") != 0) {
                 const s32 n = mArchive->getResSize(pData);
-                const bool applied = n > 0 && port::titlecloud::BaseCloud(pData, static_cast<size_t>(n));
+                const bool levels = enabled && std::strcmp(enabled, "2") == 0;  // (a test arm: the disc's levels without their bias; the shader is the one of 1)
+                const bool applied = n > 0 && port::titlecloud::BaseCloud(pData, static_cast<size_t>(n), levels);
                 port_log_summary("C183: %s Cloud01k %s (%d BDL bytes)", pName,
-                                 applied ? "base-level linear sampler" : "authored sampler: unmatched model", n);
+                                 !applied ? "authored sampler: unmatched model" : levels ? "levels without bias" : "base-level linear sampler", n);
             }
         }
 #endif

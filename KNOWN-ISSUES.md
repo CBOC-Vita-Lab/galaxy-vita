@@ -4,6 +4,9 @@ Thanks for playing! If something here bothers you, or you find something new, op
 
 ## Open reports
 
+- **Water that trails behind the camera (#60) and the black line down Rosalina's dress (#56): fixed in 3.2.5** and checked on a PS Vita.
+- **Heavy slowdown and freezing in Freezeflame's water (#61): not reproduced.** 3.2.5 makes the cold water cheaper, and it stays at 58 to 60 on our PS Vita. If it is slow for you, please tell us on #61 whether you use Performance or Quality mode, which plug-ins you have, and attach `ux0:data/smg/log.txt`.
+- **The game starts over when you come back from the LiveArea (one report, for several of our games): cause not found.** The PS button only pauses the game. The Vita closes a game when you peel its page away, or when you open another app and accept the message. If it happens without that, please send `ux0:data/smg/log.txt` and `log.txt.prev`.
 - **Square lamp glow, vanishing flowers, the Bowser emblem, the jingle when you leave a dome (#56): fixed in 3.2.4** and checked on a PS Vita.
 - **White eyes in first person and lamps that blink in Quality mode (#56): changed in 3.2.4,** but not looked at on a PS Vita yet. Please tell us on #56 how it looks for you.
 - **Damaged bottom left corner, pictures from the previous save (#56): addressed in 3.2.4.** We found causes and fixed them, but could not see the faults ourselves. If one is still there for you, please tell us on #56 and attach `ux0:data/smg/log.txt`.
@@ -20,7 +23,7 @@ Thanks for playing! If something here bothers you, or you find something new, op
 
 ## Picture
 
-- **Good Egg, Star 2: strong glare inside the glass capsule (#43, open).** Some players see a mostly opaque, blown-out glow inside the glass shell (`ReverseGravityTowerPlanet`). Version 3.0.2 improved sun glare elsewhere, but this spot is not fixed yet. If you see it, please open an issue with a photo and your `log.txt`.
+- **Good Egg, Star 2: strong glare inside the glass capsule (#43): fixed in 3.2.5** and checked on a PS Vita. It only happened in Performance mode. If you still see glare somewhere, please tell us the galaxy, the star and the picture mode.
 - **60 Assist does not show estimated pictures at present.** Performance mode shows only real pictures: an even 60, or an even 30 where 60 cannot be held. The setting **60 Assist** is still there, but the estimated in-between picture is held back (`GXV_HRW_EVEN60_ASSIST=0`) because it did not run evenly on the console. Testers can turn it on with `GXV_HRW_EVEN60_ASSIST=1` in `ux0:data/smg/env.txt`; thin moving edges can then shimmer.
 - **Older stage-specific visual reports still welcome retesting on 3.2:** Terrace/Fountain dome floors (#8, improved in 3.0.2), Matter Splatter walkways (#21, addressed in 3.0), Beach Bowl water seam (#12), Dusty Dune stray light (#17), and Dark Matter Plant void (#18) were not re-checked in the 3.2 automated tour.
 
@@ -29,19 +32,19 @@ Thanks for playing! If something here bothers you, or you find something new, op
 - **Performance mode (Settings > Picture > Smooth Motion) targets 60 fps at native 960×544 almost everywhere** (clean 2-mode Settings UX: 60 fps Performance and 30 fps Quality; the user-facing 50 fps toggle is retired, while `GXV_HRW_ALLOW50=1` remains as an `env.txt` escape hatch). Brief spikes no longer snap-drop or trap a stage at 30 fps: dropping to an even 30 requires sustained load, and quiet headroom triggers automatic recovery back to 60. Add `GXV_PERF_BUDGET=0` to `ux0:data/smg/env.txt` for full far detail.
 - **Honeyhive and Beach Bowl at the widest camera zoom (1.0×)** are the heaviest scenes for the Vita. The closer default zoom (1.5×) stays smoother and sharper there.
 - **Honeyhive's busiest views run in the low-to-mid 50s, not a locked 60.** On a Vita at 500 MHz with the 4th core unlocked, Honeyhive's busiest stretches remain smooth in the 50s rather than locked at 60.
-- **Beach Bowl's busiest swimming stretch drops to a locked, even 30 fps.** This is by design: the game prefers a steady 30 over uneven 45–55 fps judder, and returns to 60 as soon as the stretch ends.
+- **Beach Bowl's busiest stretch at the water's surface drops to a locked, even 30 fps.** This is by design: the game prefers a steady 30 over uneven 45–55 fps judder, and returns to 60 as soon as the stretch ends. Under water it runs near 60 since 3.2.5.
 - **Quality mode (Settings > Picture > Full Detail) targets locked 30 fps at native 960×544 with hardware 2× MSAA** (`GXV_Q30_MSAA=1`, `GXV_Q30_MSAA_STENCIL=1`), trilinear + hardware anisotropic auto-mipmaps, and sharp character LOD (`GXV_PLAYER_LODBIAS=-50`, `GXV_PLAYER_ANISO=3`). Both Performance and Quality scope hardware anisotropic filtering to opaque depth-writing geometry (`GXV_VGL_ANISO_SCOPE=1`); water, decals, and other blended surfaces use trilinear filtering. Under sustained load (such as Beach Bowl underwater), Quality automatically steps down from `2× MSAA` to `1×` native (`896×512` with edge smoothing as a last resort) while keeping the HUD native (`GXV_Q30_MSAA=0` in `env.txt` pins `1×`).
 - **Stock consoles (444 MHz, 3 cores) and without CapUnlocker:** the game boots and plays without CapUnlocker, PSVshellPlus, or `kubridge`, though busy galaxies run slower without the 4th core and 500 MHz overclock.
 - **Rare unseeded shader compiles in play:** the package ships a complete **5,651-shader Wave 7 FP16 native PS Vita seed pack** (seed `8ab5b3ee`, ABI `36a1ddf20df1d2e6`, preloaded into RAM in ~0.4 s) covering all 134 Galaxy:Scenario stops, 18 bosses, all 7 power-ups, multiplayer menus/puppets, and Settings. If an unusual state triggers a new shader, your memory card caches it once so it never compiles again.
 - **Loading screen and Settings background** use your own title screen (from your second start on). Delete `ux0:data/smg/art/title.rgba` to capture it again, or add `GXV_TITLEART=0` to `ux0:data/smg/env.txt` to switch it off.
 
-## Version 3.2–3.2.4
+## Version 3.2–3.2.5
 
 - **Far flower beds stand still in Performance mode.** They stay in view, but do not sway until you come closer, and only the eight nearest far beds are drawn.
 - **3.2–3.2.3 network changes are host-tested only:** 3.2's TLS 1.3 session-ticket handling, STUN fast-complete, non-blocking HTTPS polling, and 3.2.3's Vita UDP `24120` Play by Address bind have been verified in computer tests and have not yet been exercised in a live console online session.
 - **Remembered Quality-mode cuts across updates:** from 3.2.3 onward, `ux0:data/smg/q30lock.txt` is stamped with the build version so upgrades start clean instead of inheriting cuts from earlier builds (deleting `ux0:data/smg/q30lock.txt` also resets it at any time).
-- **Beach Bowl at 30 fps in Performance & Quality step-downs:** Beach Bowl's heaviest swimming stretch still steps to an even 30 fps in Performance mode and steps down resolution/MSAA behind loading wipes in Quality mode.
-- **Launch Guard Safe Mode covers 3.2–3.2.4 switches:** 97 optional parallel, rendering, and vitaGL switches (including 38 added in 3.2.4) are wired into Launch Guard Safe Mode; see [If Something Goes Wrong](#if-something-goes-wrong) below if performance drops after repeated early crashes.
+- **Beach Bowl at 30 fps in Performance & Quality step-downs:** Beach Bowl's heaviest stretch at the surface still steps to an even 30 fps in Performance mode and steps down resolution/MSAA behind loading wipes in Quality mode.
+- **Launch Guard Safe Mode covers 3.2–3.2.5 switches:** 111 optional parallel, rendering, and vitaGL switches (including 38 added in 3.2.4 and 14 in 3.2.5) are wired into Launch Guard Safe Mode; see [If Something Goes Wrong](#if-something-goes-wrong) below if performance drops after repeated early crashes.
 - **Quality mode, Comet Observatory:** in 3.2.3 hardware tours all five test stages (including Comet Observatory) ran with `0` shader compiles; rare edge-case shaders outside the 5,651-shader pack still cache on first use.
 
 ## Multiplayer (3.0–3.2)

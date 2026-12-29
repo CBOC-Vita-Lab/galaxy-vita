@@ -15,6 +15,7 @@ void require(bool ok, const char* why) {
 }
 }
 extern "C" void port_log(const char*, ...) {}
+extern "C" void port_log_flush() {}
 extern "C" void port_fatal(const char*, ...) { events.emplace_back("fatal"); throw Fatal{}; }
 extern "C" int port_mem_init() { events.emplace_back("memory"); return 1; }
 extern "C" void port_os_time_init() { events.emplace_back("time"); }

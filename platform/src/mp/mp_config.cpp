@@ -549,7 +549,11 @@ bool mp_config_replace_held(const char* text, size_t len) {
     const bool hadPrimary = Exists(path);
     if (hadPrimary) {
         remove(bak);
-        rename(path, bak);
+        if (rename(path, bak) != 0) {   // (the old file stays: the console's next rename would remove it first, with no copy of it anywhere)
+            remove(tmp);
+            mp_log("config: %s could not be kept as .bak: not replaced", path);
+            return false;
+        }
     }
     if (rename(tmp, path) != 0) {
         if (hadPrimary) rename(bak, path);
@@ -623,7 +627,11 @@ bool mp_config_save(void) {
     const bool hadPrimary = Exists(path);
     if (hadPrimary) {
         remove(bak);
-        rename(path, bak);
+        if (rename(path, bak) != 0) {   // (the old file stays: the console's next rename would remove it first, with no copy of it anywhere)
+            remove(tmp);
+            mp_log("config: %s could not be kept as .bak: not replaced", path);
+            return false;
+        }
     }
     if (rename(tmp, path) != 0) {
         if (hadPrimary) rename(bak, path);

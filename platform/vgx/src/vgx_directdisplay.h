@@ -122,6 +122,15 @@ inline Reason Decide(const Inputs& i) {
     return kDirect;
 }
 
+// The characters' edge smoothing in the present (backend::PresentCharaAA) under GXV_CHARAA_AUTO (0: that switch is not in force): true when the pass draws nothing. The picture is
+// drawn at rtW x rtH for a game EFB of efbW x efbH, and its w x h pixels are shown as dw x dh. 1: only below the EFB's own size; 2: only when shown larger than drawn.
+inline bool CharaAutoDrawsNothing(int autoMode, int rtW, int rtH, int efbW, int efbH, int w, int h, int dw, int dh) {
+    if (autoMode == 1) return rtW >= efbW && rtH >= efbH;
+    return autoMode == 2 && w >= dw && h >= dh;
+}
+// Inputs::chara. GXV_DD_CHARA=0: any rectangle of a character keeps the picture from the direct display, as in 3.2.4, although at 960x544 nothing is drawn for it.
+inline bool CharaBlocks(bool rects, bool askThePass, bool drawsNothing) { return rects && !(askThePass && drawsNothing); }
+
 // The state behind a fallback, for the census line (the last picture that took it).
 inline int Describe(char* out, size_t cap, Reason r, const Inputs& i) {
     switch (r) {

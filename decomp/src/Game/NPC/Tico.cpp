@@ -43,7 +43,22 @@ namespace NrvTico {
     NEW_NERVE(TicoNrvLead0, Tico, Lead0);
 };  // namespace NrvTico
 
+#if TARGET_PC
+#include <cstdlib>
+#endif
+
 namespace {
+#if TARGET_PC
+    // GXV_FIX_TICOSOUND (default 1): the star bit absorb sound by its name in the sound table. 0 = the old name, which is not in it.
+    const char* getStarPieceAbsorbSound() {
+        static const bool fix = [] {
+            const char* e = getenv("GXV_FIX_TICOSOUND");
+            return !(e && *e == '0');
+        }();
+        return fix ? "SE_SM_BUTLER_ABSORB" : "SE_BM_BUTLER_ABSORB";
+    }
+#endif
+
     static Color8 hPointLight[] = {Color8(0xFF, 0xFF, 0, 0xFF), Color8(0, 0x64, 0xFF, 0xFF), Color8(0, 0xFF, 0x32, 0xFF),
                                    Color8(0xFF, 0, 0, 0xFF),    Color8(0x78, 0, 0xFF, 0xFF), Color8(0xFF, 0x64, 0x64, 0xFF)};
 };  // namespace
@@ -296,7 +311,11 @@ void Tico::exeReaction() {
 
     if (_DB) {
         MR::limitedStarPieceHitSound();
-        MR::startSound(this, "SE_BM_BUTLER_ABSORB");
+#if TARGET_PC
+        MR::startSound(this, getStarPieceAbsorbSound());
+#else
+        MR::startSound(this, "SE_SM_BUTLER_ABSORB");
+#endif
     }
 
     if (MR::tryStartReactionAndPopNerve(this)) {

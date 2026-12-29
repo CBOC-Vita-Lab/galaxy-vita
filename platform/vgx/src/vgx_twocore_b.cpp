@@ -84,6 +84,19 @@ bool TexChannelRange(uint32_t id, uint8_t lo[4], uint8_t hi[4]) { // (pix23: the
 }
 uint32_t AcquireCopyTexture(const void*, uint16_t, uint16_t, uint32_t) { two::Abandon(9); }
 uint32_t AllocTextureId() { two::Abandon(9); }
+bool IsCopyAddress(const void* p) { // (GXV_IND_FLAT_KEEP)
+    two::LockB();
+    const int copy = vgx2_is_copy(p);
+    vgx2_unlock_b();
+    return copy != 0;
+}
+bool CopyFromEarlierPicture(const void* p) { // (GXV_IND_FLAT_BACK: whether this picture's copy comes before the draw is the player's to know)
+    two::LockB();
+    const int copy = vgx2_is_copy(p);
+    vgx2_unlock_b();
+    if (copy) two::Abandon(4);
+    return false;
+}
 
 // B's texture binding: the player's full resolution, read only (vgx_texcache.cpp vgx2_tex_peek), from B's registers.
 bool ResolveTexture(int texMap, TexBind& out, uint16_t& width, uint16_t& height) {

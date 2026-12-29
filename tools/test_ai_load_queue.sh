@@ -20,3 +20,17 @@ get() { echo "$1" | sed -E "s/.*$2 ([0-9]+).*/\1/"; }
 (( $(get "$on" late) == 0 && $(get "$on" underruns) == 0 && $(get "$on" early) == 0 )) || { echo "FAIL: switch on" >&2; exit 1; }
 (( $(get "$on" afterMs) <= 55 )) || { echo "FAIL: the extra depth did not drain" >&2; exit 1; }
 echo "ai load queue: no hole with 120 ms stalls, normal depth again in play"
+# The load under the star select (#56): 65 ms stalls, the longest turn in the player's log there.
+selOld=$(GXV_AUDIO_LOADQ_MS=200 GXV_AUDIO_LOADQ_SELECT=0 "$out/t" 65 select); selNew=$(GXV_AUDIO_LOADQ_MS=200 "$out/t" 65 select)
+echo "select, 3.2.4: $selOld"; echo "select, fixed: $selNew"
+(( $(get "$selOld" late) >= 1 )) || { echo "FAIL: star select: no hole with the old rule" >&2; exit 1; }
+(( $(get "$selNew" late) == 0 && $(get "$selNew" underruns) == 0 )) || { echo "FAIL: star select load" >&2; exit 1; }
+echo "ai load queue: star select load covered"
+# Load, wait for the choice, load: a star taken after 1.2 s (the menu's sounds at the normal depth by then) and one taken at once.
+slow=$(GXV_AUDIO_LOADQ_MS=200 "$out/t" 65 select 1200); fast=$(GXV_AUDIO_LOADQ_MS=200 "$out/t" 65 select 60)
+echo "choice after 1.2 s: $slow"; echo "choice at once: $fast"
+for r in "$slow" "$fast"; do
+    (( $(get "$r" late) == 0 && $(get "$r" underruns) == 0 && $(get "$r" early) == 0 && $(get "$r" afterMs) <= 55 )) || { echo "FAIL: star select, load on both sides of the choice" >&2; exit 1; }
+done
+(( $(get "$slow" menuMs) <= 60 )) || { echo "FAIL: star select: the menu's sounds are late" >&2; exit 1; }
+echo "ai load queue: both sides of the choice covered, normal depth while the menu waits"

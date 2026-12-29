@@ -19,6 +19,7 @@ if [[ "${INDCAP_SKIP_BUILD:-0}" != 1 ]]; then
 fi
 # (GXV_INDCAP_WARMUP=0 in the runs that look at the rules after a stage's first 10 s; "w" keeps the default and must leave nothing
 # out in these 8 pictures, no stale read, every picture identical)
+# (GXV_INDCAP_COVER=0, GXV_INDCAP_HELDHALF=0: the half rate's own rules; tools/test_vgx_indcap_cover_gl.sh and _latch_gl.sh have those two)
 W=GXV_INDCAP_WARMUP=0
 runs=("0:GXV_INDCAP_SKIP=0" "1:GXV_INDCAP_SKIP=1 $W" "2:GXV_INDCAP_SKIP=2 $W" "old:GXV_INDCAP_SKIP=1 GXV_INDCAP_PREDICT=0 GXV_INDCAP_STAGE=0 $W"
       "st:GXV_INDCAP_SKIP=1 GXV_INDCAP_PREDICT=0 $W" "pr:GXV_INDCAP_SKIP=1 GXV_INDCAP_STAGE=0 $W" "w:GXV_INDCAP_SKIP=1"
@@ -27,7 +28,7 @@ runs=("0:GXV_INDCAP_SKIP=0" "1:GXV_INDCAP_SKIP=1 $W" "2:GXV_INDCAP_SKIP=2 $W" "o
 for r in "${runs[@]}"; do
   v=${r%%:*}
   env LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 GXV_LOG=0 GXV_SPLIT=0 GXV_AUTOQ=0 GXV_FXHALF=0 GXV_PASSHALF=0 GXV_CROWD=0 \
-    INDCAP_DUMP="$out/dump-$v" ${r#*:} "$out/vgx_indcap_gl" > "$out/indcap-$v.log" 2>&1 || true; grep -v "^libunwind" "$out/indcap-$v.log" | grep -v "PASS: picture read back" | sed "s/^/[$v] /"
+    GXV_INDCAP_COVER=0 GXV_INDCAP_HELDHALF=0 INDCAP_DUMP="$out/dump-$v" ${r#*:} "$out/vgx_indcap_gl" > "$out/indcap-$v.log" 2>&1 || true; grep -v "^libunwind" "$out/indcap-$v.log" | grep -v "PASS: picture read back" | sed "s/^/[$v] /"
 done
 grep -q FAIL "$out"/indcap-*.log && { echo "FAILED: a check"; exit 1; }
 # Frames 2-4: frame 2 is the first picture of a reader of the previous capture after a left-out one (one stale read under any

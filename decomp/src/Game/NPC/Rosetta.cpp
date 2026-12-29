@@ -9,10 +9,195 @@
 #include "Game/NPC/TalkMessageFunc.hpp"
 #include "Game/NPC/TurnJointCtrl.hpp"
 #include "Game/Util.hpp"
+#ifdef TARGET_PC
+#include "Game/LiveActor/LodCtrl.hpp"
+#include "Game/LiveActor/ModelObj.hpp"
+#include "port/diagnostics.h"
+#include "port/host_vector.h"
+#include "port/seam_fill.h"
+#include <JSystem/J3DGraphAnimator/J3DModel.hpp>
+#include <JSystem/J3DGraphAnimator/J3DModelData.hpp>
+#include <JSystem/J3DGraphAnimator/J3DMtxBuffer.hpp>
+#include <JSystem/J3DGraphBase/J3DMaterial.hpp>
+#include <JSystem/J3DGraphBase/J3DShape.hpp>
+#include <JSystem/J3DGraphBase/J3DShapeDraw.hpp>
+#include <JSystem/J3DGraphBase/J3DShapeMtx.hpp>
+#include <JSystem/J3DGraphBase/J3DVertex.hpp>
+#include <JSystem/JUtility/JUTNameTab.hpp>
+#include <cstdlib>
+#include <cstring>
+#endif
 
 namespace {
     static const s32 sWaitActionInterval = 300;
 };  // namespace
+
+#ifdef TARGET_PC
+// GXV_SEAM_FILL (rosa325, #56, port/seam_fill.h): 1 (default; the Middle model's dress is slit down its front, 40 open edges, console A/B): the dress of all three
+// models (High, Middle, Low) is drawn from both sides, so that a hole in its front shows dress and not what is behind her; 0 as 3.2.4. The "seam-fill:" lines are written either way: whether each model's dress is closed, and its textures. Once a scene, while it loads.
+namespace {
+    bool portSeamTris(J3DModel* model, J3DShape* shape, int index, PortHostVector< port::seamfill::Tri >* out) {
+        J3DModelData* data = model->getModelData();
+        const J3DVertexData& vd = data->getVertexData();
+        int type = -1;
+        u32 frac = 0;
+        for (const GXVtxAttrFmtList* l = vd.getVtxAttrFmtList(); l != nullptr && l->attr != GX_VA_NULL; ++l) {
+            if (l->attr == GX_VA_POS && l->cnt == GX_POS_XYZ && l->frac <= 15) {
+                type = l->type;
+                frac = l->frac;
+            }
+        }
+        const u8* array = static_cast< const u8* >(vd.getVtxPosArray());
+        if (array == nullptr || (type != GX_F32 && type != GX_S16) || shape->getVtxDesc() == nullptr) {
+            return false;
+        }
+        u32 stride = 0, posOff = 0, posSize = 0, mtxOff = 0;
+        bool hasMtx = false;
+        for (const GXVtxDescList* d = shape->getVtxDesc(); d->attr != GX_VA_NULL; ++d) {
+            if (d->type == GX_NONE) {
+                continue;
+            }
+            if (d->type == GX_DIRECT && d->attr > GX_VA_TEX7MTXIDX) {
+                return false;
+            }
+            const u32 size = d->type == GX_INDEX16 ? 2 : 1;
+            if (d->attr == GX_VA_PNMTXIDX) {
+                hasMtx = true;
+                mtxOff = stride;
+            } else if (d->attr == GX_VA_POS) {
+                posOff = stride;
+                posSize = size;
+            }
+            stride += size;
+        }
+        if (posSize == 0) {
+            return false;
+        }
+        u16 slot[10];
+        for (int i = 0; i < 10; ++i) {
+            slot[i] = 0xFFFF;
+        }
+        bool good = true;
+        for (u32 g = 0; g < shape->getMtxGroupNum(); ++g) {
+            J3DShapeMtx* mtx = shape->getShapeMtx(g);
+            J3DShapeDraw* draw = shape->getShapeDraw(g);
+            if (mtx == nullptr || draw == nullptr || draw->getDisplayList() == nullptr) {
+                return false;
+            }
+            for (u16 i = 0; i < mtx->getUseMtxNum() && i < 10; ++i) {
+                if (mtx->getUseMtxIndex(i) != 0xFFFF) {
+                    slot[i] = mtx->getUseMtxIndex(i);  // (0xFFFF: the group keeps the one before's)
+                }
+            }
+            const auto corner = [&](const u8* v, port::seamfill::Corner* c) {
+                const u32 s = hasMtx ? v[mtxOff] / 3u : 0u;
+                const u32 p = posSize == 1 ? v[posOff] : static_cast< u32 >(v[posOff] << 8 | v[posOff + 1]);
+                if (s > 9 || slot[s] >= data->getDrawMtxNum() || p >= vd.getVtxNum()) {
+                    good = false;
+                    return;
+                }
+                f32 in[3];
+                if (type == GX_F32) {
+                    memcpy(in, array + 12 * p, 12);
+                } else {
+                    s16 q[3];
+                    memcpy(q, array + 6 * p, 6);
+                    for (int i = 0; i < 3; ++i) {
+                        in[i] = static_cast< f32 >(q[i]) / static_cast< f32 >(1u << frac);
+                    }
+                }
+                const u16 row = slot[s], idx = data->getDrawMtxIndex(row);
+                const f32(*m)[4] = data->getDrawMtxFlag(row) == 0 ? model->getAnmMtx(idx) : model->getWeightAnmMtx(idx);
+                for (int i = 0; i < 3; ++i) {
+                    c->p[i] = m[i][0] * in[0] + m[i][1] * in[1] + m[i][2] * in[2] + m[i][3];
+                }
+                c->mtx = row;
+            };
+            const bool whole = port::seamfill::Triangles(draw->getDisplayList(), draw->getDisplayListSize(), stride, [&](const u8* a, const u8* b, const u8* c) {
+                port::seamfill::Tri t;
+                corner(a, &t.c[0]);
+                corner(b, &t.c[1]);
+                corner(c, &t.c[2]);
+                t.shape = static_cast< u16 >(index);
+                if (good) {
+                    out->push_back(t);
+                }
+            });
+            if (!whole || !good) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void portSeamFill(LiveActor* actor, const char* level) {
+        J3DModel* model = actor != nullptr ? MR::getJ3DModel(actor) : nullptr;
+        if (model == nullptr || model->getModelData() == nullptr) {
+            port_log_summary("seam-fill: %s: no model", level);
+            return;
+        }
+        J3DModelData* data = model->getModelData();
+        const char* e = std::getenv("GXV_SEAM_FILL");
+        const bool on = e == nullptr || *e != '0';
+        const int shapes = data->getShapeNum();
+        PortHostVector< port::seamfill::Tri > tris;
+        for (int s = 0; s < shapes; ++s) {
+            if (!portSeamTris(model, data->getShapeNodePointer(s), s, &tris)) {
+                port_log_summary("seam-fill: %s: shape %d of %d is not one this reads: nothing changed", level, s, shapes);
+                return;
+            }
+        }
+        TVec3f up;
+        MR::calcUpVec(&up, actor);
+        const f32 axis[3] = {up.x, up.y, up.z};
+        PortHostVector< port::seamfill::Report > rep(shapes);
+        port::seamfill::Analyse< PortHostVector >(tris, axis, shapes, 0.05f, rep.data());
+        JUTNameTab* names = data->getMaterialName();
+        int dresses = 0;
+        for (int s = 0; s < shapes; ++s) {
+            const port::seamfill::Report& r = rep[s];
+            J3DMaterial* material = data->getShapeNodePointer(s)->getMaterial();
+            const char* name = material != nullptr && names != nullptr ? names->getName(material->getIndex()) : nullptr;
+            if (name == nullptr || strstr(name, "Clothe") == nullptr) {
+                continue;
+            }
+            ++dresses;
+            J3DDisplayListObj* list = material->getSharedDisplayListObj();
+            u8* dl = list != nullptr ? list->getDisplayList(0) : nullptr;
+            const u32 at = dl != nullptr ? port::seamfill::GenModeAt(dl, list->getDisplayListSize()) : 0;
+            const bool opaque = (material->mMaterialMode & 1) != 0;
+            const char* what = !opaque ? "see-through: left" : at == 0 ? "its material is not understood: left" : r.tris == 0 ? "no triangle read: left" : !port::seamfill::Take(r) ? "a lining on its corners: left" : !on ? "off" : "";
+            if (*what == '\0') {
+                if (port::seamfill::DrawBothSides(dl + at)) {
+                    DCStoreRange(dl, list->getDisplayListSize());
+                    list->portBump();
+                    what = "drawn from both sides";
+                } else {
+                    what = "both sides already, or another cull mode: left";
+                }
+            }
+            port_log_summary("seam-fill: GXV_SEAM_FILL=%d: %s model, shape %d (%s), %.0f-%.0f %% of the height, %u triangles: open edges %u, wrongly wound %u (of both, %u at 28-40 %% of "
+                             "the height), between two matrices %u (up to %.4f apart), lining %u triangles / %u edges: %s",
+                             on ? 1 : 0, level, s, name, static_cast< double >(r.lo * 100.0f), static_cast< double >(r.hi * 100.0f), r.tris, r.open, r.flip, r.near, r.split,
+                             static_cast< double >(r.gap), r.twins, r.layered, what);
+            for (u32 i = 0; i < 8 && material->getTevBlock() != nullptr; ++i) {
+                const u16 no = material->getTevBlock()->getTexNo(i);
+                if (no == 0xFFFF || no >= data->getTexture()->getNum()) {
+                    continue;
+                }
+                const ResTIMG* t = data->getTexture()->getResTIMG(no);
+                port_log_summary("seam-fill: %s model, %s texture %u: %ux%u, format %d, wrap %d / %d (0 clamp, 1 repeat, 2 mirror), filter %d / %d, %d level(s), LOD bias %.2f", level,
+                                 name, i, static_cast< unsigned >(t->mWidth), static_cast< unsigned >(t->mHeight), static_cast< int >(t->mFormat), static_cast< int >(t->mWrapS),
+                                 static_cast< int >(t->mWrapT), static_cast< int >(t->mMinType), static_cast< int >(t->mMagType), static_cast< int >(t->mImageNum),
+                                 static_cast< double >(t->mLodBias) / 100.0);
+            }
+        }
+        if (dresses == 0) {
+            port_log_summary("seam-fill: %s model: none of its %d shapes is named as the dress: nothing changed", level, shapes);
+        }
+    }
+}  // namespace
+#endif
 
 namespace NrvRosetta {
     NEW_NERVE(RosettaNrvReaction, Rosetta, Reaction);
@@ -97,6 +282,18 @@ void Rosetta::init(const JMapInfoIter& rIter) {
     mTalkDemoExecutor = new RosettaDemoAstroDomeTalk(this, rIter);
     MR::startBckNoInterpole(this, "WaitA");
     MR::calcAnimDirect(this);
+#ifdef TARGET_PC
+    portSeamFill(this, "High");
+    if (mLodCtrl != nullptr) {
+        LiveActor* const lower[2] = {mLodCtrl->_10, mLodCtrl->_14};
+        for (int i = 0; i < 2; ++i) {
+            if (lower[i] != nullptr) {
+                MR::calcAnimDirect(lower[i]);
+            }
+            portSeamFill(lower[i], i == 0 ? "Middle" : "Low");
+        }
+    }
+#endif
 
     if (mMsgCtrl != nullptr) {
         MR::setDistanceToTalk(mMsgCtrl, 200.0f);
@@ -172,6 +369,17 @@ void Rosetta::control() {
     }
 
     NPCActor::control();
+#ifdef TARGET_PC
+    // (GXV_SEAM_FILL's log: which of her models the picture shows, at the first turn and at each change)
+    static const LiveActor* sShown = nullptr;
+    static int sLines = 0;
+    if (mLodCtrl != nullptr && mLodCtrl->_8 != sShown && sLines < 48 && !MR::isClipped(this)) {
+        sShown = mLodCtrl->_8;
+        ++sLines;
+        port_log_summary("seam-fill: Rosalina is shown with the %s model, %.0f units deep", sShown == this ? "High" : sShown == mLodCtrl->_10 ? "Middle" : sShown == mLodCtrl->_14 ? "Low" : "?",
+                         static_cast< double >(MR::calcCameraDistanceZ(mPosition)));
+    }
+#endif
 }
 
 bool Rosetta::branchFunc(u32) {

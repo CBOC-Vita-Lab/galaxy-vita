@@ -13,4 +13,5 @@ export GXV_TEXMEMO=0 # (the test writes the texture slots, not the registers the
 for la in 2 1 0; do
   GXV_LA88=$la GXV_NPOT_MIRROR=1 "$out/npot_mirror" on
   GXV_LA88=$la GXV_NPOT_MIRROR=0 "$out/npot_mirror" off
+  GXV_LA88=$la GXV_NPOT_MIRROR=1 GXV_NPOT_WRAP=0 "$out/npot_mirror" on # (3.2.4: a repeat is clamped)
 done

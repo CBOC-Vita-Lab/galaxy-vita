@@ -17,6 +17,7 @@
 #include "port/ocean_pending.h"
 #define PORT_OCEAN_MESH_GX 1
 #include "port/ocean_mesh.h"
+#include "port/ocean_shade.h"
 #endif
 
 // These are from the debug symbol map
@@ -408,13 +409,81 @@ void OceanBowl::moveToLower() {
     mTexU2 += ::sTexRate2;
 }
 
+#ifdef TARGET_PC
+// GXV_OCEAN_LIVE=2 (port/ocean_live.h), the first draw: the picture x (1 - a x (1 - K)) over the bowl's grid, a = the points' alpha x the mask texture's, taken here at the points
+// (the mask is one soft disc over the grid). false: nothing drawn (a mask of a format not known here, or the sea lies over itself): the caller lays the surface over its copy as before.
+static bool PortOceanShade(const OceanBowl& bowl) {
+    const ResTIMG* pMask = bowl.mMaskTex->mTIMG;
+    const u8* pImage = bowl.mMaskTex->mImage;
+    static port::oceanlive::Mask sMask;  // (its alpha, taken out of the image once a stage)
+    if (pMask == nullptr || pImage == nullptr ||
+        !sMask.Set(pImage, pMask->mFormat, pMask->mWidth, pMask->mHeight, pMask->mWrapS == GX_REPEAT, pMask->mWrapT == GX_REPEAT)) {
+        static bool sTold = false;
+        if (!sTold) {
+            sTold = true;
+            port_log_summary("ocean-live: the mask (%ux%u, format %u) is not one this knows: the sea reads its copy of the picture", pMask != nullptr ? pMask->mWidth : 0,
+                             pMask != nullptr ? pMask->mHeight : 0, pMask != nullptr ? pMask->mFormat : 0);
+        }
+        return false;
+    }
+    port::ocean::PointsForDraw(bowl);
+    port::oceanlive::FoldMeter meter = port::oceanlive::FoldMeterNow();
+    port::oceanlive::FoldMeter::Point line[2][25];
+    for (s32 x = 0; x < 25; x++) {
+        for (s32 y = 0; y < 25; y++) {
+            const TVec3f& p = bowl.getPoint(x, y)->mVertexPosition;
+            line[x & 1][y] = meter.At(p.x, p.y, p.z);
+        }
+        if (x != 0) {
+            meter.Strip(line[x & 1], line[(x - 1) & 1], 25);
+        }
+    }
+    if (!port::oceanlive::Decide(meter)) {
+        return false;
+    }
+    // (the coordinate the material below makes: TEXMTX4's shift, then GXSetTexCoordGen2's normalize)
+    const f32 shiftS = (bowl.getPoint(0, 0)->mVertexPosition.z - MR::getPlayerPos()->z + 2400.0f) / 4800.0f;
+    const f32 shiftT = (bowl.getPoint(0, 0)->mVertexPosition.x - MR::getPlayerPos()->x + 2400.0f) / 4800.0f;
+    f32 a[25][25];
+    for (s32 x = 0; x < 25; x++) {
+        for (s32 y = 0; y < 25; y++) {
+            const f32* pUV = &bowl.mVtxTex3Array[2 * (x ? (x - 1) * 50 + 2 * y : 2 * y + 1)];
+            const f32 s = pUV[0] + shiftS, t = pUV[1] + shiftT, inv = 1.0f / sqrtf(s * s + t * t + 1.0f);
+            const u8 alpha = bowl.getPoint(x, y)->mAlpha;
+            a[x][y] = alpha == 0 ? 0.0f : alpha / 255.0f * sMask.At(s * inv, t * inv);
+        }
+    }
+    port::oceanlive::ShadeMaterial(::sOceanBowlTevReg1);
+    GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 24 * 50 + 23 * 2);  // (the 24 strips of draw() as one, two points more at each join)
+    for (s32 x = 0; x < 24; x++) {
+        if (x != 0) {
+            port::oceanlive::ShadeVertex(bowl.getPoint(x - 1, 24)->mVertexPosition, 0.0f);  // (the last point again, the next one early)
+            port::oceanlive::ShadeVertex(bowl.getPoint(x + 1, 0)->mVertexPosition, 0.0f);
+        }
+        for (s32 y = 0; y < 25; y++) {
+            port::oceanlive::ShadeVertex(bowl.getPoint(x + 1, y)->mVertexPosition, a[x + 1][y]);
+            port::oceanlive::ShadeVertex(bowl.getPoint(x, y)->mVertexPosition, a[x][y]);
+        }
+    }
+    GXEnd();
+    static bool sLogged = false;
+    if (!sLogged) {
+        sLogged = true;
+        port_log_summary("ocean-live: GXV_OCEAN_LIVE=2: the sea seen from above is laid over the picture itself (no copy of it), mask %ux%u format %u", pMask->mWidth, pMask->mHeight,
+                         pMask->mFormat);
+    }
+    return true;
+}
+#endif
+
 void OceanBowl::draw() const {
     if (mIsClipped || !MR::isValidDraw(this)) {
         return;
     }
 
 #ifdef TARGET_PC
-    const bool wet = MR::isCameraInWater();
+    // (GXV_OCEAN_LIVE=2: after the first draw the surface is its underwater form, the waves added)
+    const bool wet = MR::isCameraInWater() || (port::oceanlive::Mode() == 2 && PortOceanShade(*this));
     loadMaterialForm(wet);
     port::ocean::Strips<false> strips;
     const int zeroMode = wet ? 0 : port::ocean::ZeroMode();
@@ -477,15 +546,10 @@ void OceanBowl::draw() const {
 
 #ifdef TARGET_PC
 #define OB_WET wet
-#include "port/ocean_live.h"
-// GXV_OCEAN_LIVE (port/ocean_live.h): the dry surface laid over the picture itself instead of a captured copy of it. Only with GXV_IND_FLAT (the
+// GXV_OCEAN_LIVE=1 (port/ocean_live.h): the dry surface laid over the picture itself instead of a captured copy of it. Only with GXV_IND_FLAT (the
 // copy is then read without the ripple, at each pixel's own place: Performance).
 static inline bool PortOceanLiveOn() {
-    return PORT_HOT_KNOB(int, [] {
-               const char* e = getenv("GXV_OCEAN_LIVE");
-               const char* f = getenv("GXV_IND_FLAT");
-               return e != nullptr && *e == '1' && f != nullptr && *f != '0' && *f != 0 ? 1 : 0;
-           }()) != 0;
+    return port::oceanlive::Mode() == 1;
 }
 #else
 #define OB_WET MR::isCameraInWater()

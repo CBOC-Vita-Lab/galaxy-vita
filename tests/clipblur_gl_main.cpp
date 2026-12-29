@@ -95,7 +95,7 @@ int main() {
     SetGuestHooks(h);
     ResetState();
     g.efbW = 640;
-    g.efbH = 456;
+    g.efbH = static_cast<uint16_t>(std::getenv("CB_EFBH") ? std::atoi(std::getenv("CB_EFBH")) : 456); // (tools/test_zoomblur_gl.sh: the console's 528 rows)
     QueueSetTarget();
     hg_init(shape);
     int fails = 0;

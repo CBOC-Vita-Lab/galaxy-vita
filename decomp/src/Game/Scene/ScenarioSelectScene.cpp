@@ -202,6 +202,18 @@ bool ScenarioSelectScene::isScenarioSelecting() const {
     return ret;
 }
 
+#ifdef TARGET_PC
+bool ScenarioSelectScene::portIsHoldingForChoice() const {
+    if (!isExecForeground() || !(isNerve(GET_NERVE(ScenarioSelectScene, ScenarioSelectSceneNrvInvalidScenarioSelect)) ||
+                                 isNerve(GET_NERVE(ScenarioSelectScene, ScenarioSelectSceneNrvWaitStartScenarioSelect)) ||
+                                 isNerve(GET_NERVE(ScenarioSelectScene, ScenarioSelectSceneNrvStartScenarioSelect)) ||
+                                 isNerve(GET_NERVE(ScenarioSelectScene, ScenarioSelectSceneNrvWaitScenarioSelect)))) {
+        return false;
+    }
+    return MR::isSuspendedAsyncExecuteThread("\x83\x56\x81\x5b\x83\x93\x8f\x89\x8a\xfa\x89\xbb");
+}
+#endif
+
 void ScenarioSelectScene::validateScenarioSelect() {
     if (!_28) {
         if (_15) {

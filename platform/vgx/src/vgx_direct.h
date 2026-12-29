@@ -31,7 +31,7 @@ namespace dj {
 
 // The template of one shape (kept in its retained record, RtSlot::dj, ahead of the array records: 16 bytes).
 struct Keys {
-    uint64_t h = 0;          // State::keyHash
+    uint64_t h = 0;          // KeyHashNow(): State::keyHash, salted by GXV_IND_FLAT
     uint16_t fsId = 0, vsId = 0;
     uint16_t mask = 0;       // the vertex-matrix mask (VcdMtxMask: 9 bits)
     uint8_t texMask = 0;     // texmaps the fragment key samples

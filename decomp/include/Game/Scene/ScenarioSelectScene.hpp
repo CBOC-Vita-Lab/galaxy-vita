@@ -23,6 +23,9 @@ public:
     bool isActive() const;
     bool isExecForeground() const;
     bool isScenarioSelecting() const;
+#ifdef TARGET_PC
+    bool portIsHoldingForChoice() const;  // shown, not yet answered, and the stage load is suspended
+#endif
     void validateScenarioSelect();
     void requestReset(bool waitForInitialize);
     bool isResetEnd() const;

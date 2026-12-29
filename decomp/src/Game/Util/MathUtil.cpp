@@ -85,16 +85,25 @@ namespace MR {
         }
     }
 
+    static inline u32 acosTableIndex(f32 absX) {
+        f32 at = (absX - 0.98f) * 50.0f * 255.0f;
+#ifdef TARGET_PC
+        // The dot product of two vectors that are not quite unit goes past 1; above 1.00008 the original read behind its table: the last entry then.
+        if (at >= 255.0f) return 255;
+#endif
+        return static_cast< u32 >(at);
+    }
+
     f32 acosEx(f32 x) {
         if (MR::abs(x) < 0.98f) {
             return JMAAcosRadian(x);
         } else if (x < 0.0f) {
-            u32 index = static_cast< u32 >((-x - 0.98f) * 50.0f * 255.0f);
+            u32 index = acosTableIndex(-x);
             f32 acos = ::gAcosTable[index];
 
             return pi() - acos;
         } else {
-            u32 index = static_cast< u32 >((x - 0.98f) * 50.0f * 255.0f);
+            u32 index = acosTableIndex(x);
 
             return ::gAcosTable[index];
         }

@@ -500,6 +500,7 @@ void* OSGetAlarmUserData(const OSAlarm* alarm) { return alarm->userData; }
 // Set by the headless runner so logs also reach the adb shell.
 #include "port/diagnostics.h"
 #include "port/log_sink.h"
+#include "port/data_probe.h"  // (OpenLog)
 extern "C" int port_log_to_stderr = 0;
 // MP3 hwaids: the optional UDP copy of the log (platform/src/mp/mp_hwaids.cpp, SMG_LOG_UDP). Weak: absent in host tests; off (one load) unless the switch is set.
 extern "C" void port_log_mirror_line(const char* line, size_t len) __attribute__((weak));
@@ -667,11 +668,18 @@ extern "C" void port_log_file(const char* path) {
     char prev[512];
     snprintf(prev, sizeof(prev), "%s.prev", path);
     rename(path, prev);
+    const char* used = path;
+    int openErr = 0;
     {
         std::lock_guard<std::mutex> lock(sLogFileLock);
-        sLogFile = fopen(path, "w");
+        // (a card that does not take log.txt left no log at all, and nothing said so: try again for a moment, then another name, then the internal memory)
+        const std::string beside = std::string(path) + ".new.txt";
+        const char* const others[] = {beside.c_str(), "ur0:data/smg-log.txt", "ur0:temp/smg-log.txt"};
+        sLogFile = port::dataprobe::OpenLog(path, others, 3, &used, &openErr, [](unsigned ms) { sceKernelDelayThread(ms * 1000); });
         if (sLogFile) setvbuf(sLogFile, nullptr, _IOFBF, 16384);  // (written in batches by logWritePending, flushed after each)
+        if (used != path) snprintf(sLogFilePath, sizeof(sLogFilePath), "%s", used);
     }
+    if (openErr) port_log_summary("log: %s could not be written (errno %d); this log is %s", path, openErr, sLogFilePath);
     if (sLogFile && !sLogFlusherStarted) {
         sLogFlusherStarted = true;
         pthread_attr_t attr;

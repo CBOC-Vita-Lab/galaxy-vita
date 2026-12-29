@@ -83,6 +83,11 @@ public:
     mutable u32 mMergedQuietUntil;
     mutable u32 mMergedChanges;   // made again this many times in a row without being called
     mutable u32 mMergedGen;       // (GXV_J3DNATIVE) the merged block's version: made again
+    mutable const J3DDisplayListObj* mMergedMatObj;   // the two lists and their versions (mPortVer) when their bytes were last found equal to
+    mutable const J3DDisplayListObj* mMergedDiffObj;  // the copy, and the drawer's: while all are the same the bytes are not compared again
+    mutable u32 mMergedMatVer;
+    mutable u32 mMergedDiffVer;
+    mutable u32 mMergedSerial;
     u32 mPortSerial;              // (GXV_J3DNATIVE) the drawer's own version: add / remove / swap / resetLightSort
     const char* mPortFamily;      // (GXV_REPLAY25) the name of the model group the drawer belongs to (DrawBufferExecuter's), for the census
 #endif

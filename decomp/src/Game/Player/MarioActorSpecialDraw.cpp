@@ -701,6 +701,25 @@ void MarioActor::drawColdWaterDamage() const {
 #endif
 }
 
+#ifdef TARGET_PC
+// GXV_COLD_WARM (Game/System/PortRehearse.cpp): the materials of a dive into cold water once, inside the renderer's warm-up scope behind the closed wipe: the put-back above (more
+// vertices than the front end transforms itself, as the real one; the screen capture's texture in the copy's place) and the flash of the first lost life point (drawScreenBlend).
+void portColdWaterWarmDraw() {
+    TDDraw::setup(1, 0, 2);
+    JUTTexture texture(MR::getScreenResTIMG(), 0);
+    texture.load(GX_TEXMAP0);
+    GXBegin(GX_QUADS, GX_VTXFMT0, 1024);
+    for (u32 i = 0; i < 1024; i++) {
+        GXPosition3f32(0.0f, 0.0f, 0.0f);
+        GXTexCoord2f32(0.0f, 0.0f);
+    }
+    GXEnd();
+    TDDraw::setup(0, 1, 2);
+    TDDraw::drawFillBox(TVec3f(0.0f, 0.0f, 0.0f), TVec3f(832.0f, 456.0f, 0.0f), 0x00004020);
+    TDDraw::close();
+}
+#endif
+
 void MarioActor::setRasterScroll(s32 i1, s32 i2, s32 i3) {
     _1E8 = i2;
     _1E4 = 0.9f * _1E4 + 0.1f * i1;

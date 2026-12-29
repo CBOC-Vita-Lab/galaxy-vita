@@ -14,6 +14,7 @@
 #include "revolution/gx/GXTev.h"
 #include <JSystem/JUtility/JUTTexture.hpp>
 #ifdef TARGET_PC
+#include "Game/Map/WaterAreaHolder.hpp"
 #include <cmath>
 #include <cstdlib>
 #include "port/compat.h"
@@ -625,6 +626,14 @@ static void bloomPostDrawFold(const BloomEffect* b, GXRenderModeObj* pRenderObj,
 }
 #endif
 
+#ifdef TARGET_PC
+static ImageEffectLocalUtil::EWaterGlow bloomWaterGlow(const BloomEffect* b) {  // (GXV_WATER_GLOW; a dry camera's normal bloom keeps the ordinary rule)
+    return !WaterAreaFunction::isBloomForWater() || !WaterAreaFunction::isCameraInWaterForCameraUtil() ? ImageEffectLocalUtil::WaterGlow_None
+           : bloomFoldLevel(b) != 0                                                                    ? ImageEffectLocalUtil::WaterGlow_CanMove
+                                                                                                       : ImageEffectLocalUtil::WaterGlow_Fixed;
+}
+#endif
+
 void BloomEffect::preDraw() const {
 #ifdef TARGET_PC
     if (!isSomething() && !ImageEffectLocalUtil::portRehearsing()) {
@@ -636,7 +645,7 @@ void BloomEffect::preDraw() const {
     }
 #endif
 #ifdef TARGET_PC
-    if (ImageEffectLocalUtil::portBloomReuse(this)) {
+    if (ImageEffectLocalUtil::portBloomReuse(this, false, bloomWaterGlow(this))) {
         return;  // (PETARI_BLOOM_HALFRATE: no scene capture and no black fill; the glow models are left out too, SceneExecutor.cpp)
     }
     sChainCaptures = 1;  // (GXV_BLOOM_FAST's census: the scene capture and the black fill below)
@@ -675,7 +684,7 @@ void BloomEffect::postDraw() const {
     }
 #endif
 #ifdef TARGET_PC
-    if (ImageEffectLocalUtil::portBloomReuse(this)) {
+    if (ImageEffectLocalUtil::portBloomReuse(this, false, bloomWaterGlow(this))) {
         // PETARI_BLOOM_HALFRATE: the scene was not replaced by the black glow buffer (preDraw left out), so only the glow the
         // previous picture made (_3C) is added, as the last draw below adds it.
         GXRenderModeObj* pReuseRenderObj = JUTVideo::getManager()->getRenderMode();

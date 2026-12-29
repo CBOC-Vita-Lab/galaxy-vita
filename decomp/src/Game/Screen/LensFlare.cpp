@@ -14,6 +14,7 @@
 #ifdef TARGET_PC
 #include <atomic>
 #include <cstdlib>
+#include "port/glare_bisect.h"
 bool portBrightOccludeEnabled();
 extern "C" void port_log_summary(const char* fmt, ...);
 
@@ -231,7 +232,7 @@ void LensFlareDirector::movement() {
     }
 #endif
 #ifdef TARGET_PC
-    if (!portLensFlareEnabled()) {
+    if (!portLensFlareEnabled() || port::glarebisect::Is(port::glarebisect::kNoFlare)) {
         area = 0;
     }
     // "glare:" (basic log, about every 10 s of turns, only while a flare area is on): where the player is, the area bits, what each bright object sees.

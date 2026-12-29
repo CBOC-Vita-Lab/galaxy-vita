@@ -45,9 +45,11 @@
 #include "port/hot_knob.h"  // (PETARI_VIEW_PLAYER)
 #include "port/xskip.h"  // (xskip27)
 #include "port/lockstep.h"  // (fmt32)
+#include "port/glare_bisect.h"  // (GXV_GLARE_BISECT)
 extern "C" int port_xskip_cinema_blank(void);  // (Screen/CinemaFrame.cpp)
 #include "Game/LiveActor/LiveActor.hpp"  // (boss23, the boss tour at the end of this file)
 #include "Game/Util/ActorSwitchUtil.hpp"
+#include "Game/Util/ModelUtil.hpp"  // (PETARI_BOSS_OBJ)
 #include "Game/Util/GravityUtil.hpp"
 #include "Game/Map/HitInfo.hpp"  // (warp36: Triangle::getFaceNormal, port_hrw_player36)
 #include "Game/Map/CollisionParts.hpp"  // (hold36: has the ground under him moved lately, port_hrw_player36)
@@ -58,6 +60,10 @@ extern "C" int port_xskip_cinema_blank(void);  // (Screen/CinemaFrame.cpp)
 #include "Game/Util/LiveActorUtil.hpp"
 #include "Game/Util/JMapIdInfo.hpp"  // (routes25: PETARI_STAGE "Galaxy:n#id", PETARI_SURVEY)
 #include "Game/Util/SequenceUtil.hpp"
+#include "Game/AreaObj/AreaForm.hpp"  // (water legs)
+#include "Game/AreaObj/WaterArea.hpp"
+#include "Game/Util/AreaObjUtil.hpp"
+#include "port/water_leg.h"
 #include <cmath>
 #include <cstring>
 extern "C" void port_log_summary(const char* fmt, ...);
@@ -1682,12 +1688,20 @@ void GameScene::draw3D() const {
     GXSetDstAlpha(GX_TRUE, 0);
     PORT_D3_LAP(15);
     CategoryList::drawOpa(MR::DrawBufferType_ClippedMapParts);
-    CategoryList::execute(MR::DrawType_ClipArea);
-    CategoryList::execute(MR::DrawType_FallOutFieldDraw);
+#ifdef TARGET_PC
+    if (!port::glarebisect::Is(port::glarebisect::kNoClipField))  // (GXV_GLARE_BISECT)
+#endif
+    {
+        CategoryList::execute(MR::DrawType_ClipArea);
+        CategoryList::execute(MR::DrawType_FallOutFieldDraw);
+    }
     SceneFunction::executeDrawBufferListNormalOpaBeforeVolumeShadow();
     GXSetAlphaUpdate(GX_TRUE);
     PORT_GEO_PHASE(4);
     PORT_GEO_PHASE(20);
+#ifdef TARGET_PC
+    if (!port::glarebisect::Is(port::glarebisect::kNoShadow))  // (GXV_GLARE_BISECT)
+#endif
     PORT_DPART(PORT_DP_SHADOW, PORT_DPART(PORT_DP_SHV, (CategoryList::execute(MR::DrawType_ShadowVolume), port_shadow_volume_flush())));  // (the flush: GXV_SHV_REPEAT)
     PORT_GEO_PHASE(31);
     GXSetColorUpdate(GX_TRUE);
@@ -1725,6 +1739,9 @@ void GameScene::draw3D() const {
     PORT_D3_LAP(17);
     PORT_GEO_PHASE(11);
     PORT_GEO_PHASE(20);
+#ifdef TARGET_PC
+    if (!port::glarebisect::Is(port::glarebisect::kNoShadow))  // (GXV_GLARE_BISECT)
+#endif
     PORT_DPART(PORT_DP_SHADOW, PORT_DPART(PORT_DP_SHS, CategoryList::execute(MR::DrawType_ShadowSurface)));
     PORT_GEO_PHASE(31);
     PORT_GEO_PHASE(12);
@@ -1978,7 +1995,11 @@ void GameScene::exeScenarioStarter() {
 //     that leg (play: GameSceneAction with no demo; the counting starts when the leg's stage has been built), the player is put:
 //       @boss[:up[:side]]  above the stage's boss, `up` units against the gravity at the boss (default PETARI_BOSS_UP, 600) and
 //                          `side` units to one side (default PETARI_BOSS_SIDE, 1200): on its arena, usually its planet;
+//                          (PETARI_BOSS_OBJ=<placement name>: that object counts as the boss, e.g. a planet)
 //       @x/y/z             at that world position (as PETARI_WARP, but per leg and timed from the leg's own start).
+//       @cold[:k[:depth[:s]]]  in the stage's k-th cold water area (@water: any water area), `depth` units (200) under its surface, for `s`
+//                          seconds (12), then back where he stood for as long, again and again; his last life point is kept. "water-leg:"
+//                          lines; PETARI_SURVEY=1 lists the areas (port/water_leg.h).
 //     A restart of the stage in the leg (Mario lost a life) applies it again (3 times at most a leg).
 //     A suffix then starts the fight 1.5 s later the way the arena's trigger would: +a turns on the boss's switch A (Dino Piranha,
 //     Fiery Dino Piranha, King Kaliente, Bugaboom, Megaleg, Kamella, Major Burrows, Bouldergeist, Baron Brrr, Kingfin: their start
@@ -2014,6 +2035,7 @@ namespace {
     };
     // In order of preference for @boss when a stage has more than one.
     const PortBossKind cPortBossKinds[] = {
+        {"", "PETARI_BOSS_OBJ", true},  // (test only: PETARI_BOSS_OBJ=<placement name>, any object with a model: @boss goes to it, "boss: placed" names its place and radius)
         {"KoopaVs1", "Bowser 1", true},
         {"KoopaVs2", "Bowser 2", true},
         {"KoopaVs3", "Bowser 3", true},
@@ -2099,8 +2121,101 @@ namespace {
         return best;
     }
 
+    // The leg's place in water (@cold, @water): port/water_leg.h.
+    port::waterleg::Spec sWaterLeg;
+    s32 sWaterLegTurn = -1;  // play turns since its first dive, -1: not running
+    TVec3f sWaterLegBack;    // where he stood before it
+
+    // The stage's k-th (from 1) water area, cold ones only or all, and its surface's middle and up direction. Returns how many there are.
+    int portWaterAreaFind(bool coldOnly, int k, const WaterArea** ppArea, TVec3f* pTop, TVec3f* pUp, f32* pHeight) {
+        *ppArea = nullptr;
+        AreaObjMgr* pMgr = MR::getAreaObjManager("Water");
+        int n = 0;
+        for (s32 i = 0; pMgr != nullptr && i < pMgr->getNumAreaObj(); i++) {
+            const WaterArea* pArea = static_cast< const WaterArea* >(pMgr->getAreaObj(i));
+            if ((coldOnly && MR::getAreaObjArg(pArea, 1) != 1) || ++n != k) {
+                continue;
+            }
+            *ppArea = pArea;
+            pUp->set(0.0f, 1.0f, 0.0f);
+            *pHeight = 0.0f;
+            switch (pArea->mFormType) {
+            case AreaForm::Type_Cube1:
+            case AreaForm::Type_Cube2: {
+                const AreaFormCube* pForm = pArea->getForm< AreaFormCube >();
+                TPos3f mtx;
+                pForm->calcWorldMtx(&mtx);
+                pTop->set(0.0f, pForm->mBounding.f.y, 0.0f);
+                PSMTXMultVec(mtx, pTop, pTop);
+                pUp->set(mtx.mMtx[0][1], mtx.mMtx[1][1], mtx.mMtx[2][1]);
+                *pHeight = pForm->mBounding.f.y - pForm->mBounding.i.y;
+                break;
+            }
+            case AreaForm::Type_Sphere: {
+                const AreaFormSphere* pForm = pArea->getForm< AreaFormSphere >();
+                pForm->calcPos(pTop);
+                pTop->y += pForm->mRadius;
+                *pHeight = pForm->mRadius;
+                break;
+            }
+            case AreaForm::Type_Cylinder: {
+                const AreaFormCylinder* pForm = pArea->getForm< AreaFormCylinder >();
+                pForm->calcPos(pTop);
+                pForm->calcUpVec(pUp);
+                pTop->add(*pUp * pForm->mHeight);
+                *pHeight = pForm->mHeight;
+                break;
+            }
+            default:
+                pTop->zero();
+                break;
+            }
+        }
+        return n;
+    }
+
+    void portWaterLegTurn() {
+        const int stayed = sWaterLegTurn++;
+        const port::waterleg::Event event = port::waterleg::At(sWaterLeg, stayed);
+        if (event == port::waterleg::kIn) {
+            const WaterArea* pArea;
+            TVec3f top, up;
+            f32 height;
+            const char* kind = sWaterLeg.coldOnly ? "cold " : "";
+            const int n = portWaterAreaFind(sWaterLeg.coldOnly, sWaterLeg.area, &pArea, &top, &up, &height);
+            if (pArea == nullptr) {
+                port_log_summary("water-leg: %s scenario %d has %d %swater areas, no number %d: the player stays", MR::getCurrentStageName(),
+                                 (int)MR::getCurrentScenarioNo(), n, kind, sWaterLeg.area);
+                sWaterLegTurn = -1;
+                return;
+            }
+            if (stayed == 0) {
+                sWaterLegBack.set(*MR::getPlayerPos());
+            }
+            TVec3f pos(top - up * port::waterleg::DepthIn(height, sWaterLeg.depth));
+            port_log_summary("water-leg: IN: %swater area %d of %d (%s), %.0f units deep: to %.0f %.0f %.0f", kind, sWaterLeg.area, n,
+                             MR::getAreaObjArg(pArea, 1) == 1 ? "cold" : "plain", height, pos.x, pos.y, pos.z);
+            MR::setPlayerPos(pos);
+        } else if (event == port::waterleg::kOut) {
+            port_log_summary("water-leg: OUT: back to %.0f %.0f %.0f", sWaterLegBack.x, sWaterLegBack.y, sWaterLegBack.z);
+            MR::setPlayerPos(sWaterLegBack);
+        } else if (stayed % 300 == 60) {
+            const TVec3f* p = MR::getPlayerPos();
+            port_log_summary("water-leg: %s: player at %.0f %.0f %.0f%s%s", port::waterleg::InWater(sWaterLeg, stayed) ? "in" : "out", p->x, p->y, p->z,
+                             MR::isPlayerInWaterMode() ? ", swimming" : ", NOT swimming", MR::isCameraInWater() ? ", camera in water" : "");
+        }
+        if (MarioAccess::getPlayerActor()->mHealth == 1) {
+            MR::incPlayerLife(1);  // (the cold takes a point every 2 s: he stays alive for the measurement)
+        }
+    }
+
     void portBossLegWarp() {
         const char* spec = sLegSpec;
+        sWaterLeg = port::waterleg::Parse(spec);
+        if (sWaterLeg.on) {
+            sWaterLegTurn = 0;
+            return;
+        }
         TVec3f pos;
         bool place = false;
         if (strncmp(spec, "boss", 4) == 0) {
@@ -2216,6 +2331,7 @@ namespace {
 
 static void portBossSceneBegin() {
     sPortBossNum = 0;
+    sWaterLegTurn = -1;
     sPortSceneGen++;
     sBossFight = false;
     g_port_boss_ptcl_scale = 1.0f;
@@ -2255,7 +2371,11 @@ extern "C" int port_boss_kind(const char* pObjName) {
     if (pObjName == nullptr) {
         return -1;
     }
-    for (s32 i = 0; i < cPortBossKindNum; i++) {
+    static const char* const sNamed = getenv("PETARI_BOSS_OBJ");
+    if (sNamed != nullptr && *sNamed != 0 && strcmp(pObjName, sNamed) == 0) {
+        return 0;
+    }
+    for (s32 i = 1; i < cPortBossKindNum; i++) {
         if (strcmp(pObjName, cPortBossKinds[i].mObjName) == 0) {
             return i;
         }
@@ -2272,6 +2392,11 @@ extern "C" void port_boss_note(int kind, NameObj* pObj, const char* pName) {
     sPortBosses[sPortBossNum].mActor = pActor;
     sPortBosses[sPortBossNum].mKind = kind;
     sPortBossNum++;
+    if (kind == 0 && pActor->mModelManager != nullptr) {
+        f32 radius = 0.0f;
+        MR::calcModelBoundingRadius(&radius, pActor);
+        port_log_summary("boss: placed the object of PETARI_BOSS_OBJ at %.0f %.0f %.0f, model radius %.0f", pActor->mPosition.x, pActor->mPosition.y, pActor->mPosition.z, radius);
+    }
     if (portBossLogOn()) {
         port_log_summary("boss: placed %s (%s) at %.0f %.0f %.0f%s%s%s", cPortBossKinds[kind].mLabel, cPortBossKinds[kind].mObjName, pActor->mPosition.x,
                          pActor->mPosition.y, pActor->mPosition.z, MR::isValidSwitchA(pActor) ? ", switch A" : "",
@@ -2367,6 +2492,9 @@ static void portBossTurn(bool playing) {
             sLegDoneGen = sPortSceneGen;
             sLegArms++;
         }
+    }
+    if (sWaterLegTurn >= 0 && playing) {
+        portWaterLegTurn();
     }
     if (sPortBossNum == 0) {
         return;
@@ -2939,6 +3067,9 @@ static void portScriptTurn(u32 gen, bool playing) {
         return;
     }
     const unsigned long long turn = sScriptTurn.fetch_add(1, std::memory_order_relaxed);  // (the value before: turns since the first play turn + 1)
+    if (port::glarebisect::Turn(static_cast< f64 >(turn) / 60.0)) {  // (GXV_GLARE_BISECT)
+        port_log_summary("glare-bisect: %.1f s of play: step %d: %s", static_cast< f64 >(turn) / 60.0, port::glarebisect::Now(), port::glarebisect::Name(port::glarebisect::Now()));
+    }
     // imp45: where the route is, every 300 script turns (5 s), with PETARI_SCRIPT_LOG=1. Two runs of one script whose lines differ are not on the same
     // route (the night39 logs: the same script ended at places with 110 or 350 draws a picture), so their fps figures are not a pair.
     if (sScriptLog && turn % 300 == 0 && MR::isExistMario()) {
@@ -3144,6 +3275,19 @@ namespace {
             char name[96];
             portSvName(pName, name, sizeof(name));
             port_log_summary("survey: gpos %d of %d: '%s' at %.0f %.0f %.0f", i + 1, gposN, name, pos[0], pos[1], pos[2]);
+        }
+        for (int k = 1;; k++) {
+            const WaterArea* pArea;
+            TVec3f top, up;
+            f32 height;
+            const int n = portWaterAreaFind(false, k, &pArea, &top, &up, &height);
+            if (pArea == nullptr) {
+                port_log_summary("survey: %d water areas", n);
+                break;
+            }
+            port_log_summary("survey: water area %d: %s%s%s, surface middle at %.0f %.0f %.0f, up %.2f %.2f %.2f, %.0f units deep", k,
+                             MR::getAreaObjArg(pArea, 1) == 1 ? "COLD" : "plain", pArea->isValid() ? "" : ", off", pArea->getFollowMtx() != nullptr ? ", moves" : "",
+                             top.x, top.y, top.z, up.x, up.y, up.z, height);
         }
         sSvStartNum = starts;
         sSvHopNum = starts + (sSvGposHops ? (gposN < sSvGposMax ? gposN : sSvGposMax) : 0);

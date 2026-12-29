@@ -28,6 +28,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/ctrl.h>
+#include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
@@ -54,6 +55,7 @@
 #include "port/port.h"
 #include "port/diagnostics.h"
 #include "port/bootio.h"
+#include "port/data_probe.h"  // (GXV_DATA_FIND)
 #include "port/cpulod.h"  // (cpulod26: GXV_CPULOD)
 #include "port/across.h"  // (across26: GXV_ACROSS)
 #define PORT_PREWARM312_NO_MANIFEST 1
@@ -67,6 +69,7 @@
 #include "port/perf_defaults.h"  // (pace33 PATCH8)
 #include "port/settings_launch.h"  // (gfx26: ApplyQualitySetFromEnv)
 #include "port/sampler_vita.h"  // (sampler30: GXV_SAMPLER)
+#include "port/suspend_watch.h"
 #include "port/launch_guard.h"  // (3.0.4: boot-to-title launch guard)
 #include "port/console_profile.h"  // (GXV_CONSOLE_PROFILE: the set of a console with less CPU)
 
@@ -176,8 +179,38 @@ extern "C" void port_fast_gettimeofday_init(void);
 extern "C" void port_settings_refresh_capabilities(void);
 extern "C" int port_vita_input_poll_slot(int slot, PortPadState* out);
 
+// GXV_DATA_FIND (default 1): the first card with a complete copy, on any card slot; a partial copy on ux0: does not hide it, and a card that answers with
+// an error is asked again for up to 3 s before a card behind it is taken (port/data_probe.h). 0: the choice of 3.2.4 (ux0:, then uma0:; any error counts as "not there").
+static int AskCard(const char* path, long long* size, bool* isFile) {
+    SceIoStat st{};
+    const int r = sceIoGetstat(path, &st);
+    if (r < 0) return (static_cast<unsigned>(r) & 0xFFFF0000u) == 0x80010000u ? static_cast<int>(static_cast<unsigned>(r) & 0xFFFFu) : EIO;
+    if (size) *size = st.st_size;
+    if (isFile) *isFile = SCE_S_ISREG(st.st_mode);
+    return 0;
+}
+static const char* FindGameFolder() {
+    namespace probe = port::dataprobe;
+    static char roots[probe::kMountCount][48];
+    const char* list[probe::kMountCount];
+    for (int i = 0; i < probe::kMountCount; ++i) {
+        std::snprintf(roots[i], sizeof roots[i], "%s%s", probe::kMounts[i], probe::kGameFolder);
+        list[i] = roots[i];
+    }
+    const probe::Pick p = probe::PickRoot(list, probe::kMountCount, &AskCard, [](unsigned ms) { sceKernelDelayThread(ms * 1000); },
+                                          []() -> long long { return static_cast<long long>(sceKernelGetProcessTimeWide() / 1000); });
+    const char* root = list[p.index < 0 ? 0 : p.index];
+    if (p.index != 0 || p.rated[0].rank != probe::kComplete || p.asked > 1) {
+        for (int i = 0; i < probe::kMountCount; ++i)
+            port_log_summary("data: %s: %s, errno %d%s", list[i], probe::Name(p.rated[i].rank), p.rated[i].err, i == (p.index < 0 ? 0 : p.index) ? " (used)" : "");
+        if (p.asked > 1) port_log_summary("data: a card answered with an error; asked %d times", p.asked);
+    }
+    return root;
+}
+
 extern "C" const char* port_vita_asset_root(void) {
     static const char* resolved = []() -> const char* {
+        if (const char* e = std::getenv("GXV_DATA_FIND"); !(e && *e == '0')) return FindGameFolder();
         static constexpr const char* kRoots[] = {
             "ux0:data/smg/game",
             "uma0:data/smg/game",
@@ -345,13 +378,13 @@ int HeapVirtual(void* heap, int slot) { // ARM EABI: slots 0/1 destructors, 2 ca
 }
 void ReportHeapFailure(void* heap, unsigned size, int align) {
     const uintptr_t* w = static_cast<const uintptr_t*>(heap);
-    port_log("HEAP FULL: request 0x%x bytes align %d in heap %p; words %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", size, align,
+    port_log_summary("HEAP FULL: request 0x%x bytes align %d in heap %p; words %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", size, align,
              heap, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7],
              (unsigned)w[8], (unsigned)w[9], (unsigned)w[10], (unsigned)w[11]);
     SceKernelThreadInfo ti{};
     ti.size = sizeof(ti);
     sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti);
-    port_log("HEAP FULL: in thread \"%s\" (id 0x%x); code addresses found on its stack (nearest first; resolve with nm -C):", ti.name, (unsigned)sceKernelGetThreadId());
+    port_log_summary("HEAP FULL: in thread \"%s\" (id 0x%x); code addresses found on its stack (nearest first; resolve with nm -C):", ti.name, (unsigned)sceKernelGetThreadId());
     {
         const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(__builtin_frame_address(0));
         const uintptr_t spAddr = reinterpret_cast<uintptr_t>(sp);
@@ -364,22 +397,31 @@ void ReportHeapFailure(void* heap, unsigned size, int align) {
                 maxWords = avail < 1024u ? static_cast<int>(avail) : 1024;
             }
         }
+        // (the program's own code; the end was a fixed 0x81700000, and 3.2.4 has code up to 0x81C94xxx: those callers were left out)
+        uintptr_t codeLo = 0x81000100u, codeHi = 0x82000000u;
+        static SceKernelModuleInfo module;  // (static: the thread that failed may have little stack)
+        module.size = sizeof(module);
+        const SceUID self = sceKernelGetModuleIdByAddr(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&HeapVirtual) & ~uintptr_t(1)));
+        if (self >= 0 && sceKernelGetModuleInfo(self, &module) >= 0 && module.segments[0].memsz) {
+            codeLo = reinterpret_cast<uintptr_t>(module.segments[0].vaddr);
+            codeHi = codeLo + module.segments[0].memsz;
+        }
         char line[256];
         int used = 0, found = 0;
-        for (int i = 0; i < maxWords && found < 40; ++i) {
+        for (int i = 0; i < maxWords && found < 64; ++i) {
             const uintptr_t v = sp[i];
-            if (v >= 0x81000100u && v < 0x81700000u) {
+            if (v >= codeLo && v < codeHi && (v & 1u)) {  // (Thumb code: a return address is odd; the segment holds constants too)
                 used += std::snprintf(line + used, sizeof(line) - used, " %08x", (unsigned)v);
-                if (++found % 8 == 0) { port_log("HEAP FULL:   %s", line); used = 0; }
+                if (++found % 8 == 0) { port_log_summary("HEAP FULL:   %s", line); used = 0; }
             }
         }
-        if (used) port_log("HEAP FULL:   %s", line);
+        if (used) port_log_summary("HEAP FULL:   %s", line);
     }
     void* const heaps[3] = {heap, g_jkrRootHeap, g_jkrCurrentHeap};
     const char* const names[3] = {"failed heap", "root heap", "current heap"};
     for (int i = 0; i < 3; ++i) {
         if (!heaps[i]) continue;
-        port_log("HEAP FULL: %s %p: free 0x%x, total free 0x%x", names[i], heaps[i], (unsigned)HeapVirtual(heaps[i], 15), (unsigned)HeapVirtual(heaps[i], 17));
+        port_log_summary("HEAP FULL: %s %p: free 0x%x, total free 0x%x", names[i], heaps[i], (unsigned)HeapVirtual(heaps[i], 15), (unsigned)HeapVirtual(heaps[i], 17));
     }
     if (g_previousJkrHandler) g_previousJkrHandler(heap, size, align);
 }
@@ -990,7 +1032,7 @@ extern "C" int port_fast_tls_delta(void) __attribute__((weak));           // (th
 extern "C" int port_fast_tls_emutls_on(void) __attribute__((weak));       // (3.0.4: __emutls_get_address fast path armed)
 // (3.2.1) The release the player installed, for the log banner only. The multiplayer build id (3.0.0), protocol and fingerprint are not touched.
 #ifndef GXV_RELEASE_STRING
-#define GXV_RELEASE_STRING "3.2.4"
+#define GXV_RELEASE_STRING "3.2.5"
 #endif
 extern "C" const char* port_release_string(void) { return GXV_RELEASE_STRING; }  // (platform/src/port/perf.cpp: the stamp of the remembered Quality cuts)
 
@@ -1029,6 +1071,20 @@ static void KeepLogOfFailedLaunch() {
     if (sceIoRename(tmp, SMG_DATA "/log.crash.txt") < 0) sceIoRemove(tmp);
 }
 
+// How the run before this one ended, from the end of its log (now log.txt.prev). One line; GXV_SUSPEND_LOG=0: none.
+static void LogEndOfPreviousRun() {
+    const char* e = std::getenv("GXV_SUSPEND_LOG");
+    if (e && *e == '0') return;
+    const SceUID fd = sceIoOpen(SMG_DATA "/log.txt.prev", SCE_O_RDONLY, 0);
+    if (fd < 0) return;
+    static char tail[8 * 1024];
+    const SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
+    sceIoLseek(fd, size > SceOff(sizeof tail) ? size - SceOff(sizeof tail) : 0, SCE_SEEK_SET);
+    const int n = sceIoRead(fd, tail, sizeof tail);
+    sceIoClose(fd);
+    if (n > 0) port_log_summary("previous run: %s", port::EndOfRunText(port::EndOfRun(tail, static_cast<size_t>(n))));
+}
+
 extern "C" int port_vita_game_entry(int argc, char** argv) {
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir(SMG_DATA, 0777);
@@ -1046,6 +1102,7 @@ extern "C" int port_vita_game_entry(int argc, char** argv) {
     // requires it (vita/vgx-game/CMakeLists.txt). One line so that a log shows it.
     port_log_summary("threads: libstdc++ locking %s", __gthread_active_p() ? "active" : "INACTIVE (std::mutex does nothing)");
     LoadEnvFile(SMG_DATA "/env.txt");
+    LogEndOfPreviousRun();
     if (const char* se = std::getenv("GXV_STOCK_SIM"); se && *se && std::atoi(se) != 0) {
         setenv("GXV_CORE3", "0", 1);
         port_log_summary("clocks/cores: fourth core forced off (GXV_STOCK_SIM=1)");

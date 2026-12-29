@@ -93,6 +93,7 @@ int vgx2_tex_channel_range(uint32_t id, uint8_t* lo, uint8_t* hi); // (vgx_texca
 // The binding of one texmap as the player's ResolveTextureFull gives it, without changing anything (vgx_texcache.cpp; under B's
 // lock): slot = B's TexSlot of the texmap, tlutHash = its palette's hash (TlutHash; 0 none). 1 with *out etc. set, and *entry
 // the cache entry (its lastUsed is to be set), or 0 when the cache would have to change (B's segment then ends).
+int vgx2_is_copy(const void* p); // (vgx_texcache.cpp; under B's lock) an EFB copy's address
 int vgx2_tex_peek(const void* slot, uint64_t tlutHash, void* outBind, uint16_t* w, uint16_t* h, int* ret, void** entry);
 int vgx2_reg_find(int fragment, const void* key, uint32_t n, uint64_t h); // (vgx_draw.cpp; under B's lock) a shader key's id, -1 none
 int vgx2_variant_known(uint32_t progKey, uint64_t variantKey);           // (vgx_draw.cpp; under B's lock) on the warm-up list already

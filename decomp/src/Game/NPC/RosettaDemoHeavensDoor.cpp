@@ -4,6 +4,18 @@
 #include "Game/NPC/Rosetta.hpp"
 #include "Game/NameObj/NameObjArchiveListCollector.hpp"
 #include "Game/Util.hpp"
+#ifdef TARGET_PC
+#include "port/diagnostics.h"
+#include "port/halo_clip.h"
+#include "port/mp_bridge.h"
+#include <cstdlib>
+
+// GXV_HALO_CLIP: 1 (default) or 0. Never in a multiplayer session: whether she is clipped decides whether she moves (and draws random numbers), so it must not hang on one console's switch.
+static bool portHaloClipOn() {
+    const char* e = std::getenv("GXV_HALO_CLIP");
+    return !(e != nullptr && *e == '0') && !port_net_session_lockstep();
+}
+#endif
 
 namespace {
     static const s32 sRosettaSwingVoiceFrame = 70;
@@ -56,7 +68,27 @@ RosettaDemoHeavensDoor1::RosettaDemoHeavensDoor1(Rosetta* pHost, const JMapInfoI
         "\x83\x58\x83\x73\x83\x93\x83\x51\x83\x62\x83\x67[\x83\x66\x83\x82""1]");
     MR::invalidateShadowAll(mHost);
     MR::invalidateHitSensors(mHost);
+#ifdef TARGET_PC
+    // GXV_HALO_CLIP (port/halo_clip.h): 1 (default) the light behind her stays drawn while any of it is in the picture; 0 the game's 1500 units.
+    f32 clipRadius = 1500.0f;
+    {
+        f32 haloRadius = 0.0f;
+        MR::calcAnimDirect(mLightHaloModel);
+        MR::calcModelBoundingRadius(&haloRadius, mLightHaloModel);
+        const TVec3f &host = mHost->mPosition, &halo = mLightHaloModel->mPosition;
+        const f32 a[3] = {host.x, host.y, host.z}, b[3] = {halo.x, halo.y, halo.z};
+        const f32 wide = port::HaloClipRadius(clipRadius, a, b, haloRadius, 200.0f);
+        const bool on = portHaloClipOn();
+        port_log_summary("halo-clip: GXV_HALO_CLIP=%d: the light is %.0f units from her with a radius of %.0f: clipped by a sphere of %.0f (the game's 1500)", on ? 1 : 0,
+                         static_cast< double >((halo - host).length()), static_cast< double >(haloRadius), static_cast< double >(on ? wide : clipRadius));
+        if (on) {
+            clipRadius = wide;
+        }
+    }
+    MR::setClippingTypeSphere(mHost, clipRadius);
+#else
     MR::setClippingTypeSphere(mHost, 1500.0f);
+#endif
     mHost->startDemo(this);
     mHost->makeActorDead();
 }
@@ -105,6 +137,9 @@ void RosettaDemoHeavensDoor1::exeFade() {
         MR::onPlayerControl(true);
         MR::startTimeKeepDemoMarioPuppetable(mHost, "\x83\x60\x83\x52\x83\x4b\x83\x43\x83\x68\x83\x66\x83\x82", "\x83\x58\x83\x73\x83\x93\x83\x51\x83\x62\x83\x67[\x83\x66\x83\x82""1]");
         mLightHaloModel->kill();
+#ifdef TARGET_PC
+        MR::setClippingTypeSphere(mHost, 1500.0f);  // (GXV_HALO_CLIP: the light is gone: the game's own sphere again)
+#endif
     }
 }
 

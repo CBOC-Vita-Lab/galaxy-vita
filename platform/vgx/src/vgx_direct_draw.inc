@@ -54,7 +54,7 @@ inline void SyncKeys() {
     const uint8_t spo = (vcdMtxMask & 1u) ? palCls : 0;
     if (SameCurKey(vcdMtxMask, spo)) { SyncKeysSlow(); return; }
     uint32_t slot = 0;
-    const KeyMemo* m = g_keyMemo.Find(g.keyHash, vcdMtxMask, spo, KeyMemoWays(), slot);
+    const KeyMemo* m = g_keyMemo.Find(KeyHashNow(), vcdMtxMask, spo, KeyMemoWays(), slot);
     if (!m) { SyncKeysSlow(); return; }
     if (m->fsId == cur.fsId && g_fsHeld != cur.fsId) CopyWords(&cur.fs, &g_fsReg.keys[cur.fsId], sizeof(FsKey) / 4);
     if (m->vsId == cur.vsId && g_vsHeld != cur.vsId) CopyWords(&cur.vs, &g_vsReg.keys[cur.vsId], sizeof(VsKey) / 4);
@@ -89,7 +89,7 @@ inline void KeysFromTemplate(const Keys& t, uint32_t vcdMtxMask, uint8_t spo, bo
     if (fsChanged || vsChanged) cur.foldOk = t.foldOk != 0;
     cur.vcdMtxMask = vcdMtxMask;
     // (slot: where the memo keeps these keys, which FoldShaderCached checks before it uses it; 0 is checked like any other)
-    g_curKey.h = t.h; g_curKey.mask = vcdMtxMask; g_curKey.spo = spo; g_curKey.slot = 0; g_curKey.valid = true;
+    g_curKey.h = t.h; g_curKey.raw = g.keyHash; g_curKey.mask = vcdMtxMask; g_curKey.spo = spo; g_curKey.slot = 0; g_curKey.valid = true;
 }
 
 // ResolveStateCached(vcdMtxMask, 0xFFFFFFFF) (a static run), line for line, with two differences: the keys come from the template when it
@@ -135,7 +135,7 @@ full:
     if (legacyKeysDirty) cur.palCls = palCls;
     const bool keysChanged = !sameKeys;
     if (keysChanged) {
-        if (t.h == g.keyHash && t.mask == vcdMtxMask && t.spo == spo) {
+        if (t.h == KeyHashNow() && t.mask == vcdMtxMask && t.spo == spo) { // (the memo's hash: with GXV_IND_FLAT it is not g.keyHash, and the raw one never matched)
             KeysFromTemplate(t, vcdMtxMask, spo, fsChanged, vsChanged);
             ++g_ctr.runs;
         } else {
@@ -314,7 +314,7 @@ void Verify(uint32_t vcdMtxMask, const Keys& t) {
                                  : !keyOk ? "key memo key" : !blocksOk ? "uniform blocks" : "dirty flags";
         VGX_LOG_N(32, "direct: MISMATCH (%s) frame %llu shape handle %u list %p: normal fs %u vs %u / templated fs %u vs %u, template fs %u vs %u, key hash %016llx (template %016llx), mask %x spo %u\n",
                   what, static_cast<unsigned long long>(g_frame), g_armedHandle, g_armedList, a.r.fsId, a.r.vsId, b.r.fsId, b.r.vsId, t.fsId, t.vsId,
-                  static_cast<unsigned long long>(g.keyHash), static_cast<unsigned long long>(t.h), vcdMtxMask, t.spo);
+                  static_cast<unsigned long long>(KeyHashNow()), static_cast<unsigned long long>(t.h), vcdMtxMask, t.spo);
     }
     if ((g_ctr.checked & 0x3FFFu) == 0)
         VGX_LOG_N(200, "direct: %llu templated runs checked, %llu mismatching\n", static_cast<unsigned long long>(g_ctr.checked),
@@ -329,7 +329,7 @@ void Resolve(uint32_t vcdMtxMask) {
 }
 
 bool Capture(Keys& out, uint32_t resolvesBefore) {
-    if (g_resolves == resolvesBefore || !cur.valid || !g_curKey.valid || g_curKey.h != g.keyHash || g_curKey.mask != cur.vcdMtxMask ||
+    if (g_resolves == resolvesBefore || !cur.valid || !g_curKey.valid || g_curKey.raw != g.keyHash || g_curKey.mask != cur.vcdMtxMask ||
         g_curKey.mask > 0xFFFFu || g_curKey.spo > 3 || RsCacheMode() != 1)
         return false;
     if (out.valid && out.h == g_curKey.h && out.mask == g_curKey.mask && out.spo == g_curKey.spo && out.fsId == cur.fsId && out.vsId == cur.vsId)

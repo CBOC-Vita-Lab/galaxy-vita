@@ -4,8 +4,11 @@
 #include <JSystem/JKernel/JKRSolidHeap.hpp>
 #include <revolution/os.h>
 #include <revolution/wpad.h>
-#if defined(PORT_ARMHF_HARNESS)
+#ifdef TARGET_PC
+#include "Game/System/GameSystem.hpp"
+#include "Game/System/GameSystemSceneController.hpp"
 #include "Game/Util/SingletonHolder.hpp"
+extern "C" void port_log_summary(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #endif
 
 JKRExpHeap* HeapMemoryWatcher::sRootHeapGDDR3;
@@ -195,14 +198,17 @@ HeapMemoryWatcher::HeapMemoryWatcher()
 }
 
 void HeapMemoryWatcher::memoryErrorCallback(void* heap, u32 size, int alignment) {
-#if defined(PORT_ARMHF_HARNESS)
-    OSReport("heap error: heap %p size %u alignment %d\n", heap, size, alignment);
-    {
+#ifdef TARGET_PC
+    // (in the player's log: before, a full heap showed there only as the panic line below, without the heap, the size or the stage)
+    const GameSystem* system = SingletonHolder< GameSystem >::get();
+    port_log_summary("heap error: heap %p size %u alignment %d, stage %s", heap, (unsigned)size, alignment,
+                     system && system->mSceneController ? system->mSceneController->mCurrSceneControlInfo.mStage : "(none yet)");
+    if (SingletonHolder< HeapMemoryWatcher >::get()) {
         HeapMemoryWatcher* w = SingletonHolder< HeapMemoryWatcher >::get();
         auto show = [](const char* name, JKRHeap* h) {
-            if (h) OSReport("heap error:   %-14s %p [%p..%p) free %d total free %d max alloc %u\n", name, (void*)h, (void*)h->getStart(), (void*)h->getEnd(),
+            if (h) port_log_summary("heap error:   %-14s %p [%p..%p) free %d total free %d max alloc %u", name, (void*)h, (void*)h->getStart(), (void*)h->getEnd(),
                             (int)h->getFreeSize(), (int)h->getTotalFreeSize(), (unsigned)h->getMaxAllocatableSize(4));
-            else OSReport("heap error:   %-14s (none)\n", name);
+            else port_log_summary("heap error:   %-14s (none)", name);
         };
         show("root GDDR3", HeapMemoryWatcher::sRootHeapGDDR3);
         show("game GDDR", w->mGameHeapGDDR);

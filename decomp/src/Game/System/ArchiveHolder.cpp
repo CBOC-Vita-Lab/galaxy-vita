@@ -24,6 +24,10 @@ ArchiveHolder::ArchiveHolder() {
 }
 
 ArchiveHolderArchiveEntry* ArchiveHolder::createAndAdd(void* pData, JKRHeap* pHeap, const char* pArchiveName) {
+#ifdef TARGET_PC
+    // Mounting it would read through a null pointer: stop by name, so that log.txt says which file it was.
+    if (pData == nullptr) port_fatal("the archive %s could not be loaded (see the file-missing line above): the game cannot go on", pArchiveName);
+#endif
     ArchiveHolderArchiveEntry* entry = new (pHeap, 0) ArchiveHolderArchiveEntry(pData, pHeap, pArchiveName);
     OSMutex* mutex = &mMutex;
     OSLockMutex(mutex);

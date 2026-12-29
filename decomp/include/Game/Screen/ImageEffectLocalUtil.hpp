@@ -28,6 +28,9 @@ namespace ImageEffectLocalUtil {
     void portRehearseSet(bool on);
     // true: this picture adds the glow of the previous one (no captures, no passes). canMove: the caller adds it with portBloomTurnShift's move (GXV_BLOOM_TURN).
     bool portBloomReuse(const void* pOwner, bool canMove = false);
+    // The same for the glow under water (GXV_WATER_GLOW, port/water_glow.h). CanMove: the caller adds it with portFoldGlow.
+    enum EWaterGlow { WaterGlow_None, WaterGlow_CanMove, WaterGlow_Fixed };
+    bool portBloomReuse(const void* pOwner, bool canMove, EWaterGlow water);
     void portBloomTurnShift(f32* pDu, f32* pDv);  // (0, 0 but for a picture GXV_BLOOM_TURN lets reuse its glow)
     bool portBloomReusingNow();               // the last answer of this picture (false when nothing asked)
     void portBloomTexturesTouched();          // another image effect wrote the shared textures: the next bloom makes its glow

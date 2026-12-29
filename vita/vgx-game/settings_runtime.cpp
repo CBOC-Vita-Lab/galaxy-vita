@@ -534,6 +534,7 @@ AppEvents ReadAppEvents(int logMode) {
 }
 bool Relaunch() {
     if (port_launch_guard_clear) port_launch_guard_clear("settings restart");
+    port_log_summary("settings: restarting the game (asked for in Settings)");  // (port/suspend_watch.h: tells it from a run that was closed)
     port_log_flush();
     char play[] = "-play";
     char* args[] = {play, nullptr};

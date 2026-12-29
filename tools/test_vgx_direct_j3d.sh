@@ -25,7 +25,7 @@ srcs=(tests/vgx_fe_work.cpp platform/vgx/src/vgx_state.cpp platform/vgx/src/vgx_
       platform/vgx/src/vgx_dlcache.cpp platform/vgx/src/vgx_guestmem.cpp platform/vgx/src/vgx_bpsync.cpp platform/vgx/src/vgx_shadergen.cpp
       platform/vgx/src/vgx_texcache.cpp platform/vgx/src/vgx_texdecode.cpp platform/vgx/src/vgx_stats.cpp platform/vgx/src/vgx_backend_null.cpp platform/vgx/src/vgx_texcomp.cpp)
 cd "$root"
-common=(-std=c++17 -g -Iplatform/vgx/src -Iplatform/vgx/third_party -pthread)
+common=(-std=c++17 -g -Iplatform/vgx/src -Iplatform/include -Iplatform/vgx/third_party -pthread)
 $cxx "${common[@]}" -O2 "${srcs[@]}" -o "$out/few"
 $cxx "${common[@]}" -O1 -fsanitize=address,undefined -fno-omit-frame-pointer "${srcs[@]}" -o "$out/few-asan"
 ${TSAN_CXX:-g++} "${common[@]}" -O1 -fsanitize=thread "${srcs[@]}" -o "$out/few-tsan"
@@ -36,7 +36,7 @@ for seed in $seeds; do
   for around in "GXV_SPLIT=0" "GXV_SPLIT=1" "GXV_SPLIT=2" "FEW_ODD=0" "FEW_ODD=0 GXV_SPLIT=1" "FEW_JPA=120" "GXV_DRAWREPLAY=0" \
                 "$vita GXV_SPLIT=1" "$vita FEW_ODD=0 GXV_SPLIT=1" "$vita GXV_SPLIT=0" "$vita FEW_JPA=150 FEW_FX=60" "GXV_SHADOWFILL_BOUNDS=1" \
                 "GXV_EDGE_AA=1 GXV_CHARAA=1" "GXV_RIGIDMERGE=1 GXV_RIGIDMERGE_DLLEARN=1" "GXV_PALROWS=1" "GXV_RSCACHE=0" "GXV_FE_KNOBS=0" \
-                "GXV_WORKLOAD_PROBE=1 GXV_FE_SPLIT=2"; do
+                "GXV_WORKLOAD_PROBE=1 GXV_FE_SPLIT=2" "GXV_IND_FLAT=1" "$vita GXV_SPLIT=1 GXV_IND_FLAT=1"; do
     env $around FEW_RETAINED=1 GXV_RETAINED=1 GXV_DIRECT_J3D=0 "$out/few" "$frames" "$seed" > "$out/base.txt" 2> "$out/base.err"
     for cfg in "FEW_RETAINED=1 GXV_RETAINED=1 GXV_DIRECT_J3D=1" "FEW_RETAINED=1 GXV_RETAINED=1 GXV_DIRECT_J3D=2" "FEW_RETAINED=1 GXV_RETAINED=0 GXV_DIRECT_J3D=1" \
                "FEW_RETAINED=2 GXV_RETAINED=1 GXV_DIRECT_J3D=1" "FEW_RETAINED=2 GXV_RETAINED=1 GXV_DIRECT_J3D=2"; do
@@ -48,11 +48,14 @@ for seed in $seeds; do
     done
   done
   # (the templated runs must happen on the plain scene, with the PS Vita's settings, and the verify mode checks them)
-  env $vita FEW_ODD=0 FEW_RETAINED=1 GXV_RETAINED=1 GXV_DIRECT_J3D=1 "$out/few" "$frames" "$seed" > /dev/null 2> "$out/count.err"
-  set -- $(sed -n 's/.*direct J3D (GXV_DIRECT_J3D): \([0-9]*\) calls armed, \([0-9]*\) runs templated, \([0-9]*\) runs resolved the normal way.*/\1 \2 \3/p' "$out/count.err")
-  if [ "${1:-0}" -lt 1000 ] || [ $(( ${2:-0} * 10 )) -lt $(( (${2:-0} + ${3:-1}) * 9 )) ]; then
-    echo "FAIL seed $seed: direct calls ${1:-?}, runs templated ${2:-?}, normal ${3:-?} (want >= 1000 calls, >= 90 % templated)"; fail=1
-  fi
+  # (GXV_IND_FLAT=1, Performance mode's value: until 3.2.4 it salted the memo's hash but not the template's, and no template was ever made)
+  for flat in 0 1; do
+    env $vita FEW_ODD=0 FEW_RETAINED=1 GXV_RETAINED=1 GXV_DIRECT_J3D=1 GXV_IND_FLAT=$flat "$out/few" "$frames" "$seed" > /dev/null 2> "$out/count.err"
+    set -- $(sed -n 's/.*direct J3D (GXV_DIRECT_J3D): \([0-9]*\) calls armed, \([0-9]*\) runs templated, \([0-9]*\) runs resolved the normal way.*/\1 \2 \3/p' "$out/count.err")
+    if [ "${1:-0}" -lt 1000 ] || [ $(( ${2:-0} * 10 )) -lt $(( (${2:-0} + ${3:-1}) * 9 )) ]; then
+      echo "FAIL seed $seed: GXV_IND_FLAT=$flat: direct calls ${1:-?}, runs templated ${2:-?}, normal ${3:-?} (want >= 1000 calls, >= 90 % templated)"; fail=1
+    fi
+  done
   env $vita FEW_ODD=0 FEW_RETAINED=1 GXV_RETAINED=1 GXV_DIRECT_J3D=2 "$out/few" "$frames" "$seed" > /dev/null 2> "$out/count.err"
   set -- $(sed -n 's/.*direct J3D.*verify: \([0-9]*\) checked, \([0-9]*\) mismatching$/\1 \2/p' "$out/count.err")
   if [ "${1:-0}" -lt 1000 ] || [ "${2:-1}" != 0 ]; then echo "FAIL seed $seed: verify checked ${1:-?}, mismatching ${2:-?}"; fail=1; fi

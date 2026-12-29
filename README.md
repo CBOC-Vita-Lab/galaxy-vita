@@ -1,4 +1,4 @@
-# Super Mario Galaxy for PS Vita — Version 3.2.4
+# Super Mario Galaxy for PS Vita — Version 3.2.5
 
 **The full Nintendo Wii classic running natively on PlayStation Vita: 60 FPS at native 960×544 in most galaxies (the heaviest moments step down to a steady 30), a 30 FPS Quality mode with 2× anti-aliasing, 5,651 shaders compiled ahead of time so the game doesn't pause to build them, right-stick Free Camera, and 2–4 player local and online multiplayer.**
 
@@ -6,13 +6,24 @@ No emulator, no PC streaming, no compromises on portability: Super Mario Galaxy'
 
 ![Good Egg Galaxy on a PS Vita running 3.1.2](store/screenshots/3.1.2/01-good-egg.png)
 
-[3.2.4 Release Notes](docs/RELEASE-NOTES-3.2.4.md) · [3.2.3 Release Notes](docs/RELEASE-NOTES-3.2.3.md) · [3.2.2 Release Notes](docs/RELEASE-NOTES-3.2.2.md) · [3.2.1 Release Notes](docs/RELEASE-NOTES-3.2.1.md) · [3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · [3.0 Showcase](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
+[3.2.5 Release Notes](docs/RELEASE-NOTES-3.2.5.md) · [3.2.4 Release Notes](docs/RELEASE-NOTES-3.2.4.md) · [3.2.3 Release Notes](docs/RELEASE-NOTES-3.2.3.md) · [3.2.2 Release Notes](docs/RELEASE-NOTES-3.2.2.md) · [3.2.1 Release Notes](docs/RELEASE-NOTES-3.2.1.md) · [3.2 Release Notes](docs/RELEASE-NOTES-3.2.md) · [3.0 Showcase](docs/RELEASE-3.0.md) · [Multiplayer Guide](docs/MULTIPLAYER.md) · [Install Guide](MANUAL-INSTALL.md) · [Controls](CONTROLS.md) · [Full Changelog](CHANGELOG.md)
 
-> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install `Galaxy-Vita.vpk` over your existing install — your saves, settings, and `hdtex.pack` stay untouched, the 5,651 precompiled shaders come inside the VPK, and 3.2.4 uses the same multiplayer build id as 3.0–3.2.3 (`3.0.0`, protocol 5).
+> You'll need your own legally dumped copy of Super Mario Galaxy (Wii, USA, `RMGE01`). **Upgrading from 2.x or any 3.x?** Just install `Galaxy-Vita.vpk` over your existing install — your saves, settings, and `hdtex.pack` stay untouched, the 5,651 precompiled shaders come inside the VPK, and 3.2.5 uses the same multiplayer build id as 3.0–3.2.4 (`3.0.0`, protocol 5).
 
 ---
 
-## New in Version 3.2.4
+## New in Version 3.2.5
+
+**Water that keeps up with the camera, much smoother swimming at Beach Bowl, no more white glare in Good Egg's glass capsule, and more faults from #56 fixed.** Outside the water, speed is about the same as 3.2.4.
+
+* **Water:** at Beach Bowl and Sea Slide the water moves with the camera, and swimming at Beach Bowl runs at 53 to 60 pictures a second instead of 34 (Performance mode, camera under water).
+* **Picture:** no white glare inside Good Egg's glass capsule, no black line down Rosalina's dress, and a clean zoom into the first-person view.
+* **Game files not found?** The game now says which file is missing or damaged, and finds your files on any memory card.
+* **Safer saves:** a card that fails at the wrong moment can no longer cost you both the old and the new file.
+
+Full notes: [3.2.5 Release Notes](docs/RELEASE-NOTES-3.2.5.md) · Engineering details: [docs/TECHNICAL.md](docs/TECHNICAL.md#version-325-changes).
+
+## Version 3.2.4 in brief
 
 **The picture and sound faults from #56, and saves that no longer freeze the game.** Speed is about the same as 3.2.3; on a Vita with stock clocks Beach Bowl is faster (about 39 to 45 pictures a second).
 

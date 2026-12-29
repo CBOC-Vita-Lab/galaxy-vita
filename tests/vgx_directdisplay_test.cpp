@@ -60,6 +60,28 @@ static Inputs Good() {
     return i;
 }
 
+// GXV_DD_CHARA: Mario on the screen, GXV_CHARAA_AUTO=1 (the Vita's default). The pass over him draws nothing at 960x544, so it must not cost the direct display.
+static void TestChara() {
+    const int efbW = 640, efbH = 456;
+    struct Size { int w, h; } sizes[] = {{960, 544}, {848, 480}, {720, 404}, {640, 456}, {592, 424}, {544, 388}, {480, 340}};
+    for (int mode = 0; mode <= 2; ++mode)
+        for (const Size& z : sizes) {
+            const bool nothing = CharaAutoDrawsNothing(mode, z.w, z.h, efbW, efbH, z.w, z.h, 960, 544);
+            // PresentCharaAA as 3.2.4 had it, written out
+            const bool want = (mode == 1 && z.w >= efbW && z.h >= efbH) || (mode == 2 && z.w >= 960 && z.h >= 544);
+            CHECK(nothing == want);
+        }
+    Inputs i = Good();
+    const bool nothing = CharaAutoDrawsNothing(1, i.rtW, i.rtH, efbW, efbH, i.w, i.h, 960, 544);
+    i.chara = CharaBlocks(true, true, nothing);
+    CHECK(Decide(i) == kDirect);                         // (the fix)
+    i.chara = CharaBlocks(true, false, nothing);
+    CHECK(Decide(i) == kSharpen);                        // (GXV_DD_CHARA=0: 3.2.4)
+    i.chara = CharaBlocks(true, true, CharaAutoDrawsNothing(0, 960, 544, efbW, efbH, 960, 544, 960, 544));
+    CHECK(Decide(i) == kSharpen);                        // (GXV_CHARAA=1: the pass draws at every size)
+    CHECK(!CharaBlocks(false, false, false) && !CharaBlocks(false, true, false));
+}
+
 static void TestDecide() {
     CHECK(Decide(Good()) == kDirect);
     { Inputs i = Good(); i.mode = 0; CHECK(Decide(i) == kSwitchOff); i.mode = 2; CHECK(Decide(i) == kSwitchOff); }
@@ -535,6 +557,7 @@ int main() {
     TestDyn();
     TestDynCapAndRefusal();
     TestDecide();
+    TestChara();
     TestFlow();
     TestNoSuccessor();
     TestSizeChange();

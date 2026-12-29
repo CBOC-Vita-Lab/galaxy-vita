@@ -27,6 +27,7 @@
 #include "vgx_variant_set.h"
 #include "vgx_keymemo.h"
 #include "vgx_indflat.h"
+#include "../../include/port/glare_bisect.h" // (GXV_GLARE_BISECT)
 #include "vgx_direct.h"
 #include "vgx_directdisplay.h" // (sg12: dd::EffectiveMode, the HRW guard)
 #include "vgx_bloombracket.h" // (bloom37: GXV_BLOOM_BRACKET)
@@ -838,7 +839,51 @@ std::atomic<uint64_t> g_fogHalfDraws{0}, g_fogHalfWide{0}, g_noColorDraws{0}, g_
 uint64_t g_tevInCanonKeys = 0; // (GXV_TEVIN_CANON: key builds left unmarked although a register was out of range; tests)
 // GXV_IND_FLAT (vgx_indflat.h; stage key ind_flat): 0 (default) off; 1 simple warps of blended draws read the plain coordinate; 2 all draws.
 int IndFlatMode() { return static_cast<int>(PORT_STAGE_KNOB(int32_t, std::clamp<long>(port::glow26::IndFlatFloor(port::glow26::ClampLevel(port::stageknob::Int("GXV_GLOW26", 0)), static_cast<int>(port::stageknob::Int("GXV_IND_FLAT", 0))), 0, 2))); } // (glow26: level 1+ raises it to 1)
-inline uint64_t KeyHashNow() { return g.keyHash ^ indflat::Salt(IndFlatMode()); } // (the memo's hash: a mode change cannot return another mode's shader id)
+// GXV_IND_FLAT_BACK (vgx_indflat.h): whether a stage GXV_IND_FLAT would flatten samples an EFB copy that this picture has not made yet.
+int IndFlatBackMode() { return VGX_KNOB(static_cast<int>(std::clamp<long>(EnvInt("GXV_IND_FLAT_BACK", 0), 0, 2))); }
+bool g_staticRunNow = false; // (EmitStaticRun is resolving: a run of a cached display list, a J3D model's)
+std::atomic<uint32_t> g_indFlatBackKeys{0}; // (keys built with their warp kept: the first 8 are logged)
+// GXV_IND_FLAT_KEEP (vgx_indflat.h): a clamped highlight or reflection the warp puts in its place keeps the warp.
+bool IndFlatKeep() { return VGX_KNOB(EnvInt("GXV_IND_FLAT_KEEP", 1) != 0) != 0; }
+std::atomic<uint32_t> g_indFlatKeepKeys{0}; // (keys built with their warp kept by it: the first 8 are logged)
+[[gnu::noinline]] int IndFlatPlaces(int mode) { // (the texmap of the first stage it holds for, + 1; 0: none)
+    const int stages = static_cast<int>(bits(g.bp[0x00], 10, 4)) + 1;
+    for (int s = 0; s < stages; ++s) {
+        const uint32_t ind = g.bp[0x10 + s] & 0x1FFFFFu;
+        if (!indflat::Eligible(mode, ind, true)) continue;
+        const uint32_t sel = (ind >> 9) & 15, tref = g.bp[0x28 + (s >> 1)] >> ((s & 1) * 12);
+        if (sel < 1 || sel > 3 || !bits(tref, 6, 1)) continue;
+        const int m = static_cast<int>(bits(tref, 0, 3));
+        if (g.bpTexStale & (1u << m)) BpTexSlotSync(m);
+        const TexSlot& t = g.tex[m];
+        if (!t.valid || (t.obj.wrapS != WRAP_CLAMP && t.obj.wrapT != WRAP_CLAMP)) continue;
+        if (indflat::Places(&g.bp[0x06 + 3 * (sel - 1)], ind, t.obj.wrapS == WRAP_CLAMP, t.obj.wrapT == WRAP_CLAMP, t.obj.width, t.obj.height) && !IsCopyAddress(t.obj.data)) return m + 1;
+    }
+    return 0;
+}
+[[gnu::noinline]] int IndFlatModeForDraw(int mode) {
+    if (IndFlatKeep() && IndFlatPlaces(mode)) return 0;
+    const int back = IndFlatBackMode();
+    if (back == 0 || (back == 1 && !g_staticRunNow)) return mode;
+    const int stages = static_cast<int>(bits(g.bp[0x00], 10, 4)) + 1;
+    for (int s = 0; s < stages; ++s) {
+        if (!indflat::Eligible(mode, g.bp[0x10 + s] & 0x1FFFFFu, true)) continue;
+        const uint32_t tref = g.bp[0x28 + (s >> 1)] >> ((s & 1) * 12);
+        if (!bits(tref, 6, 1)) continue;
+        const int m = static_cast<int>(bits(tref, 0, 3));
+        if (g.bpTexStale & (1u << m)) BpTexSlotSync(m);
+        if (g.tex[m].valid && CopyFromEarlierPicture(g.tex[m].obj.data)) return indflat::ModeFor(mode, back, true, g_staticRunNow);
+    }
+    return mode;
+}
+inline int IndFlatNow() {
+    const int mode = IndFlatMode();
+    // (only a blended draw with indirect stages can be flattened in mode 1)
+    if (__builtin_expect(mode != 1 || !bits(g.bp[0x00], 16, 3) || !(bits(g.bp[0x41], 0, 1) || bits(g.bp[0x41], 11, 1)), 1)) return mode;
+    if (port::glarebisect::Is(port::glarebisect::kWarp)) return 0; // (GXV_GLARE_BISECT; asked here, so that the ordinary draw does not read it)
+    return IndFlatModeForDraw(mode);
+}
+inline uint64_t KeyHashNow() { return g.keyHash ^ indflat::Salt(IndFlatNow()); } // (the memo's hash: a mode change cannot return another mode's shader id)
 // GXV_LODBIAS_SAMPLER: the texmaps a key reads by a stage and by an indirect stage.
 struct LodSamplerMasks { uint8_t stage = 0, ind = 0; };
 static LodSamplerMasks LodSamplerMasksOf(const FsKey& k) {
@@ -888,6 +933,18 @@ void BuildFsKey(FsKey& k) {
     k.numIndStages = static_cast<uint8_t>(bits(gm, 16, 3));
     if (k.numIndStages > 4) k.numIndStages = 4;
     bool anyInd = false;
+    const int flat = IndFlatNow();
+    if (flat != IndFlatMode() && !port::glarebisect::Is(port::glarebisect::kWarp)) { // (that step keeps every warp: these lines are the rule's)
+        const int places = IndFlatKeep() ? IndFlatPlaces(IndFlatMode()) : 0;
+        const uint32_t n = (places ? g_indFlatKeepKeys : g_indFlatBackKeys).fetch_add(1, std::memory_order_relaxed), pe = g.bp[0x41];
+        if (places && n < 8 && port_log_summary)
+            port_log_summary("ind-flat: a highlight or reflection that its warp puts in place keeps it (GXV_IND_FLAT_KEEP=1): %u stages, texture %ux%u, blend src %u dst %u", static_cast<unsigned>(k.numStages),
+                             static_cast<unsigned>(g.tex[places - 1].obj.width), static_cast<unsigned>(g.tex[places - 1].obj.height), static_cast<unsigned>(bits(pe, 8, 3)), static_cast<unsigned>(bits(pe, 5, 3)));
+        else if (!places && n < 8 && port_log_summary)
+            port_log_summary("ind-flat: a %s that reads the last picture's screen capture keeps its warp (GXV_IND_FLAT_BACK=%d): %u stages, blend src %u dst %u%s, cull %u",
+                             g_staticRunNow ? "model" : "particle", IndFlatBackMode(), static_cast<unsigned>(k.numStages), static_cast<unsigned>(bits(pe, 8, 3)), static_cast<unsigned>(bits(pe, 5, 3)),
+                             bits(pe, 11, 1) ? " subtract" : "", static_cast<unsigned>(bits(gm, 14, 2)));
+    }
     for (int s = 0; s < k.numStages; ++s) {
         FsKey::Stage& st = k.stage[s];
         const uint32_t tevc = g.bp[0xC0 + 2 * s], teva = g.bp[0xC1 + 2 * s];
@@ -913,7 +970,7 @@ void BuildFsKey(FsKey& k) {
             // A stage is "direct" when it has no matrix, no bias and no wrapping.
             if ((bits(ind, 9, 4) != 0 || bits(ind, 4, 3) != 0 || bits(ind, 13, 6) != 0 || bits(ind, 20, 1) != 0 ||
                  bits(ind, 7, 2) != 0) &&
-                !indflat::Eligible(IndFlatMode(), ind, bits(g.bp[0x41], 0, 1) || bits(g.bp[0x41], 11, 1))) {
+                !indflat::Eligible(flat, ind, bits(g.bp[0x41], 0, 1) || bits(g.bp[0x41], 11, 1))) {
                 st.ind = ind;
                 anyInd = true;
             } else if ((bits(ind, 9, 4) != 0 || bits(ind, 4, 3) != 0 || bits(ind, 13, 6) != 0 || bits(ind, 20, 1) != 0 || bits(ind, 7, 2) != 0)) {
@@ -3009,7 +3066,8 @@ void ResolveStateLegacy(uint32_t vcdMtxMask, uint32_t vertexCount) {
 static void ResolveStateFull(uint32_t vcdMtxMask, uint32_t vertexCount, uint8_t palCls) {
     // (see MarkBP / MarkXFReg in vgx_state.cpp for what sets which flag)
     const bool keysDirty = !cur.valid || g.bpKeyDirty || g.xfKeyDirty || g.xfRegDirty || vcdMtxMask != cur.vcdMtxMask ||
-                           ((vcdMtxMask & 1u) && palCls != cur.palCls);
+                           ((vcdMtxMask & 1u) && palCls != cur.palCls) ||
+                           ((g.texDirty || g.bpDirty) && IndFlatMode() == 1 && bits(g.bp[0x00], 16, 3)); // (GXV_IND_FLAT_BACK / _KEEP: the key depends on what the texture is, and on the indirect matrix)
     const bool texDirty = keysDirty || g.texDirty;
     // (a key that was built again and came out the same leaves the blocks that only depend
     // on the key alone)
@@ -3120,7 +3178,8 @@ static void ResolveStateFull(uint32_t vcdMtxMask, uint32_t vertexCount, uint8_t 
 KeyMemoTable g_keyMemo;
 // The memo key of the keys in cur (valid: cur's keys were set by the cached path, or confirmed by the verify mode).
 struct CurKey {
-    uint64_t h = 0;
+    uint64_t h = 0;   // KeyHashNow()
+    uint64_t raw = 0; // State::keyHash then
     uint32_t mask = 0;
     uint32_t slot = 0;
     uint8_t spo = 0;
@@ -3197,7 +3256,7 @@ void ResolveKeysCached(uint32_t vcdMtxMask, uint8_t palCls, uint8_t spo, bool& f
     g_softOkVs = vsId;
     g_softOk = softElig;
     cur.vcdMtxMask = vcdMtxMask;
-    g_curKey.h = h; g_curKey.mask = vcdMtxMask; g_curKey.spo = spo; g_curKey.slot = slot; g_curKey.valid = true;
+    g_curKey.h = h; g_curKey.raw = g.keyHash; g_curKey.mask = vcdMtxMask; g_curKey.spo = spo; g_curKey.slot = slot; g_curKey.valid = true;
 }
 
 // The register-folding variant of the current fragment shader (memoised with the keys).
@@ -8251,9 +8310,11 @@ void EmitStaticRun(uint8_t prim, uint32_t layoutMask, uint32_t vtxCount, uint32_
     {
         workload::FeScope feR(workload::FeResolve);
         ++dj::g_resolves; // (GXV_DIRECT_J3D: a static run resolved, either way)
+        g_staticRunNow = true; // (GXV_IND_FLAT_BACK)
         if (__builtin_expect(j3n2::g_draw != nullptr, 0)) J3n2ResolveRun(vcdMtxMask); // (GXV_J3DNATIVE=4 / 5: a run of a chain's shape call)
         else if (__builtin_expect(dj::g_armed != nullptr, 0)) dj::Resolve(vcdMtxMask); // (GXV_DIRECT_J3D: a J3D shape's run, templated keys)
         else ResolveState(vcdMtxMask, 0xFFFFFFFFu); // (static geometry is transformed by the vertex shader)
+        g_staticRunNow = false;
     }
     if (cur.cullAll && prim == PRIM_TRIANGLES) return;
     PixCoverStatic(); // (gpu960)
@@ -8765,9 +8826,10 @@ int IndCapHalfRate() {
     }()));
     return m;
 }
-// GXV_INDCAP_HELDHALF (beach, default 0; for GXV_OCEAN_LIVE, whose stage may keep an unread copy every picture under the PREDICT / STAGE rules below, where a
-// read one was made every 2nd): 1 = the half rate covers those copies too. Acts only while GXV_INDCAP_HALFRATE does.
-bool IndCapHeldHalf() { return VGX_KNOB(EnvInt("GXV_INDCAP_HELDHALF", EnvInt("GXV_OCEAN_LIVE", 0)) != 0 ? 1 : 0) != 0; }
+// GXV_INDCAP_HELDHALF (beach; for GXV_OCEAN_LIVE, whose stage may keep an unread copy every picture under the PREDICT / STAGE rules below, where a read one was made every 2nd):
+// 1 = the half rate covers those copies too; 2 = only those nothing has read for GXV_INDCAP_PREDICT pictures (the stage's latch or its warm-up holds them): without it the sea that reads
+// no copy made Beach Bowl copy MORE than before. Not set: 1 with GXV_OCEAN_LIVE=1, 2 with GXV_OCEAN_LIVE=2 (the default), 0 with 0. Acts only while GXV_INDCAP_HALFRATE does.
+int IndCapHeldHalf() { return static_cast<int>(VGX_KNOB(static_cast<int32_t>(std::clamp<long>(EnvInt("GXV_INDCAP_HELDHALF", EnvInt("GXV_OCEAN_LIVE", 2)), 0, 2)))); }
 // GXV_SCENES25_DRY=<mask> (scenes25, default 0; class E under GXV_INDCAP_SKIP's rules): captures with NO reader in their picture are left out
 // by the Indirect capture's rule (MarkTransientCopies: no later draw or atlas copy samples the texture before it is written again; PREDICT /
 // STAGE / WARMUP keep the capture where an earlier picture's reader was seen; "stale reads 0" must hold), for the classes of capture the mask
@@ -8825,7 +8887,7 @@ int IndCapSkipMode() {
 //   off: the round-1 rule.
 //   GXV_INDCAP_EARLY=<tag>[,<tag>...]: stages known to have such readers, from earlier runs' logs ("indcap: stage <tag> ...").
 namespace {
-struct IcCount { uint64_t pictures = 0, marked = 0, left = 0, kept = 0, half = 0, stale = 0, held = 0, pre = 0, refreshed = 0, warmKept = 0, earlyKept = 0, hrwFresh = 0; };
+struct IcCount { uint64_t pictures = 0, marked = 0, left = 0, kept = 0, half = 0, stale = 0, held = 0, pre = 0, refreshed = 0, warmKept = 0, earlyKept = 0, hrwFresh = 0, cover = 0; };
 IcCount g_icCtr, g_icTotal;
 // (GXV_INDCAP_DECAY_CENSUS) state and totals of the would-be decay
 struct DcStale { uint32_t texId; uint64_t since; }; // since: the picture of the first would-be left-out capture after the last real one
@@ -8881,6 +8943,20 @@ bool IcHrwPairing() { // (once or more a picture, after the game's pair marker: 
 extern "C" int port_camera_turning(void) __attribute__((weak)); // (decomp LodCtrl.cpp)
 bool IcCamTurns() { return port_camera_turning && port_camera_turning() != 0; }
 bool IcTurnGate() { return PORT_STAGE_KNOB(int32_t, port::stageknob::Int("GXV_INDCAP_CAMGATE", 0) >= 2 ? 1 : 0) != 0 && (IcCamTurns() || VGX_KNOB(EnvInt("GXV_INDCAP_HALF_HUB", 0) == 0 ? 1 : 0) != 0); }
+// GXV_INDCAP_COVER=<thousandths of the picture>: the half rate only where its readers together cover less than that. A capture one picture old under a large reader (the sea seen from
+// above, a haze, a pool) shows everything behind it one picture late on every 2nd picture: it trails the camera and everything that moves, at 60 and twice as much at an even 30
+// (#60: Beach Bowl and Sea Slide in Performance). The camera is not asked: what swims behind the water moves while the camera stands. A reader whose box is not known counts with
+// its scissor. The readers that come before the capture (they see the picture before) count too: the next picture's will be about the same.
+//   not set (default): the stage's own value (stage key indcap_cover: 15 at Beach Bowl and Sea Slide; none elsewhere: as 3.2.4, a capture costs about 1 ms and Freezeflame's haze has
+//   none to spare); 0 off everywhere, as 3.2.4; 1..1000 that value in every stage.
+uint32_t IcCoverPx() {
+    const int32_t t = PORT_STAGE_KNOB(int32_t, [] {
+        const long all = EnvInt("GXV_INDCAP_COVER", -1);
+        return static_cast<int32_t>(std::clamp<long>(all >= 0 ? all : port::stageknob::Int("GXV_INDCAP_COVER_STAGE", 0), 0, 1000));
+    }());
+    return t ? std::max<uint32_t>(1u, static_cast<uint32_t>(static_cast<uint64_t>(g.efbW) * g.efbH * static_cast<uint64_t>(t) / 1000u)) : 0u;
+}
+uint32_t g_icPrePx[8] = {}; // (by g_icTargets: the pixels of this picture's readers of the picture before)
 uint64_t g_icCutHeld = 0; // (GXV_INDCAP_CAMGATE: halved pictures refused at / just after a camera cut, all pictures)
 struct IcStale { uint32_t texId; uint64_t frame; }; // (frame: the picture that left the capture out)
 std::vector<IcStale> g_icStale; // textures whose last write was a left-out (=2: would-be left out) capture
@@ -8972,17 +9048,18 @@ void IcLog(int mode) {
     const double secs = std::chrono::duration<double>(now - last).count();
     last = now;
     const IcCount& c = g_icCtr;
-    char line[720];
+    char line[800];
     std::snprintf(line, sizeof line,
                   "indcap: %.0f s, %llu pictures, %llu marked captures: left out %llu%s, kept %llu for a reader (%llu of those left out: "
                   "GXV_INDCAP_HALFRATE), %llu kept for readers of the previous picture's (GXV_INDCAP_PREDICT / _STAGE; %llu such reads); "
                   "stale reads %llu (total %llu); GXV_INDCAP_CAMGATE: %llu halved pictures refused near a camera cut; "
-                  "GXV_HRW_CAPFIX=%d: %llu captures made fresh because HRW is pairing (total %llu)",
+                  "GXV_HRW_CAPFIX=%d: %llu captures made fresh because HRW is pairing (total %llu); GXV_INDCAP_COVER: %llu made because the readers cover much of the picture",
                   secs, static_cast<unsigned long long>(c.pictures), static_cast<unsigned long long>(c.marked), static_cast<unsigned long long>(c.left),
                   mode == 2 ? " (GXV_INDCAP_SKIP=2: would be)" : "", static_cast<unsigned long long>(c.kept), static_cast<unsigned long long>(c.half),
                   static_cast<unsigned long long>(c.held), static_cast<unsigned long long>(c.pre), static_cast<unsigned long long>(c.stale),
                   static_cast<unsigned long long>(g_icTotal.stale + c.stale), static_cast<unsigned long long>(g_icCutHeld),
-                  HrwCapFixOn() ? 1 : 0, static_cast<unsigned long long>(c.hrwFresh), static_cast<unsigned long long>(g_icTotal.hrwFresh + c.hrwFresh));
+                  HrwCapFixOn() ? 1 : 0, static_cast<unsigned long long>(c.hrwFresh), static_cast<unsigned long long>(g_icTotal.hrwFresh + c.hrwFresh),
+                  static_cast<unsigned long long>(c.cover));
     if (port_log_summary) port_log_summary("%s", line);
     else std::fprintf(stderr, "[vgx] %s\n", line);
     {
@@ -9013,7 +9090,7 @@ void IcLog(int mode) {
     }
     g_icTotal.refreshed += c.refreshed; g_icTotal.warmKept += c.warmKept; g_icTotal.earlyKept += c.earlyKept;
     g_icTotal.pictures += c.pictures; g_icTotal.marked += c.marked; g_icTotal.left += c.left; g_icTotal.kept += c.kept; g_icTotal.half += c.half;
-    g_icTotal.stale += c.stale; g_icTotal.held += c.held; g_icTotal.pre += c.pre; g_icTotal.hrwFresh += c.hrwFresh;
+    g_icTotal.stale += c.stale; g_icTotal.held += c.held; g_icTotal.pre += c.pre; g_icTotal.hrwFresh += c.hrwFresh; g_icTotal.cover += c.cover;
     g_icCtr = IcCount{};
 }
 } // namespace
@@ -9027,6 +9104,7 @@ void IndCapCounters(uint64_t out[8]) {
     out[6] = g_icTotal.held + g_icCtr.held;
     out[7] = g_icTotal.pre + g_icCtr.pre;
 }
+uint64_t IndCapCoverCount() { return g_icTotal.cover + g_icCtr.cover; }
 void IndCapRunCounters(uint64_t out[4]) {
     out[0] = g_icTotal.refreshed + g_icCtr.refreshed;
     out[1] = g_icTotal.warmKept + g_icCtr.warmKept;
@@ -9082,6 +9160,17 @@ static void MarkTransientCopies() {
     if (stage != g_dcStage) { g_dcStage = stage; g_dcLastRd = g_frame; g_dcStale.clear(); } // (DECAY_CENSUS: a new stage starts its own window)
     const long dcN = DecayCensusN();
     const uint64_t pre0 = g_icCtr.pre;
+    const bool halfOn = IndCapHalfRate() && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0;
+    const uint32_t coverPx = halfOn ? IcCoverPx() : 0u;
+    // (GXV_INDCAP_COVER: do the readers of texture `id` from command `first` on, and this picture's of the picture before, cover enough of the picture to see its age?)
+    auto large = [&](uint32_t id, size_t first) {
+        if (!coverPx) return false;
+        uint32_t px = 0;
+        for (size_t t = 0; t < g_icTargets.size() && t < 8; ++t)
+            if (g_icTargets[t] == id) px = g_icPrePx[t];
+        if (px < coverPx) px += indcapvis::ReadersPixels(g_buf, first, id, g.efbW, g.efbH, coverPx - px, g_recSig);
+        return px >= coverPx;
+    };
     const bool hrwPair = IcHrwPairing(); // (GXV_HRW_CAPFIX: this A opens a pair, or the last one did; its second picture takes no frame number)
     auto staleAt = [&](uint32_t id) -> int {
         for (size_t k = 0; k < g_icStale.size(); ++k)
@@ -9094,6 +9183,7 @@ static void MarkTransientCopies() {
             if (g_icTargets.size() >= 8) g_icTargets.erase(g_icTargets.begin());
             g_icTargets.push_back(c.texId);
         }
+    std::fill(std::begin(g_icPrePx), std::end(g_icPrePx), 0u);
     // (1) the readers of an earlier picture's capture: a draw that samples a marked texture before this picture writes it. Each
     // one keeps the captures for GXV_INDCAP_PREDICT pictures; one whose texture's last capture was left out is a stale read.
     if (!g_icTargets.empty()) {
@@ -9125,6 +9215,7 @@ static void MarkTransientCopies() {
                     const int t = target(d.tex[m].texId);
                     if (t < 0) continue;
                     ++g_icCtr.pre;
+                    if (halfOn) g_icPrePx[t] += indcapvis::ReaderPixels(g_buf, x, g.efbW, g.efbH);
                     DcReader(d.tex[m].texId);
                     IcHoldTex(d.tex[m].texId, IcPredict());
                     IcNoteEarly(stage, d.vbuf ? "a J3D model's material before the capture" : "streamed vertices before the capture");
@@ -9147,6 +9238,7 @@ static void MarkTransientCopies() {
                 int t = y.srcTex ? target(y.srcTex) : -1;
                 if (t >= 0) {
                     ++g_icCtr.pre;
+                    if (halfOn) g_icPrePx[t] += indcapvis::ReaderPixels(g_buf, x, g.efbW, g.efbH);
                     DcReader(y.srcTex);
                     IcHoldTex(y.srcTex, IcPredict());
                     IcNoteEarly(stage, "an atlas copy before the capture");
@@ -9223,9 +9315,11 @@ static void MarkTransientCopies() {
             // (GXV_INDCAP_HALFRATE: made for real by the previous picture -> left out now, its readers take that one)
             size_t k = 0;
             while (k < g_icMade.size() && g_icMade[k].texId != c.texId) ++k;
-            if (!c.dry && IndCapHalfRate() && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame && !c.clear.enable && !IcCamCut() && !IcTurnGate()) {
+            if (!c.dry && halfOn && k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame && !c.clear.enable && !IcCamCut() && !IcTurnGate()) {
                 if (!hrwcapfix::Skip(true, hrwPair)) {
                     ++g_icCtr.hrwFresh; // (GXV_HRW_CAPFIX: made for real, the old capture would be a pair or more old)
+                } else if (large(c.texId, firstReader)) {
+                    ++g_icCtr.cover; // (GXV_INDCAP_COVER)
                 } else {
                     ++g_icCtr.half;
                     c.skip = true;
@@ -9260,7 +9354,7 @@ static void MarkTransientCopies() {
                 size_t k = 0;
                 while (k < g_icMade.size() && g_icMade[k].texId != c.texId) ++k;
                 const bool had = k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame;
-                if (mode != 2 && had && !c.dry && !c.clear.enable && !pairNow && !hrwPair && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && !IcCamCut() && !IcCamTurns()) {
+                if (mode != 2 && had && !c.dry && !c.clear.enable && !pairNow && !hrwPair && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && !IcCamCut() && !IcCamTurns() && !large(c.texId, n)) {
                     ++g_icHalfPre;
                     c.skip = true;
                     continue;
@@ -9277,10 +9371,11 @@ static void MarkTransientCopies() {
             else if (!IcHeld(c.texId)) ++g_icCtr.earlyKept;
             // (GXV_INDCAP_HELDHALF, beach: a copy kept only for a possible reader of the next picture, at the half rate of the copies that have one: such a reader
             // sees the scene of two pictures back instead of one, on every 2nd picture)
-            if (!c.dry && IndCapHeldHalf() && IndCapHalfRate() && vgx::shed::g_cutGate.load(std::memory_order_relaxed) != 0 && !c.clear.enable && !IcCamCut()) {
+            const int heldHalf = IndCapHeldHalf();
+            if (!c.dry && (heldHalf == 1 || (heldHalf == 2 && !IcHeld(c.texId))) && halfOn && !c.clear.enable && !IcCamCut() && !IcTurnGate()) {
                 size_t k = 0;
                 while (k < g_icMade.size() && g_icMade[k].texId != c.texId) ++k;
-                if (k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame && hrwcapfix::Skip(true, hrwPair)) {
+                if (k < g_icMade.size() && g_icMade[k].frame + 1 == g_frame && hrwcapfix::Skip(true, hrwPair) && !large(c.texId, n)) {
                     ++g_icCtr.half;
                     c.skip = true;
                 } else if (k < g_icMade.size()) {
@@ -9703,6 +9798,25 @@ void CapReadLine(const char* line) {
 } // namespace
 void CapReadCounters(uint64_t out[7]) {
     for (int i = 0; i < 7; ++i) out[i] = g_crCtr[i];
+}
+// GXV_GLARE_BISECT's step "draws that read the last picture's screen capture left out": every draw that samples an EFB copy's texture before this picture writes it.
+static void GlareHideEarlyReaders() {
+    if (!port::glarebisect::Is(port::glarebisect::kNoEarly)) return;
+    std::vector<uint32_t> open;
+    for (const CopyTexCmd& c : g_buf.copyTex)
+        if (c.texId && c.src.w == g.efbW && c.src.h == g.efbH && !c.depth) open.push_back(c.texId);
+    uint32_t hidden = 0;
+    for (const Cmd& x : g_buf.cmds) {
+        if (open.empty()) break;
+        if (x.type == CMD_COPY_TEX) { open.erase(std::remove(open.begin(), open.end(), g_buf.copyTex[x.arg].texId), open.end()); continue; }
+        if (x.type != CMD_DRAW) continue;
+        DrawRec& d = g_buf.draws[x.arg];
+        for (int m = 0; m < 8; ++m)
+            if ((d.texMask & (1u << m)) && std::find(open.begin(), open.end(), d.tex[m].texId) != open.end()) { d.idxCount = 0; ++hidden; break; }
+    }
+    static uint32_t said = ~0u;
+    if (hidden != said && port_log_summary) port_log_summary("glare-bisect: %u draws a picture read the last picture's screen capture: left out", hidden);
+    said = hidden;
 }
 static void CapReadLog() {
     if (!CapReadMode() || g_buf.copyTex.empty()) return;
@@ -14062,6 +14176,7 @@ void FrontPresent(bool direct, void (*onDecoded)()) {
     ShadowStencilVerify(); // (GXV_SHADOW_STENCIL: a window cut by a pass is undone)
     MarkSwapCopies(); // (GXV_EFBSWAP2: after the passes, which make copies fromPass)
     SilhFusePass(); // (GXV_SILH_FUSE: after the swaps are marked: it fuses a swapped capture with the fill that follows it)
+    GlareHideEarlyReaders();
     CapReadLog(); // (GXV_CAPREAD, water23: diagnostic log of the screen captures' readers; reads only)
     g_recSig = nullptr; // (the words are the split's again from the next FinishFrame on)
     VerifyPasses();

@@ -420,7 +420,15 @@ void pcTick(float dt) {
     memcpy(pc.rearIds, ids, sizeof ids);
 }
 
+PortPadState padLastState;  // (GXV_PAD_GRACE_MS) what a poll without an answer repeats
+// Nothing that was held before a reset, a menu or a resume is repeated after it.
+void forgetHeld() {
+    padLastState = {};
+    padLastState.connected = 1;
+}
+
 void resetTransient() {
+    forgetHeld();
     calibrated = pointerValid = touching = touchMoved = touchHoldingA = menuPointer = tiltWasActive = false;
     touchPrevDragMode = 0;
     touchPolls = 0;
@@ -834,7 +842,36 @@ extern "C" int port_vita_input_external_pad(void) {
     return 0;
 }
 
+// GXV_PAD_GRACE_MS (default 600; 0 = as 3.2.4): one read the system does not answer was "controller gone" at once, and the game stopped with its message
+// about the interrupted communication. Now the last state is repeated for up to 100 ms, then the controller counts as there with nothing pressed, and
+// only after this long without an answer is the game told (issue 36).
+enum class PadSilence { None, Repeat, Neutral, Gone };
+static float padSilentSeconds = 0;
+static PadSilence padSilence(bool answered, float elapsedSeconds) {
+    static const float grace = [] { const char* e = getenv("GXV_PAD_GRACE_MS"); return (e && *e ? static_cast<float>(atoi(e)) : 600.0f) / 1000.0f; }();
+    static bool seen = false, told = false;
+    static unsigned logged = 0;
+    if (answered) {
+        if (padSilentSeconds > 0 && logged < 16 && port_log_summary) { ++logged; port_log_summary("pad: the controller answers again after %.0f ms", padSilentSeconds * 1000.0f); }
+        seen = true;
+        told = false;
+        padSilentSeconds = 0;
+        return PadSilence::None;
+    }
+    const float before = padSilentSeconds;
+    padSilentSeconds += elapsedSeconds > 0 ? elapsedSeconds : 0.001f;
+    // (the callers cut the time at 0.1 s: a poll that comes later than that, after a sleep or a long halt, repeats nothing)
+    if (seen && before < grace) return padSilentSeconds < 0.1f ? PadSilence::Repeat : PadSilence::Neutral;
+    if (seen && !told && port_log_summary) { told = true; port_log_summary("pad: no answer from the controller for %.0f ms: the game is told that it is gone", padSilentSeconds * 1000.0f); }
+    return PadSilence::Gone;
+}
+
+static void pollPad(float elapsedSeconds, PortPadState* pad);
 extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
+    pollPad(elapsedSeconds, pad);
+    if (padSilentSeconds == 0) padLastState = *pad;
+}
+static void pollPad(float elapsedSeconds, PortPadState* pad) {
     // 3.0.1: Refresh pad/touch/motion sampling & tilt neutral after PS Vita system sleep/suspend or LiveArea resume.
     static unsigned seenResumeGen = 0;
     const unsigned resumeGen = port::ResumeGeneration() + port::ResumeAppGeneration();
@@ -854,6 +891,7 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
         tapWaitTime = 0;
         holdPulsed = false;
         autoStick.Reset();
+        forgetHeld();
         stopRumbleIfActive();
         (void)setVitaCtrlSamplingMode();
         if (touchStarted) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
@@ -891,7 +929,9 @@ extern "C" void port_vita_input_poll(float elapsedSeconds, PortPadState* pad) {
             usedSelect = true;
         }
     }
-    if (!ok) { stopRumbleIfActive(); extMirrorPort.store(-1, std::memory_order_relaxed); extMirrorType = 0; heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); return; }
+    const PadSilence silence = padSilence(ok, elapsedSeconds);
+    if (silence == PadSilence::Repeat) { *pad = padLastState; return; }
+    if (!ok) { stopRumbleIfActive(); extMirrorPort.store(-1, std::memory_order_relaxed); extMirrorType = 0; heldNormalized.store(0, std::memory_order_relaxed); resetTransient(); gameSource = -1; gameType = 0; mappingAvailable.store(false); pad->connected = silence == PadSilence::Neutral ? 1 : 0; return; }
     if (usedSelect && (sampled.source != gameSource || sampled.controllerType != gameType)) { stopRumbleIfActive(); resetTransient(); }
     gameSource = usedSelect ? sampled.source : 0; gameType = usedSelect ? sampled.controllerType : SCE_CTRL_TYPE_PHY;
     updateRumble(gameSource, gameType);

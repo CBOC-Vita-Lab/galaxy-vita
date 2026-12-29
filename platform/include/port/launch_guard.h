@@ -120,6 +120,9 @@ constexpr const char* kSafeDisableKeys[] = {
     "GXV_PLANT_MERGE",
     "GXV_PLANT_PARK",
     "GXV_FP_EYES",
+    "GXV_ZOOMBLUR_FIX",
+    "GXV_SEAM_FILL",
+    "GXV_HALO_CLIP",
     "GXV_BLOOM_GATE",
     "GXV_PTCL_SMALLFADE",
     "GXV_INDCAP_DECAY",
@@ -147,6 +150,19 @@ constexpr const char* kSafeDisableKeys[] = {
     "GXV_ASYNC_PACKED",
     "GXV_STANDIN_SHAPE",
     "GXV_FE_KEEP",
+    // water after 3.2.4 (0 = as 3.2.4)
+    "GXV_INDCAP_COVER",
+    "GXV_OCEAN_LIVE",
+    "GXV_WATERCAM_BLEND",
+    "GXV_WATER_GLOW",
+    // 3.2.5 runtime switches (0 = as 3.2.4)
+    "GXV_IND_FLAT_BACK",
+    "GXV_IND_FLAT_KEEP",
+    "GXV_NPOT_WRAP",
+    "GXV_EFBSWAP2_ADEAD",
+    "GXV_DD_DYN_SWAP",
+    "GXV_DD_CHARA",
+    "GXV_J3D_MERGEHEAP",
 };
 
 } // namespace port::launchguard

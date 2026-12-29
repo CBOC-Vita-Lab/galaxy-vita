@@ -17,7 +17,8 @@ inline uint32_t U32(const uint8_t* p) {
 
 // Called only for CometNearOrbitSky.bdl, before the J3D loader bakes sampler
 // registers into its material lists. Change the resident sampler, not the texels.
-inline bool BaseCloud(void* model, size_t size) {
+// keepLevels (GXV_TITLE_CLOUD=2): the disc's levels stay, only their bias of +2 goes (far clouds do not sparkle, near ones are as sharp).
+inline bool BaseCloud(void* model, size_t size, bool keepLevels = false) {
     auto* p = static_cast<uint8_t*>(model);
     if (!p || size < 32 || std::memcmp(p, "2D3J4ldb", 8) || U32(p + 8) != size) return false;
     size_t block = 32;
@@ -36,7 +37,8 @@ inline bool BaseCloud(void* model, size_t size) {
                 uint8_t* h = b + tex + 32*j;
                 if (h[0] != 14 || U16(h+2) != 256 || U16(h+4) != 256 || h[16] != 1 ||
                     h[20] != 5 || h[21] != 1 || h[22] != 0 || h[23] != 24 || h[24] != 4 || U16(h+26) != 200) return false;
-                h[16] = 0; h[20] = 1; h[23] = 0; h[24] = 1; h[26] = h[27] = 0;
+                if (!keepLevels) { h[16] = 0; h[20] = 1; h[23] = 0; h[24] = 1; }
+                h[26] = h[27] = 0;
                 return true;
             }
             return false;

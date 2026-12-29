@@ -3854,8 +3854,10 @@ namespace directd {
 constexpr int kW = 960, kH = 544; // the Vita's panel: the only size a buffer is made displayable at
 // dd24, GXV_DD_DYN=1 (default 0): with GXV_DIRECT_DISPLAY=1 and GXV_HRW != 0 the guard is not applied for the run; every picture decides (HrwHold, DirectDisplayOffer): the direct display
 // runs while no 60 Assist pair is held by the game thread, drawn, or less than vgx::dd::kHrwLead presents back. Read once.
+// With GXV_HRW=0 (60 Assist off) no pair ever holds it, but the limits below count there too (16 MiB of video memory left free, 12 display textures, adopted ones given back): since
+// GXV_DD_CHARA the direct display runs in play in that mode as well.
 inline bool Dyn() {
-    static const bool on = EnvInt("GXV_DD_DYN", 0) == 1 && EnvInt("GXV_DIRECT_DISPLAY", 0) == 1 && EnvInt("GXV_HRW", 0) != 0;
+    static const bool on = EnvInt("GXV_DD_DYN", 0) == 1 && EnvInt("GXV_DIRECT_DISPLAY", 0) == 1;
     return on;
 }
 inline int Mode() {
@@ -20252,23 +20254,27 @@ bool EnsureCharaProgram(int kernel) {
 }
 } // namespace
 
+// GXV_CHARAA_AUTO=1|2 (with GXV_CHARAA off; the front end then notes the player's own draws only: Mario and Luigi). =1: the edge
+// filter runs only while the picture is upscaled from a render size below the EFB's (rungs 1, 0 and the emergency rung), so the
+// player stays crisp exactly when the rest of the picture softens; at the EFB's own size and above, nothing is drawn. =2: it runs
+// whenever the picture is shown larger than it was drawn (the render rectangle smaller than the screen's, so at 640x456 and up to
+// the sizes before 960x544 as well) and the EFB is not multisampled: the 640x456 picture is upscaled to the
+// screen, and its stair steps are visible at the player.
+// True: the pass draws nothing for this picture. The rule itself: vgx_directdisplay.h (the direct display asks it too, GXV_DD_CHARA).
+static bool CharaAutoDrawsNothing(int w, int h, int dw, int dh) {
+    static const int autoMode = [] {
+        if (EnvInt("GXV_CHARAA", 0) != 0) return 0;
+        const long v = EnvInt("GXV_CHARAA_AUTO", 0);
+        return v == 0 ? 0 : (v >= 2 ? 2 : 1);
+    }();
+    return vgx::dd::CharaAutoDrawsNothing(autoMode, g_rtW, g_rtH, g_efbW, g_efbH, w, h, dw, dh);
+}
+
 int PresentCharaAA(unsigned fbo, int x, int y, int w, int h, int dx, int dy, int dw, int dh, float amount, bool flipY) {
     const CopyDispCmd* d = g_charaDisp;
     if (!d || (d->charaN == 0 && !g_charaFull) || w <= 0 || h <= 0 || dw <= 0 || dh <= 0) return 0;
     if (g_efbSamples > 1) { ++g_charaStats.msaaSkips; return 0; } // (rungs 7-8: the whole picture is multisampled)
-    // GXV_CHARAA_AUTO=1|2 (with GXV_CHARAA off; the front end then notes the player's own draws only: Mario and Luigi). =1: the edge
-    // filter runs only while the picture is upscaled from a render size below the EFB's (rungs 1, 0 and the emergency rung), so the
-    // player stays crisp exactly when the rest of the picture softens; at the EFB's own size and above, nothing is drawn. =2: it runs
-    // whenever the picture is shown larger than it was drawn (the render rectangle smaller than the screen's, so at 640x456 and up to
-    // the sizes before 960x544 as well) and the EFB is not multisampled (the check above): the 640x456 picture is upscaled to the
-    // screen, and its stair steps are visible at the player.
-    static const long autoMode = [] {
-        if (EnvInt("GXV_CHARAA", 0) != 0) return 0L;
-        const long v = EnvInt("GXV_CHARAA_AUTO", 0);
-        return v == 0 ? 0L : (v >= 2 ? 2L : 1L);
-    }();
-    if (autoMode == 1 && g_rtW >= g_efbW && g_rtH >= g_efbH) return 0;
-    if (autoMode == 2 && w >= dw && h >= dh) return 0; // (shown 1:1 or smaller: no upscale steps to smooth)
+    if (CharaAutoDrawsNothing(w, h, dw, dh)) return 0;
     // GXV_CHARAA_KERNEL=fxaa|sub (default fxaa): the edge filter (EnsureCharaProgram)
     static const int kernelEnv = [] { const char* e = std::getenv("GXV_CHARAA_KERNEL"); return e && std::strcmp(e, "sub") == 0 ? 1 : 0; }();
     const int kernel = g_charaKernel >= 0 ? g_charaKernel : kernelEnv;
@@ -28444,6 +28450,18 @@ bool AtFill(const CmdBuf& buf, const DrawRec& d) {
     return true;
 }
 } // namespace sfz
+// GXV_DD_DYN_SWAP=1 (default; 0 = as 3.2.4; read once): what a hand-over does when the EFB's buffer is a display texture, no spare is one and no new one may be made
+// (directd::DynDeny: under 16 MiB of video memory free, or 12 of vitaGL's 16 slots taken). 0: the copy is an ordinary one, and stays so: ordinary copies give no buffer back to
+// the spares, so every hand-over of every picture is refused until the state ends (cold water: three copies a picture, two scenes each instead of one). 1: the EFB goes on with a
+// plain buffer; the same pixels, the copy's texture needs its memory either way. The direct display could not flip this picture either (it needs a display successor). A display
+// spare is always taken first; once a display texture may be made again each hand-over lets one plain buffer go and makes a display one where there is no spare. (Without that the
+// plain buffers went round between the EFB and the captures for good, and no picture was shown directly again until some texture without a buffer came along.)
+bool DynSwapOn() {
+    static const bool on = EnvInt("GXV_DD_DYN_SWAP", 1) != 0;
+    return on;
+}
+uint32_t g_swapNo[4] = {}; // hand-overs the front end allowed and the back end refused, since the last "efbswap2:" line: a stage loads, no display texture, video memory, no storage
+uint32_t g_swapPlain = 0;  // (GXV_DD_DYN_SWAP) hand-overs made with a plain buffer in that state
 bool EfbSwap(const CopyTexCmd& c) {
     if (!EfbSwapEnabled() || GpupassOff(GP_EFBSWAP) || g_inPass || g_skipDraws) return false;
     if (c.skip || c.fromPass || c.depth || c.fill || c.srcTex || c.dstTexW || c.texId == 0 || c.passMore) return false;
@@ -28460,7 +28478,7 @@ bool EfbSwap(const CopyTexCmd& c) {
     if (valid != 0xFu && RawHeld(c.texId)) { ++C.swapHolds; ++g_efbSwapHoldsTotal; return false; } // (GXV_EFBSWAP2_HOLD)
     // (r32 fix: none of GXV_EFBSWAP2's while a stage loads - its loading thread runs: the buffers then stay where they are, and the
     // captures of the closing scene are made the ordinary way into storage the textures already have)
-    if (valid != 0xFu && port_scene_loading_active && port_scene_loading_active()) return false;
+    if (valid != 0xFu && port_scene_loading_active && port_scene_loading_active()) { ++g_swapNo[0]; return false; }
     Tex& t = TexSlotFor(c.texId);
     if (t.id == g_efbColor) return false; // (cannot happen)
     // (a new buffer is made only when no spare has the current render size - spares of an older size, left by a change of the
@@ -28471,9 +28489,9 @@ bool EfbSwap(const CopyTexCmd& c) {
         // (ddfix25: GXV_DD_DYN) the swap gives the EFB's display buffer to the texture and takes a spare or a new one; a new display texture must be allowed, else the copy is the ordinary one (the EFB keeps its buffer)
         bool displaySpare = false;
         for (const EfbSpare& sp : g_efbSpares) displaySpare = displaySpare || (sp.w == g_rtW && sp.h == g_rtH && vglIsDisplayTexture(sp.id));
-        if (!displaySpare && directd::DynDeny()) return false;
+        if (!displaySpare && !DynSwapOn() && directd::DynDeny()) { ++g_swapNo[1]; return false; }
     }
-    if (!spareFits && VramFree(7) < kFxVramMin) return false;
+    if (!spareFits && VramFree(7) < kFxVramMin) { ++g_swapNo[2]; return false; }
     const GLuint old = g_efbColor;
     if (t.id && !t.efbBuf && KeepRenderTargets() && t.renderTarget && t.w == g_rtW && t.h == g_rtH && g_efbSpares.size() < kEfbSparesMax) {
         // (GXV_KEEP_RT, Vita3K: a render target is never deleted; its own storage of the same size becomes a spare instead of
@@ -28486,11 +28504,29 @@ bool EfbSwap(const CopyTexCmd& c) {
     }
     if (t.id) DeleteTex(t); // (its own storage, or the EFB buffer it had: back to the spares)
     GLuint fresh = 0;
-    if (Seam72On()) { // (seam72: the spare of the render size, wherever it is; the others stay parked)
+    const bool dynSwap = DynSwapOn() && directd::Dyn() && directd::IsActive() && directd::Wanted(g_rtW, g_rtH); // (GXV_DD_DYN_SWAP)
+    bool makeDisplay = false;
+    if (dynSwap && !KeepRenderTargets()) { // (a display spare first; the plain ones, left from a time without memory, go one a hand-over when it is over)
+        const auto take = [](bool display) -> GLuint {
+            for (size_t i = g_efbSpares.size(); i-- > 0;) {
+                const EfbSpare sp = g_efbSpares[i];
+                if (sp.w != g_rtW || sp.h != g_rtH || (vglIsDisplayTexture(sp.id) != 0) != display) continue;
+                g_efbSpares.erase(g_efbSpares.begin() + static_cast<std::ptrdiff_t>(i));
+                return sp.id;
+            }
+            return 0;
+        };
+        fresh = take(true);
+        if (const GLuint plain = take(false)) {
+            if (directd::DynDeny()) g_efbSpares.push_back(EfbSpare{plain, g_rtW, g_rtH});
+            else { EfbBufLetGo(plain); makeDisplay = !fresh; }
+        }
+    }
+    if (Seam72On() && !makeDisplay) { // (seam72: the spare of the render size, wherever it is; the others stay parked)
         for (size_t i = g_efbSpares.size(); i-- > 0 && !fresh;)
             if (g_efbSpares[i].w == g_rtW && g_efbSpares[i].h == g_rtH) { fresh = g_efbSpares[i].id; g_efbSpares.erase(g_efbSpares.begin() + static_cast<std::ptrdiff_t>(i)); }
     }
-    while (!g_efbSpares.empty() && !fresh && !Seam72On()) {
+    while (!g_efbSpares.empty() && !fresh && !makeDisplay && !Seam72On()) {
         const EfbSpare sp = g_efbSpares.back();
         g_efbSpares.pop_back();
         if (sp.w == g_rtW && sp.h == g_rtH) fresh = sp.id;
@@ -28512,6 +28548,7 @@ bool EfbSwap(const CopyTexCmd& c) {
             static const bool rebindGuard = EnvInt("GXV_EFB_REBIND_GUARD", 1) != 0;
             if (rebindGuard) ForgetTex(fresh);
             ++C.texDeletes;
+            ++g_swapNo[3];
             VGX_LOG_N(8, "GXV_EFBSWAP: no memory for a %dx%d colour buffer: ordinary copy\n", g_rtW, g_rtH);
             return false;
         }
@@ -28520,6 +28557,7 @@ bool EfbSwap(const CopyTexCmd& c) {
         if (!premade && directd::Wanted(g_rtW, g_rtH)) directd::MakeDisplayable(fresh, g_rtW, g_rtH); // (GXV_DIRECT_DISPLAY: a failure turns it off, the buffer stays an ordinary one)
         VGX_LOG("GXV_EFBSWAP: colour buffer %dx%d made (%u spares)\n", g_rtW, g_rtH, static_cast<unsigned>(g_efbSpares.size()));
     }
+    if (dynSwap && vglIsDisplayTexture(old) && !vglIsDisplayTexture(fresh)) ++g_swapPlain;
     // The EFB's colour texture is sampled by the copies with linear filtering and clamping (a half-size copy averages 2x2
     // through it); a buffer that was a texture since has whatever sampler state its last use left.
     BindTexForEdit(fresh);
@@ -28695,6 +28733,7 @@ World g_world;
 // (GXV_DD_SCANOUT) the storage of the buffers flipped last and the callback's entry count when each was offered.
 struct ScanRec { unsigned id = 0; uint32_t addr = 0, since = 0; };
 ScanRec g_scan[vgx::dd::kMaxHeld + 4];
+bool InFlight(unsigned id); // (below)
 void ScanNote(unsigned id) { // (before the swap that queues it)
     if (!port_dd_scanout_seq) return;
 #ifdef __VGX_VITA__
@@ -28703,10 +28742,12 @@ void ScanNote(unsigned id) { // (before the swap that queues it)
 #else
     const uint32_t addr = id;
 #endif
-    static unsigned at = 0;
     ScanRec* r = nullptr;
     for (ScanRec& e : g_scan) if (e.id == id) r = &e;
-    if (!r) r = &g_scan[at++ % (sizeof g_scan / sizeof g_scan[0])]; // (more records than buffers held: the oldest is long back)
+    // (a record whose buffer is back. Not simply the next one in turn: a name keeps its record, so the next one could be that of a buffer flipped a picture ago, which then went back
+    // into use by the count of pictures alone, on the screen or not)
+    for (ScanRec& e : g_scan) if (!r && !InFlight(e.id)) r = &e;
+    if (!r) r = &g_scan[0]; // (cannot happen: at most kMaxHeld buffers are held)
     *r = ScanRec{id, addr, port_dd_scanout_seq()};
 }
 bool ScanBusy(unsigned id) {
@@ -34858,9 +34899,12 @@ static void ExecuteFrame(const CmdBuf& buf) {
                 port_log_summary("efbswap2: %u pictures, a picture: %.2f texture copies, %.2f of the whole EFB (%.2f colour only as RGB565, %.2f alpha only as A8, "
                                  "%.2f whose samplers see no conversion), %.2f made without a copy scene (%.2f of them with a conversion: GXV_EFBSWAP2=%d), "
                                  "converted later %u; scenes %.2f a picture; left ordinary: %.2f for an earlier reader (GXV_EFBSWAP2_PREDICT), %u held "
-                                 "(GXV_EFBSWAP2_HOLD; GXV_EFBSWAP2_BACKOFF=%d: %u holds started at 16, %u doubled, longest %u pictures)", pics, made / n, whole / n, wRgb / n, wA / n, wOk / n, sw / n, part / n,
+                                 "(GXV_EFBSWAP2_HOLD; GXV_EFBSWAP2_BACKOFF=%d: %u holds started at 16, %u doubled, longest %u pictures); refused by the back end: loading %u, "
+                                 "no display texture %u, video memory %u, no storage %u; plain buffer instead %u (GXV_DD_DYN_SWAP=%d)", pics, made / n, whole / n, wRgb / n, wA / n, wOk / n, sw / n, part / n,
                                  static_cast<int>(EnvInt("GXV_EFBSWAP2", 1) != 0), conv, scenes / n, wPred / n, holds,
-                                 RawBackoffOn() ? 1 : 0, g_rawBack.starts, g_rawBack.doubled, g_rawBack.longest);
+                                 RawBackoffOn() ? 1 : 0, g_rawBack.starts, g_rawBack.doubled, g_rawBack.longest, g_swapNo[0], g_swapNo[1], g_swapNo[2], g_swapNo[3], g_swapPlain, DynSwapOn() ? 1 : 0);
+            for (uint32_t& k : g_swapNo) k = 0;
+            g_swapPlain = 0;
             pics = sw = part = conv = scenes = made = whole = wRgb = wA = wOk = wPred = holds = 0;
         }
         if (A1On() && g_a1Total + g_a1Refused + g_a1Restores != 0) { // (GXV_EFBSWAP2_A1, swz24: per window, see RawPrescan)
@@ -36223,7 +36267,10 @@ unsigned DirectDisplayOffer(int x, int y, int w, int h, int dx0, int dx1, int sc
         in.clearEnable = d->clear.enable;
         in.clearColor = d->clear.color ? 1 : 0; in.clearAlpha = d->clear.alpha ? 1 : 0; in.clearDepth = d->clear.depth ? 1 : 0; in.clearElided = d->clearElided ? 1 : 0;
         in.clearWhole = d->clear.enable && d->clear.color && d->clear.alpha && x0 <= 0 && y0 <= 0 && x1 >= g_rtW && y1 >= g_rtH;
-        in.chara = d->charaN != 0 || g_charaFull;
+        // GXV_DD_CHARA=1 (default; 0 = as 3.2.4): the characters' pass counts only when it would draw. At 960x544 with GXV_CHARAA_AUTO=1 it draws nothing, yet every picture
+        // with Mario in it was refused for it and shown through a full-screen copy (console tour of 3.2.4: 11,287 of 14,400 pictures).
+        static const bool ddChara = EnvInt("GXV_DD_CHARA", 1) != 0;
+        in.chara = vgx::dd::CharaBlocks(d->charaN != 0 || g_charaFull, ddChara, CharaAutoDrawsNothing(w, h, dx1 - dx0, screenH));
         in.edgeAA = EdgeAAWanted(w, h, dx1 - dx0, screenH);
     }
     in.sharpen = SharpenAmount(w, h, dx1 - dx0, screenH);

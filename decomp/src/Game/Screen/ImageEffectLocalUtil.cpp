@@ -1,5 +1,6 @@
 #include "Game/Screen/ImageEffectLocalUtil.hpp"
 #include "Game/Map/WaterAreaHolder.hpp"
+#include "Game/Map/WaterInfo.hpp"
 #include "Game/NameObj/NameObjAdaptor.hpp"
 #include "Game/Scene/SceneFunction.hpp"
 #include "Game/Screen/BloomEffect.hpp"
@@ -19,6 +20,7 @@
 #include "port/lockstep.h"
 #include "port/glow26.h"
 #include "port/bloom_turn.h"
+#include "port/water_glow.h"
 #include "port/compat.h"
 #include <revolution/mtx.h>
 
@@ -376,7 +378,52 @@ void ImageEffectLocalUtil::portBloomTurnShift(f32* pDu, f32* pDv) {
     *pDv = sTurnDv;
 }
 
+// GXV_WATER_GLOW (port/water_glow.h): the glow under water at the half rate, moved with the camera.
+extern "C" uint32_t port_camera_cut_count(void) __attribute__((weak));
+namespace {
+    port::waterglow::Grid sWaterGrid;
+    f32 sWaterMade[3][4];
+    bool sWaterMadeSet = false, sWaterMoved = false;
+    u32 sWaterCuts = 0, sWaterTurn = 0;
+
+    int waterGlowMode() {
+        static int sMode = -1;
+        if (sMode < 0) {
+            const char* e = getenv("GXV_WATER_GLOW");
+            const int m = e && *e ? atoi(e) : 2;
+            sMode = m == 0 || m == 1 ? m : 2;
+            port_log_summary("water-glow: GXV_WATER_GLOW=%d: under water the half-rate glow is %s", sMode,
+                             sMode == 2 ? "moved with the camera on its second picture (at 60; made in every picture at 30 and at Sea Slide)" : sMode == 1 ? "made in every picture" : "added again where it was (3.2.4)");
+        }
+        return sMode;
+    }
+    void waterGlowView(f32 view[3][4]) {
+        const TPos3f& m = MR::getCameraViewMtx();
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 4; j++) {
+                view[i][j] = m.mMtx[i][j];
+            }
+        }
+    }
+    bool waterGlowMove() {  // (may this picture add the last one's glow? sWaterGrid: from where)
+        const WaterInfo* pInfo = WaterAreaFunction::getCameraWaterInfo();
+        if (!sWaterMadeSet || pInfo == nullptr || pInfo->mOceanRing != nullptr || (port_camera_cut_count && port_camera_cut_count() != sWaterCuts) ||
+            (port_camera_rot_turns && port_camera_rot_turns() - sWaterTurn > 1)) {
+            return false;
+        }
+        f32 now[3][4];
+        waterGlowView(now);
+        const f32 surface[3] = {pInfo->mSurfacePos.x, pInfo->mSurfacePos.y, pInfo->mSurfacePos.z};
+        const f32 normal[3] = {pInfo->mSurfaceNormal.x, pInfo->mSurfaceNormal.y, pInfo->mSurfaceNormal.z};
+        return port::waterglow::Make(now, sWaterMade, surface, normal, MR::getFovy(), MR::getAspect(), sWaterGrid);
+    }
+}  // namespace
+
 bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner, bool canMove) {
+    return portBloomReuse(pOwner, canMove, WaterGlow_None);
+}
+
+bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner, bool canMove, EWaterGlow water) {
     if (sRehearsing) {
         return false;  // (dive27: the rehearsal makes the full chain and leaves the reuse history alone)
     }
@@ -388,15 +435,22 @@ bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner, bool canMove) {
     bool reuse = false;
     int why = BLOOM_FIRST;  // (the picture before made its glow in no way this one can use: the usual second picture, or a gap)
     sTurnDu = sTurnDv = 0.0f;
+    sWaterMoved = false;
+    const int waterMode = water != WaterGlow_None && bloomHalfRateOn() ? waterGlowMode() : 0;
     if (bloomHalfRateOn() && pOwner == sBloomOwner && sBloomChainPic + 1 == sBloomPic && sizeGen == sBloomSizeGen) {
-        reuse = !MR::getCameraDirector()->isRotatingHard();
-        why = reuse ? BLOOM_REUSED : BLOOM_TURNING;
-        if (!reuse && canMove && bloomTurnOn() && bloomTurnMove()) {
+        if (waterMode != 0) {
+            reuse = sWaterMoved = waterMode == 2 && water == WaterGlow_CanMove && waterGlowMove();
+            why = reuse ? BLOOM_MOVED : BLOOM_TURNING;
+        } else {
+            reuse = !MR::getCameraDirector()->isRotatingHard();
+            why = reuse ? BLOOM_REUSED : BLOOM_TURNING;
+        }
+        if (!reuse && waterMode == 0 && canMove && bloomTurnOn() && bloomTurnMove()) {
             reuse = true;
             why = BLOOM_MOVED;
         }
         if (reuse && hrwPairing()) {
-            reuse = false;  // (GXV_HRW_CAPFIX)
+            reuse = sWaterMoved = false;  // (GXV_HRW_CAPFIX)
             why = BLOOM_PAIR;
             ++sHrwFresh[0];
         }
@@ -411,6 +465,12 @@ bool ImageEffectLocalUtil::portBloomReuse(const void* pOwner, bool canMove) {
             bloomTurnRemember();
         } else {
             sTurnMadeSet = false;
+        }
+        sWaterMadeSet = waterMode == 2;
+        if (sWaterMadeSet) {
+            waterGlowView(sWaterMade);
+            sWaterCuts = port_camera_cut_count ? port_camera_cut_count() : 0;
+            sWaterTurn = port_camera_rot_turns ? port_camera_rot_turns() : 0;
         }
         sBloomOwner = pOwner;
         sBloomChainPic = sBloomPic;
@@ -1252,6 +1312,22 @@ void ImageEffectLocalUtil::portFoldGatedBox(JUTTexture* pTex, const FoldTap& rTa
 }
 
 // The glow add of the fold chains: EFB += texture x intensity (x 2 with scale2), one stage, blend ONE / ONE as the original's last draw.
+namespace {
+    void waterGlowGrid() {  // (GXV_WATER_GLOW=2: the glow's quad as a grid, each point reading where the last picture had it)
+        using namespace port::waterglow;
+        const f32 w = static_cast< f32 >(MR::getFrameBufferWidth()) / kCols, h = static_cast< f32 >(MR::getFrameBufferHeight()) / kRows;
+        for (int r = 0; r < kRows; r++) {
+            GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 2 * (kCols + 1));
+            for (int c = 0; c <= kCols; c++) {
+                GXPosition3f32(c * w, (r + 1) * h, -1.0f);
+                GXTexCoord2f32(sWaterGrid.uv[r + 1][c][0], sWaterGrid.uv[r + 1][c][1]);
+                GXPosition3f32(c * w, r * h, -1.0f);
+                GXTexCoord2f32(sWaterGrid.uv[r][c][0], sWaterGrid.uv[r][c][1]);
+            }
+            GXEnd();
+        }
+    }
+}  // namespace
 void ImageEffectLocalUtil::portFoldGlow(JUTTexture* pTex, u8 intensity, bool scale2, bool dry, f32 du, f32 dv) {
     pTex->load(GX_TEXMAP0);
     GXSetChanMatColor(GX_COLOR0A0, Color8(intensity, intensity, intensity, 255));
@@ -1263,6 +1339,10 @@ void ImageEffectLocalUtil::portFoldGlow(JUTTexture* pTex, u8 intensity, bool sca
     GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
     GXSetTevDirect(GX_TEVSTAGE0);
     foldBlend(true);
+    if (sWaterMoved && !dry) {
+        waterGlowGrid();
+        return;
+    }
     foldQuad(dry, 0.0f, 0.0f, static_cast< f32 >(MR::getFrameBufferWidth()), static_cast< f32 >(MR::getFrameBufferHeight()), du, dv);
 }
 

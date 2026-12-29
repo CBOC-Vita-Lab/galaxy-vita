@@ -197,6 +197,7 @@ extern "C" uint64_t port_dvd_bytes_read(void) __attribute__((weak));
 extern "C" unsigned port_dvd_failures(void) __attribute__((weak));
 extern "C" int port_dvd_first_failure(char* out, size_t size) __attribute__((weak));
 extern "C" const char* port_boot_title_audio_problem(void) __attribute__((weak));
+extern "C" const char* port_dvd_copy_notice(void) __attribute__((weak));  // (dvd.cpp: "" or two lines about files that are missing)
 // The shader compiler's loader (vitaShaRK, inside vitaGL) and vitaGL's own flag for its outcome at start-up.
 extern "C" int shark_init(const char* path) __attribute__((weak));
 extern "C" unsigned char is_shark_online __attribute__((weak));
@@ -1193,6 +1194,11 @@ int TickerMain(SceSize, void*) {
         } else {
             st.caption = kCaption[stage];
             progress = Progress(f0, progress);
+            if (const char* note = port_dvd_copy_notice ? port_dvd_copy_notice() : ""; *note) {  // (GXV_DATA_FIND: files of the game are missing)
+                vgx::bootwatch::WrapTwoLines(note, footer, sizeof(footer), footer2, sizeof(footer2));
+                st.footer = footer;
+                if (footer2[0]) st.footer2 = footer2;
+            }
             // Active first-boot shader compilation: inform the player instead of showing a false game-files stall warning.
             if (!g_titleSeen.load() && compileRecent && compileStartUs != 0 && f0 >= compileStartUs && (f0 - compileStartUs) >= 15000000u) {
                 st.footer = "Compiling graphics shaders for first launch...";

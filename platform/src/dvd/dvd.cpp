@@ -5,6 +5,7 @@
 // files on the host.  Reads run on a worker thread and complete through the
 // DVD interrupt, like the real drive.
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -38,12 +39,14 @@
 #include "port/port.h"
 #include "port/diagnostics.h"
 #include "port/bootio.h"
+#include "port/data_probe.h"
 #include "port/load_split.h"
 #include "port/io_policy.h"
 extern "C" void port_gpu_memory_written(void* addr, uint32_t size);
 #include "port/qemu_hooks.h"
 #include "port/resume.h"
 #include "port/vclock.h"
+#include "port/load_giveup.h"
 #include "../../vgx/src/vgx_common.h"
 #include "revolution/dvd.h"
 #include "revolution/os.h"
@@ -380,6 +383,43 @@ static const PortDisc* identifyDisc(const char* root, bool patient) {
 
 extern "C" const PortDisc* port_dvd_identify(const char* root) { return identifyDisc(root, false); }
 
+// GXV_DATA_FIND (default 1): why the game files cannot be used, as two lines for the loading screen; the facts go to the basic log. Returns 0 (and
+// writes nothing) with GXV_DATA_FIND=0: the caller's own text, as in 3.2.4. Reads only.
+extern "C" void port_launch_guard_clear(const char* why) __attribute__((weak));  // (entry.cpp)
+extern "C" int port_dvd_problem(char* out, size_t size) {
+    if (!out || !size || vgx::EnvInt("GXV_DATA_FIND", 1) == 0) return 0;
+    PortHostAllocScope scope;
+    namespace probe = port::dataprobe;
+    probe::Finding f = probe::Examine(sDataRoot.c_str());
+    // (a table that is there and complete but was refused all the same: an entry in it points nowhere)
+    if (f.what == probe::What::Ok && sDvdInited.load(std::memory_order_acquire)) f.what = probe::What::BadTable;
+    const unsigned sce = f.what == probe::What::NoAnswer ? bootio::ProbeSce((sDataRoot + "/" + (f.file[0] ? f.file : probe::kTable)).c_str()) : 0;
+    port_log_summary("data: %s: %s%s%s (errno %d, SCE 0x%08X, table %lld bytes, %d descriptors open)", sDataRoot.c_str(), probe::Name(f.what),
+                     f.file[0] ? ": " : "", f.file, f.err, sce, f.size, bootio::DescriptorCount());
+    if (DIR* dir = opendir(sDataRoot.c_str())) {
+        std::string names;
+        unsigned n = 0;
+        while (const dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.' && ++n <= 12) names += std::string(names.empty() ? "" : ", ") + e->d_name;
+        }
+        closedir(dir);
+        port_log_summary("data: %s holds %u entries: %s", sDataRoot.c_str(), n, names.c_str());
+    }
+    char misplaced[96] = "", looked[64] = "";
+#if defined(__vita__)
+    for (const char* mount : probe::kMounts) {
+        const std::string root = std::string(mount) + probe::kGameFolder;
+        const probe::Rated r = probe::Rate(root.c_str(), &probe::PosixStat, mount == probe::kMounts[0]);
+        port_log_summary("data: looked in %s: %s, errno %d", root.c_str(), probe::Name(r.rank), r.err);
+        snprintf(looked + strlen(looked), sizeof looked - strlen(looked), "%s%s", looked[0] ? " " : "", mount);
+    }
+    if (probe::Misplaced(probe::kMounts, probe::kMountCount, misplaced, sizeof misplaced)) port_log_summary("data: a file table is in %s", misplaced);
+#endif
+    probe::Explain(out, size, f, sDataRoot.c_str(), sce, looked, misplaced);
+    if (port_launch_guard_clear) port_launch_guard_clear("no game files: not a crash");  // (else the start after the files were copied would be a Safe Mode one)
+    return 1;
+}
+
 extern "C" const PortDisc* port_dvd_disc(void) { return sDisc; }
 
 static std::string normalizeRootPath(const char* root) {
@@ -407,6 +447,8 @@ extern "C" void port_dvd_set_root(const char* root) {
     }
     sDataRoot = normRoot;
     sDisc = identifyDisc(sDataRoot.c_str(), true);
+    if (sDisc && vgx::EnvInt("GXV_DATA_FIND", 1) != 0 &&  // (texts that would crash the game: port_dvd_problem says what is wrong with them)
+        port::dataprobe::TextsHead((sDataRoot + "/files/" + sDisc->languages[0].folder + "/MessageData/Message.arc").c_str()) != port::dataprobe::What::Ok) sDisc = nullptr;
     sLanguageCount = 0;
     if (sDisc) {
         std::vector<u8> fst = readFst(sDataRoot, true);
@@ -1013,6 +1055,59 @@ static void buildFstPathHash() {
     sFstHashReady.store(true, std::memory_order_release);
 }
 
+// The loading screen's note about an incomplete copy ("line one\nline two"; "" = none, or not known yet).
+static char sCopyNotice[200];
+static std::atomic<bool> sCopyNoticeReady{false};
+extern "C" const char* port_dvd_copy_notice(void) { return sCopyNoticeReady.load(std::memory_order_acquire) ? sCopyNotice : ""; }
+
+// An incomplete copy starts, and then fails wherever the game first asks for the file: say so at the start, in the player's log and on the loading
+// screen. `table`: sys/fst.bin (the disc's own sizes). Called once the sizes on the card are known.
+static void takeCensus(const std::vector<u8>& table) {
+    namespace probe = port::dataprobe;
+    probe::Census census;
+    const size_t filesAt = sDataRoot.size() + 7;  // (past "<root>/files/")
+    unsigned asked = 0, looked = 0;
+    bool listingWrong = false;
+    for (u32 i = 1; i < sFst.size(); i++) {
+        FstEntry& fe = sFst[i];
+        if (fe.isDir) continue;
+        const char* path = fe.hostPath.c_str() + std::min(filesAt, fe.hostPath.size());
+        if (fe.size < 0 && asked < 8 && !probe::Optional(path)) {
+            // (not in its folder's listing: ask for the file itself, so that a listing that failed for a moment is not taken for a missing file)
+            ++asked;
+            struct stat st;
+            if (stat(fe.hostPath.c_str(), &st) == 0) {
+                fe.size = (s64)st.st_size;
+                listingWrong = true;
+            } else if (!probe::Absent(errno)) {
+                listingWrong = true;
+            }
+        }
+        const u32 disc = be32(&table[i * 12 + 8]);
+        probe::Length length = probe::Length::Unknown;
+        if (looked < 16 && probe::NeedsLook(path, fe.size, disc)) {  // (a good copy has four such archives: four opens at a start)
+            ++looked;
+            length = probe::LengthOf(fe.hostPath.c_str(), disc);
+        }
+        probe::Count(census, path, fe.size, disc, length);
+    }
+    if (listingWrong) {
+        port_log_summary("data: the folder listing left out files that are on the card: the next start lists the folders again");
+        remove((sDataRoot + "/sizes.cache").c_str());
+        return;
+    }
+    if (census.bad()) {
+        port_log_summary("data: this copy of the game is not complete: of %u files %u are missing, %u empty, %u cut short (first: %s %s %s). Copy the game folder again",
+                         census.files, census.missing, census.empty, census.cut, census.first[0], census.first[1], census.first[2]);
+    }
+    if (census.shorter) port_log_summary("data: %u files are shorter than on the disc (first: %s); that alone is no fault", census.shorter, census.firstShorter);
+    if (census.optional) port_log_summary("data: %u movies and texts of further languages are not in this copy", census.optional);
+    if (vgx::EnvInt("GXV_DATA_FIND", 1) != 0) {
+        probe::Notice(sCopyNotice, sizeof sCopyNotice, census);
+        sCopyNoticeReady.store(true, std::memory_order_release);
+    }
+}
+
 static bool loadFst() {
     PortHostAllocScope scope;
     sFstHashReady.store(false, std::memory_order_release);
@@ -1095,6 +1190,7 @@ static bool loadFst() {
     if (moved || !loadSizeCache()) {
         presetSizesFromListings(dirPath);
     }
+    takeCensus(data);
 #endif
     // movie33, TEST ONLY: PETARI_MOVIE_DIR=<host folder> (default unset: nothing changes). A movie of the same name found in that folder
     // is played from there instead of from files/MovieData (its size taken from the file, not from the sizes cache), so one full-size
@@ -1581,10 +1677,23 @@ static void waitMs(unsigned ms) {
 #endif
 }
 
+// A file that is gone from the card since the sizes were noted: the next start lists the folders again and names it. (Not while the card comes back
+// after a resume: it can say "no such file" of every file then.)  Worker thread only; the cache is written before the worker exists.
+static void noteFileGone(u32 entry) {
+#if defined(__vita__)
+    if (static_cast<unsigned>(sLastOpenErrno) != 0x80010002u || !sFst[entry].cached || recentResume()) return;
+    sFst[entry].cached = false;
+    remove(sizeCachePath().c_str());
+#else
+    (void)entry;
+#endif
+}
+
 // openEntry, repeated after a failure that may pass.  (errno is the last failure's when it gives up.)
 static void lazyResumeDrop();
 static int openEntryRetry(u32 entry) {
     int fd = openEntry(entry);
+    if (fd < 0) noteFileGone(entry);
     if (fd >= 0 || !reopenOn() || !retriableOpenErrno(sLastOpenErrno)) return fd;
     lazyResumeDrop();
     unsigned attempt = 0;
@@ -3040,7 +3149,8 @@ void DVDInit(void) {
     OSInitThreadQueue(&sSyncQueue);
     if (!loadFst()) {
         // (bootio: readFst has already tried for 3 s and logged the SCE code. The message goes on the loading screen whether or not GXV_BOOTDATA is on.)
-        static const char kMissing[] = "Game file list is unreadable. Restore converted game data and relaunch; saves unchanged.";
+        static char kMissing[200] = "Game file list is unreadable. Restore converted game data and relaunch; saves unchanged.";
+        port_dvd_problem(kMissing, sizeof kMissing);
         if (port_boot_data_report(kMissing) || (port_vgx_vita_fail && port_vgx_vita_fail(kMissing)))
             port_boot_data_park();
         port_fatal("dvd: game data not found under %s (expected sys/fst.bin and files/)", sDataRoot.c_str());
@@ -3101,6 +3211,57 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset,
     return TRUE;
 }
 
+// GXV_DVD_GIVEUP_S (default 60; 0 = never, as 3.2.4): the loaders read at priority 2 and ask again for ever (port/load_giveup.h). A file that is gone from
+// the card, or whose reads have failed for this many seconds, ends the start or the game with its name instead of a picture that stands still.
+extern "C" void port_launch_guard_clear(const char* why) __attribute__((weak));  // (entry.cpp)
+static std::mutex sGiveUpLock;
+static port::loadgiveup::Watches<4> sGiveUp;
+static std::atomic<bool> sGiveUpAny{false};
+[[noreturn]] static void loaderGivesUp(u32 entry, bool gone) {
+    PortHostAllocScope scope;
+    const std::string name = relName(entry);
+    port_log_summary("file-missing: %s: %s", name.c_str(), gone ? "it was on the memory card when the sizes were noted and is not there any more"
+                                                                : "the memory card gave only errors for it");
+    char text[200];
+    snprintf(text, sizeof text, "%s: %.60s\n%s", gone ? "A game file is gone" : "A game file cannot be read", name.c_str(),
+             gone ? "Copy the prepared game folder to the memory card again. Your saves are not touched."
+                  : "Turn the Vita off and on. If this repeats, copy the game folder again; saves are safe.");
+    if (port_vgx_vita_fail && port_vgx_vita_fail(text)) {
+        if (port_launch_guard_clear) port_launch_guard_clear("a game file is missing: not a crash");
+        port_boot_data_park();
+    }
+    port_fatal("the game file %s %s: the game cannot go on. Copy the game folder again", name.c_str(), gone ? "is gone from the memory card" : "cannot be read");
+}
+static void loaderReadFailed(u32 entry) {
+    static const int64_t limitNs = (int64_t)std::max<long>(0, vgx::EnvInt("GXV_DVD_GIVEUP_S", 60)) * 1000000000ll;
+    if (!limitNs) return;
+    using port::loadgiveup::Next;
+    Next next = Next::Ask;
+    {
+        std::lock_guard<std::mutex> lk(sGiveUpLock);
+        sGiveUpAny.store(true, std::memory_order_relaxed);
+        auto* w = sGiveUp.Find(entry);
+        if (!w || recentResume()) (w ? *w : sGiveUp.Take()).Start(entry, port_host_time_ns());
+        else next = w->Failed(port_host_time_ns(), limitNs);
+    }
+    if (next == Next::Look) {
+        struct stat st;
+        errno = 0;
+        const bool there = stat(sFst[entry].hostPath.c_str(), &st) == 0 ? S_ISREG(st.st_mode) : errno != ENOENT && errno != ENOTDIR;  // (an error is no answer)
+        std::lock_guard<std::mutex> lk(sGiveUpLock);
+        auto* w = sGiveUp.Find(entry);
+        if (!w || !w->Looked(there)) return;
+    }
+    if (next != Next::Ask) loaderGivesUp(entry, next == Next::Look);
+}
+static void loaderReadDone(u32 entry) {
+    std::lock_guard<std::mutex> lk(sGiveUpLock);
+    if (auto* w = sGiveUp.Find(entry)) *w = {};
+    bool any = false;
+    for (const auto& w : sGiveUp.at) any |= w.entry != ~0u;
+    sGiveUpAny.store(any, std::memory_order_relaxed);
+}
+
 s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 prio) {
     DVDCommandBlock* b = &fileInfo->cb;
     // PETARI_GAPLOG: where did a long stretch without a safe point before this read go, in the caller or in submit()?
@@ -3139,7 +3300,12 @@ s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 p
             sXsGameSyncNs.fetch_add(static_cast<uint64_t>(waited > 0 ? waited : 0), std::memory_order_relaxed);
         }
     }
-    return b->state == kStateEnd ? (s32)b->transferredSize : -1;
+    if (b->state == kStateEnd) {
+        if (sGiveUpAny.load(std::memory_order_relaxed)) loaderReadDone(fileInfo->startAddr);
+        return (s32)b->transferredSize;
+    }
+    if (b->state == kStateFatal && prio == 2) loaderReadFailed(fileInfo->startAddr);
+    return -1;
 }
 // (xskip27) cumulative: asynchronous reads asked for, and the game thread's synchronous reads (count, ms waited), any thread
 extern "C" void port_dvd_xskip_counters(unsigned long long* asyncReads, unsigned long long* gameSyncN, double* gameSyncMs) {

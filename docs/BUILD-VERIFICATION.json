@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "releaseId": "galaxy-v3.2.4",
-  "sourceRevision": "3.2.4",
+  "releaseId": "galaxy-v3.2.5",
+  "sourceRevision": "3.2.5",
   "driver": "python3 -I tools/vgx_build/build.py source / lto (PGO tools/pgo/smg.profdata.gz), then the runtime with -DGXV_SHADER_CACHE_PACK=1 -DSCE_AUDIO_OUT_SAMPLE_RATE_48000=48000, the newer VitaSDK psp2 headers on the include path and the wave7 vitaGL id, then link with the 8ab5b3ee seed",
-  "note": "3.2.4 build: 3.2.3 plus the changes of docs/TECHNICAL.md (Version 3.2.4 changes); linked with vdeps-324 libvitaGL and the 5,651-shader 8ab5b3ee Wave 7 FP16 seed.",
+  "note": "3.2.5 build: 3.2.4 plus the changes of docs/TECHNICAL.md (Version 3.2.5 changes); linked with vdeps-324 libvitaGL and the 5,651-shader 8ab5b3ee Wave 7 FP16 seed.",
   "sha256": {
-    "gameArchiveLto": "b3b87b3bd033d5c97f8c39bd0d8e2e15bcb7c7b24fc95c97a2e3b306a83b8e40",
-    "runtimeArchive": "cad2c5b529b17b0727e568371e7ab931a68f87c24de5e9c5f6d03a90c92f809e",
-    "elf": "b2124756c4c82598731e3ce19d9c566f2de504f7d969ad8db1020df201e29bbb",
-    "velf": "d2c5a9b63fb2c4af76f35636263cfc62561a7b39594bb2c94b639d05dea843d8",
-    "runtime": "e31beefa5cf9f13a72806154a8f3dddcf2a5b1dd07463efb8b763c07152fbe71"
+    "gameArchiveLto": "6cb05cd47d66f9d706169c0f9b8d54527ed2c95af55b75fecb0e6a55f03a5d20",
+    "runtimeArchive": "56e8c572fe1789c8b3d3011e3dd23c3a76f73bdf7d2f598a938740eb7e22ff04",
+    "elf": "2b8a641d2e812eb474bdedf4b8a961a9e5ad84846087a68cb881ad88daf1a5e5",
+    "velf": "4e0a19d3f45a5562469dcc77b1adbf16f52f0efe3f73767b7010a75020b91759",
+    "runtime": "41a8ba3ee21baac8e9b4edeaa308e152f34a377b66aae9af6d68a5053526788b"
   }
 }

@@ -1,6 +1,6 @@
 # vitaGL for the Galaxy port
 
-The port draws through [vitaGL](https://github.com/Rinnegatamante/vitaGL). Version 3.2.4 links `vdeps-324` (updating 3.2's `vdeps-32`), a patched vitaGL built cleanly from upstream commit `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` plus the full patch series in this folder (`patches/0001`–`0042`, `gpu_timers.py`, `fbo_msaa.py`, inline option transforms, `GXV_SHADER_CACHE_READER`, and `patches-post/0038`–`0062`). Everything needed to reproduce that exact library is in this folder.
+The port draws through [vitaGL](https://github.com/Rinnegatamante/vitaGL). Version 3.2.5 links `vdeps-324` (updating 3.2's `vdeps-32`), a patched vitaGL built cleanly from upstream commit `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` plus the full patch series in this folder (`patches/0001`–`0042`, `gpu_timers.py`, `fbo_msaa.py`, inline option transforms, `GXV_SHADER_CACHE_READER`, and `patches-post/0038`–`0062`). Everything needed to reproduce that exact library is in this folder.
 
 ## Version 3.2 recipe (variant `vdeps-32`, default)
 

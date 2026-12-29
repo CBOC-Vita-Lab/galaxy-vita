@@ -9,6 +9,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <set>
+#include <string>
+#define XXH_INLINE_ALL
+#include "xxhash.h"
 
 extern "C" {
 void hg_init(int threshold);
@@ -37,6 +41,29 @@ void SubmitToBackend(CmdBuf& b) {
                 std::printf("  %3zu command %u\n", i, static_cast<unsigned>(c.type));
             }
         }
+    }
+    if (std::getenv("BF_SHADERS")) { // (the programs the picture draws with, by the names the shader pack keeps them under: tools/pack24/listnames.cpp)
+        static std::set<std::string> seen;
+        const auto name = [](char kind, const std::string& body) {
+            const std::string t = "#version 100\n" + body;
+            const unsigned long long h = XXH3_64bits(t.data(), t.size());
+            char n[64];
+            std::snprintf(n, sizeof n, "%c/%02X/%llX.gxp", kind, static_cast<unsigned>(h >> 56), h);
+            if (seen.insert(n).second) std::printf("shader %s\n", n);
+            if (std::getenv("BF_SHADERS")[0] == '2') std::printf("%s\n", body.c_str());
+        };
+        static std::vector<std::string> text[2];
+        for (const Cmd& c : b.cmds)
+            if (c.type == CMD_SHADER) {
+                const ShaderSource& h = *b.shaders[c.arg];
+                auto& t = text[h.fragment ? 1 : 0];
+                if (t.size() <= h.id) t.resize(h.id + 1u);
+                t[h.id] = h.text;
+            } else if (c.type == CMD_DRAW) {
+                const DrawRec& d = b.draws[c.arg];
+                if (d.vsId < text[0].size()) name('v', text[0][d.vsId]);
+                if (d.fsId < text[1].size()) name('f', text[1][d.fsId]);
+            }
     }
     backend::Execute(b);
 }

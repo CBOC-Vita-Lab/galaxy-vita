@@ -272,8 +272,37 @@ int FsTevBase(const FsKey& k) { return FsTevCountBase(k); }
 // for later stages until another one samples (or GXV_FIX_TEXOFF sets it to white); a colour input TEXC reads the swapped r, g, b,
 // TEXA (colour or alpha input) the swapped a. Every input a stage selects counts, used by its operation or not. An indirect
 // lookup reads its map's a, b, g: all four counted.
+// GXV_EFBSWAP2_ADEAD=1 (default; 0: every alpha input counts, as before; read once): a key whose output alpha is the constant 0 (alphaDead,
+// GXV_FS_ADEAD: nothing of the draw uses it) reads a texture's alpha only where a later colour input takes the register it went to. A
+// GX_REPLACE quad with the alpha update off (Mario's cold-water and raster-scroll put-backs, opaque IndDummy materials) then reads r, g, b
+// only, and the RGB565 capture it samples can be the EFB's own buffer (MarkSwapCopies) instead of a copy scene. Text and keys are unchanged.
+namespace { long g_alphaLiveTest = -1; }
+void FsAlphaLiveModeForTest(long m) { g_alphaLiveTest = m; }
+static bool FsAlphaLiveMode() {
+    static const bool on = EnvInt("GXV_EFBSWAP2_ADEAD", 1) != 0;
+    return g_alphaLiveTest >= 0 ? g_alphaLiveTest != 0 : on;
+}
+// The stages (bit s) whose alpha result reaches the output or a colour input. All of them unless the key's output alpha is dead.
+static uint32_t FsAlphaLiveStages(const FsKey& k) {
+    if (!k.alphaDead() || k.alphaTestOn || k.silhFuse() || !FsAlphaLiveMode()) return 0xFFFFu;
+    uint32_t live = 0, stages = 0; // (live: the alpha registers prev, c0, c1, c2 read further down)
+    for (int s = std::min<int>(k.numStages, 16) - 1; s >= 0; --s) {
+        const FsKey::Stage& st = k.stage[s];
+        const uint32_t rd = 1u << bits(st.alpha, 22, 2);
+        const bool used = (live & rd) != 0;
+        live &= ~rd;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t a = bits(st.alpha, 4 + i * 3, 3), c = bits(st.color, i * 4, 4);
+            if (used && a < 4) live |= 1u << a;
+            if (c < 8 && (c & 1u)) live |= 1u << (c >> 1); // (APREV, A0, A1, A2 as colour inputs)
+        }
+        if (used) stages |= 1u << s;
+    }
+    return stages;
+}
 uint32_t FsTexChannels(const FsKey& k) {
     uint32_t chan = 0;
+    const uint32_t alphaLive = FsAlphaLiveStages(k);
     int map = -1;       // the texmap `tex` was last sampled from (-1: none, or white)
     uint8_t swap = 0xE4;
     for (int s = 0; s < k.numStages && s < 16; ++s) {
@@ -285,7 +314,7 @@ uint32_t FsTexChannels(const FsKey& k) {
             const uint32_t c = bits(st.color, i * 4, 4);
             if (c == 8) rgb = true;
             if (c == 9) a = true;
-            if (bits(st.alpha, 4 + i * 3, 3) == 4) a = true;
+            if (bits(st.alpha, 4 + i * 3, 3) == 4 && ((alphaLive >> s) & 1u)) a = true;
         }
         if (map < 0) continue;
         for (int j = 0; j < 4; ++j)

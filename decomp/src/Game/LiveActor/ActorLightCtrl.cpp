@@ -3,6 +3,17 @@
 #include "Game/NameObj/NameObjExecuteHolder.hpp"
 #include "Game/System/DrawBuffer.hpp"
 #include "Game/Util.hpp"
+#ifdef TARGET_PC
+#include "Game/Map/LightDirector.hpp"
+#include "Game/Scene/SceneObjHolder.hpp"
+#include "port/diagnostics.h"
+// "player-light:" (rosa325, #56, log only): when the player comes under another area light, from which to which, and the turns the game's own data gives the change; and when
+// it is done. The first 48 of a run.
+static s32 sPortLightLines = 0, sPortLightTurns = 0;
+static bool portPlayerLight(const ActorLightCtrl* pCtrl) {
+    return sPortLightLines < 48 && MR::isExistSceneObj(SceneObj_LightDirector) && MR::getSceneObj< LightDirector >(SceneObj_LightDirector)->_1C == pCtrl;
+}
+#endif
 
 ActorLightCtrl::ActorLightCtrl(const LiveActor* pActor) : mActor(pActor), _4(-1), _8(), _C(), mAreaLightInf(), mLightID() {
     _1C = 0;
@@ -90,6 +101,9 @@ void ActorLightCtrl::initActorLightInfo() {
 }
 
 void ActorLightCtrl::tryFindNewAreaLight(bool a2) {
+#ifdef TARGET_PC
+    const ZoneLightID portFrom = mLightID;
+#endif
     if (LightFunction::tryFindNewAreaLightID(mActor->mPosition, &mLightID)) {
         if (mAreaLightInf != nullptr) {
             const ActorLightInfo* inf = getTargetActorLight(mAreaLightInf);
@@ -109,6 +123,14 @@ void ActorLightCtrl::tryFindNewAreaLight(bool a2) {
             mInterpolate = LightFunction::getDefaultStepInterpolate();
         }
 
+#ifdef TARGET_PC
+        if (portPlayerLight(this)) {
+            ++sPortLightLines;
+            sPortLightTurns = 0;
+            port_log_summary("player-light: from light %d (zone %d) to light %d (zone %d), %d turns", static_cast< int >(portFrom.mLightID), static_cast< int >(portFrom._0),
+                             static_cast< int >(mLightID.mLightID), static_cast< int >(mLightID._0), _1C ? static_cast< int >(mInterpolate) : 0);
+        }
+#endif
         if (!_C) {
             _8->resetLightSort(this);
         }
@@ -119,11 +141,22 @@ void ActorLightCtrl::updateLightBlend() {
     if (_1C) {
         s32 v = _54;
         _54++;
+#ifdef TARGET_PC
+        const bool portIsPlayer = portPlayerLight(this);
+        if (portIsPlayer) {
+            ++sPortLightTurns;
+        }
+#endif
 
         if (v + 1 >= mInterpolate) {
             mLightInfo = *getTargetActorLight(mAreaLightInf);
             _1C = nullptr;
             _54 = -1;
+#ifdef TARGET_PC
+            if (portIsPlayer) {
+                port_log_summary("player-light: light %d reached after %d turns", static_cast< int >(mLightID.mLightID), static_cast< int >(sPortLightTurns));
+            }
+#endif
 
             if (!_C) {
                 _8->resetLightSort(this);

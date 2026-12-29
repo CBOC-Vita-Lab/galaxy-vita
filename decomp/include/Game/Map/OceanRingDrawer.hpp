@@ -5,6 +5,11 @@
 #include <revolution.h>
 
 class OceanRing;
+#ifdef TARGET_PC
+namespace port::oceanlive {
+    struct FoldMeter;
+}
+#endif
 
 class OceanRingPartDrawer {
 public:
@@ -15,6 +20,11 @@ public:
     void drawGD(f32*, f32*, f32*) const;
     void drawDynamic() const;
     void drawDynamicBloom() const;
+#ifdef TARGET_PC
+    bool portNear() const;   // (GXV_OCEAN_LIVE: draw() takes drawDynamic, not the display list)
+    void portShade() const;  // (GXV_OCEAN_LIVE: drawDynamic's strips, positions and alpha)
+    void portFold(port::oceanlive::FoldMeter& rMeter) const;  // (GXV_OCEAN_LIVE: do those strips lie over each other?)
+#endif
 
     const OceanRing* mOceanRing;  // 0x0
     TVec3f mPosition;             // 0x4
@@ -43,6 +53,9 @@ public:
     void drawGD() const;
     void loadMaterial() const;
     void loadMaterialBloom() const;
+#ifdef TARGET_PC
+    void portVertexFormat() const;  // (GXV_OCEAN_LIVE: loadMaterial's vertex format)
+#endif
 
     OceanRingPartDrawer* getDrawer(int idx) const {
         return mPartDrawers[idx];

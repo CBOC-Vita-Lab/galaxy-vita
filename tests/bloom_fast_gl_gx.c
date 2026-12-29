@@ -9,6 +9,7 @@
 
 #define kGuestBase 0x00100000u
 #define kArenaBytes (24u << 20)
+#define kStaticBase 0x10000000u
 static uint8_t sArena[kArenaBytes] __attribute__((aligned(64)));
 static uint32_t sArenaUsed = 0;
 
@@ -47,6 +48,7 @@ void* hx_guest_alloc(uint32_t bytes) {
 }
 u32 port_host_to_phys(const void* p) {
     if (!p) return 0;
+    if ((const uint8_t*)p < sArena || (const uint8_t*)p >= sArena + kArenaBytes) return kStaticBase + (u32)(uintptr_t)p;  // (static data of the game's units: the program is linked low, -no-pie)
     return kGuestBase + (u32)((const uint8_t*)p - sArena);
 }
 static uint32_t sLowMem[0x4000 / 4];  // (OS globals: GXInit reads the bus clock at 0x800000F8)
@@ -55,10 +57,15 @@ void* port_phys_to_host(u32 a) {
         sLowMem[0xF8 / 4] = 243000000u;
         return (uint8_t*)sLowMem + a;
     }
+    if ((a & 0x3FFFFFFFu) >= kStaticBase) return (void*)(uintptr_t)((a & 0x3FFFFFFFu) - kStaticBase);
     return sArena + (a - kGuestBase);
 }
 const uint8_t* hx_resolve(uint32_t a, uint32_t* avail) {
     a &= 0x3FFFFFFFu;
+    if (a >= kStaticBase) {
+        if (avail) *avail = 4096;
+        return (const uint8_t*)(uintptr_t)(a - kStaticBase);
+    }
     if (a < kGuestBase || a >= kGuestBase + kArenaBytes) return 0;
     if (avail) *avail = kGuestBase + kArenaBytes - a;
     return sArena + (a - kGuestBase);
@@ -75,6 +82,7 @@ u32 PPCMfhid2(void) { return 0; }
 void PPCMthid2(u32 v) { (void)v; }
 u32 PPCMfwpar(void) { return 0; }
 void DCStoreRangeNoSync(void* p, u32 n) { (void)p; (void)n; }
+void DCStoreRange(void* p, u32 n) { (void)p; (void)n; }
 void DCFlushRange(void* p, u32 n) { (void)p; (void)n; }
 void DCInvalidateRange(void* p, u32 n) { (void)p; (void)n; }
 int OSDisableInterrupts(void) { return 0; }
